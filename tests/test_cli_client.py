@@ -924,6 +924,114 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         {"child_job_name": "c", "child_build_number": 42},
         q=[("child_job_name", "c"), ("child_build_number", "42")],
     ),
+    # -- Greenwave WaiverDB push (#183) --
+    _c(
+        "push_reportportal",
+        "POST",
+        "/results/j1/push-reportportal",
+        ("j1",),
+        {"child_job_name": ""},
+        q=[("child_job_name", "")],
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        {"waiver_comment": "known flake", "testcase": "suite.tc-1"},
+        q=[("waiver_comment", "known flake"), ("testcase", "suite.tc-1")],
+        resp={
+            "pushed": 1,
+            "skipped": 0,
+            "waived": 1,
+            "errors": [],
+            "message": "Submitted waiver to Greenwave",
+        },
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        resp={"pushed": 0, "errors": []},
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-1/push/greenwave",
+        ("job-1", "greenwave"),
+        {"child_job_name": ""},
+        q=[("child_job_name", "")],
+        resp={"pushed": 0, "errors": []},
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        {
+            "testcase": "ci-team.product-build.fresh-install.tier-2.test-pytest-net-gating",
+            "waiver_comment": "override comment",
+        },
+        q=[
+            (
+                "testcase",
+                "ci-team.product-build.fresh-install.tier-2.test-pytest-net-gating",
+            ),
+            ("waiver_comment", "override comment"),
+        ],
+        resp={"pushed": 1, "waived": 1, "errors": []},
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        {
+            "testcase": "\n ci-team.product-build.fresh-install.tier-2.test-pytest-net-gating ",
+            "waiver_comment": "  trimmed comment\t ",
+        },
+        q=[
+            (
+                "testcase",
+                "ci-team.product-build.fresh-install.tier-2.test-pytest-net-gating",
+            ),
+            ("waiver_comment", "trimmed comment"),
+        ],
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        {"testcase": [" tc-a ", "tc-b"]},
+        q=[("testcase", "tc-a"), ("testcase", "tc-b")],
+        resp={"pushed": 2, "waived": 2, "errors": []},
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        {"testcase": ["tc-a", "   "]},
+        q=[("testcase", "tc-a"), ("testcase", "")],
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        {"testcase": []},
+        q=[("testcase", "")],
+    ),
+    _c(
+        "push_to_exporter",
+        "POST",
+        "/results/job-123/push/greenwave",
+        ("job-123", "greenwave"),
+        {"testcase": "   ", "waiver_comment": "   "},
+        q=[("testcase", ""), ("waiver_comment", "")],
+    ),
     # -- Token usage --
     _c("get_token_usage", "GET", "/api/admin/token-usage"),
     _c(
@@ -2347,3 +2455,76 @@ class TestIssueAttachmentsClient:
             assert "duplicate" in detail_lower
         else:
             assert "filed" not in detail_lower and "duplicate" not in detail_lower
+
+
+class TestRootCozClientGreenwaveStatus:
+    def test_get_greenwave_status_with_encoding(self):
+        requests: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            raw_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+            requests.append((request.method, raw_path))
+            return httpx.Response(
+                200,
+                json={
+                    "job_id": "job-123",
+                    "subject_type": "koji_build",
+                    "subject_identifier": "pkg-2.0-1.el9",
+                    "product_version": "rhel-9",
+                    "testcases": [
+                        {
+                            "testcase": "suite.tc-1",
+                            "waived": True,
+                            "waiver_id": 42,
+                            "username": "alice",
+                            "timestamp": "2026-04-10T12:00:00",
+                            "comment": "Known flake",
+                        },
+                        {
+                            "testcase": "suite.tc-2",
+                            "waived": False,
+                            "waiver_id": None,
+                            "username": None,
+                            "timestamp": None,
+                            "comment": None,
+                        },
+                    ],
+                },
+            )
+
+        client = _make_client(handler)
+        encoded = client.get_greenwave_status("job/with space")
+        normal = client.get_greenwave_status("job-123")
+        assert encoded["subject_type"] == "koji_build"
+        assert normal["testcases"][0]["waived"] is True
+        assert normal["testcases"][1]["waived"] is False
+        assert requests == [
+            ("GET", "/api/results/job%2Fwith%20space/greenwave-status"),
+            ("GET", "/api/results/job-123/greenwave-status"),
+        ]
+
+    def test_analyze_and_submit_include_waiver_when_provided(self):
+        sent: list[tuple[str, dict[str, object]]] = []
+        waiver = {
+            "subject_type": "koji_build",
+            "subject_identifier": "pkg-2.0-1.el9",
+            "product_version": "rhel-9",
+            "testcases": ["suite.tc-1", "suite.tc-2"],
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append((request.url.path, json.loads(request.content.decode())))
+            return httpx.Response(202, json={"job_id": "job-1", "status": "queued"})
+
+        client = _make_client(handler)
+        client.analyze("my-job", 10, waiver=waiver)
+        client.submit("my-job", 11, waiver=waiver)
+        client.analyze_file("<testsuite/>", waiver=waiver)
+        client.submit_file("<testsuite/>", waiver=waiver)
+        client.analyze("my-job", 12)
+
+        assert sent[0][0] == "/analyze" and sent[0][1]["waiver"] == waiver
+        assert sent[1][0] == "/submit" and sent[1][1]["waiver"] == waiver
+        assert sent[2][0] == "/analyze" and sent[2][1]["waiver"] == waiver
+        assert sent[3][0] == "/submit" and sent[3][1]["waiver"] == waiver
+        assert sent[4][0] == "/analyze" and "waiver" not in sent[4][1]

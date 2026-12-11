@@ -86,6 +86,7 @@ interface TestSetting {
   options_source?: 'exporters' | 'providers' | 'users' | null
   multiple?: boolean
   allow_custom?: boolean
+  multiline?: boolean
   jira_verified_method?: string
   server_only?: boolean
   persistable?: boolean
@@ -99,9 +100,17 @@ interface TestSetting {
 
 const FIXTURE_CATEGORY_ORDER = [
   'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
-  'Report Portal', 'Datadog', 'Auth & Security', 'Notifications',
+  'Results exporters', 'Auth & Security', 'Notifications',
   'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
 ]
+
+// The consolidated Results exporters tab: one collapsible section per exporter,
+// shipped alphabetically. The frontend never enumerates them — the server sends
+// the `section` metadata the fixture mirrors here.
+const EXPORTERS_CATEGORY = 'Results exporters'
+const DATADOG_SECTION = { section: 'datadog', section_label: 'Datadog', section_collapsible: true }
+const GREENWAVE_SECTION = { section: 'greenwave', section_label: 'Greenwave', section_collapsible: true }
+const REPORT_PORTAL_SECTION = { section: 'reportportal', section_label: 'Report Portal', section_collapsible: true }
 
 const FIXTURE_TRANSCRIPT_KEYS = new Set([
   'pi_sidecar_transcripts_dir',
@@ -160,6 +169,26 @@ const JIRA_MODES: Record<string, string[]> = {
   jira_atst_token: ['atst'],
 }
 
+// Same mechanism for the Greenwave auth modes: which mode shows each
+// credential field, as the API ships it in `visible_when`. None of the mode-
+// independent fields (greenwave_url, greenwave_verify_ssl, greenwave_ca_bundle)
+// are listed here: they are always visible.
+const GREENWAVE_MODES: Record<string, string[]> = {
+  greenwave_api_token: ['bearer'],
+  greenwave_oidc_token_url: ['oidc'],
+  greenwave_oidc_client_id: ['oidc'],
+  greenwave_oidc_client_secret: ['oidc'],
+  greenwave_keytab_path: ['kerberos'],
+  greenwave_keytab_principal: ['kerberos'],
+  greenwave_krb5_realm: ['kerberos'],
+  greenwave_krb5_service: ['kerberos'],
+  greenwave_client_cert: ['mtls'],
+  greenwave_client_key: ['mtls'],
+  greenwave_basic_user: ['basic'],
+  greenwave_basic_password: ['basic'],
+  greenwave_sso_audience: ['sso'],
+}
+
 const baseSettings = (): TestSetting[] => [
   mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
   mk('wait_for_completion', 'Server', 'true', { type: 'boolean' }),
@@ -191,15 +220,45 @@ const baseSettings = (): TestSetting[] => [
   mk('jira_server_url', 'Jira', 'https://jira.example.com'),
   mk('jira_server_ssl_verify', 'Jira', 'true', { type: 'boolean' }),
   mk('github_token', 'GitHub issues', 'gh_tok', { sensitive: true }),
-  mk('reportportal_url', 'Report Portal', 'https://rp.example.com'),
-  mk('datadog_api_key', 'Datadog', '', { sensitive: true }),
-  mk('enable_datadog', 'Datadog', 'false', { type: 'boolean' }),
+  // Results exporters — Datadog first, alphabetically.
+  mk('datadog_api_key', EXPORTERS_CATEGORY, '', { sensitive: true, ...DATADOG_SECTION }),
+  mk('enable_datadog', EXPORTERS_CATEGORY, 'false', { type: 'boolean', ...DATADOG_SECTION }),
+  // Greenwave — greenwave_auth_mode (managed by the auth mode selector), the
+  // mode-independent settings, and each mode's own credential fields.
+  mk('greenwave_auth_mode', EXPORTERS_CATEGORY, '', {
+    options: ['bearer', 'oidc', 'kerberos', 'mtls', 'basic', 'none', 'sso'],
+    ...GREENWAVE_SECTION,
+  }),
+  mk('greenwave_url', EXPORTERS_CATEGORY, 'https://greenwave.example.com', GREENWAVE_SECTION),
+  mk('greenwave_api_token', EXPORTERS_CATEGORY, '', { sensitive: true, ...GREENWAVE_SECTION }),
+  mk('greenwave_oidc_token_url', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_oidc_client_id', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_oidc_client_secret', EXPORTERS_CATEGORY, '', { sensitive: true, ...GREENWAVE_SECTION }),
+  mk('greenwave_keytab_path', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_keytab_principal', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_krb5_realm', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_krb5_service', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_client_cert', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_client_key', EXPORTERS_CATEGORY, '', { sensitive: true, ...GREENWAVE_SECTION }),
+  mk('greenwave_ca_bundle', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_basic_user', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_basic_password', EXPORTERS_CATEGORY, '', { sensitive: true, ...GREENWAVE_SECTION }),
+  mk('greenwave_sso_audience', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+  mk('greenwave_verify_ssl', EXPORTERS_CATEGORY, 'true', { type: 'boolean', ...GREENWAVE_SECTION }),
+  // Unset is the real default (None ⇒ enablement follows the auth mode).
+  // 'false' is an EXPLICIT disable, which must not be the baseline here.
+  mk('enable_greenwave', EXPORTERS_CATEGORY, '', { type: 'boolean', ...GREENWAVE_SECTION }),
+  mk('reportportal_url', EXPORTERS_CATEGORY, 'https://rp.example.com', REPORT_PORTAL_SECTION),
   mk('prow_url', 'CI Sources', 'https://prow.example.com', { section: 'prow', section_label: 'Prow', section_collapsible: true }),
   mk('admin_key', 'Auth & Security', 'key', { sensitive: true }),
   mk('vapid_public_key', 'Notifications', 'vk'),
-].map(s => JIRA_MODES[s.key]
-  ? { ...s, visible_when: { key: 'jira_auth_mode', in: JIRA_MODES[s.key] } }
-  : s)
+].map(s =>
+  JIRA_MODES[s.key]
+    ? { ...s, visible_when: { key: 'jira_auth_mode', in: JIRA_MODES[s.key] } }
+    : GREENWAVE_MODES[s.key]
+      ? { ...s, visible_when: { key: 'greenwave_auth_mode', in: GREENWAVE_MODES[s.key] } }
+      : s,
+)
 
 const get = vi.mocked(api.get)
 const put = vi.mocked(api.put)
@@ -257,6 +316,9 @@ function pickSingle(name: string, optionName: string) {
 
 const jiraAuthSelect = () => singlePicker('Jira auth method')
 const chooseJiraMethod = (label: string) => pickSingle('Jira auth method', label)
+
+const greenwaveAuthSelect = () => singlePicker('Greenwave auth method')
+const chooseGreenwaveMethod = (label: string) => pickSingle('Greenwave auth method', label)
 
 /** Open a searchable multi-select (it opens on click, like a real click). */
 function openPicker(envVar: string) {
@@ -344,7 +406,7 @@ beforeEach(() => {
 
 describe('ServerSettingsPage tabs, search & URL state', () => {
   it('renders categories as tabs, switches content and persists the active tab', async () => {
-    // (The full 14-tab strip and its order is asserted against the backend
+    // (The full 13-tab strip and its order is asserted against the backend
     // taxonomy in the shipped-tab test below.)
     renderPage()
     await waitForRow('public_base_url')
@@ -588,11 +650,11 @@ describe('ServerSettingsPage tabs, search & URL state', () => {
 // ---------------------------------------------------------------------------
 
 describe('ServerSettingsPage test connection buttons', () => {
-  it('renders test buttons for the four category-level integrations and the Jenkins/Prow sections, and none on plain setting tabs', async () => {
+  it('renders test buttons for the category-level integrations and the CI Sources and Results exporters sections, and none on plain setting tabs', async () => {
     renderPage()
     await waitForRow('public_base_url')
 
-    for (const tab of ['Jira', 'GitHub issues', 'Report Portal', 'Datadog']) {
+    for (const tab of ['Jira', 'GitHub issues']) {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
       const btn = await screen.findByRole('button', { name: `Test connection (${tab})` })
       expect(btn).toBeInTheDocument()
@@ -616,6 +678,24 @@ describe('ServerSettingsPage test connection buttons', () => {
     expect(prowBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
     expect(section('jenkins')!).toContainElement(jenkinsBtn)
     expect(section('prow')!).toContainElement(prowBtn)
+
+    // The three exporters each own a test button inside their (collapsed)
+    // section header, and each calls its own integration.
+    fireEvent.click(screen.getByRole('tab', { name: 'Results exporters' }))
+    await waitForSection('datadog')
+    for (const [integration, secId, label] of [
+      ['datadog', 'datadog', 'Datadog'],
+      ['greenwave', 'greenwave', 'Greenwave'],
+      ['reportportal', 'reportportal', 'Report Portal'],
+    ] as const) {
+      const btn = screen.getByRole('button', { name: `Test connection (${label})` })
+      expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
+      expect(section(secId)!).toContainElement(btn)
+      fireEvent.click(btn)
+      await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith(integration))
+      // The banner lands inside the section that was tested.
+      await within(section(secId)!).findByRole('status')
+    }
 
     for (const tab of ['Server', 'Dashboard', 'Analysis', 'Auth & Security', 'Notifications']) {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
@@ -1347,6 +1427,230 @@ describe('ServerSettingsPage Jira auth', () => {
   })
 })
 
+describe('ServerSettingsPage Greenwave auth mode selection', () => {
+  // Settings whose greenwave_auth_mode value updates on save, so the
+  // refetched state reflects what the UI persisted.
+  function mockGreenwaveModeSettings(mode: string) {
+    let current = mode
+    get.mockImplementation(async () => {
+      const settings = baseSettings()
+      settings.find((s) => s.key === 'greenwave_auth_mode')!.value = current
+      return settings
+    })
+    put.mockImplementation(async (_url: string, body?: unknown) => {
+      const settings = (body as { settings?: Record<string, string> })?.settings ?? {}
+      if (settings.greenwave_auth_mode !== undefined) current = settings.greenwave_auth_mode
+      return {}
+    })
+  }
+
+  async function openGreenwaveTab() {
+    renderPage()
+    fireEvent.click(await screen.findByRole('tab', { name: 'Results exporters' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Greenwave/ }))
+    await waitForRow('greenwave_url')
+  }
+
+  it('mode state reflects the persisted greenwave_auth_mode value and shows only that mode\'s fields', async () => {
+    mockGreenwaveModeSettings('oidc')
+    await openGreenwaveTab()
+
+    expect(greenwaveAuthSelect()).toHaveTextContent('OIDC (client credentials)')
+
+    // oidc's three fields render
+    expect(shown('greenwave_oidc_token_url')).toBe(true)
+    expect(shown('greenwave_oidc_client_id')).toBe(true)
+    expect(shown('greenwave_oidc_client_secret')).toBe(true)
+
+    // Other modes' fields are hidden
+    expect(shown('greenwave_api_token')).toBe(false)
+    expect(shown('greenwave_keytab_path')).toBe(false)
+    expect(shown('greenwave_client_cert')).toBe(false)
+    expect(shown('greenwave_basic_user')).toBe(false)
+
+    // Mode-independent settings stay visible regardless of mode — including
+    // the CA bundle, so a custom internal CA works in every auth mode.
+    expect(shown('greenwave_url')).toBe(true)
+    expect(shown('greenwave_ca_bundle')).toBe(true)
+    expect(screen.getByRole('switch', { name: 'Toggle GREENWAVE_VERIFY_SSL' })).toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'Toggle ENABLE_GREENWAVE' })).toBeInTheDocument()
+    expect(screen.queryByText('Import defaults from Greenwave')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Fetch defaults' })).toBeNull()
+  })
+
+  it('unset mode hides all credential fields and explains the exporter is disabled', async () => {
+    mockGreenwaveModeSettings('')
+    await openGreenwaveTab()
+
+    expect(greenwaveAuthSelect()).toHaveTextContent('Not set — exporter disabled')
+    expect(
+      screen.getByText(
+        'Unset disables the exporter. None is an active mode: it sends no credentials (and is the only mode that may use a loopback http:// URL).',
+      ),
+    ).toBeInTheDocument()
+
+    // No mode's credential fields render
+    expect(shown('greenwave_api_token')).toBe(false)
+    expect(shown('greenwave_oidc_token_url')).toBe(false)
+    expect(shown('greenwave_keytab_principal')).toBe(false)
+    expect(shown('greenwave_client_cert')).toBe(false)
+    expect(shown('greenwave_basic_password')).toBe(false)
+
+    // Mode-independent rows stay visible
+    expect(shown('greenwave_url')).toBe(true)
+    expect(shown('greenwave_ca_bundle')).toBe(true)
+  })
+
+  it('switching modes saves greenwave_auth_mode and hides the previous mode\'s fields', async () => {
+    mockGreenwaveModeSettings('basic')
+    await openGreenwaveTab()
+    expect(shown('greenwave_basic_user')).toBe(true)
+
+    chooseGreenwaveMethod('Kerberos (keytab)')
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { greenwave_auth_mode: 'kerberos' } }),
+    )
+    await waitFor(() => expect(greenwaveAuthSelect()).toHaveTextContent('Kerberos (keytab)'))
+
+    expect(shown('greenwave_keytab_path')).toBe(true)
+    expect(shown('greenwave_keytab_principal')).toBe(true)
+    expect(shown('greenwave_krb5_service')).toBe(true)
+    // The previous mode's fields are hidden
+    expect(shown('greenwave_basic_user')).toBe(false)
+    expect(shown('greenwave_basic_password')).toBe(false)
+  })
+
+  it('kerberos owns greenwave_krb5_realm; other modes hide it', async () => {
+    mockGreenwaveModeSettings('kerberos')
+    await openGreenwaveTab()
+
+    expect(shown('greenwave_krb5_realm')).toBe(true)
+
+    chooseGreenwaveMethod('Bearer token')
+    await waitFor(() => expect(greenwaveAuthSelect()).toHaveTextContent('Bearer token'))
+    expect(shown('greenwave_krb5_realm')).toBe(false)
+  })
+
+  it('bearer owns greenwave_api_token; none and kerberos hide it', async () => {
+    mockGreenwaveModeSettings('bearer')
+    await openGreenwaveTab()
+
+    expect(shown('greenwave_api_token')).toBe(true)
+
+    chooseGreenwaveMethod('None (unauthenticated)')
+    await waitFor(() => expect(greenwaveAuthSelect()).toHaveTextContent('None (unauthenticated)'))
+    expect(shown('greenwave_api_token')).toBe(false)
+
+    chooseGreenwaveMethod('Kerberos (keytab)')
+    await waitFor(() => expect(greenwaveAuthSelect()).toHaveTextContent('Kerberos (keytab)'))
+    expect(shown('greenwave_api_token')).toBe(false)
+  })
+
+  it('offers exactly the seven modes in the picker', async () => {
+    mockGreenwaveModeSettings('')
+    await openGreenwaveTab()
+
+    fireEvent.click(greenwaveAuthSelect())
+    expect(optionNames()).toEqual([
+      'Bearer token',
+      'OIDC (client credentials)',
+      'Kerberos (keytab)',
+      'mTLS (client certificate)',
+      'Basic (user + password)',
+      'None (unauthenticated)',
+      'Red Hat SSO (user OIDC token)',
+    ])
+  })
+
+  it('sso saves greenwave_auth_mode and swaps its audience field for the other modes\'', async () => {
+    mockGreenwaveModeSettings('bearer')
+    await openGreenwaveTab()
+    expect(shown('greenwave_api_token')).toBe(true)
+
+    chooseGreenwaveMethod('Red Hat SSO (user OIDC token)')
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { greenwave_auth_mode: 'sso' } }),
+    )
+    await waitFor(() => expect(greenwaveAuthSelect()).toHaveTextContent('Red Hat SSO (user OIDC token)'))
+
+    expect(shown('greenwave_sso_audience')).toBe(true)
+    // Every other mode's credential fields are hidden
+    expect(shown('greenwave_api_token')).toBe(false)
+    expect(shown('greenwave_oidc_client_secret')).toBe(false)
+    expect(shown('greenwave_keytab_path')).toBe(false)
+    expect(shown('greenwave_client_cert')).toBe(false)
+    expect(shown('greenwave_basic_password')).toBe(false)
+    // The CA bundle belongs to no mode, so it survives every switch
+    expect(shown('greenwave_ca_bundle')).toBe(true)
+
+    chooseGreenwaveMethod('Bearer token')
+    await waitFor(() => expect(greenwaveAuthSelect()).toHaveTextContent('Bearer token'))
+    expect(shown('greenwave_sso_audience')).toBe(false)
+    expect(shown('greenwave_api_token')).toBe(true)
+  })
+
+  it('auto-runs the Greenwave test after switching to a real mode, never for none', async () => {
+    mockGreenwaveModeSettings('')
+    testIntegration.mockResolvedValue({ ok: true, message: 'Greenwave connection verified' } as never)
+    await openGreenwaveTab()
+
+    chooseGreenwaveMethod('None (unauthenticated)')
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { greenwave_auth_mode: 'none' } }),
+    )
+    await waitFor(() => expect(greenwaveAuthSelect()).toHaveTextContent('None (unauthenticated)'))
+    expect(testIntegration).not.toHaveBeenCalled()
+
+    chooseGreenwaveMethod('Bearer token')
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { greenwave_auth_mode: 'bearer' } }),
+    )
+    await waitFor(() => expect(testIntegration).toHaveBeenCalledWith('greenwave'))
+    const banner = await screen.findByRole('status')
+    expect(banner).toHaveTextContent('Connection successful')
+    expect(greenwaveAuthSelect()).toHaveTextContent('Bearer token')
+    expect(shown('greenwave_api_token')).toBe(true)
+  })
+
+  it('does not auto-test a mode switch while the exporter is disabled', async () => {
+    mockGreenwaveModeSettings('')
+    // enable_greenwave is explicitly false: the server excludes the exporter
+    // from every push, so a green connection test would be actively
+    // misleading. The manual button still tests on demand.
+    get.mockImplementation(async () => {
+      const settings = baseSettings()
+      settings.find((s) => s.key === 'greenwave_auth_mode')!.value = ''
+      settings.find((s) => s.key === 'enable_greenwave')!.value = 'false'
+      return settings
+    })
+    await openGreenwaveTab()
+
+    chooseGreenwaveMethod('Bearer token')
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', {
+        settings: { greenwave_auth_mode: 'bearer' },
+      }),
+    )
+    expect(testIntegration).not.toHaveBeenCalled()
+  })
+
+  it('renders Enable Greenwave above Greenwave auth method in DOM order', async () => {
+    mockGreenwaveModeSettings('bearer')
+    await openGreenwaveTab()
+
+    const enableEl = screen.getByText(/enable greenwave/i)
+    const authEl = greenwaveAuthSelect()
+    const urlEl = row('greenwave_url')!
+
+    expect(
+      enableEl.compareDocumentPosition(authEl) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(
+      authEl.compareDocumentPosition(urlEl) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Secrets & reveal cache — security invariants, never pruned:
 // cache cleared on save/reset/import, late reveals dropped, unrevealed
@@ -2032,9 +2336,10 @@ describe('ServerSettingsPage enumerated setting pickers', () => {
         multiple: true,
         allow_custom: true,
       }),
-      mk('datadog_site', 'Datadog', 'datadoghq.com', {
+      mk('datadog_site', EXPORTERS_CATEGORY, 'datadoghq.com', {
         options: ['datadoghq.com', 'datadoghq.eu'],
         allow_custom: true,
+        ...DATADOG_SECTION,
       }),
     )
     for (const [key, props] of Object.entries(overrides)) {
@@ -2097,10 +2402,10 @@ describe('ServerSettingsPage enumerated setting pickers', () => {
   it('offers a custom entry only when the server allows it, and Escape cancels a pick without saving', async () => {
     mockEnumSettings()
     renderPage()
-
     // datadog_site is a published list with allow_custom: a newly released
     // region must be typable, not only pickable from the list.
-    fireEvent.click(await screen.findByRole('tab', { name: 'Datadog' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'Results exporters' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Datadog/ }))
     fireEvent.click(await screen.findByRole('combobox', { name: 'Select DATADOG_SITE' }))
     fireEvent.change(searchBox('DATADOG_SITE'), { target: { value: 'us5.datadoghq.com' } })
     fireEvent.mouseDown(screen.getByRole('option', { name: 'Add "us5.datadoghq.com"' }))
@@ -2778,6 +3083,143 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
 // ---------------------------------------------------------------------------
 // Save flows, reset gating, lockout & env-sourced persistence
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// #183 — Results exporters: one collapsible section per exporter
+// ---------------------------------------------------------------------------
+
+describe('ServerSettingsPage Results exporters sections', () => {
+  const sectionButtons = () =>
+    screen.getAllByRole('button', { name: /^(Datadog|Greenwave|Report Portal)/ })
+
+  async function openExportersTab() {
+    renderPage()
+    fireEvent.click(await screen.findByRole('tab', { name: 'Results exporters' }))
+    await waitFor(() => expect(sectionButtons()).toHaveLength(3))
+  }
+
+  it('renders the three exporters alphabetically, all collapsed by default', async () => {
+    await openExportersTab()
+
+    const labels = sectionButtons().map((b) =>
+      b.textContent
+        ?.replace(/\s*\(\d+ settings?\)/, '')
+        .replace(/Not configured|Partial \(\d+\/\d+\)|Configured/, '')
+        .trim(),
+    )
+    expect(labels).toEqual(['Datadog', 'Greenwave', 'Report Portal'])
+    for (const btn of sectionButtons()) expect(btn).toHaveAttribute('aria-expanded', 'false')
+
+    // Nothing of an exporter is rendered until its section is opened — not
+    // even the Greenwave auth method card, which owns its own setting.
+    for (const key of ['datadog_api_key', 'greenwave_url', 'reportportal_url']) {
+      expect(shown(key)).toBe(false)
+    }
+    expect(screen.queryByRole('combobox', { name: /Greenwave auth method/ })).toBeNull()
+  })
+
+  it('expanding one section reveals only that exporter', async () => {
+    await openExportersTab()
+
+    fireEvent.click(sectionButtons()[0])
+    expect(sectionButtons()[0]).toHaveAttribute('aria-expanded', 'true')
+    expect(shown('datadog_api_key')).toBe(true)
+    expect(shown('greenwave_url')).toBe(false)
+    expect(shown('reportportal_url')).toBe(false)
+
+    fireEvent.click(sectionButtons()[1])
+    expect(sectionButtons()[1]).toHaveAttribute('aria-expanded', 'true')
+    expect(shown('greenwave_url')).toBe(true)
+    expect(greenwaveAuthSelect()).toBeInTheDocument()
+    const authCard = row('greenwave_auth_mode')!
+    expect(authCard.className).toContain('bg-surface-elevated')
+    expect(authCard.className).not.toContain('bg-signal-blue/10')
+    expect(authCard.closest('.divide-y')).toBeNull()
+    expect(shown('reportportal_url')).toBe(false)
+  })
+
+  it('finds the auth mode by search even though it owns no row of its own', async () => {
+    renderPage()
+    await waitForRow('public_base_url')
+    fireEvent.change(screen.getByLabelText('Search settings'), {
+      target: { value: 'greenwave_auth_mode' },
+    })
+
+    // The mode has no row of its own, so it must open its section and render
+    // its card instead of leaving an empty exporter card behind.
+    const greenwave = await screen.findByRole('button', { name: /^Greenwave/ })
+    expect(greenwave).toHaveAttribute('aria-expanded', 'true')
+    expect(greenwaveAuthSelect()).toBeInTheDocument()
+    expect(shown('greenwave_url')).toBe(false)
+    expect(greenwave).toHaveTextContent('(1 setting)')
+    expect(greenwave).toHaveTextContent('Not configured')
+  })
+
+  it('counts only the settings in view on the section header', async () => {
+    renderPage()
+    await waitForRow('public_base_url')
+    fireEvent.change(screen.getByLabelText('Search settings'), {
+      target: { value: 'greenwave_url' },
+    })
+
+    // The auth mode owns a card, not a row: when the search does not match it,
+    // the section header must count the one row the search produced.
+    const section = await screen.findByRole('button', { name: /^Greenwave/ })
+    expect(shown('greenwave_url')).toBe(true)
+    expect(screen.queryByRole('combobox', { name: /Greenwave auth method/ })).toBeNull()
+    expect(section).toHaveTextContent('(1 setting)')
+    expect(section).not.toHaveTextContent('(2 settings)')
+    expect(section).toHaveTextContent('Configured')
+  })
+
+  it('keeps the section order when the search matches the auth mode plus another exporter', async () => {
+    get.mockResolvedValue([
+      // Only these two match 'exporter': the Greenwave auth mode (which owns no
+      // row) and a Report Portal row. Greenwave is declared first, so it must
+      // still render first.
+      mk('greenwave_auth_mode', EXPORTERS_CATEGORY, '', {
+        description: 'Exporter auth mode',
+        ...GREENWAVE_SECTION,
+      }),
+      mk('greenwave_url', EXPORTERS_CATEGORY, 'https://greenwave.example.com', GREENWAVE_SECTION),
+      mk('reportportal_url', EXPORTERS_CATEGORY, 'https://rp.example.com', {
+        description: 'Exporter Report Portal URL',
+        ...REPORT_PORTAL_SECTION,
+      }),
+    ] as never)
+    renderPage()
+    await screen.findByLabelText('Search settings')
+    fireEvent.change(screen.getByLabelText('Search settings'), {
+      target: { value: 'exporter' },
+    })
+
+    await waitFor(() => expect(sectionButtons()).toHaveLength(2))
+    const labels = sectionButtons().map((b) =>
+      b.textContent?.replace(/\s*\(\d+ settings?\)/, '').replace(/Not configured|Partial \(\d+\/\d+\)|Configured/, '').trim(),
+    )
+    expect(labels).toEqual(['Greenwave', 'Report Portal'])
+  })
+
+  it('opens, highlights, and scrolls to greenwave_auth_mode from ?highlight=', async () => {
+    localStorage.setItem('rootcoz_settings_tab', 'Server')
+    renderPage('/admin/settings?highlight=greenwave_auth_mode')
+
+    const target = await waitFor(() => {
+      const found = row('greenwave_auth_mode')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+    expect(screen.getByRole('tab', { name: 'Results exporters' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('button', { name: /^Greenwave/ })).toHaveAttribute('aria-expanded', 'true')
+    expect(within(target).getByRole('combobox', { name: /Greenwave auth method/ })).toBeInTheDocument()
+    expect(target.className).toContain('bg-signal-blue/10')
+    expect(target.className).not.toContain('bg-surface-elevated')
+    expect(target.closest('.divide-y')).toBeNull()
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }))
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(target)
+    expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Server')
+  })
+})
 
 describe('ServerSettingsPage save flows, reset gating & env persistence', () => {
   it('keeps content mounted after a save (no loading skeleton re-appears)', async () => {
@@ -3475,11 +3917,11 @@ describe('ServerSettingsPage tab taxonomy & backend-driven metadata', () => {
   // (src/rootcoz/main.py) — the backend is authoritative, the page mirrors it.
   const SHIPPED_CATEGORIES = [
     'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
-    'Report Portal', 'Datadog', 'Auth & Security', 'Notifications',
+    'Results exporters', 'Auth & Security', 'Notifications',
     'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
   ]
 
-  it('renders all 14 shipped tabs, in the backend order', async () => {
+  it('renders all 13 shipped tabs, in the backend order', async () => {
     get.mockResolvedValue(
       SHIPPED_CATEGORIES.map((cat) => mk(`${cat.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_setting`, cat)) as never,
     )
@@ -4066,5 +4508,62 @@ describe('ServerSettingsPage Support chat', () => {
     })
     await waitFor(() => expect(screen.getByText('Failed to save')).toBeInTheDocument())
     expect(screen.getByText('Failed to refresh AI models')).toBeInTheDocument()
+  })
+})
+
+describe('ServerSettingsPage multiline string settings', () => {
+  it('renders greenwave_default_waiver_comment, edits in a textarea, does not submit on Enter, and preserves newlines on save', async () => {
+    const initial = 'Reviewed by: {reviewed_by}.\nWaived by: {waived_by}.\nGenerated by RootCoz (AI).'
+    const updated = 'Reviewed by: {reviewed_by}.\nWaived by: {waived_by}.\nReport: {report_url}'
+    let current = initial
+    get.mockImplementation(async () => [
+      mk('greenwave_default_waiver_comment', EXPORTERS_CATEGORY, current, {
+        multiline: true,
+        ...GREENWAVE_SECTION,
+      }),
+    ] as never)
+    put.mockImplementation(async (_url: string, body?: unknown) => {
+      const settings = (body as { settings?: Record<string, string> })?.settings ?? {}
+      if (settings.greenwave_default_waiver_comment !== undefined) {
+        current = settings.greenwave_default_waiver_comment
+      }
+      return {}
+    })
+
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /^Greenwave/ }))
+    await waitForRow('greenwave_default_waiver_comment')
+    const settingRow = row('greenwave_default_waiver_comment')!
+
+    const displayBtn = within(settingRow).getByRole('button', {
+      name: 'Edit GREENWAVE_DEFAULT_WAIVER_COMMENT',
+    })
+    expect(displayBtn.textContent).toBe(initial)
+
+    fireEvent.click(displayBtn)
+
+    const editor = within(settingRow).getByLabelText('Edit GREENWAVE_DEFAULT_WAIVER_COMMENT')
+    expect(editor.tagName).toBe('TEXTAREA')
+    expect(editor).toHaveAttribute('rows', '3')
+    expect(editor).toHaveValue(initial)
+
+    // Enter must insert a newline rather than submitting the setting
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(put).not.toHaveBeenCalled()
+
+    fireEvent.change(editor, { target: { value: updated } })
+    fireEvent.click(within(settingRow).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/settings', {
+        settings: { greenwave_default_waiver_comment: updated },
+      }),
+    )
+    await waitFor(() => {
+      const refreshedBtn = within(row('greenwave_default_waiver_comment')!).getByRole('button', {
+        name: 'Edit GREENWAVE_DEFAULT_WAIVER_COMMENT',
+      })
+      expect(refreshedBtn.textContent).toBe(updated)
+    })
   })
 })

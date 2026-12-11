@@ -77,6 +77,19 @@
         "appKey": { "type": "string" }
       }
     },
+    "greenwave": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keytab": { "type": "string" },
+        "keytabBase64": { "type": "string" },
+        "clientCert": { "type": "string" },
+        "clientKey": { "type": "string" },
+        "caBundle": { "type": "string" },
+        "krb5Conf": { "type": "string" },
+        "mountPath": { "type": "string", "minLength": 2, "pattern": "^/[A-Za-z0-9._/-]+$" }
+      }
+    },
     "sidecar": {
       "type": "object",
       "properties": {

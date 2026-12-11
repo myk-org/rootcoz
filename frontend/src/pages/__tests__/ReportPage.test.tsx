@@ -10,7 +10,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { ReportPage } from '@/pages/ReportPage'
 import { api } from '@/lib/api'
 import { PROVIDER_FAILURE_DETAILS } from '@/lib/failureKeys'
-import type { JobMetadata, ResultResponse, TokenUsageSummary } from '@/types'
+import type { ChildJobAnalysis, ExporterInfo, FailureAnalysis, JobMetadata, ResultResponse, TokenUsageSummary } from '@/types'
 
 Element.prototype.scrollIntoView = vi.fn()
 
@@ -179,53 +179,64 @@ describe('ReportPage', () => {
     })
   })
 
-  describe('push gate', () => {
-    const gateResponse = (allowUnreviewedPush: boolean) =>
-      makeResultResponse({
-        response: {
-          capabilities: {
-            github_issues_enabled: false,
-            jira_issues_enabled: false,
-            issue_attachments: {
-              max_files: 3,
-              max_file_bytes: 5242880,
-              max_total_bytes: 10485760,
-              max_run_bytes: 209715200,
-              max_owner_bytes: 524288000,
-              types: ['text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp'],
-              report_github: { available: false, reason: 'tracker_disabled' },
-              report_jira: { available: false, reason: 'tracker_disabled' },
-              feedback: { available: false, reason: 'tracker_disabled' },
-              chat_ui: { available: false, reason: 'browser_chat_unsupported' },
-              direct_chat: { available: false, reason: 'tracker_disabled' },
-            },
-            datadog: true,
-            exporters: [{ name: 'datadog', display_name: 'Datadog', enabled: true, allow_unreviewed_push: allowUnreviewedPush }],
+  const makeFailure = (id: string, testName: string): FailureAnalysis => ({
+    id,
+    test_name: testName,
+    error: `error-${testName}`,
+    analysis: { classification: 'PRODUCT BUG', pattern: '', affected_tests: [testName], details: '', artifacts_evidence: '' },
+    error_signature: `sig-${testName}`,
+  })
+
+  const makePushResponse = (opts: {
+    allowUnreviewedPush?: boolean
+    exporters?: ExporterInfo[]
+    reportportal?: boolean
+    datadog?: boolean
+    failures?: FailureAnalysis[]
+    childJobAnalyses?: ChildJobAnalysis[]
+  } = {}) =>
+    makeResultResponse({
+      response: {
+        capabilities: {
+          github_issues_enabled: false,
+          jira_issues_enabled: false,
+          issue_attachments: {
+            max_files: 3,
+            max_file_bytes: 5242880,
+            max_total_bytes: 10485760,
+            max_run_bytes: 209715200,
+            max_owner_bytes: 524288000,
+            types: ['text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp'],
+            report_github: { available: false, reason: 'tracker_disabled' },
+            report_jira: { available: false, reason: 'tracker_disabled' },
+            feedback: { available: false, reason: 'tracker_disabled' },
+            chat_ui: { available: false, reason: 'browser_chat_unsupported' },
+            direct_chat: { available: false, reason: 'tracker_disabled' },
           },
-        },
-        result: {
-          failures: [
-            {
-              id: 'f-a',
-              test_name: 'test-a',
-              error: 'error-a',
-              analysis: { classification: 'PRODUCT BUG', pattern: '', affected_tests: ['test-a'], details: '', artifacts_evidence: '' },
-              error_signature: 'sig-a',
-            },
+          reportportal: opts.reportportal ?? false,
+          datadog: opts.datadog ?? true,
+          exporters: opts.exporters ?? [
+            { name: 'datadog', display_name: 'Datadog', enabled: true, allow_unreviewed_push: opts.allowUnreviewedPush ?? false },
           ],
         },
-      })
+      },
+      result: {
+        failures: opts.failures ?? [makeFailure('f-a', 'test-a')],
+        child_job_analyses: opts.childJobAnalyses ?? [],
+      },
+    })
 
+  describe('push gate', () => {
     beforeEach(() => setRole('operator'))
 
     it('disables the push button while the hatch is off and unreviewed failures exist', async () => {
-      renderReportPage({ getResponse: () => gateResponse(false) })
+      renderReportPage({ getResponse: () => makePushResponse({ allowUnreviewedPush: false }) })
       expect(await screen.findByRole('button', { name: /push to datadog/i })).toBeDisabled()
     })
 
     it('updates the push button when a later fetch returns changed gate flags', async () => {
       let hatchOn = false
-      renderReportPage({ getResponse: () => gateResponse(hatchOn) })
+      renderReportPage({ getResponse: () => makePushResponse({ allowUnreviewedPush: hatchOn }) })
       expect(await screen.findByRole('button', { name: /push to datadog/i })).toBeDisabled()
 
       // Admin flips the escape hatch while the report is open; the SSE
@@ -236,6 +247,89 @@ describe('ReportPage', () => {
       await waitFor(() => {
         expect(screen.getByRole('button', { name: /push to datadog/i })).toBeEnabled()
       })
+    })
+  })
+
+  describe('pipeline push button visibility', () => {
+    const childJob: ChildJobAnalysis = {
+      id: 'child-1',
+      job_name: 'child-job',
+      build_number: 7,
+      jenkins_url: null,
+      summary: null,
+      failures: [makeFailure('f-child', 'child-test-a')],
+      failed_children: [],
+      note: null,
+    }
+    const greenwaveExporters: ExporterInfo[] = [
+      { name: 'greenwave', display_name: 'Greenwave', enabled: true },
+    ]
+    const exporterLabels = [/push to greenwave/i, /push to report portal/i, /push to datadog/i]
+
+    function getPushButtonContainers(): { headerActions: HTMLElement; childHeader: HTMLElement } {
+      const headerActions = screen.getByRole('link', { name: /chat/i }).parentElement
+      const childHeader = screen.getByRole('button', { name: /child-job/i }).parentElement
+      if (!headerActions || !childHeader) {
+        throw new Error('Expected header actions and child job header containers')
+      }
+      return { headerActions, childHeader }
+    }
+
+    beforeEach(() => setRole('operator'))
+
+    it('renders header and child push buttons for all enabled exporters when a pipeline job also has root-level failures', async () => {
+      renderReportPage({
+        getResponse: () =>
+          makePushResponse({
+            failures: [makeFailure('f-root', 'root-test')],
+            childJobAnalyses: [childJob],
+            exporters: greenwaveExporters,
+            reportportal: true,
+            datadog: true,
+          }),
+      })
+
+      expect(await screen.findAllByRole('button', { name: /push to greenwave/i })).toHaveLength(2)
+
+      const { headerActions, childHeader } = getPushButtonContainers()
+      for (const label of exporterLabels) {
+        expect(within(headerActions).getByRole('button', { name: label })).toBeInTheDocument()
+        expect(within(childHeader).getByRole('button', { name: label })).toBeInTheDocument()
+      }
+    })
+
+    it('omits header push buttons for all enabled exporters when a pipeline job has no root-level failures', async () => {
+      renderReportPage({
+        getResponse: () =>
+          makePushResponse({
+            failures: [],
+            childJobAnalyses: [childJob],
+            exporters: greenwaveExporters,
+            reportportal: true,
+            datadog: true,
+          }),
+      })
+
+      expect(await screen.findAllByRole('button', { name: /push to greenwave/i })).toHaveLength(1)
+
+      const { headerActions, childHeader } = getPushButtonContainers()
+      for (const label of exporterLabels) {
+        expect(within(headerActions).queryByRole('button', { name: label })).not.toBeInTheDocument()
+        expect(within(childHeader).getByRole('button', { name: label })).toBeInTheDocument()
+      }
+    })
+
+    it('still renders a disabled header Push to Greenwave button on a non-pipeline report with zero failures', async () => {
+      renderReportPage({
+        getResponse: () =>
+          makePushResponse({
+            failures: [],
+            childJobAnalyses: [],
+            exporters: greenwaveExporters,
+          }),
+      })
+
+      expect(await screen.findByRole('button', { name: /push to greenwave/i })).toBeDisabled()
     })
   })
 

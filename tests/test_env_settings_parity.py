@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from rootcoz import main, monitoring, settings_registry, storage, transcripts
 from rootcoz.config import (
+    GREENWAVE_AUTH_MODES,
     JIRA_AUTH_MODES,
     RESULTS_RETENTION_DAYS_MAX,
     SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS,
@@ -20,6 +21,7 @@ from rootcoz.config import (
     clear_settings_cache,
     db_setting_is_set,
     get_settings,
+    greenwave_method_missing_fields,
     load_db_settings,
     update_db_settings_cache,
 )
@@ -576,6 +578,424 @@ def test_persist_applies_ambient_provider_validation(client, monkeypatch):
     assert (item["value"], item["source"]) == ("google-vertex-claude", "db")
 
 
+# --- DB-only settings are never promoted from the environment (#346, #183) ---
+
+
+def test_greenwave_auth_mode_is_never_promoted_from_env(client, monkeypatch):
+    """A stray GREENWAVE_AUTH_MODE is ignored: the mode is DB-only."""
+    monkeypatch.setenv("GREENWAVE_AUTH_MODE", "bearer")
+    clear_settings_cache()
+    try:
+        response = client.post(
+            "/api/admin/settings/greenwave_auth_mode/persist",
+            headers=_admin_headers(),
+        )
+        assert response.status_code == 400
+        assert "no env value" in response.json()["detail"]
+        # The env var never became the effective mode either.
+        assert get_settings().greenwave_auth_mode != "bearer"
+    finally:
+        monkeypatch.delenv("GREENWAVE_AUTH_MODE")
+        clear_settings_cache()
+
+
+def test_persist_applies_the_same_cross_field_rules_as_put(client, monkeypatch):
+    """An env value the PUT path would refuse is not promoted either.
+
+    The OIDC token endpoint carries the client secret, so it stays HTTPS-only
+    in every auth mode — an http:// value must not slip in through the env door.
+    """
+    monkeypatch.setenv("GREENWAVE_OIDC_TOKEN_URL", "http://sso.example.com/token")
+    clear_settings_cache()
+    try:
+        response = client.post(
+            "/api/admin/settings/greenwave_oidc_token_url/persist",
+            headers=_admin_headers(),
+        )
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert "Invalid env value for 'greenwave_oidc_token_url'" in detail
+        assert "GREENWAVE_OIDC_TOKEN_URL" in detail
+    finally:
+        monkeypatch.delenv("GREENWAVE_OIDC_TOKEN_URL")
+        clear_settings_cache()
+
+
+def test_db_only_settings_are_not_advertised_as_persistable(client):
+    """Metadata states the same rule the persist endpoint enforces.
+
+    A DB-only setting has no env value to promote, so `persistable: true`
+    would promise a "Save to DB" action the endpoint answers with 400.
+    """
+    items = {
+        item["key"]: item
+        for item in client.get("/api/admin/settings", headers=_admin_headers()).json()
+    }
+    for key in ("jira_auth_mode", "greenwave_auth_mode"):
+        assert items[key]["env_var"] == ""
+        assert items[key]["persistable"] is False
+
+
+def test_persist_judges_a_key_on_its_own_effective_pair(client, monkeypatch):
+    """Cross-field rules apply, and a valid value is still promoted.
+
+    The persist endpoint now runs the same validator as PUT, so a greenwave URL
+    is judged against the mode currently in effect — an https URL persists, an
+    http one is refused for a credential-bearing mode.
+    """
+    put = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={
+            "settings": {
+                "greenwave_auth_mode": "bearer",
+                "greenwave_api_token": "fake-placeholder-token",  # notsecret  # pragma: allowlist secret
+            }
+        },
+    )
+    assert put.status_code == 200, put.text
+    try:
+        monkeypatch.setenv("GREENWAVE_URL", "https://waiverdb.example.com")
+        clear_settings_cache()
+        promoted = client.post(
+            "/api/admin/settings/greenwave_url/persist", headers=_admin_headers()
+        )
+        assert promoted.status_code == 200, promoted.text
+        assert promoted.json() == {"key": "greenwave_url", "source": "db"}
+        # The override survives losing the env var — that is the point of the
+        # env→DB promotion, and the cross-field rule must not stand in its way.
+        monkeypatch.delenv("GREENWAVE_URL")
+        clear_settings_cache()
+        assert get_settings().greenwave_url == "https://waiverdb.example.com"
+
+        monkeypatch.setenv("GREENWAVE_URL", "http://waiverdb.example.com")
+        clear_settings_cache()
+        refused = client.post(
+            "/api/admin/settings/greenwave_url/persist", headers=_admin_headers()
+        )
+        assert refused.status_code == 400
+        assert "GREENWAVE_URL" in refused.json()["detail"]
+    finally:
+        monkeypatch.delenv("GREENWAVE_URL", raising=False)
+        clear_settings_cache()
+
+
+def test_greenwave_none_mode_accepts_loopback_http_and_refuses_remote_http(
+    client, monkeypatch
+):
+    """Loopback http:// is accepted only in none mode; remote http:// is refused."""
+    switch = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"greenwave_auth_mode": "none"}},
+    )
+    assert switch.status_code == 200, switch.text
+
+    try:
+        for loopback in ("http://127.0.0.1:8899", "http://localhost:8080"):
+            monkeypatch.setenv("GREENWAVE_URL", loopback)
+            clear_settings_cache()
+            promoted = client.post(
+                "/api/admin/settings/greenwave_url/persist",
+                headers=_admin_headers(),
+            )
+            assert promoted.status_code == 200, (loopback, promoted.text)
+
+            for mode in ("bearer", "sso"):
+                refused_cred = client.put(
+                    "/api/admin/settings",
+                    headers=_admin_headers(),
+                    json={
+                        "settings": {
+                            "greenwave_auth_mode": mode,
+                            "greenwave_url": loopback,
+                        }
+                    },
+                )
+                assert refused_cred.status_code == 400, (mode, loopback)
+                assert "GREENWAVE_URL" in refused_cred.json()["detail"]
+
+        monkeypatch.setenv("GREENWAVE_URL", "http://waiverdb.example.com")
+        clear_settings_cache()
+        refused_remote = client.post(
+            "/api/admin/settings/greenwave_url/persist",
+            headers=_admin_headers(),
+        )
+        assert refused_remote.status_code == 400
+        assert "GREENWAVE_URL" in refused_remote.json()["detail"]
+    finally:
+        monkeypatch.delenv("GREENWAVE_URL", raising=False)
+        clear_settings_cache()
+
+
+def test_persist_names_the_setting_a_cross_field_refusal_came_from(client, monkeypatch):
+    """A refusal caused by another setting says so, and names it.
+
+    The cross-field rules judge the merged effective configuration, so
+    persisting one key can be blocked by a value the admin did not touch (an
+    http GREENWAVE_URL in the environment while the DB mode is bearer). The
+    message has to attribute that to the configuration — not to the value being
+    promoted — or a one-key env→DB migration looks like the wrong field failed.
+    """
+    put = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"greenwave_auth_mode": "bearer"}},
+    )
+    assert put.status_code == 200, put.text
+    try:
+        monkeypatch.setenv("GREENWAVE_URL", "http://waiverdb.example.com")
+        monkeypatch.setenv("GREENWAVE_API_TOKEN", "fake-placeholder-token")  # notsecret
+        clear_settings_cache()
+        refused = client.post(
+            "/api/admin/settings/greenwave_api_token/persist",
+            headers=_admin_headers(),
+        )
+        assert refused.status_code == 400
+        detail = refused.json()["detail"]
+        # The offending setting is still named, and the blame is attributed.
+        assert "GREENWAVE_URL" in detail
+        assert "rejected by the current effective configuration" in detail
+    finally:
+        monkeypatch.delenv("GREENWAVE_URL", raising=False)
+        monkeypatch.delenv("GREENWAVE_API_TOKEN", raising=False)
+        clear_settings_cache()
+
+
+def test_write_paths_refuse_a_token_the_transport_cannot_send(client, monkeypatch):
+    """A bearer token that cannot be a header is refused on every write path.
+
+    The scheme rule is enforced at save time so a stored configuration can
+    never guarantee a refusal on every push; the token-shape rule joins it
+    (PUT here, the env→DB promotion below).
+    """
+    put = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={
+            "settings": {
+                "greenwave_auth_mode": "bearer",
+                "greenwave_api_token": "fake-placeholder\nvalue",  # notsecret
+            }
+        },
+    )
+    assert put.status_code == 400, put.text
+    assert "GREENWAVE_API_TOKEN" in put.json()["detail"]
+
+    # The mode has to exist before the promotion is judged: with no mode the
+    # exporter is disabled and the token is inert (the same reason an
+    # incomplete mode is storable at all).
+    mode = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"greenwave_auth_mode": "bearer"}},
+    )
+    assert mode.status_code == 200, mode.text
+    monkeypatch.setenv("GREENWAVE_API_TOKEN", "fake-placeholder\nvalue")  # notsecret
+    clear_settings_cache()
+    try:
+        promoted = client.post(
+            "/api/admin/settings/greenwave_api_token/persist",
+            headers=_admin_headers(),
+        )
+    finally:
+        monkeypatch.delenv("GREENWAVE_API_TOKEN", raising=False)
+        clear_settings_cache()
+    assert promoted.status_code == 400, promoted.text
+    assert "GREENWAVE_API_TOKEN" in promoted.json()["detail"]
+
+
+def test_padded_bearer_tokens_are_stripped_rather_than_refused(client, monkeypatch):
+    """Padding is a paste artefact, not a broken token.
+
+    Settings strips secret fields, so the write path judges — and stores — the
+    stripped value. Refusing ``"  fake-placeholder-token  "`` would reject a
+    token the push would have sent just fine, and it is the wrapped token in a
+    copied env value (``"fake-placeholder-env\\n"``) that makes this bite in
+    practice.
+    """
+    put = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={
+            "settings": {
+                "greenwave_auth_mode": "bearer",
+                "greenwave_api_token": "  fake-placeholder-token  ",  # notsecret
+            }
+        },
+    )
+    assert put.status_code == 200, put.text
+    written = get_settings().greenwave_api_token
+    assert written is not None
+    assert written.get_secret_value() == "fake-placeholder-token"
+
+    monkeypatch.setenv("GREENWAVE_API_TOKEN", "fake-placeholder-env\n")  # notsecret
+    clear_settings_cache()
+    try:
+        promoted = client.post(
+            "/api/admin/settings/greenwave_api_token/persist",
+            headers=_admin_headers(),
+        )
+    finally:
+        monkeypatch.delenv("GREENWAVE_API_TOKEN", raising=False)
+        clear_settings_cache()
+    assert promoted.status_code == 200, promoted.text
+    # Read it back without the env var, so this proves what the DB stored.
+    promoted_value = get_settings().greenwave_api_token
+    assert promoted_value is not None
+    assert promoted_value.get_secret_value() == "fake-placeholder-env"
+
+
+@pytest.mark.parametrize("mode", ["none", "basic"])
+def test_token_punctuation_is_accepted_and_internal_whitespace_is_not(client, mode):
+    """The shape rule is not a bearer-mode rule.
+
+    Punctuation is left to the token issuer (a JWT is dots, ``+`` and ``/``),
+    but a token saved while the mode is inert outlives the save, so internal
+    whitespace is refused in every mode — the push would mangle it later.
+    """
+    switch = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"greenwave_auth_mode": mode}},
+    )
+    assert switch.status_code == 200, switch.text
+
+    accepted = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={
+            "settings": {
+                "greenwave_api_token": "fake.placeholder+a/b=",  # notsecret
+            }
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+
+    refused = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={
+            "settings": {
+                "greenwave_api_token": "fake placeholder",  # notsecret
+            }
+        },
+    )
+    assert refused.status_code == 400, refused.text
+    assert "cannot be sent in an HTTP header" in refused.json()["detail"]
+
+
+def test_a_mode_switch_stays_savable_with_an_unusable_token_in_place(
+    client, monkeypatch
+):
+    """A mode switch must not be blocked by a token it does not write.
+
+    The UI renders a mode's fields only once that mode is saved, so refusing
+    the switch would lock the admin out of the very field that fixes the token.
+    The exporter stays disabled meanwhile (`greenwave_enabled`), and the
+    connection test names the setting.
+    """
+    monkeypatch.setenv("GREENWAVE_API_TOKEN", "fake-placeholder\nvalue")  # notsecret
+    monkeypatch.setenv("GREENWAVE_URL", "https://waiverdb.example.com")
+    clear_settings_cache()
+    try:
+        response = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={"settings": {"greenwave_auth_mode": "bearer"}},
+        )
+        assert response.status_code == 200, response.text
+        # Stored and inert: not advertised as a usable exporter.
+        assert get_settings().greenwave_auth_mode == "bearer"
+        assert get_settings().greenwave_enabled is False
+    finally:
+        monkeypatch.delenv("GREENWAVE_API_TOKEN", raising=False)
+        monkeypatch.delenv("GREENWAVE_URL", raising=False)
+        clear_settings_cache()
+
+
+def test_switching_to_oidc_is_not_blocked_by_an_inherited_http_token_url(
+    client, monkeypatch
+):
+    """An inherited http token endpoint must not lock the admin out of oidc.
+
+    ``greenwave_oidc_token_url`` only renders in oidc mode, so refusing the
+    switch would leave the admin unable to reach the field that fixes the
+    URL. The inherited value stays inert until oidc is actually in effect;
+    writing it directly is still refused, which is the moment the scheme
+    rule has to fire.
+    """
+    monkeypatch.setenv("GREENWAVE_URL", "https://waiverdb.example.com")
+    monkeypatch.setenv("GREENWAVE_OIDC_TOKEN_URL", "http://sso.example.com/token")
+    clear_settings_cache()
+    try:
+        switched = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={"settings": {"greenwave_auth_mode": "oidc"}},
+        )
+        assert switched.status_code == 200, switched.text
+        assert get_settings().greenwave_auth_mode == "oidc"
+
+        written = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={
+                "settings": {"greenwave_oidc_token_url": "http://sso.example.com/token"}
+            },
+        )
+        assert written.status_code == 400, written.text
+        assert "GREENWAVE_OIDC_TOKEN_URL" in written.json()["detail"]
+    finally:
+        monkeypatch.delenv("GREENWAVE_URL", raising=False)
+        monkeypatch.delenv("GREENWAVE_OIDC_TOKEN_URL", raising=False)
+        clear_settings_cache()
+
+
+def test_inactive_http_urls_do_not_disable_or_block_greenwave(client, monkeypatch):
+    """An http URL no mode uses is inert: it disables and blocks nothing.
+
+    In bearer mode the OIDC token endpoint is never called, so an inherited
+    http:// token URL may neither disable an otherwise complete exporter nor
+    veto an unrelated auth save.
+    """
+    monkeypatch.setenv("GREENWAVE_URL", "https://waiverdb.example.com")
+    monkeypatch.setenv("GREENWAVE_OIDC_TOKEN_URL", "http://sso.example.com/token")
+    clear_settings_cache()
+    try:
+        saved = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={
+                "settings": {
+                    "enable_greenwave": "true",
+                    "greenwave_auth_mode": "bearer",
+                    "greenwave_api_token": "fake-placeholder-token-1",  # notsecret  # pragma: allowlist secret
+                }
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        settings = get_settings()
+        assert settings.greenwave_auth_mode == "bearer"
+        assert settings.greenwave_enabled is True
+
+        # An unrelated auth save is not vetoed by the inherited http value.
+        again = client.put(
+            "/api/admin/settings",
+            headers=_admin_headers(),
+            json={
+                "settings": {
+                    "greenwave_api_token": "fake-placeholder-token-2",  # notsecret  # pragma: allowlist secret
+                }
+            },
+        )
+        assert again.status_code == 200, again.text
+    finally:
+        monkeypatch.delenv("GREENWAVE_URL", raising=False)
+        monkeypatch.delenv("GREENWAVE_OIDC_TOKEN_URL", raising=False)
+        clear_settings_cache()
+
+
 def test_persist_reads_dotenv_value_and_labels_it_env(client, monkeypatch, tmp_path):
     monkeypatch.delenv("SMTP_HOST", raising=False)
     (tmp_path / ".env").write_text("SMTP_HOST=smtp.dotenv.example.com\n")
@@ -867,3 +1287,102 @@ def test_feedback_repo_url_blank_coercion_and_userinfo_strip(client, monkeypatch
             "db",
             "https://github.com/myk-org/rootcoz",
         )
+
+
+# --- Server Settings reorganisation (#585) ---------------------------------
+
+
+def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
+    """One "Results exporters" tab, three exporter sections (#183).
+
+    The tab sits right after "GitHub issues" (the other push target) and its
+    sections are alphabetical so the page order is predictable: Datadog,
+    Greenwave, Report Portal. Every exporter row is collapsible section
+    content, never an SSO provider section.
+    """
+    expected_sections = [
+        ("datadog", "Datadog", 10),
+        ("greenwave", "Greenwave", 19),
+        ("reportportal", "Report Portal", 9),
+    ]
+    category_order = list(settings_registry.CATEGORY_ORDER)
+    assert category_order.index("Results exporters") == (
+        category_order.index("GitHub issues") + 1
+    )
+    assert category_order.index("Auth & Security") == (
+        category_order.index("Results exporters") + 1
+    )
+
+    exporter_specs = [
+        spec
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Results exporters"
+    ]
+    assert len(exporter_specs) == 38
+    # Declaration order is render order: alphabetical by section label.
+    ordered: list[tuple[str, str]] = []
+    for spec in exporter_specs:
+        assert spec.section_collapsible is True, spec.key
+        assert spec.section_label, spec.key
+        pair = (spec.section, spec.section_label)
+        if not ordered or ordered[-1] != pair:
+            ordered.append(pair)
+    assert ordered == [(s, label) for s, label, _ in expected_sections]
+    assert [label for _, label in ordered] == sorted(label for _, label in ordered)
+    for section, _label, expected_count in expected_sections:
+        keys = {spec.key for spec in exporter_specs if spec.section == section}
+        assert len(keys) == expected_count, section
+        assert keys == {
+            spec.key
+            for spec in settings_registry.SETTINGS_SPECS
+            if spec.section == section
+        }, section
+
+    # Live metadata follows SETTINGS_SPECS declaration order (with any
+    # unregistered Settings fields appended), so a reorder here silently
+    # reorders the sections rendered on the page (#183).
+    live_labels = list(
+        dict.fromkeys(
+            entry["section_label"]
+            for entry in settings_registry.get_settings_metadata()
+            if entry.get("category") == "Results exporters" and "section_label" in entry
+        )
+    )
+    assert live_labels == ["Datadog", "Greenwave", "Report Portal"]
+
+    # A collapsible exporter section is still not an SSO provider: the SSO
+    # credential map must stay exporter-free (#183).
+    exporter_keys = {spec.key for spec in exporter_specs}
+    assert exporter_keys
+    assert not exporter_keys & set(settings_registry.FIELD_TO_SSO_PROVIDER)
+
+
+def test_every_required_greenwave_mode_setting_is_reachable_in_the_ui():
+    """A required mode field can never be hidden by its own mode rule (#183).
+
+    ``greenwave_method_missing_fields`` names what a mode needs, while the UI
+    renders a row only when its ``visible_when`` matches the selected mode. A
+    required field conditional on a DIFFERENT mode would be unreachable: the
+    mode would report it missing forever with no way to fix it from Server
+    Settings. Cross-checking the two tables is what keeps "incomplete"
+    diagnosable.
+    """
+    with patch.dict(os.environ, {}, clear=True):
+        for mode in GREENWAVE_AUTH_MODES:
+            required = greenwave_method_missing_fields(
+                Settings(_env_file=None, greenwave_auth_mode=mode)
+            )
+            # Every mode needs at least the ResultsDB URL; an empty set would
+            # make this test pass while checking nothing.
+            assert required, mode
+            for field in required:
+                rule = settings_registry.SETTING_VISIBLE_WHEN.get(field)
+                if rule is None:
+                    continue  # always visible — nothing can hide it
+                assert rule["key"] == "greenwave_auth_mode", field
+                assert mode in rule["in"], (
+                    f"{field} is required by mode {mode!r} but visible only in "
+                    f"{rule['in']!r} — the UI could never reveal it"
+                )
+    # A custom CA bundle applies to every TLS-using auth mode, so it must stay always visible.
+    assert "greenwave_ca_bundle" not in settings_registry.SETTING_VISIBLE_WHEN

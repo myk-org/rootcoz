@@ -380,6 +380,55 @@ rm -rf $D
     "chart/",
     "-f",
     "chart/examples/values-openshift.yaml",
+    "-f",
+    "chart/examples/values-greenwave-fixture.yaml",
+    "--set",
+    "ai.geminiApiKey=test-key",  # pragma: allowlist secret
+    "--set",
+    "admin.key=test-admin-key",  # pragma: allowlist secret
+    "--set",
+    "encryptionKey=test-encryption-key-for-helm-template-render",  # pragma: allowlist secret
+  ],
+  [
+    "sh",
+    "-c", "OUT=/tmp/rootcoz-greenwave-test-$$.yaml; helm template rootcoz chart/ -f chart/examples/values-openshift.yaml -f chart/examples/values-greenwave-fixture.yaml --set ai.geminiApiKey=k --set admin.key=a --set encryptionKey=test-encryption-key-for-helm-template-render > $OUT 2>&1 && grep -q 'rootcoz-greenwave-auth' $OUT && grep -q 'checksum/greenwave-auth' $OUT && grep -q 'mountPath: \"/var/run/secrets/rootcoz/greenwave\"' $OUT && grep -q 'defaultMode: 0440' $OUT && grep -q 'krb5.conf:' $OUT && grep -A1 'name: KRB5_CONFIG' $OUT | grep -q \"/var/run/secrets/rootcoz/greenwave/krb5.conf\" && rm -f $OUT && helm template rootcoz chart/ -f chart/examples/values-openshift.yaml --set greenwave.krb5Conf=test-krb5-conf --set ai.geminiApiKey=k --set admin.key=a --set encryptionKey=test-encryption-key-for-helm-template-render 2>&1 | grep -q 'rootcoz-greenwave-auth' && helm template rootcoz chart/ -f chart/examples/values-openshift.yaml --set ai.geminiApiKey=k --set admin.key=a --set encryptionKey=test-encryption-key-for-helm-template-render > /tmp/rootcoz-greenwave-none-$$.yaml 2>&1 && ! grep -q 'KRB5_CONFIG' /tmp/rootcoz-greenwave-none-$$.yaml && rm -f /tmp/rootcoz-greenwave-none-$$.yaml && ! helm template rootcoz chart/ -f chart/examples/values-openshift.yaml --set ai.geminiApiKey=k --set admin.key=a --set encryptionKey=test-encryption-key-for-helm-template-render 2>&1 | grep -q 'greenwave'",  # pragma: allowlist secret
+  ],
+  [
+    "sh",
+    "-c", "KT=$(printf test-keytab-blob | base64 -w0); OUT=/tmp/rootcoz-greenwave-keytabb64-test-$$.yaml; helm template rootcoz chart/ -f chart/examples/values-openshift.yaml --set greenwave.keytabBase64=$KT --set ai.geminiApiKey=k --set admin.key=a --set encryptionKey=test-encryption-key-for-helm-template-render > $OUT 2>&1 && grep -q \"keytab: \\\"$KT\\\"\" $OUT && ! grep -q \"$(printf %s $KT | base64 -w0)\" $OUT && rm -f $OUT && helm template rootcoz chart/ -f chart/examples/values-openshift.yaml --set greenwave.keytab=x --set greenwave.keytabBase64=y --set ai.geminiApiKey=k --set admin.key=a --set encryptionKey=test-encryption-key-for-helm-template-render 2>&1 | grep -q 'greenwave.keytab and greenwave.keytabBase64 are mutually exclusive'",  # pragma: allowlist secret
+  ],
+  [
+    "sh",
+    "-c",
+    '''
+T='helm template rootcoz chart/ -f chart/examples/values-openshift.yaml --set ai.geminiApiKey=k --set admin.key=a --set encryptionKey=test-encryption-key-for-helm-template-render'  # pragma: allowlist secret
+OUT=/tmp/rootcoz-greenwave-mountpath-$$.yaml
+L=/tmp/rootcoz-greenwave-mountpath-$$.log
+trap 'rm -f "$OUT" "$L"' EXIT
+! $T --set greenwave.mountPath=relative/path > "$L" 2>&1 && grep -q 'greenwave.mountPath' "$L" || { echo "relative mountPath must fail"; cat "$L" >&2; exit 1; }
+! $T --set greenwave.mountPath=/ > "$L" 2>&1 && grep -q 'greenwave.mountPath' "$L" || { echo "root mountPath must fail"; cat "$L" >&2; exit 1; }
+! $T --set greenwave.mountPath=/// > "$L" 2>&1 && grep -q "greenwave.mountPath must not be '/'" "$L" || { echo "normalized root mountPath must fail"; cat "$L" >&2; exit 1; }
+! $T --set greenwave.mountPath=/var/run/../app > "$L" 2>&1 && grep -q "must not contain '..' path segments" "$L" || { echo "traversal mountPath must fail"; cat "$L" >&2; exit 1; }
+! $T --set greenwave.mountPath=/var/run/secrets/gw:foo > "$L" 2>&1 && grep -q 'greenwave.mountPath' "$L" || { echo "colon mountPath must fail"; cat "$L" >&2; exit 1; }
+! $T --skip-schema-validation --set greenwave.mountPath=relative/path > "$L" 2>&1 && grep -q 'must be an absolute path' "$L" || { echo "skip-schema-validation relative mountPath must fail in helper"; cat "$L" >&2; exit 1; }
+! $T --skip-schema-validation --set greenwave.mountPath=/var/run/secrets/gw:foo > "$L" 2>&1 && grep -q 'must contain only safe path characters' "$L" || { echo "skip-schema-validation colon mountPath must fail in helper"; cat "$L" >&2; exit 1; }
+for P in /app /app/secrets /data /data/sub /tmp /gcloud-credentials /etc/pi-sidecar-agent /etc/pi-sidecar-agent-src /etc /etc/ssl /usr /home/appuser /var/run/secrets/kubernetes.io/serviceaccount; do
+  ! $T --set greenwave.mountPath="$P" > "$L" 2>&1 && grep -q 'overlaps reserved container or chart path' "$L" || { echo "reserved mountPath $P must fail"; cat "$L" >&2; exit 1; }
+done
+! $T --set env.xdgDataHome=/custom-data --set greenwave.mountPath=/custom-data/gw > "$L" 2>&1 && grep -q 'overlaps reserved container or chart path "/custom-data"' "$L" || { echo "custom xdgDataHome overlap must fail"; cat "$L" >&2; exit 1; }
+! $T --set env.sidecarTranscriptsDir=/transcripts --set greenwave.mountPath=/transcripts/gw > "$L" 2>&1 && grep -q 'overlaps reserved container or chart path "/transcripts"' "$L" || { echo "custom sidecarTranscriptsDir overlap must fail"; cat "$L" >&2; exit 1; }
+! $T --set env.metadataRulesFile=/rules/meta.yaml --set greenwave.mountPath=/rules > "$L" 2>&1 && grep -q 'overlaps reserved container or chart path "/rules"' "$L" || { echo "custom metadataRulesFile dir overlap must fail"; cat "$L" >&2; exit 1; }
+$T --set greenwave.mountPath=/var/run/secrets/custom-gw/ --set greenwave.krb5Conf=test-krb5-conf > "$OUT" 2>"$L" && grep -q 'mountPath: "/var/run/secrets/custom-gw"$' "$OUT" && grep -A1 'name: KRB5_CONFIG' "$OUT" | grep -q '"/var/run/secrets/custom-gw/krb5.conf"' || { echo "valid custom mountPath with trailing slash must normalize and render"; cat "$L" >&2; exit 1; }
+''',  # pragma: allowlist secret
+  ],
+
+  [
+    "helm",
+    "template",
+    "rootcoz",
+    "chart/",
+    "-f",
+    "chart/examples/values-openshift.yaml",
     "--set",
     "imageStream.enabled=true",
     "--set",

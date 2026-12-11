@@ -10,6 +10,7 @@ import { formatTimestamp } from '@/lib/utils'
 import { Card, CardContent } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
@@ -71,70 +72,18 @@ import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
 import { emitSettingsChanged, isSupportChatSettingKey, onSettingsChanged } from '@/lib/supportChat'
 import { parseTagFacetsJson, serializeTagFacets } from '@/lib/tagFacets'
-import type { AiModel, AiModelsResponse, ServerStatusDisk, TagFacet } from '@/types'
+import type {
+  AiModel,
+  AiModelsResponse,
+  ServerSetting,
+  ServerSettingOptionSource as OptionSource,
+  ServerStatusDisk,
+  TagFacet,
+} from '@/types'
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
-
-interface ServerSetting {
-  key: string
-  /** Human name for the row title (E2E-F27) — the machine key is secondary. */
-  label: string
-  env_var: string
-  value: string
-  default: string
-  description: string
-  type: 'string' | 'boolean' | 'integer'
-  min?: number
-  max?: number
-  category: string
-  sensitive: boolean
-  /** Whether a value is stored at all (#379 E2E-F31). Older servers omit it. */
-  is_set?: boolean
-  restart_required: boolean
-  source: 'default' | 'env' | 'db'
-  updated_by: string
-  updated_at: string
-  has_env_var?: boolean
-  env_var_value?: string
-  // Enumerated-setting contract (#379): a fixed set of choices, or the name
-  // of the set only another endpoint knows.
-  options?: string[] | null
-  options_source?: OptionSource | null
-  multiple?: boolean
-  allow_custom?: boolean
-  jira_verified_method?: string
-  server_only?: boolean
-  derived?: boolean
-  persistable?: boolean
-  /** Canonical tab order index from the backend settings registry (#663). */
-  category_order?: number
-  /** Logical setting group from the backend registry (e.g. 'transcripts'). */
-  group?: string
-  /** Optional inline hint text from the backend registry. */
-  hint?: string
-  /** Value -> warning text map for non-obvious values (e.g. '0' waits forever). */
-  value_traps?: Record<string, string>
-  /**
-   * Render only while the controlling setting holds one of these values
-   * (#585, e.g. the Jira fields by `jira_auth_mode`). Older servers omit it,
-   * so a missing field means "always visible".
-   */
-  visible_when?: { key: string; in: string[] }
-  /**
-   * Logical section within a category, when one applies. Covers both
-   * non-collapsible groupings (e.g. generic SSO policy, Support Chat) and
-   * collapsible sections (e.g. `CI Sources` -> `Jenkins`/`Prow`, and SSO
-   * providers sent from the server's provider registry), so an unknown section
-   * still renders without enumerating providers in the frontend.
-   */
-  section?: string
-  /** Display name for that section. */
-  section_label?: string
-  /** True when this section should render as a collapsible block, collapsed by default. */
-  section_collapsible?: boolean
-}
 
 interface CategoryGroup {
   category: string
@@ -154,14 +103,15 @@ interface SettingsImportResult {
 const TEST_INTEGRATIONS: Record<string, string> = {
   Jira: 'jira',
   'GitHub issues': 'github',
-  'Report Portal': 'reportportal',
-  Datadog: 'datadog',
 }
 
 // Sections with a section-level test-connection endpoint (section id -> integration id).
 const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
   jenkins: 'jenkins',
   prow: 'prow',
+  datadog: 'datadog',
+  greenwave: 'greenwave',
+  reportportal: 'reportportal',
 }
 
 // Legacy tab names redirected to their unified tab and target section so
@@ -170,10 +120,6 @@ const LEGACY_TAB_ALIASES: Record<string, { tab: string; section: string }> = {
   Jenkins: { tab: 'CI Sources', section: 'jenkins' },
   Prow: { tab: 'CI Sources', section: 'prow' },
 }
-
-// Sets of choices the server only knows at runtime, fetched from the endpoint
-// that owns them (exporters, the AI provider catalog, the user table).
-type OptionSource = 'exporters' | 'providers' | 'users'
 
 // Jira auth methods (exactly one is selected in Server Settings; none = Jira disabled)
 type JiraMethod = 'oauth' | 'basic' | 'pat' | 'atst'
@@ -185,6 +131,21 @@ const JIRA_METHODS: { id: JiraMethod; label: string }[] = [
   { id: 'basic', label: 'Email + API token' },
   { id: 'pat', label: 'PAT (Bearer)' },
   { id: 'atst', label: 'Atlassian service account token (ATST, Bearer)' },
+]
+
+// Greenwave auth modes (exactly one is persisted as greenwave_auth_mode;
+// unset = exporter disabled, 'none' = enabled without credentials). Like Jira,
+// only the choices and labels live here: which field belongs to which mode
+// arrives as `visible_when` metadata from the API.
+type GreenwaveMethod = 'bearer' | 'oidc' | 'kerberos' | 'mtls' | 'basic' | 'none' | 'sso'
+const GREENWAVE_METHODS: { id: GreenwaveMethod; label: string }[] = [
+  { id: 'bearer', label: 'Bearer token' },
+  { id: 'oidc', label: 'OIDC (client credentials)' },
+  { id: 'kerberos', label: 'Kerberos (keytab)' },
+  { id: 'mtls', label: 'mTLS (client certificate)' },
+  { id: 'basic', label: 'Basic (user + password)' },
+  { id: 'none', label: 'None (unauthenticated)' },
+  { id: 'sso', label: 'Red Hat SSO (user OIDC token)' },
 ]
 
 const jiraMethodLabel = (id: JiraMethod) => JIRA_METHODS.find(m => m.id === id)!.label
@@ -227,10 +188,22 @@ function valueTrap(setting: ServerSetting, value: string): string | undefined {
 
 // How long a ?highlight= row stays marked after the audit link lands on it.
 const HIGHLIGHT_MS = 2500
+const HIGHLIGHT_BG_CLASS = 'bg-signal-blue/10'
 
-// Valid Jira auth method ids ('' / anything else = unset: Jira disabled).
+// A valid method id or null ('' / anything else = unset: integration disabled).
+function parseMethodId<T extends string>(ids: readonly T[], value?: string): T | null {
+  return ids.includes(value as T) ? (value as T) : null
+}
+
 function parseJiraMethod(value?: string): JiraMethod | null {
-  return value === 'oauth' || value === 'basic' || value === 'pat' || value === 'atst' ? value : null
+  return parseMethodId(['oauth', 'basic', 'pat', 'atst'] as const, value)
+}
+
+function parseGreenwaveMethod(value?: string): GreenwaveMethod | null {
+  return parseMethodId(
+    ['bearer', 'oidc', 'kerberos', 'mtls', 'basic', 'none', 'sso'] as const,
+    value,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1089,7 @@ export function ServerSettingsPage() {
   // Jira auth method switch confirmation (target method, or 'none' = disable) + section-local save error
   const [pendingJiraSwitch, setPendingJiraSwitch] = useState<JiraMethod | 'none' | null>(null)
   const [jiraModeError, setJiraModeError] = useState<string | null>(null)
+  const [greenwaveModeError, setGreenwaveModeError] = useState<string | null>(null)
 
   // Test connection state (target is category name or `section:${id}`)
   const [testingTargets, setTestingTargets] = useState<Set<string>>(() => new Set())
@@ -1690,34 +1664,85 @@ export function ServerSettingsPage() {
     }
   }
 
-  async function applyJiraMode(method: JiraMethod | null) {
+  // Shared by the Jira and Greenwave auth pickers: both persist a mode key and
+  // must leave the admin on a working mode.
+  async function switchAuthMode({
+    modeKey,
+    method,
+    testTarget,
+    testIntegration,
+    onError,
+    shouldTest,
+  }: {
+    modeKey: 'jira_auth_mode' | 'greenwave_auth_mode'
+    method: string | null
+    testTarget: string
+    testIntegration: string
+    onError: (err: string | null) => void
+    shouldTest: boolean
+  }) {
     // Cancel any open edit on a field the new method hides — otherwise the
-    // Jira test button stays disabled with no visible editor to save or cancel.
+    // test button stays disabled with no visible editor to save or cancel.
     // Re-checked after the save: keepEditor preserves the draft of a
     // still-visible field across the switch, but an editor opened mid-save on
     // a field the new method hides must still be cancelled (#346).
-    const cancelHiddenJiraEdit = () => {
+    const cancelHiddenEdit = () => {
       const key = editingKeyRef.current
       if (!key) return
       const setting = state.settings.find(s => s.key === key)
-      if (setting && !visibleWhenMet(setting, () => method ?? '')) {
+      const valueOf = (k: string) => (k === modeKey ? method ?? '' : settingValue(k))
+      if (setting && !visibleWhenMet(setting, valueOf)) {
         dispatch({ type: 'CANCEL_EDIT' })
       }
     }
-    cancelHiddenJiraEdit()
+    cancelHiddenEdit()
     // keepEditor: a switch must not discard the draft of a field that stays
     // visible under the new method (e.g. jira_project_key) — only fields the new
     // method hides are cancelled above (#346).
-    const error = await saveSettings({ jira_auth_mode: method ?? '' }, { keepEditor: true })
-    setJiraModeError(error)
-    if (!error) cancelHiddenJiraEdit()
+    const error = await saveSettings({ [modeKey]: method ?? '' }, { keepEditor: true })
+    onError(error)
+    if (!error) cancelHiddenEdit()
     // The admin must land on a WORKING method: after a successful switch to a
-    // real method, auto-run the existing Jira test for it. Disabling Jira never
-    // tests; the result is surfaced, the switch itself never reverts (#346).
-    // Force so a switch supersedes any stale in-flight Jira probe.
-    if (method && !error) {
-      void handleTestConnection('Jira', TEST_INTEGRATIONS.Jira, { force: true })
+    // real method, auto-run the existing test for it. Disabling an integration
+    // never tests; the result is surfaced, the switch itself never reverts (#346).
+    // Force so a switch supersedes any stale in-flight probe.
+    if (shouldTest && !error) {
+      void handleTestConnection(testTarget, testIntegration, { force: true })
     }
+  }
+
+  async function applyJiraMode(method: JiraMethod | null) {
+    await switchAuthMode({
+      modeKey: 'jira_auth_mode',
+      method,
+      testTarget: 'Jira',
+      testIntegration: TEST_INTEGRATIONS.Jira,
+      onError: setJiraModeError,
+      shouldTest: Boolean(method),
+    })
+  }
+
+  // ---- Greenwave auth mode (explicit selection, persisted as greenwave_auth_mode) ----
+  // The picker state comes ONLY from the persisted greenwave_auth_mode setting;
+  // unset or 'none' disables the exporter, so no credential field renders then.
+  const greenwaveAuthSetting = state.settings.find(s => s.key === 'greenwave_auth_mode')
+  const persistedGreenwaveMethod = parseGreenwaveMethod(greenwaveAuthSetting?.value)
+
+  async function handleGreenwaveMethodChange(method: GreenwaveMethod) {
+    // 'none' never tests (no credentials to test), and neither does an
+    // explicitly DISABLED exporter: testing it would report a healthy
+    // connection for something the server excludes from every push, which reads
+    // as "greenwave works" when it does not. The manual button still tests on
+    // demand.
+    const greenwaveDisabled = settingValue('enable_greenwave').trim() === 'false'
+    await switchAuthMode({
+      modeKey: 'greenwave_auth_mode',
+      method,
+      testTarget: 'section:greenwave',
+      testIntegration: SECTION_TEST_INTEGRATIONS.greenwave,
+      onError: setGreenwaveModeError,
+      shouldTest: method !== 'none' && !greenwaveDisabled,
+    })
   }
 
   // ---- Test connection helpers ----
@@ -1947,15 +1972,52 @@ export function ServerSettingsPage() {
       s.source === 'env' && !s.server_only && s.persistable !== false ? (
         <SaveToDbButton saving={persistingKey === s.key} onClick={() => handlePersistEnv(s.key)} />
       ) : null
-    // Search must be able to find every Jira field, so `visible_when` hiding
-    // only applies in the tab view. jira_auth_mode is edited by the card's
-    // selector, so it never gets a row of its own (E2E-F33). Hiding is
-    // rendering only: no hidden setting is ever reset or written back (#585).
+    // An auth-mode setting has no row of its own (E2E-F33): its label,
+    // source, env line, reset and history live in its method selector card.
+    const methodCardHeader = (setting: ServerSetting | undefined) => setting ? (
+      <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)}>
+        {setting.source === 'db' && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => handleReset(setting.key)}
+            disabled={state.resettingKeys.has(setting.key)}
+            className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
+            aria-label={`Reset ${setting.label}`}
+          >
+            {state.resettingKeys.has(setting.key) ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3 w-3" />
+            )}
+          </Button>
+        )}
+      </SettingRowHeader>
+    ) : undefined
+    const methodCardHistory = (setting: ServerSetting | undefined) =>
+      setting?.source === 'db' ? (
+        <HistoryToggle
+          settingKey={setting.key}
+          sensitive={setting.sensitive}
+          historyKey={state.historyKey}
+          history={state.history}
+          historyLoading={state.historyLoading}
+          onShowHistory={() => handleShowHistory(setting.key)}
+        />
+      ) : null
+    // Search must be able to find every field, so hiding only applies in the tab
+    // view. The auth-mode settings are edited by their cards' selectors, so they
+    // never get rows of their own (E2E-F33). Which field belongs to which mode
+    // comes from the server's `visible_when` metadata, for Jira and Greenwave
+    // alike. Hiding is rendering only: no hidden setting is ever reset or
+    // written back (#585).
     const effectiveSettingValue = (key: string) =>
       key === 'enable_support_chat' && supportChatEnabling ? 'true' : settingValue(key)
-    const rowSettings = settings.filter(s => s.key !== 'jira_auth_mode' && (
-      Boolean(committedSearch) || visibleWhenMet(s, effectiveSettingValue)
-    ))
+    const rowSettings = settings.filter(s =>
+      s.key !== 'jira_auth_mode' && s.key !== 'greenwave_auth_mode' && (
+        Boolean(committedSearch) || visibleWhenMet(s, effectiveSettingValue)
+      )
+    )
     // One setting row; the map below supplies the shared key, data attribute and
     // match mark, so no branch can render an unaddressable row.
     const renderSettingRow = (setting: ServerSetting) => {
@@ -2365,16 +2427,13 @@ export function ServerSettingsPage() {
       )
     }
 
-    // One row: the shared key, the addressable data attribute and the highlight
-    // mark live here, so neither the flat list nor the SSO sub-sections can
-    // render a row nothing can address.
     function renderSettingRowInRow(setting: ServerSetting) {
       return (
         <div
           key={setting.key}
           data-setting-key={setting.key}
           // A mark that costs no layout: no border, no size change.
-          className={highlighted === setting.key ? 'rounded-md bg-signal-blue/10' : undefined}
+          className={highlighted === setting.key ? `rounded-md ${HIGHLIGHT_BG_CLASS}` : undefined}
         >
           {renderSettingRow(setting)}
         </div>
@@ -2386,11 +2445,20 @@ export function ServerSettingsPage() {
     // The server declares which section owns each setting and whether it is
     // collapsible, so a provider this UI has never heard of still gets its own
     // block — the frontend never enumerates providers.
-    function renderSections(settings: ServerSetting[]) {
-      const ungrouped = settings.filter((s) => !s.section)
+    function renderSections(rows: ServerSetting[]) {
+      const ungrouped = rows.filter((s) => !s.section)
       const nonCollapsible = new Map<string, { label: string; rows: ServerSetting[] }>()
       const collapsible = new Map<string, { label: string; rows: ServerSetting[] }>()
+      // Seed every collapsible section from the unfiltered-by-visibility
+      // settings in server declaration order first, so a search that matches
+      // only one exporter cannot reorder the sections alphabetically.
+      // A section whose only setting owns a card instead of a row (an auth
+      // mode) also gets its block, so its card and state badge stay reachable.
       for (const s of settings) {
+        if (!s.section || !s.section_collapsible || collapsible.has(s.section)) continue
+        collapsible.set(s.section, { label: s.section_label || s.section, rows: [] })
+      }
+      for (const s of rows) {
         if (!s.section) continue
         const target = s.section_collapsible ? collapsible : nonCollapsible
         const entry = target.get(s.section) ?? {
@@ -2401,6 +2469,7 @@ export function ServerSettingsPage() {
         target.set(s.section, entry)
       }
 
+      const greenwaveAuthInView = settings.find((s) => s.key === 'greenwave_auth_mode')
       const isSearching = Boolean(committedSearch)
       const activeSearchCollapsed =
         searchCollapseState.query === committedSearch ? searchCollapseState.collapsed : null
@@ -2426,6 +2495,7 @@ export function ServerSettingsPage() {
 
       const hasAboveCollapsible = ungrouped.length > 0 || nonCollapsible.size > 0
       const isSsoProviderCategory = category === 'Auth & Security'
+      const showStatusBadge = isSsoProviderCategory || category === 'Results exporters'
 
       return (
         <>
@@ -2459,18 +2529,28 @@ export function ServerSettingsPage() {
             const isOpen = isSearching
               ? !(activeSearchCollapsed?.has(id) ?? false)
               : expandedSections.has(id)
-            const setCount = rows.filter((r) => r.is_set ?? Boolean(r.value)).length
+            // The auth mode owns no row of its own, so it must only render and
+            // count toward the section's at-a-glance state when in view.
+            const showGreenwaveAuthCard = id === 'greenwave' && Boolean(greenwaveAuthInView)
+            const enableGreenwaveRow =
+              id === 'greenwave' ? rows.find((r) => r.key === 'enable_greenwave') : undefined
+            const remainingRows = enableGreenwaveRow
+              ? rows.filter((r) => r.key !== 'enable_greenwave')
+              : rows
+            const stateRows =
+              showGreenwaveAuthCard && greenwaveAuthInView ? [...rows, greenwaveAuthInView] : rows
+            const setCount = stateRows.filter((r) => r.is_set ?? Boolean(r.value)).length
             const badgeClass =
-              setCount === rows.length && rows.length > 0
+              setCount === stateRows.length && stateRows.length > 0
                 ? 'border-signal-green/30 bg-signal-green/10 text-signal-green'
                 : setCount > 0
                   ? 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber'
                   : 'border-border-muted bg-surface-elevated text-text-tertiary'
             const badgeText =
-              setCount === rows.length && rows.length > 0
+              setCount === stateRows.length && stateRows.length > 0
                 ? 'Configured'
                 : setCount > 0
-                  ? `Partial (${setCount}/${rows.length})`
+                  ? `Partial (${setCount}/${stateRows.length})`
                   : 'Not configured'
             const containerClass = hasAboveCollapsible
               ? 'mt-4'
@@ -2520,15 +2600,16 @@ export function ServerSettingsPage() {
                     <span className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
                       {sectionLabel}
                     </span>
-                    {isSsoProviderCategory ? (
+                    {!isSsoProviderCategory && (
+                      <span className="text-xs text-text-tertiary">
+                        ({stateRows.length} {stateRows.length === 1 ? 'setting' : 'settings'})
+                      </span>
+                    )}
+                    {showStatusBadge && (
                       <span
                         className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
                       >
                         {badgeText}
-                      </span>
-                    ) : (
-                      <span className="text-xs text-text-tertiary">
-                        ({rows.length} {rows.length === 1 ? 'setting' : 'settings'})
                       </span>
                     )}
                   </button>
@@ -2536,9 +2617,34 @@ export function ServerSettingsPage() {
                 </div>
                 {renderSectionTestBanner(id)}
                 {isOpen && (
-                  <div className="divide-y divide-border-default">
-                    {rows.map(renderSettingRowInRow)}
-                  </div>
+                  <>
+                    {enableGreenwaveRow && (
+                      <div className="divide-y divide-border-default">
+                        {renderSettingRowInRow(enableGreenwaveRow)}
+                      </div>
+                    )}
+                    {showGreenwaveAuthCard && (
+                      <AuthMethodSelectCard
+                        settingKey="greenwave_auth_mode"
+                        highlighted={highlighted === 'greenwave_auth_mode'}
+                        label="Greenwave auth method"
+                        methods={GREENWAVE_METHODS}
+                        selected={persistedGreenwaveMethod}
+                        saving={state.saving}
+                        error={greenwaveModeError}
+                        header={methodCardHeader(greenwaveAuthSetting)}
+                        history={methodCardHistory(greenwaveAuthSetting)}
+                        footer="Unset disables the exporter. None is an active mode: it sends no credentials (and is the only mode that may use a loopback http:// URL)."
+                        placeholder="Not set — exporter disabled"
+                        onSelect={(value) => void handleGreenwaveMethodChange(value as GreenwaveMethod)}
+                      />
+                    )}
+                    {remainingRows.length > 0 && (
+                      <div className="divide-y divide-border-default">
+                        {remainingRows.map(renderSettingRowInRow)}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )
@@ -2593,38 +2699,8 @@ export function ServerSettingsPage() {
                   setPendingJiraSwitch(null)
                   if (target) void applyJiraMode(target === 'none' ? null : target)
                 }}
-                // jira_auth_mode has no row of its own (E2E-F33): its label,
-                // source, env line, reset and history live in this header.
-                header={jiraAuthSetting ? (
-                  <SettingRowHeader setting={jiraAuthSetting} saveToDbNode={saveToDbNode(jiraAuthSetting)}>
-                    {jiraAuthSetting.source === 'db' && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => handleReset(jiraAuthSetting.key)}
-                        disabled={state.resettingKeys.has(jiraAuthSetting.key)}
-                        className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
-                        aria-label={`Reset ${jiraAuthSetting.label}`}
-                      >
-                        {state.resettingKeys.has(jiraAuthSetting.key) ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <RotateCcw className="h-3 w-3" />
-                        )}
-                      </Button>
-                    )}
-                  </SettingRowHeader>
-                ) : undefined}
-                history={jiraAuthSetting?.source === 'db' ? (
-                  <HistoryToggle
-                    settingKey={jiraAuthSetting.key}
-                    sensitive={jiraAuthSetting.sensitive}
-                    historyKey={state.historyKey}
-                    history={state.history}
-                    historyLoading={state.historyLoading}
-                    onShowHistory={() => handleShowHistory(jiraAuthSetting.key)}
-                  />
-                ) : null}
+                header={methodCardHeader(jiraAuthSetting)}
+                history={methodCardHistory(jiraAuthSetting)}
               />
             )}
             {category === 'Jira' && (persistedJiraMethod === 'oauth' || persistedJiraMethod === 'atst') && (
@@ -2632,7 +2708,7 @@ export function ServerSettingsPage() {
                 cloudId={state.settings.find(s => s.key === 'atlassian_oauth_cloud_id')?.value ?? ''}
               />
             )}
-            {rowSettings.some((s) => s.section)
+            {settings.some((s) => s.section)
               ? renderSections(rowSettings)
               : (
                 <div className="divide-y divide-border-default">
@@ -3498,15 +3574,17 @@ function SettingRow({
   onBooleanToggle,
 }: SettingRowProps) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const isMultiline = setting.type === 'string' && !setting.sensitive && setting.multiline === true
   // The trap follows the value on screen, so typing 0 shows it before saving.
   const trap = valueTrap(setting, isEditing ? editValue : setting.value)
 
   // Focus input when editing starts
   useEffect(() => {
-    if (isEditing && inputRef.current) {
-      inputRef.current.focus()
+    if (isEditing) {
+      ;(isMultiline ? textareaRef.current : inputRef.current)?.focus()
     }
-  }, [isEditing])
+  }, [isEditing, isMultiline])
 
   // De-emphasis without a layout change: the row keeps its height and value.
   const disabledClass = disabled ? ' cursor-not-allowed opacity-50' : ''
@@ -3538,25 +3616,40 @@ function SettingRow({
     return (
       <div className="py-3 space-y-2">
         <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
-        <Input
-          ref={inputRef}
-          type={setting.type === 'integer' ? 'number' : setting.sensitive ? 'password' : 'text'}
-          min={safeMin}
-          max={safeMax}
-          step={setting.type === 'integer' ? 1 : undefined}
-          autoComplete={setting.sensitive ? 'new-password' : 'off'}
-          value={editValue}
-          placeholder={isUnrevealedSecret ? 'Enter new value to replace' : undefined}
-          disabled={disabled}
-          onChange={(e) => onSetEditValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !saveBlocked) onSave()
-            if (e.key === 'Escape') onCancelEdit()
-          }}
-          className="h-9 font-mono text-sm"
-          aria-label={`Edit ${setting.env_var}`}
-          aria-invalid={numericError ? true : undefined}
-        />
+        {isMultiline ? (
+          <Textarea
+            ref={textareaRef}
+            rows={3}
+            value={editValue}
+            disabled={disabled}
+            onChange={(e) => onSetEditValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') onCancelEdit()
+            }}
+            className="font-mono text-sm"
+            aria-label={`Edit ${setting.env_var}`}
+          />
+        ) : (
+          <Input
+            ref={inputRef}
+            type={setting.type === 'integer' ? 'number' : setting.sensitive ? 'password' : 'text'}
+            min={safeMin}
+            max={safeMax}
+            step={setting.type === 'integer' ? 1 : undefined}
+            autoComplete={setting.sensitive ? 'new-password' : 'off'}
+            value={editValue}
+            placeholder={isUnrevealedSecret ? 'Enter new value to replace' : undefined}
+            disabled={disabled}
+            onChange={(e) => onSetEditValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !saveBlocked) onSave()
+              if (e.key === 'Escape') onCancelEdit()
+            }}
+            className="h-9 font-mono text-sm"
+            aria-label={`Edit ${setting.env_var}`}
+            aria-invalid={numericError ? true : undefined}
+          />
+        )}
         {numericError && <p role="alert" className="text-xs text-signal-red">{numericError}</p>}
         {trap && <ValueTrap text={trap} />}
         {hint && <p className="text-xs text-text-quaternary">{hint}</p>}
@@ -3628,7 +3721,7 @@ function SettingRow({
               type="button"
               onClick={onStartEdit}
               disabled={disabled}
-              className={`block max-w-full cursor-pointer truncate rounded px-1 py-0.5 text-left font-mono text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary${disabledClass}`}
+              className={`block max-w-full cursor-pointer ${isMultiline ? 'whitespace-pre-line break-words' : 'truncate'} rounded px-1 py-0.5 text-left font-mono text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary${disabledClass}`}
               aria-label={`Edit ${setting.env_var}`}
             >
               {displayValue || <span className="italic text-text-tertiary">(empty)</span>}
@@ -3893,6 +3986,81 @@ function JiraOauthUrlRow({ cloudId }: { cloudId: string }) {
 // has no method, and the five real values are the ones it validates.
 const NO_JIRA_METHOD = 'none'
 
+// ---------------------------------------------------------------------------
+// Auth method selector card (shared by Jira and Greenwave): the searchable
+// picker, its save error and the one-line mode explanation — the first thing
+// an admin sees in the category.
+// ---------------------------------------------------------------------------
+
+interface AuthMethodSelectCardProps<M extends string> {
+  settingKey?: string
+  highlighted?: boolean
+  /** Picker label — also its accessible name ("Select <label>"). */
+  label: string
+  methods: { id: M; label: string }[]
+  /** Extra choice beyond the methods (Jira's None sentinel). */
+  noneChoice?: { value: string; label: string }
+  selected: M | null
+  saving: boolean
+  error: string | null
+  header?: React.ReactNode
+  history?: React.ReactNode
+  footer: string
+  placeholder?: string
+  /** Raw picker choice: a method id or the noneChoice sentinel. */
+  onSelect: (value: string) => void
+}
+
+function AuthMethodSelectCard<M extends string>({
+  settingKey,
+  highlighted,
+  label,
+  methods,
+  noneChoice,
+  selected,
+  saving,
+  error,
+  header,
+  history,
+  footer,
+  placeholder,
+  onSelect,
+}: AuthMethodSelectCardProps<M>) {
+  // Same searchable picker as every other enumerated setting (E2E-F32).
+  const choices = [
+    ...methods.map(m => ({ value: m.id, label: m.label })),
+    ...(noneChoice ? [noneChoice] : []),
+  ]
+  return (
+    <div
+      data-setting-key={settingKey}
+      className={`mb-3 space-y-2 rounded-md border border-border-default ${highlighted ? HIGHLIGHT_BG_CLASS : 'bg-surface-elevated'} px-3 py-2.5`}
+    >
+      {header ?? <span className="text-xs font-semibold text-text-secondary">Auth method</span>}
+      <SearchableMultiSelect
+        label={label}
+        className="max-w-md"
+        multiple={false}
+        // With a None sentinel, unset displays as that choice (Jira); without
+        // one, unset is an empty picker plus the placeholder (Greenwave).
+        values={selected ? [selected] : noneChoice ? [noneChoice.value] : []}
+        options={choices}
+        disabled={saving}
+        placeholder={placeholder}
+        onChange={(next) => onSelect(next[0])}
+      />
+      {error && (
+        <p role="alert" className="flex items-center gap-1.5 text-xs text-signal-red">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {error}
+        </p>
+      )}
+      <p className="text-xs text-text-quaternary">{footer}</p>
+      {history}
+    </div>
+  )
+}
+
 function JiraAuthMethodControl({
   selected,
   saving,
@@ -3904,33 +4072,20 @@ function JiraAuthMethodControl({
   onCancelSwitch,
   onConfirmSwitch,
 }: JiraAuthMethodControlProps) {
-  // Same searchable picker as every other enumerated setting (E2E-F32).
-  const choices = [
-    ...JIRA_METHODS.map(m => ({ value: m.id, label: m.label })),
-    { value: NO_JIRA_METHOD, label: 'None — Jira disabled' },
-  ]
   return (
-    <div className="mb-3 space-y-2 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5">
-      {header ?? <span className="text-xs font-semibold text-text-secondary">Auth method</span>}
-      <SearchableMultiSelect
+    <>
+      <AuthMethodSelectCard
         label="Jira auth method"
-        className="max-w-md"
-        multiple={false}
-        values={[selected ?? NO_JIRA_METHOD]}
-        options={choices}
-        disabled={saving}
-        onChange={(next) => onChange(next[0] === NO_JIRA_METHOD ? null : (next[0] as JiraMethod))}
+        methods={JIRA_METHODS}
+        noneChoice={{ value: NO_JIRA_METHOD, label: 'None — Jira disabled' }}
+        selected={selected}
+        saving={saving}
+        error={error}
+        header={header}
+        history={history}
+        footer="Exactly one method is active. Choose None to disable Jira."
+        onSelect={(value) => onChange(value === NO_JIRA_METHOD ? null : (value as JiraMethod))}
       />
-      {error && (
-        <p role="alert" className="flex items-center gap-1.5 text-xs text-signal-red">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          {error}
-        </p>
-      )}
-      <p className="text-xs text-text-quaternary">
-        Exactly one method is active. Choose None to disable Jira.
-      </p>
-      {history}
       <AlertDialog open={pendingSwitch !== null} onOpenChange={(open) => { if (!open) onCancelSwitch() }}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -3948,6 +4103,6 @@ function JiraAuthMethodControl({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
+    </>
   )
 }

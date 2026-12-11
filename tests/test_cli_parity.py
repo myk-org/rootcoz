@@ -96,6 +96,19 @@ def test_user_token_usage_routes_have_cli_methods() -> None:
     assert any(c.startswith("/api/user/token-usage/") for c in wanted)
 
 
+def test_greenwave_status_route_has_cli_method_and_removed_routes_absent() -> None:
+    """GET /api/results/{job_id}/greenwave-status has CLI parity; deleted routes are gone."""
+    wanted = _client_paths()
+    assert any(
+        candidate.endswith("/greenwave-status") and "/api/results/" in candidate
+        for candidate in wanted
+    )
+    assert not any("greenwave-suggestions" in candidate for candidate in wanted)
+    assert "/api/admin/greenwave/policies" not in wanted
+    all_route_paths = {getattr(route, "path", "") for route in app.routes}
+    assert "/api/results/{job_id}/greenwave-status" in all_route_paths
+
+
 def test_support_chat_routes_have_cli_methods() -> None:
     """Every public Support Chat endpoint (except SSE) must have a CLI method."""
     wanted = _client_paths()

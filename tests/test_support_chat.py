@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import uuid
@@ -123,11 +124,13 @@ def test_support_chat_settings_defaults_hidden_and_normalized(
 
 def test_support_chat_blocked_settings_completeness() -> None:
     blocked = settings_registry.SUPPORT_CHAT_BLOCKED_SETTINGS
-    # Every sensitive, server-only, derived, Auth & Security, governance, and additional_repos key
+    # Every sensitive, server-only, derived, Auth & Security, Greenwave auth/TLS/path,
+    # governance, and additional_repos key
     assert settings_registry.SENSITIVE_SETTINGS <= blocked
     assert settings_registry.SERVER_ONLY_SETTINGS <= blocked
     assert settings_registry.DERIVED_SETTINGS <= blocked
     assert set(settings_registry.SETTINGS_CATEGORIES["Auth & Security"]) <= blocked
+    assert settings_registry.GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS <= blocked
     assert {
         "enable_support_chat",
         "support_chat_allow_writes",
@@ -145,6 +148,44 @@ def test_support_chat_blocked_settings_completeness() -> None:
     ):
         assert settings_registry.is_support_chat_setting_blocked(key) is True
     assert settings_registry.is_support_chat_setting_blocked("jenkins_timeout") is False
+
+
+@pytest.mark.parametrize(
+    "key", sorted(settings_registry.GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS)
+)
+def test_support_chat_blocks_greenwave_auth_tls_and_path_settings(key: str) -> None:
+    assert key in settings_registry.SUPPORT_CHAT_BLOCKED_SETTINGS
+    assert settings_registry.is_support_chat_setting_blocked(key) is True
+
+
+@pytest.mark.parametrize(
+    "key", sorted(settings_registry.GREENWAVE_CREDENTIAL_PATH_SETTINGS)
+)
+def test_support_chat_redacts_greenwave_credential_paths(key: str) -> None:
+    raw_path = f"/etc/rootcoz/secrets/{key}.pem"
+    sanitized = support_chat.sanitize_settings_for_support_chat(
+        [
+            {
+                "key": key,
+                "label": key,
+                "category": "Results exporters",
+                "value": raw_path,
+                "default": "/etc/pki/default.pem",
+                "is_set": True,
+                "source": "db",
+                "sensitive": False,
+                "restart_required": False,
+            }
+        ]
+    )
+    assert len(sanitized) == 1
+    entry = sanitized[0]
+    assert entry["key"] == key
+    assert entry["is_set"] is True
+    assert "value" not in entry
+    assert "default" not in entry
+    assert raw_path not in json.dumps(entry)
+    assert "/etc/pki/default.pem" not in json.dumps(entry)
 
 
 # ---------------------------------------------------------------------------
