@@ -115,19 +115,72 @@ describe('aggregateJobCallTypes', () => {
     expect(peer.cache_hit_pct).toBe(0)
     expect(peer.share_pct).toBe(25)
   })
+
+  it('conserves calls, tokens, and valid costs across call types and guards invalid entries', () => {
+    const records: JobUsageRecord[] = [
+      rec({ call_type: 'primary', input_tokens: 120, output_tokens: 30, cache_read_tokens: 40, cache_write_tokens: 10, cost_usd: 0.3, duration_ms: 100 }),
+      rec({ call_type: 'primary', input_tokens: 80, output_tokens: 20, cache_read_tokens: 60, cache_write_tokens: 5, cost_usd: null, duration_ms: 200 }),
+      rec({ call_type: 'peer', input_tokens: 50, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.2, duration_ms: 50 }),
+      rec({ call_type: 'peer', input_tokens: -10, output_tokens: Number.NaN, cache_read_tokens: Number.POSITIVE_INFINITY, cache_write_tokens: -1, cost_usd: -0.5, duration_ms: Number.NaN }),
+      rec({ call_type: 'peer', input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: Number.NaN, duration_ms: 0 }),
+    ]
+    const groups = aggregateJobCallTypes(records)
+    const sum = (fn: (r: typeof groups[number]) => number) => groups.reduce((acc, g) => acc + fn(g), 0)
+
+    expect(sum(g => g.calls)).toBe(records.length)
+    expect(sum(g => g.input_tokens)).toBe(250)
+    expect(sum(g => g.output_tokens)).toBe(60)
+    expect(sum(g => g.cache_read_tokens)).toBe(100)
+    expect(sum(g => g.cache_write_tokens)).toBe(15)
+    expect(sum(g => g.cost_usd ?? 0)).toBeCloseTo(0.5)
+    expect(sum(g => g.priced_calls)).toBe(2)
+
+    for (const g of groups) {
+      expect(g.priced_calls).toBeGreaterThanOrEqual(0)
+      expect(g.priced_calls).toBeLessThanOrEqual(g.calls)
+      expect(g.cache_hit_pct).toBeGreaterThanOrEqual(0)
+      expect(g.cache_hit_pct).toBeLessThanOrEqual(100)
+      expect(g.share_pct).toBeGreaterThanOrEqual(0)
+      expect(g.share_pct).toBeLessThanOrEqual(100)
+      expect(g.cost_partial).toBe(true)
+    }
+    expect(aggregateJobCallTypes([])).toEqual([])
+  })
 })
 
 describe('cache hit %, share %, readable job labels, and copy formatter', () => {
-  it('computes cache hit percentage safely', () => {
-    expect(computeCacheHitPct(200, 800)).toBe(80)
-    expect(computeCacheHitPct(0, 0)).toBe(0)
+  it.each([
+    [200, 800, 80],
+    [0, 0, 0],
+    [0, 500, 100],
+    [100, -50, 0],
+    [-50, 100, 100],
+    [Number.NaN, 100, 100],
+    [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, 0],
+  ])('computeCacheHitPct(%s, %s) stays in [0, 100] -> %s', (input, read, expected) => {
+    const pct = computeCacheHitPct(input, read)
+    expect(pct).toBe(expected)
+    expect(pct).toBeGreaterThanOrEqual(0)
+    expect(pct).toBeLessThanOrEqual(100)
   })
 
-  it('computes share percentage from cost or 4-component token fallback', () => {
-    expect(computeSharePct(0.25, 1.0, 100, 1000)).toBe(25)
-    expect(computeSharePct(0, 0, 750, 1000)).toBe(75)
-    expect(computeSharePct(null, null, 250, 1000)).toBe(25)
-    expect(computeSharePct(0, 0, 0, 0)).toBe(0)
+  it.each([
+    [0.25, 1.0, 100, 1000, 25],
+    [0, 0, 750, 1000, 75],
+    [null, null, 250, 1000, 25],
+    [0, 0, 0, 0, 0],
+    [2.0, 1.0, 0, 0, 100],
+    [-0.5, 1.0, 0, 0, 0],
+    [Number.NaN, 1.0, 0, 0, 0],
+    [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, 250, 1000, 25],
+    [null, null, 1500, 1000, 100],
+    [null, null, -100, 1000, 0],
+    [null, null, Number.NaN, 1000, 0],
+  ])('computeSharePct(%s, %s, %s, %s) stays in [0, 100] -> %s', (rc, tc, rt, tt, expected) => {
+    const pct = computeSharePct(rc, tc, rt, tt)
+    expect(pct).toBe(expected)
+    expect(pct).toBeGreaterThanOrEqual(0)
+    expect(pct).toBeLessThanOrEqual(100)
   })
 
   it('formats job usage labels for Jenkins, Prow, job-name-only, and UUID fallback', () => {
@@ -175,18 +228,71 @@ describe('compareBreakdownRows by cost', () => {
     expect(compareBreakdownRows(pricier, priced, 'cost_usd', -1)).toBeLessThan(0)
     expect(compareBreakdownRows(priced, pricier, 'cost_usd', 1)).toBeLessThan(0)
   })
+
+  it.each([
+    { key: 'cost_usd', dir: -1 as const },
+    { key: 'cost_usd', dir: 1 as const },
+    { key: 'input_tokens', dir: -1 as const },
+    { key: 'input_tokens', dir: 1 as const },
+    { key: 'calls', dir: 1 as const },
+    { key: 'unknown_key', dir: -1 as const },
+  ])('satisfies strict weak ordering for $key (dir=$dir) including null, NaN, and Infinity', ({ key, dir }) => {
+    const sampleValues: (number | null)[] = [
+      null,
+      Number.NaN,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      0,
+      0.05,
+      0.5,
+      Number.POSITIVE_INFINITY,
+    ]
+    const items = sampleValues.map((v, i) =>
+      row({
+        group: `g${i}`,
+        cost_usd: v,
+        input_tokens: v ?? Number.NaN,
+        calls: v ?? Number.NaN,
+      }),
+    )
+
+    for (const a of items) {
+      const selfCmp = compareBreakdownRows(a, a, key, dir)
+      expect(Number.isNaN(selfCmp)).toBe(false)
+      expect(selfCmp).toBe(0)
+      for (const b of items) {
+        const ab = compareBreakdownRows(a, b, key, dir)
+        const ba = compareBreakdownRows(b, a, key, dir)
+        expect(Number.isNaN(ab)).toBe(false)
+        expect(Math.sign(ab)).toBe(-Math.sign(ba) || 0)
+        for (const c of items) {
+          const bc = compareBreakdownRows(b, c, key, dir)
+          const ac = compareBreakdownRows(a, c, key, dir)
+          if (ab < 0 && bc < 0) expect(ac).toBeLessThan(0)
+          if (ab === 0 && bc === 0) expect(ac).toBe(0)
+        }
+      }
+    }
+
+    if (key === 'cost_usd') {
+      const sorted = [...items].sort((a, b) => compareBreakdownRows(a, b, key, dir))
+      const tail = sorted.slice(-2).map(r => r.cost_usd)
+      expect(tail.every(v => v == null || Number.isNaN(v))).toBe(true)
+    }
+  })
 })
 
 describe('formatCostCell', () => {
-  it('renders a genuine zero as $0.00, not a dash', () => {
-    expect(formatCostCell(0)).toBe('$0.00')
-  })
-
-  it('renders a null cost as unavailable rather than a free $0', () => {
-    // A null aggregate total means unavailable, NOT unpriced-calls-counted-as-zero.
-    // Coercing it to $0 would reintroduce the bug this reporting removed.
-    expect(formatCostCell(null)).toBe(UNAVAILABLE_COST)
-    expect(formatCostCell(undefined)).toBe(UNAVAILABLE_COST)
+  it.each([
+    [0, '$0.00'],
+    [-0.005, '-$0.0050'],
+    [null, UNAVAILABLE_COST],
+    [undefined, UNAVAILABLE_COST],
+    [Number.NaN, UNAVAILABLE_COST],
+    [Number.POSITIVE_INFINITY, UNAVAILABLE_COST],
+    [Number.NEGATIVE_INFINITY, UNAVAILABLE_COST],
+  ])('formatCostCell(%s) -> %s', (value, expected) => {
+    expect(formatCostCell(value)).toBe(expected)
   })
 })
 
@@ -198,9 +304,22 @@ describe('resolveUsageCost', () => {
     { name: 'normalizes the integer flag SQLite returns', summary: { total_cost_usd: 0.03, cost_partial: 1 }, expected: { value: 0.03, partial: true } },
     { name: 'keeps a legacy null total unavailable when no calls survived', summary: { total_cost_usd: null, calls: [] }, expected: { value: null, partial: false } },
     { name: 'treats a missing summary as unavailable', summary: null, expected: { value: null, partial: false } },
+    { name: 'treats a negative stored total as unavailable', summary: { total_cost_usd: -0.5, calls: [{ cost_usd: 0.2 }] }, expected: { value: null, partial: false } },
+    { name: 'treats a NaN stored total as unavailable', summary: { total_cost_usd: Number.NaN }, expected: { value: null, partial: false } },
+    { name: 'treats an infinite stored total as unavailable', summary: { total_cost_usd: Number.POSITIVE_INFINITY }, expected: { value: null, partial: false } },
     {
       name: 'derives a floor and a partial flag from a legacy null total with calls',
       summary: { total_cost_usd: null, calls: [{ cost_usd: 0.4 }, { cost_usd: null }] },
+      expected: { value: 0.4, partial: true },
+    },
+    {
+      name: 'ignores negative, NaN, and infinite call costs and flags partial',
+      summary: { total_cost_usd: null, calls: [{ cost_usd: 0.4 }, { cost_usd: -0.2 }, { cost_usd: Number.NaN }, { cost_usd: Number.POSITIVE_INFINITY }] },
+      expected: { value: 0.4, partial: true },
+    },
+    {
+      name: 'preserves summary cost_partial when deriving from legacy null total',
+      summary: { total_cost_usd: null, cost_partial: true, calls: [{ cost_usd: 0.4 }] },
       expected: { value: 0.4, partial: true },
     },
   ])('$name', ({ summary, expected }) => {
@@ -210,6 +329,7 @@ describe('resolveUsageCost', () => {
   it('formats an unavailable figure as unavailable', () => {
     expect(formatResolvedCost(resolveUsageCost(null))).toBe(UNAVAILABLE_COST)
     expect(formatResolvedCost(resolveUsageCost({ total_cost_usd: 0.25 }))).toBe('$0.25')
+    expect(formatResolvedCost({ value: Number.NaN, partial: false })).toBe(UNAVAILABLE_COST)
   })
 })
 
@@ -217,6 +337,7 @@ describe('lowerBoundSentence', () => {
   it.each([
     // 2 priced of 3 total means ONE call was excluded.
     { name: 'counts the calls that were EXCLUDED, not the ones priced', totalCalls: 3, pricedCalls: 2, contains: '1 of 3 calls had no recorded price' },
+    { name: 'handles zero priced calls out of positive total', totalCalls: 3, pricedCalls: 0, contains: '3 of 3 calls had no recorded price' },
     {
       name: 'reports 12 excluded from the real 339-of-351 regression',
       totalCalls: 351,
@@ -228,6 +349,14 @@ describe('lowerBoundSentence', () => {
     { name: 'falls back to null when the priced count is unknown', totalCalls: 3, pricedCalls: null },
     { name: 'falls back to null when the split is complete', totalCalls: 3, pricedCalls: 3 },
     { name: 'falls back to null when priced exceeds total', totalCalls: 3, pricedCalls: 4 },
+    { name: 'rejects negative pricedCalls', totalCalls: 5, pricedCalls: -1 },
+    { name: 'rejects zero or negative totalCalls', totalCalls: 0, pricedCalls: 0 },
+    { name: 'rejects negative totalCalls with smaller negative pricedCalls', totalCalls: -5, pricedCalls: -6 },
+    { name: 'rejects NaN inputs', totalCalls: Number.NaN, pricedCalls: 1 },
+    { name: 'rejects NaN pricedCalls', totalCalls: 5, pricedCalls: Number.NaN },
+    { name: 'rejects infinite inputs', totalCalls: Number.POSITIVE_INFINITY, pricedCalls: 1 },
+    { name: 'rejects non-integer call counts', totalCalls: 5.5, pricedCalls: 2 },
+    { name: 'rejects non-integer pricedCalls', totalCalls: 5, pricedCalls: 2.5 },
   ])('$name', ({ totalCalls, pricedCalls, contains, excludes }) => {
     const sentence = lowerBoundSentence(totalCalls, pricedCalls)
     if (contains === undefined) {
@@ -244,21 +373,40 @@ describe('lowerBoundSentence', () => {
 })
 
 describe('shared cost helpers live in lib, not a page module', () => {
-  it('counts the calls that carry a real price', () => {
-    expect(pricedCallCount({ total_cost_usd: 1, calls: [{ cost_usd: 0.5 }, { cost_usd: null }] })).toBe(1)
+  it('counts only calls carrying a valid non-negative finite price', () => {
+    expect(
+      pricedCallCount({
+        total_cost_usd: 1,
+        calls: [
+          { cost_usd: 0.5 },
+          { cost_usd: 0 },
+          { cost_usd: null },
+          { cost_usd: -0.1 },
+          { cost_usd: Number.NaN },
+          { cost_usd: Number.POSITIVE_INFINITY },
+        ],
+      }),
+    ).toBe(2)
     expect(pricedCallCount({ total_cost_usd: 1, calls: [] })).toBe(0)
     expect(pricedCallCount(null)).toBe(0)
   })
 
-  it('treats a floor or an absent summary as a floor', () => {
-    expect(isFloorUsage({ total_cost_usd: 1, cost_partial: true })).toBe(true)
-    // Stricter than display: an unpriced call inside a numeric total still makes the
-    // figure unusable as a complete sum in an average.
-    expect(isFloorUsage({ total_cost_usd: 1, calls: [{ cost_usd: null }] })).toBe(true)
-    expect(isFloorUsage({ total_cost_usd: 1, cost_partial: false, calls: [{ cost_usd: 1 }] })).toBe(false)
-    // No summary at all means nothing is known about the figure.
-    expect(isFloorUsage(null)).toBe(true)
-    // Display still trusts the stored total, which is the whole point of it.
+  it.each([
+    { name: 'flags partial summary', usage: { total_cost_usd: 1, cost_partial: true }, expected: true },
+    { name: 'flags unpriced call inside numeric total', usage: { total_cost_usd: 1, calls: [{ cost_usd: null }] }, expected: true },
+    { name: 'flags negative total_cost_usd', usage: { total_cost_usd: -1 }, expected: true },
+    { name: 'flags NaN total_cost_usd', usage: { total_cost_usd: Number.NaN }, expected: true },
+    { name: 'flags infinite total_cost_usd', usage: { total_cost_usd: Number.POSITIVE_INFINITY }, expected: true },
+    { name: 'flags invalid call cost_usd', usage: { total_cost_usd: 1, calls: [{ cost_usd: Number.NaN }] }, expected: true },
+    { name: 'flags null total with empty calls', usage: { total_cost_usd: null, calls: [] }, expected: true },
+    { name: 'flags absent summary', usage: null, expected: true },
+    { name: 'accepts complete summary with valid calls', usage: { total_cost_usd: 1, cost_partial: false, calls: [{ cost_usd: 1 }] }, expected: false },
+    { name: 'accepts legacy null total when all surviving calls are validly priced', usage: { total_cost_usd: null, calls: [{ cost_usd: 0.4 }] }, expected: false },
+  ])('isFloorUsage: $name -> $expected', ({ usage, expected }) => {
+    expect(isFloorUsage(usage)).toBe(expected)
+  })
+
+  it('keeps display resolution separate from strict floor check', () => {
     expect(resolveUsageCost({ total_cost_usd: 1, calls: [{ cost_usd: null }] })).toEqual({ value: 1, partial: false })
     expect(resolveUsageCost(null).value).toBeNull()
   })

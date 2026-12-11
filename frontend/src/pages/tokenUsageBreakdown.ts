@@ -1,4 +1,4 @@
-import { formatCostCell, isPartial } from '@/lib/usageCost'
+import { formatCostCell, isPartial, isValidCost, nonNegativeFinite } from '@/lib/usageCost'
 import { resolveBuildDisplayId } from '@/lib/utils'
 
 export interface BreakdownRow {
@@ -35,12 +35,18 @@ export interface JobUsageRecord {
   duration_ms: number
 }
 
+function clampPct(pct: number): number {
+  if (!Number.isFinite(pct) || pct <= 0) return 0
+  return Math.min(100, pct)
+}
+
 /** Cache hit percentage: cache_read / (input + cache_read) * 100, rounded to 1 decimal. */
 export function computeCacheHitPct(inputTokens: number, cacheReadTokens: number): number {
-  const read = cacheReadTokens || 0
-  const denom = (inputTokens || 0) + read
+  const input = nonNegativeFinite(inputTokens)
+  const read = nonNegativeFinite(cacheReadTokens)
+  const denom = input + read
   if (denom <= 0) return 0
-  return Math.round((read / denom) * 1000) / 10
+  return clampPct(Math.round((read / denom) * 1000) / 10)
 }
 
 /** Share percentage: cost-based when totalCost > 0, else 4-component token fallback. */
@@ -50,11 +56,15 @@ export function computeSharePct(
   rowTokens: number,
   totalTokens: number,
 ): number {
-  if (totalCost != null && totalCost > 0) {
-    return Math.round((((rowCost ?? 0) / totalCost) * 1000)) / 10
+  const safeTotalCost = nonNegativeFinite(totalCost)
+  if (safeTotalCost > 0) {
+    const safeRowCost = nonNegativeFinite(rowCost)
+    return clampPct(Math.round((safeRowCost / safeTotalCost) * 1000) / 10)
   }
-  if (totalTokens > 0) {
-    return Math.round(((rowTokens / totalTokens) * 1000)) / 10
+  const safeTotalTokens = nonNegativeFinite(totalTokens)
+  if (safeTotalTokens > 0) {
+    const safeRowTokens = nonNegativeFinite(rowTokens)
+    return clampPct(Math.round((safeRowTokens / safeTotalTokens) * 1000) / 10)
   }
   return 0
 }
@@ -112,16 +122,20 @@ export function aggregateJobCallTypes(records: JobUsageRecord[]): BreakdownRow[]
       avg_duration_ms: 0,
     }
     existing.calls += 1
-    existing.input_tokens += r.input_tokens
-    existing.output_tokens += r.output_tokens
-    existing.cache_read_tokens += r.cache_read_tokens || 0
-    existing.cache_write_tokens += r.cache_write_tokens || 0
-    // Unpriced calls contribute $0 but stay out of priced_calls, so the total
-    // reads as a floor rather than a complete spend.
-    existing.cost_usd = (existing.cost_usd ?? 0) + (r.cost_usd ?? 0)
-    if (r.cost_usd != null) existing.priced_calls += 1
-    existing.cost_partial = existing.cost_partial || isPartial(r.cost_partial) || r.cost_usd == null
-    existing.avg_duration_ms += r.duration_ms || 0
+    existing.input_tokens += nonNegativeFinite(r.input_tokens)
+    existing.output_tokens += nonNegativeFinite(r.output_tokens)
+    existing.cache_read_tokens += nonNegativeFinite(r.cache_read_tokens)
+    existing.cache_write_tokens += nonNegativeFinite(r.cache_write_tokens)
+    // Unpriced or invalid-cost calls contribute $0 but stay out of priced_calls,
+    // so the total reads as a floor rather than a complete spend.
+    if (isValidCost(r.cost_usd)) {
+      existing.cost_usd = (existing.cost_usd ?? 0) + r.cost_usd
+      existing.priced_calls += 1
+    } else {
+      existing.cost_partial = true
+    }
+    existing.cost_partial = existing.cost_partial || isPartial(r.cost_partial)
+    existing.avg_duration_ms += nonNegativeFinite(r.duration_ms)
     byType.set(key, existing)
   }
 
@@ -145,8 +159,8 @@ export function aggregateJobCallTypes(records: JobUsageRecord[]): BreakdownRow[]
   })
 }
 
-/** Sort breakdown rows. Unknown-cost rows always sort last: an unavailable cost
- *  is not free, and flipping that placement by direction would put them first in
+/** Sort breakdown rows. Missing/NaN values always sort last: an unavailable value
+ *  is not zero, and flipping that placement by direction would put them first in
  *  the default descending view. */
 export function compareBreakdownRows(
   a: BreakdownRow,
@@ -154,24 +168,29 @@ export function compareBreakdownRows(
   sortKey: string,
   dir: 1 | -1,
 ): number {
-  if (sortKey === 'cost_usd' && (a.cost_usd == null || b.cost_usd == null)) {
-    return (a.cost_usd == null ? 1 : 0) - (b.cost_usd == null ? 1 : 0)
+  const va = extractNumericSortValue(a, sortKey)
+  const vb = extractNumericSortValue(b, sortKey)
+  if (va === undefined || vb === undefined) return 0
+  const aMissing = va == null || Number.isNaN(va)
+  const bMissing = vb == null || Number.isNaN(vb)
+  if (aMissing || bMissing) {
+    return (aMissing ? 1 : 0) - (bMissing ? 1 : 0)
   }
-  const cmp = compareNumbers(a, b, sortKey)
-  return cmp === null ? 0 : cmp * dir
+  if (va === vb) return 0
+  return (va < vb ? -1 : 1) * dir
 }
 
-function compareNumbers(a: BreakdownRow, b: BreakdownRow, key: string): number | null {
+function extractNumericSortValue(row: BreakdownRow, key: string): number | null | undefined {
   switch (key) {
-    case 'input_tokens': return a.input_tokens - b.input_tokens
-    case 'output_tokens': return a.output_tokens - b.output_tokens
-    case 'cache_read_tokens': return a.cache_read_tokens - b.cache_read_tokens
-    case 'cache_write_tokens': return a.cache_write_tokens - b.cache_write_tokens
-    case 'cache_hit_pct': return a.cache_hit_pct - b.cache_hit_pct
-    case 'share_pct': return a.share_pct - b.share_pct
-    case 'avg_duration_ms': return a.avg_duration_ms - b.avg_duration_ms
-    // both costs are numbers here — the null case is handled by the caller
-    case 'cost_usd': return (a.cost_usd ?? 0) - (b.cost_usd ?? 0)
-    default: return null
+    case 'calls': return row.calls
+    case 'input_tokens': return row.input_tokens
+    case 'output_tokens': return row.output_tokens
+    case 'cache_read_tokens': return row.cache_read_tokens
+    case 'cache_write_tokens': return row.cache_write_tokens
+    case 'cache_hit_pct': return row.cache_hit_pct
+    case 'share_pct': return row.share_pct
+    case 'avg_duration_ms': return row.avg_duration_ms
+    case 'cost_usd': return row.cost_usd
+    default: return undefined
   }
 }
