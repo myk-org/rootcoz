@@ -137,7 +137,7 @@ export function filtersToQueryString(filters: FilterValues): string {
 
 const normalizedValues = (value: string | string[] | undefined): string[] =>
   (Array.isArray(value) ? value : value ? [value] : [])
-    .filter((v) => typeof v === 'string' && v.trim() !== '')
+    .filter((v) => typeof v === 'string' && v !== '')
     .sort()
 
 const normalizedEntries = (filters: FilterValues): Array<[string, string[]]> => {
@@ -150,7 +150,7 @@ const normalizedEntries = (filters: FilterValues): Array<[string, string[]]> => 
   return entries
 }
 
-/** Deep-compare two filter value maps (order-insensitive, ignoring empty arrays and blank strings). */
+/** Deep-compare two filter value maps (order-insensitive, ignoring empty arrays and empty strings). */
 export function filtersEqual(a: FilterValues, b: FilterValues): boolean {
   const ea = normalizedEntries(a)
   const eb = normalizedEntries(b)

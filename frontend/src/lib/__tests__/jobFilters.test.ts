@@ -297,15 +297,15 @@ describe('filtersEqual empty-value and round-trip invariants', () => {
   it.each<[string, FilterValues, FilterValues, boolean]>([
     ['empty array equals omitted key', { team: [] }, {}, true],
     ['empty string equals omitted key', { search: '' }, {}, true],
-    ['whitespace-only string equals omitted key', { search: '   ' }, {}, true],
-    ['array of blanks equals omitted key', { team: ['', '  '] }, {}, true],
-    ['blanks inside list are ignored', { team: ['a', '', '  '] }, { team: 'a' }, true],
+    ['array of empty strings equals omitted key', { team: ['', ''] }, {}, true],
+    ['empty strings inside list are ignored', { team: ['a', ''] }, { team: 'a' }, true],
     [
       'reordered list with extra empty keys equals minimal map',
       { team: ['b', 'a'], tier: [], search: '' },
       { team: ['a', 'b'] },
       true,
     ],
+    ['whitespace-only search stays distinct from omitted key', { search: '   ' }, {}, false],
     ['non-blank padding remains distinct', { search: ' foo ' }, { search: 'foo' }, false],
     ['different keys remain distinct', { team: ['a'], tier: [] }, { tier: ['a'], team: [] }, false],
   ])('%s', (_label, a, b, expected) => {

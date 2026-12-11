@@ -50,17 +50,14 @@ export function serializeTagFacets(facets: TagFacet[]): string {
 }
 
 function hashFacetFallback(input: string): string {
-  // FNV-1a 32-bit over Unicode code points for deterministic ASCII fallback slugs.
-  let hash = 0x811c9dc5
-  for (const ch of input) {
-    let cp = ch.codePointAt(0) ?? 0
-    do {
-      hash ^= cp & 0xff
-      hash = Math.imul(hash, 0x01000193)
-      cp >>>= 8
-    } while (cp > 0)
+  // FNV-1a 64-bit over canonical UTF-8 bytes (injective across Unicode strings)
+  // for deterministic, collision-resistant ASCII fallback slugs.
+  let hash = 0xcbf29ce484222325n
+  for (const byte of new TextEncoder().encode(input)) {
+    hash ^= BigInt(byte)
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n)
   }
-  return `facet-${(hash >>> 0).toString(16).padStart(8, '0')}`
+  return `facet-${hash.toString(16).padStart(16, '0')}`
 }
 
 /** Suggest a valid facet slug from a human-readable facet name. */
@@ -68,8 +65,6 @@ export function slugifyFacetId(name: string): string {
   const trimmed = name.trim()
   if (!trimmed) return ''
   const slug = trimmed
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')

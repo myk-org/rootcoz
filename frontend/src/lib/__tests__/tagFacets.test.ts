@@ -12,14 +12,15 @@ describe('slugifyFacetId', () => {
     ['   ', ''],
     ['Storage class', 'storage-class'],
     ['  Platform 2.0  ', 'platform-2-0'],
-    ['Café / Équipe', 'cafe-equipe'],
+    ['Cafe', 'cafe'],
+    ['Café', 'caf'],
     ['A'.repeat(40), 'a'.repeat(32)],
     [`${'a'.repeat(31)}-b`, 'a'.repeat(31)],
   ])('maps %j to %j', (input, expected) => {
     expect(slugifyFacetId(input)).toBe(expected)
   })
 
-  it.each(['日本語', '中文', '한국어', '!!!', '???', '---', '🚀'])(
+  it.each(['日本語', '中文', '한국어', '!!!', '???', '---', '🚀', '\u3f21', '!?'])(
     'produces a deterministic valid FACET_ID_RE slug for non-ASCII/symbol name %j',
     (name) => {
       const slug = slugifyFacetId(name)
@@ -30,10 +31,11 @@ describe('slugifyFacetId', () => {
     },
   )
 
-  it('avoids collisions across distinct non-ASCII and symbol-only facet names', () => {
-    const names = ['日本語', '中文', '한국어', '!!!', '???', '---', '🚀']
+  it('avoids collisions across distinct non-ASCII, symbol-only, and UTF-8 boundary names', () => {
+    const names = ['日本語', '中文', '한국어', '!!!', '???', '---', '🚀', '\u3f21', '!?']
     const slugs = names.map(slugifyFacetId)
     expect(new Set(slugs).size).toBe(names.length)
+    expect(slugifyFacetId('Café')).not.toBe(slugifyFacetId('Cafe'))
   })
 })
 

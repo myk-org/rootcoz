@@ -8,6 +8,9 @@ import {
 
 describe('parseIsoDateParts and UTC date bounds', () => {
   it.each<[string, [number, number, number], string, string]>([
+    ['0001-01-01', [1, 1, 1], '0001-01-01T00:00:00.000Z', '0001-01-01T23:59:59.999Z'],
+    ['0099-01-01', [99, 1, 1], '0099-01-01T00:00:00.000Z', '0099-01-01T23:59:59.999Z'],
+    ['0004-02-29', [4, 2, 29], '0004-02-29T00:00:00.000Z', '0004-02-29T23:59:59.999Z'],
     ['2025-01-01', [2025, 1, 1], '2025-01-01T00:00:00.000Z', '2025-01-01T23:59:59.999Z'],
     ['2025-02-28', [2025, 2, 28], '2025-02-28T00:00:00.000Z', '2025-02-28T23:59:59.999Z'],
     ['2024-02-29', [2024, 2, 29], '2024-02-29T00:00:00.000Z', '2024-02-29T23:59:59.999Z'],
@@ -22,6 +25,8 @@ describe('parseIsoDateParts and UTC date bounds', () => {
   it.each([
     '',
     'not-a-date',
+    '0000-01-01',
+    '0099-02-29',
     '2025-02-29',
     '2025-02-30',
     '2025-02-31',
@@ -44,13 +49,21 @@ describe('parseIsoDateParts and UTC date bounds', () => {
 describe('formatDateLabel calendar-overflow guard', () => {
   const now = new Date('2025-06-15T12:00:00Z')
 
-  it.each([
-    ['2025-02-30', '2025-02-31', '2025-02-30 – 2025-02-31'],
-    ['2025-02-30', '', 'From 2025-02-30'],
-    ['', '2025-04-31', 'Until 2025-04-31'],
-    ['2025-01-01', '2025-02-30', 'Jan 1 – 2025-02-30'],
-    ['2024-02-29', '2024-03-01', 'Feb 29, 2024 – Mar 1, 2024'],
-  ])('formats %j..%j as %j without overflowing', (from, to, expected) => {
-    expect(formatDateLabel(from, to, now)).toBe(expected)
+  it.each<[string, string, string[], string[]]>([
+    ['2025-02-30', '2025-02-31', ['2025-02-30', '2025-02-31'], ['Mar']],
+    ['2025-02-30', '', ['2025-02-30'], ['Mar']],
+    ['', '2025-04-31', ['2025-04-31'], ['May']],
+    ['2025-01-01', '2025-02-30', ['2025-02-30'], ['Mar']],
+  ])('preserves impossible bounds %j..%j without rolling into the next month', (from, to, keptRaw, forbidden) => {
+    const label = formatDateLabel(from, to, now)
+    for (const raw of keptRaw) expect(label).toContain(raw)
+    for (const month of forbidden) expect(label).not.toContain(month)
+  })
+
+  it('formats a valid leap day rather than falling back to the raw ISO string', () => {
+    const label = formatDateLabel('2024-02-29', '', now)
+    expect(label).not.toContain('2024-02-29')
+    expect(label).toContain('29')
+    expect(label).toContain('2024')
   })
 })

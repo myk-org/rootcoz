@@ -118,6 +118,10 @@ describe('matchesFilters', () => {
   it.each<[string, Partial<typeof EMPTY_FILTERS>, boolean]>([
     ['blank since/until stay unbounded', { since: '', until: '' }, true],
     ['whitespace-only since/until stay unbounded', { since: '   ', until: '  ' }, true],
+    ['early year 0099-01-01 since matches modern event', { since: '0099-01-01' }, true],
+    ['compact ISO date 20250102 since matches later event', { since: '20250102' }, true],
+    ['compact ISO timestamp since matches later event', { since: '20250302T110000Z' }, true],
+    ['compact ISO date 20250230 fails closed', { since: '20250230' }, false],
     ['malformed since fails closed', { since: 'not-a-date' }, false],
     ['malformed until fails closed', { until: 'not-a-date' }, false],
     ['impossible calendar since fails closed without March overflow', { since: '2025-02-30' }, false],
@@ -151,6 +155,12 @@ describe('activeTimePreset', () => {
     // An `until` is precision the presets never write, so they cannot claim it.
     expect(activeTimePreset({ ...EMPTY_FILTERS, until: '2024-01-31' }, now)).toBeNull()
     expect(activeTimePreset({ ...EMPTY_FILTERS, since: 'not-a-date' }, now)).toBeNull()
+    expect(
+      activeTimePreset(
+        { ...EMPTY_FILTERS, since: '2025-02-30' },
+        Date.parse('2025-03-03T00:00:00Z'),
+      ),
+    ).toBeNull()
     expect(
       activeTimePreset(
         { ...EMPTY_FILTERS, since: '2025-02-30T12:00:00Z' },

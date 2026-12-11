@@ -54,7 +54,28 @@ export const EMPTY_FILTERS: AuditFilters = {
   event: '',
 }
 
+const COMPACT_DATE_RE = /^(\d{4})(\d{2})(\d{2})$/
+const COMPACT_TIMESTAMP_RE =
+  /^(\d{4})(\d{2})(\d{2})([Tt ])(\d{2})(?::?(\d{2})(?::?(\d{2})(\.\d+)?)?)?(.*)$/
+
 function parseStrictTimestampMillis(trimmed: string): number {
+  if (ISO_DATE_RE.test(trimmed)) {
+    return parseIsoDateParts(trimmed) === null ? Number.NaN : parseApiTimestamp(trimmed).getTime()
+  }
+  if (COMPACT_DATE_RE.test(trimmed)) {
+    const dashed = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`
+    return utcStartOfDateInput(dashed).getTime()
+  }
+  const compactTs = COMPACT_TIMESTAMP_RE.exec(trimmed)
+  if (compactTs) {
+    const dashed = `${compactTs[1]}-${compactTs[2]}-${compactTs[3]}`
+    if (parseIsoDateParts(dashed) === null) return Number.NaN
+    const minutes = compactTs[6] ?? '00'
+    const seconds = compactTs[7] ?? '00'
+    const frac = compactTs[8] ?? ''
+    const tz = compactTs[9] ?? ''
+    return parseApiTimestamp(`${dashed}T${compactTs[5]}:${minutes}:${seconds}${frac}${tz}`).getTime()
+  }
   if (
     trimmed.length > 10 &&
     (trimmed[10] === 'T' || trimmed[10] === 't' || trimmed[10] === ' ') &&
@@ -177,6 +198,7 @@ export function activeTimePreset(
   if (filters.until.trim()) return null
   const since = filters.since.trim()
   if (!since) return 'all'
+  if (ISO_DATE_RE.test(since) || COMPACT_DATE_RE.test(since)) return null
   const millis = parseStrictTimestampMillis(since)
   if (Number.isNaN(millis)) return null
   for (const preset of TIME_PRESETS) {
