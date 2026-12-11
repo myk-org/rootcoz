@@ -291,6 +291,12 @@ describe('autoLinkAnalysis with repoUrls', () => {
       expectedLinks: [],
     },
     {
+      name: 'does not turn filenames inside blocked URLs into bogus repo file links while still linking outside files',
+      text: 'blocked https://user:secret@example.com/leak?file=report.py and real conftest.py', // pragma: allowlist secret
+      repos: repo,
+      expectedLinks: [{ text: 'conftest.py', href: 'https://github.com/org/my-repo/blob/main/conftest.py' }],
+    },
+    {
       name: 'does not match version-string directory paths (dot/digit lookbehinds)',
       text: 'Python 3.11/path.py is broken',
       repos: repo,
