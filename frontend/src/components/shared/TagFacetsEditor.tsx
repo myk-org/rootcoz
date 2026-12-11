@@ -63,6 +63,31 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
   // pre-existing saved IDs (even when a saved ID matches a sibling-suffixed slug).
   const [manualIdIndices, setManualIdIndices] = useState<Set<number>>(() => new Set())
   const [autoSlugIndices, setAutoSlugIndices] = useState<Set<number>>(() => new Set())
+  const [prevFacetsJson, setPrevFacetsJson] = useState<string>(() => JSON.stringify(facets))
+  const [lastEmittedJson, setLastEmittedJson] = useState<string | null>(null)
+  const [prevDisabled, setPrevDisabled] = useState<boolean>(disabled)
+
+  const currentJson = JSON.stringify(facets)
+  if (currentJson !== prevFacetsJson) {
+    setPrevFacetsJson(currentJson)
+    if (currentJson !== lastEmittedJson) {
+      setManualIdIndices(new Set())
+      setAutoSlugIndices(new Set())
+    }
+    setLastEmittedJson(null)
+  }
+  if (disabled !== prevDisabled) {
+    setPrevDisabled(disabled)
+    if (prevDisabled && !disabled) {
+      setManualIdIndices(new Set())
+      setAutoSlugIndices(new Set())
+    }
+  }
+
+  const emitChange = (next: TagFacet[]) => {
+    setLastEmittedJson(JSON.stringify(next))
+    onChange(next)
+  }
 
   const liveLabels = metadataOptions.allLabels
   const liveLabelSet = useMemo(() => new Set(liveLabels), [liveLabels])
@@ -81,13 +106,13 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
   }, [facets])
 
   const updateFacet = (facetIndex: number, updater: (facet: TagFacet) => TagFacet) => {
-    onChange(facets.map((f, i) => (i === facetIndex ? updater(f) : f)))
+    emitChange(facets.map((f, i) => (i === facetIndex ? updater(f) : f)))
   }
 
   const handleAddFacet = () => {
     if (facets.length >= MAX_TAG_FACETS) return
     setAutoSlugIndices((prev) => new Set(prev).add(facets.length))
-    onChange([
+    emitChange([
       ...facets,
       {
         id: '',
@@ -98,7 +123,7 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
   }
 
   const handleDeleteFacet = (facetIndex: number) => {
-    onChange(facets.filter((_, i) => i !== facetIndex))
+    emitChange(facets.filter((_, i) => i !== facetIndex))
     setManualIdIndices((prev) => removeIndex(prev, facetIndex))
     setAutoSlugIndices((prev) => removeIndex(prev, facetIndex))
   }
@@ -106,7 +131,7 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
   const handleMoveFacet = (facetIndex: number, delta: -1 | 1) => {
     const target = facetIndex + delta
     if (target < 0 || target >= facets.length) return
-    onChange(moveItem(facets, facetIndex, delta))
+    emitChange(moveItem(facets, facetIndex, delta))
     setManualIdIndices((prev) => swapIndices(prev, facetIndex, target))
     setAutoSlugIndices((prev) => swapIndices(prev, facetIndex, target))
   }

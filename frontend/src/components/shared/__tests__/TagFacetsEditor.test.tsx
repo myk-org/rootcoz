@@ -139,4 +139,32 @@ describe('TagFacetsEditor (#658)', () => {
       { ...saved[1], name: 'Cloud', id: 'platform-2' },
     ])
   })
+
+  it('clears auto-slug markers when parent cancels or restores saved facets without unmounting', () => {
+    const saved: TagFacet[] = [
+      { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
+      { id: 'platform-2', name: 'Platform!', options: [{ label: 'Bare metal', tags: ['bare-metal'] }] },
+    ]
+    const onChange = vi.fn()
+    const { rerender } = render(<TagFacetsEditor facets={saved} onChange={onChange} />)
+
+    // Delete last saved facet, then add a draft facet in its slot (marking index 1 as auto-slug)
+    fireEvent.click(screen.getByRole('button', { name: 'Delete facet Platform!' }))
+    const afterDelete = onChange.mock.lastCall?.[0] as TagFacet[]
+    rerender(<TagFacetsEditor facets={afterDelete} onChange={onChange} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Add facet/i }))
+    const afterAdd = onChange.mock.lastCall?.[0] as TagFacet[]
+    rerender(<TagFacetsEditor facets={afterAdd} onChange={onChange} />)
+
+    // Parent cancels: restores the original saved facets on the same mounted editor
+    rerender(<TagFacetsEditor facets={saved} onChange={onChange} />)
+
+    // Renaming the restored facet must keep its saved ID `platform-2`
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
+    expect(onChange).toHaveBeenLastCalledWith([
+      saved[0],
+      { ...saved[1], name: 'Cloud', id: 'platform-2' },
+    ])
+  })
 })
