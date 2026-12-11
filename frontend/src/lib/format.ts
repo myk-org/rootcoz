@@ -1,22 +1,26 @@
 /** Format a number with K/M suffixes (e.g. 15000 → "15K", 1500000 → "1.5M"). */
 export function formatCompactNumber(n: number): string {
-  if (n >= 1_000_000) {
-    const m = n / 1_000_000
-    return m % 1 === 0 ? `${m}M` : `${m.toFixed(1)}M`
+  if (!Number.isFinite(n)) return '0'
+  const sign = n < 0 ? '-' : ''
+  const abs = Math.abs(n)
+  if (abs >= 1_000_000 || Number((abs / 1_000).toFixed(1)) >= 1_000) {
+    const m = abs / 1_000_000
+    return `${sign}${m % 1 === 0 ? `${m}M` : `${m.toFixed(1)}M`}`
   }
-  if (n >= 1_000) {
-    const k = n / 1_000
-    return k % 1 === 0 ? `${k}K` : `${k.toFixed(1)}K`
+  if (abs >= 1_000) {
+    const k = abs / 1_000
+    return `${sign}${k % 1 === 0 ? `${k}K` : `${k.toFixed(1)}K`}`
   }
-  return String(n)
+  return `${sign}${abs}`
 }
 
 /** Format a byte count with binary units (e.g. 1536 → "1.5 KiB"). */
 export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
   let value = bytes
   let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
+  while ((value >= 1024 || (unit > 0 && Number(value.toFixed(1)) >= 1024)) && unit < units.length - 1) {
     value /= 1024
     unit++
   }
@@ -25,6 +29,7 @@ export function formatBytes(bytes: number): string {
 
 /** Humanise a process uptime in seconds (e.g. 93784 → "1d 2h"). */
 export function formatUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0s'
   const total = Math.floor(seconds)
   const days = Math.floor(total / 86400)
   const hours = Math.floor((total % 86400) / 3600)
@@ -41,7 +46,7 @@ export function formatUptime(seconds: number): string {
  * Summed call time is not wall-clock analysis time — callers must say so.
  */
 export function formatSummedDuration(totalDurationMs: number | null | undefined): string | null {
-  if (!totalDurationMs || totalDurationMs <= 0) return null
+  if (totalDurationMs == null || !Number.isFinite(totalDurationMs) || totalDurationMs <= 0) return null
   return `${(totalDurationMs / 1000).toFixed(1)}s`
 }
 
@@ -59,9 +64,14 @@ export function unescapeCodeContent(text: string): string {
   })
 }
 
-/** Format USD cost for display. Returns '$0.00' for null/zero/undefined. */
+/** Format USD cost for display. Returns '$0.00' for null/zero/undefined/non-finite. */
 export function formatCost(value: number | null | undefined): string {
-  if (value == null || value === 0) return '$0.00'
-  if (value < 0.01) return `$${value.toFixed(4)}`
-  return `$${value.toFixed(2)}`
+  if (value == null || !Number.isFinite(value) || value === 0) return '$0.00'
+  const sign = value < 0 ? '-' : ''
+  const abs = Math.abs(value)
+  if (abs < 0.01) {
+    const formatted = abs.toFixed(4)
+    return formatted === '0.0000' ? '$0.0000' : `${sign}$${formatted}`
+  }
+  return `${sign}$${abs.toFixed(2)}`
 }

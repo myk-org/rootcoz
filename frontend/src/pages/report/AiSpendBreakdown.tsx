@@ -10,7 +10,7 @@ import {
   LOWER_BOUND_FALLBACK_NOTE,
   pricedCallCount,
   resolveUsageCost,
-  UNAVAILABLE_COST,
+  sumValidCosts,
   type UsageCost,
 } from '@/lib/usageCost'
 import {
@@ -27,7 +27,7 @@ import {
 /** A plain numeric figure. A `null` figure is *unavailable* and must not read as a
  *  free $0 — that is the state this reporting removed. */
 function CostFigure({ value }: { value: number | null }) {
-  return <span>{value == null ? UNAVAILABLE_COST : formatCost(value)}</span>
+  return <span>{formatCostCell(value)}</span>
 }
 
 /** A recorded usage summary's cost, with its floor disclosure.
@@ -83,7 +83,7 @@ function StageRow({ stage }: { stage: StageUsage }) {
       <td className="py-1 pr-2 text-right font-mono text-xs">{formatCompactNumber(stage.totalTokens)}</td>
       <td className="py-1 text-right font-mono text-xs">
         <CostFigure value={stage.costUsd} />
-        {stage.partial && <span className="text-text-tertiary"> (lower bound)</span>}
+        {stage.costUsd != null && stage.partial && <span className="text-text-tertiary"> (lower bound)</span>}
       </td>
     </tr>
   )
@@ -155,7 +155,7 @@ function PeerGroupRow({ group }: { group: PeerGroup }) {
         </ul>
       </td>
       <td className="py-1 text-right font-mono text-xs"><CostFigure value={group.costUsd} />
-        {group.partial && <span className="text-text-tertiary"> (lower bound)</span>}</td>
+        {group.costUsd != null && group.partial && <span className="text-text-tertiary"> (lower bound)</span>}</td>
     </tr>
   )
 }
@@ -167,7 +167,7 @@ function AverageRow({ label, hint, value, partial }: { label: string; hint: stri
         {label}
         <Hint label={`What counts in ${label.toLowerCase()}`} trigger="what counts?" content={hint} />
       </span>
-      {value == null
+      {value == null || !Number.isFinite(value)
         ? <span className="font-mono italic text-text-tertiary">N/A</span>
         : <span className="font-mono">{formatCost(value)}</span>}
       {/* The numerator is a floor, so the mean inherits that — marking it keeps the
@@ -196,7 +196,9 @@ export function AiSpendBreakdown({ result }: { result: AnalysisResult }) {
   // is a floor only when a FAILED call is unpriced. A stage whose unpriced calls
   // all succeeded has a complete failed-spend figure, so stage-wide partialness
   // must not flag it.
-  const wastedCost = failedStages.reduce((sum, s) => sum + s.failedCostUsd, 0)
+  const wastedCost = failedStages.some(s => s.failedCostUsd == null)
+    ? null
+    : sumValidCosts(failedStages.map(s => ({ cost_usd: s.failedCostUsd })))
   const wastedPartial = failedStages.some(s => s.failedPartial)
   // Any stage can hold legacy calls with no recorded outcome, so the failed-call
   // count is a lower bound whenever a single stage's outcomes are unknown.
@@ -256,7 +258,7 @@ export function AiSpendBreakdown({ result }: { result: AnalysisResult }) {
                     {failedCalls} failed call{failedCalls === 1 ? '' : 's'}
                     {outcomeUnknown && ' (lower bound — some calls have no recorded outcome)'}
                     {' · '}cost wasted: <CostFigure value={wastedCost} />
-                    {wastedPartial && <span className="text-text-tertiary"> (lower bound)</span>}
+                    {wastedCost != null && wastedPartial && <span className="text-text-tertiary"> (lower bound)</span>}
                     {' · '}{failedStages.map(s => s.callType).join(', ')}
                   </span>
                 </p>
