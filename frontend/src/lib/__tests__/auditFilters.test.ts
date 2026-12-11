@@ -114,6 +114,38 @@ describe('matchesFilters', () => {
     expect(matchesFilters(event({ id: 42 }), { ...EMPTY_FILTERS, event: '42' })).toBe(true)
     expect(matchesFilters(event({ id: 43 }), { ...EMPTY_FILTERS, event: '42' })).toBe(false)
   })
+
+  it.each<[string, Partial<typeof EMPTY_FILTERS>, boolean]>([
+    ['blank since/until stay unbounded', { since: '', until: '' }, true],
+    ['whitespace-only since/until stay unbounded', { since: '   ', until: '  ' }, true],
+    ['early year 0099-01-01 since matches modern event', { since: '0099-01-01' }, true],
+    ['compact ISO date 20250102 since matches later event', { since: '20250102' }, true],
+    ['compact ISO timestamp since matches later event', { since: '20250302T110000Z' }, true],
+    ['compact ISO date 20250230 fails closed', { since: '20250230' }, false],
+    ['malformed since fails closed', { since: 'not-a-date' }, false],
+    ['malformed until fails closed', { until: 'not-a-date' }, false],
+    ['impossible calendar since fails closed without March overflow', { since: '2025-02-30' }, false],
+    ['impossible calendar until fails closed without March overflow', { until: '2025-02-30' }, false],
+    ['impossible ISO timestamp since fails closed', { since: '2025-02-30T00:00:00Z' }, false],
+    ['impossible ISO timestamp until fails closed', { until: '2025-02-30 23:59:59' }, false],
+  ])('time-bound invariant: %s', (_label, override, expected) => {
+    const e = event({ created_at: '2025-03-02T12:00:00Z' })
+    expect(matchesFilters(e, { ...EMPTY_FILTERS, ...override })).toBe(expected)
+  })
+
+  it.each<[string, string, Partial<typeof EMPTY_FILTERS>, boolean]>([
+    // 20250302T110000+01 == 2025-03-02T10:00:00Z
+    ['compact +01 accepts event at converted UTC instant', '2025-03-02T10:00:00Z', { since: '20250302T110000+01' }, true],
+    ['compact +01 rejects event 1s before converted UTC instant', '2025-03-02T09:59:59Z', { since: '20250302T110000+01' }, false],
+    // 2025-03-02T11:00:00+01 == 2025-03-02T10:00:00Z
+    ['dashed +01 accepts event at converted UTC instant', '2025-03-02T10:00:00Z', { until: '2025-03-02T11:00:00+01' }, true],
+    ['dashed +01 rejects event 1s after converted UTC instant', '2025-03-02T10:00:01Z', { until: '2025-03-02T11:00:00+01' }, false],
+    // 20250302T153000+0530 == 2025-03-02T10:00:00Z
+    ['compact +0530 accepts event at converted UTC instant', '2025-03-02T10:00:00Z', { since: '20250302T153000+0530' }, true],
+    ['compact +0530 rejects event 1s before converted UTC instant', '2025-03-02T09:59:59Z', { since: '20250302T153000+0530' }, false],
+  ])('timezone-offset boundary: %s', (_label, createdAt, override, expected) => {
+    expect(matchesFilters(event({ created_at: createdAt }), { ...EMPTY_FILTERS, ...override })).toBe(expected)
+  })
 })
 
 describe('activeTimePreset', () => {
@@ -131,10 +163,23 @@ describe('activeTimePreset', () => {
     ).toBe('24h')
   })
 
-  it('calls no bounds All time and a hand-picked window nothing at all', () => {
+  it('calls no bounds All time and a hand-picked or malformed window nothing at all', () => {
     expect(activeTimePreset(EMPTY_FILTERS, now)).toBe('all')
     expect(activeTimePreset({ ...EMPTY_FILTERS, since: presetSince(3, now) }, now)).toBeNull()
     // An `until` is precision the presets never write, so they cannot claim it.
     expect(activeTimePreset({ ...EMPTY_FILTERS, until: '2024-01-31' }, now)).toBeNull()
+    expect(activeTimePreset({ ...EMPTY_FILTERS, since: 'not-a-date' }, now)).toBeNull()
+    expect(
+      activeTimePreset(
+        { ...EMPTY_FILTERS, since: '2025-02-30' },
+        Date.parse('2025-03-03T00:00:00Z'),
+      ),
+    ).toBeNull()
+    expect(
+      activeTimePreset(
+        { ...EMPTY_FILTERS, since: '2025-02-30T12:00:00Z' },
+        Date.parse('2025-03-03T12:00:00Z'),
+      ),
+    ).toBeNull()
   })
 })

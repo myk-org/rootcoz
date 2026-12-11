@@ -8,13 +8,17 @@ import {
   EMPTY_JOB_FILTERS,
   JOB_FILTER_KEYS,
   TEST_NAME_FILTER_KEYS,
+  applyFiltersToParams,
   applyJobFiltersToParams,
+  filtersEqual,
   hasActiveJobFilters,
   jobFiltersFromFilters,
   jobFiltersFromParams,
   jobFiltersToApiQuery,
   jobFiltersToFilters,
   normalizeSubmitters,
+  searchParamsToFilters,
+  type FilterValues,
   type JobFilterValues,
 } from '@/lib/jobFilters'
 
@@ -286,5 +290,35 @@ describe('hasActiveJobFilters', () => {
     ['test_name', { test_name: 'test_checkout' }],
   ])('returns true for %s-only filters', (_label, override) => {
     expect(hasActiveJobFilters(values(override))).toBe(true)
+  })
+})
+
+describe('filtersEqual empty-value and round-trip invariants', () => {
+  it.each<[string, FilterValues, FilterValues, boolean]>([
+    ['empty array equals omitted key', { team: [] }, {}, true],
+    ['empty string equals omitted key', { search: '' }, {}, true],
+    ['array of empty strings equals omitted key', { team: ['', ''] }, {}, true],
+    ['empty strings inside list are ignored', { team: ['a', ''] }, { team: 'a' }, true],
+    [
+      'reordered list with extra empty keys equals minimal map',
+      { team: ['b', 'a'], tier: [], search: '' },
+      { team: ['a', 'b'] },
+      true,
+    ],
+    ['whitespace-only search stays distinct from omitted key', { search: '   ' }, {}, false],
+    ['non-blank padding remains distinct', { search: ' foo ' }, { search: 'foo' }, false],
+    ['different keys remain distinct', { team: ['a'], tier: [] }, { tier: ['a'], team: [] }, false],
+  ])('%s', (_label, a, b, expected) => {
+    expect(filtersEqual(a, b)).toBe(expected)
+    expect(filtersEqual(b, a)).toBe(expected)
+  })
+
+  it('matches URL round-trip even when filter maps carry empty arrays or blank strings', () => {
+    const dirty: FilterValues = { team: ['b', 'a'], tier: [], search: '' }
+    const roundTripped = searchParamsToFilters(
+      applyFiltersToParams(new URLSearchParams(), dirty, DASHBOARD_KEYS),
+      DASHBOARD_KEYS,
+    )
+    expect(filtersEqual(dirty, roundTripped)).toBe(true)
   })
 })

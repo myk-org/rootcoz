@@ -5,9 +5,9 @@ import {
   useNavigationType,
   type SetURLSearchParams,
 } from 'react-router-dom'
+import { parseIsoDateParts } from './dateRange'
 
 const POSITIVE_INT_RE = /^[1-9]\d*$/
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
 export const DEFAULT_MAX_POSITIVE_INT = 100_000
 export const DEFAULT_MAX_STRING_LENGTH = 500
@@ -15,11 +15,13 @@ export const DEFAULT_MAX_STRING_LENGTH = 500
 export type SearchParamPatch = Record<string, string | null | undefined>
 
 function boundString(raw: string, maxLength: number): string {
-  if (raw.length <= maxLength) return raw
+  const limit = Math.floor(maxLength)
+  if (!(limit > 0)) return ''
+  if (raw.length <= limit) return raw
   // Slice by Unicode code points so surrogate pairs (e.g. emoji) are never
   // split into lone surrogates that URLSearchParams turns into U+FFFD.
   const codePoints = Array.from(raw)
-  return codePoints.length <= maxLength ? raw : codePoints.slice(0, maxLength).join('')
+  return codePoints.length <= limit ? raw : codePoints.slice(0, limit).join('')
 }
 
 /**
@@ -59,17 +61,7 @@ export function readPositiveIntParam(
  */
 export function readDateParam(params: URLSearchParams, key: string): string {
   const raw = params.get(key)
-  if (raw === null || !ISO_DATE_RE.test(raw)) return ''
-  const [year, month, day] = raw.split('-').map(Number)
-  const dt = new Date(Date.UTC(year, month - 1, day))
-  if (
-    dt.getUTCFullYear() !== year ||
-    dt.getUTCMonth() !== month - 1 ||
-    dt.getUTCDate() !== day
-  ) {
-    return ''
-  }
-  return raw
+  return raw !== null && parseIsoDateParts(raw) !== null ? raw : ''
 }
 
 /**
