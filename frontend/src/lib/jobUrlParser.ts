@@ -129,23 +129,28 @@ function parseProwSegments(
   } else {
     if (requireKnownRoot || prefixSegments.length < 3) return null
     let baseSegments = prefixSegments
-    let searchFrom = 3
-    while (searchFrom < prefixSegments.length) {
-      const idx = prefixSegments.indexOf('artifacts', searchFrom)
-      if (idx === -1) break
-      if (PROW_BUILD_ID_RE.test(prefixSegments[idx - 1])) {
-        baseSegments = prefixSegments.slice(0, idx)
-        break
+    const endsWithJobAndBuild =
+      PROW_JOB_NAME_RE.test(prefixSegments[prefixSegments.length - 2]) &&
+      PROW_BUILD_ID_RE.test(prefixSegments[prefixSegments.length - 1])
+    if (!endsWithJobAndBuild) {
+      let searchFrom = 3
+      while (searchFrom < prefixSegments.length) {
+        const idx = prefixSegments.indexOf('artifacts', searchFrom)
+        if (idx === -1) break
+        if (PROW_BUILD_ID_RE.test(prefixSegments[idx - 1])) {
+          baseSegments = prefixSegments.slice(0, idx)
+          break
+        }
+        searchFrom = idx + 1
       }
-      searchFrom = idx + 1
-    }
-    if (
-      baseSegments === prefixSegments &&
-      baseSegments.length >= 4 &&
-      PROW_BUILD_FILES.has(baseSegments[baseSegments.length - 1]) &&
-      PROW_BUILD_ID_RE.test(baseSegments[baseSegments.length - 2])
-    ) {
-      baseSegments = baseSegments.slice(0, -1)
+      if (
+        baseSegments === prefixSegments &&
+        baseSegments.length >= 4 &&
+        PROW_BUILD_FILES.has(baseSegments[baseSegments.length - 1]) &&
+        PROW_BUILD_ID_RE.test(baseSegments[baseSegments.length - 2])
+      ) {
+        baseSegments = baseSegments.slice(0, -1)
+      }
     }
     prowJobName = baseSegments[baseSegments.length - 2]
     buildId = baseSegments[baseSegments.length - 1]

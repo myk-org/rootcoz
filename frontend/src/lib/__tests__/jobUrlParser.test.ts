@@ -235,6 +235,10 @@ describe('parseJobUrl', () => {
         'https://prow.example.com/view/gs/my-bucket/artifacts/my-prow-job/123456',
         'artifacts/my-prow-job/123456',
       ],
+      [
+        'https://prow.example.com/view/gs/my-bucket/custom-root/sub/999/artifacts/my-prow-job/123456',
+        'custom-root/sub/999/artifacts/my-prow-job/123456',
+      ],
     ])('parses custom-root Deck /view/gs/ URL %s', (input, expectedPrefix) => {
       expect(parseJobUrl(input)).toEqual({
         type: 'prow',

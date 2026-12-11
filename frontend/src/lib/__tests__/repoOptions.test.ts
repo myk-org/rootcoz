@@ -131,7 +131,7 @@ describe('buildRepoOptions', () => {
   it.each([
     [undefined, 'https://github.com/kubevirt/cdi.git', 'cdi'],
     ['', 'https://github.com/kubevirt/cdi/', 'cdi'],
-    ['   ', 'https://github.com/kubevirt/cdi.GIT///', 'cdi'],
+    ['   ', 'https://github.com/kubevirt/cdi.git///', 'cdi'],
   ])('falls back to repoNameFromUrl when repo.name is %j', (name, url, expectedName) => {
     const options = buildRepoOptions([{ name, url, ref: 'main' }])
     expect(options).toHaveLength(1)

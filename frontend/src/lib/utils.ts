@@ -76,7 +76,9 @@ export function repoNameFromUrl(url: string): string {
   const tail = stripped.includes('://')
     ? stripped.split('/').pop()
     : stripped.split(/[/:]/).pop()
-  return tail?.replace(/\.git$/i, '') || 'repo'
+  // Match backend repo_name_from_url() (removesuffix(".git")) so workspace
+  // checkout directory names stay aligned with autoLink repo prefixes.
+  return tail?.replace(/\.git$/, '') || 'repo'
 }
 
 /** Safely format a timestamp string for display, returning a dash for invalid values. */
@@ -123,11 +125,11 @@ export function ciSourceLabel(requestParams?: { [key: string]: unknown }): strin
 export const PROW_JOB_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
 export const PROW_BUILD_ID_RE = /^[0-9]+$/
 
-/** Sanitize an http(s) URL: strip userinfo, reject other schemes and control chars. */
+/** Sanitize an http(s) URL: strip userinfo, reject other schemes, shorthands, and control chars. */
 export function sanitizeHttpHref(raw: string | null | undefined): string | null {
-  if (!raw) return null
+  if (!raw || /[\p{Cc}\p{Cf}]/u.test(raw)) return null
   const trimmed = raw.trim()
-  if (!trimmed || /[\p{Cc}\p{Cf}]/u.test(trimmed)) return null
+  if (!trimmed || !/^https?:\/\/[^/\\]/i.test(trimmed)) return null
   try {
     const url = new URL(trimmed)
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null

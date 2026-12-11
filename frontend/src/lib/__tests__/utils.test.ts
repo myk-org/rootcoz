@@ -37,12 +37,21 @@ describe('sanitizeHttpHref', () => {
     ['javascript:alert(1)', null],
     ['data:text/html,<script>alert(1)</script>', null],
     ['ftp://example.com/file', null],
-    // Relative, protocol-relative, bare-scheme, and control-char URLs are rejected
+    // Relative, protocol-relative, same-scheme shorthand, bare-scheme, and control-char URLs are rejected
     ['github.com/org/repo', null],
     ['/admin/delete', null],
     ['//evil.com/phish', null],
+    ['https:admin/delete', null],
+    ['https:/admin/delete', null],
+    ['https:///admin/delete', null],
+    ['https://\\admin/delete', null],
+    ['http:admin/delete', null],
+    ['http:/admin/delete', null],
     ['https://', null],
     ['http://', null],
+    ['\thttps://example.com', null],
+    ['https://example.com\n', null],
+    ['\ufeffhttps://example.com', null],
     ['https://example.com/\nfoo', null],
     ['https://example.com/\u202efoo', null],
     ['', null],
@@ -77,7 +86,9 @@ describe('repoNameFromUrl', () => {
   it.each([
     ['https://github.com/org/my-repo', 'my-repo'],
     ['https://github.com/org/my-repo.git', 'my-repo'],
-    ['https://github.com/org/my-repo.GIT///', 'my-repo'],
+    ['https://github.com/org/my-repo.git///', 'my-repo'],
+    // Uppercase .GIT is preserved to match backend repo_name_from_url() checkout dir names
+    ['https://github.com/org/my-repo.GIT///', 'my-repo.GIT'],
     ['  https://github.com/org/my-repo.git?tab=readme#top  ', 'my-repo'],
     ['git@github.com:org/my-repo.git/', 'my-repo'],
     ['git@github.com:my-repo.git', 'my-repo'],
