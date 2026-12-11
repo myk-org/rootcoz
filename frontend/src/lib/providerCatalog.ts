@@ -272,21 +272,50 @@ export function disambiguateProviderLabels(
   }
 
   const candidates = new Map<string, string>()
-  const candidateCounts = new Map<string, number>()
   for (const [id, base] of baseLabels) {
     const collisions = byLabel.get(base)
     const candidate = collisions && collisions.length > 1
       ? `${base} (${ownRecordValue(LABEL_DISAMBIGUATION_HINTS, id) ?? id})`
       : base
     candidates.set(id, candidate)
-    candidateCounts.set(candidate, (candidateCounts.get(candidate) ?? 0) + 1)
   }
 
+  const countLabels = () => {
+    const counts = new Map<string, number>()
+    for (const label of candidates.values()) {
+      counts.set(label, (counts.get(label) ?? 0) + 1)
+    }
+    return counts
+  }
+
+  let changed = true
+  while (changed) {
+    changed = false
+    const counts = countLabels()
+    for (const [id, label] of candidates) {
+      if ((counts.get(label) ?? 0) <= 1) continue
+      const fallback = `${baseLabels.get(id) ?? id} (${id})`
+      if (label !== fallback) {
+        candidates.set(id, fallback)
+        changed = true
+      }
+    }
+  }
+
+  const reserved = new Set(candidates.values())
+  const used = new Set<string>()
   const resolved: Record<string, string> = Object.create(null) as Record<string, string>
-  for (const [id, candidate] of candidates) {
-    resolved[id] = (candidateCounts.get(candidate) ?? 0) > 1
-      ? `${baseLabels.get(id) ?? id} (${id})`
-      : candidate
+  for (const [id, label] of candidates) {
+    let unique = label
+    if (used.has(unique)) {
+      let suffix = 2
+      while (used.has(`${label} #${suffix}`) || reserved.has(`${label} #${suffix}`)) {
+        suffix++
+      }
+      unique = `${label} #${suffix}`
+    }
+    used.add(unique)
+    resolved[id] = unique
   }
   return resolved
 }

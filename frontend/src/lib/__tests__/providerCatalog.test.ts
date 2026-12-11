@@ -883,6 +883,20 @@ describe('pure catalog invariants', () => {
         'gemini (api)': 'Gemini (API) (gemini (api))',
       },
     },
+    {
+      name: 'chained fallback collision with another custom provider base label keeps every pick distinct',
+      ids: ['google', 'google-vertex', 'Gemini (API)', 'Gemini (google)'],
+      originalIds: {
+        'gemini (api)': 'Gemini (API)',
+        'gemini (google)': 'Gemini (google)',
+      },
+      expected: {
+        google: 'Gemini (google)',
+        'google-vertex': 'Gemini (Vertex)',
+        'gemini (api)': 'Gemini (API) (gemini (api))',
+        'gemini (google)': 'Gemini (google) (gemini (google))',
+      },
+    },
   ])('disambiguateProviderLabels uniqueness: $name', ({ ids, originalIds, expected }) => {
     const resolved = disambiguateProviderLabels(ids, originalIds)
     expect({ ...resolved }).toEqual(expected)
