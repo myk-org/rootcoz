@@ -39,23 +39,31 @@ describe('ChatMarkdown', () => {
     expect(screen.getByRole('table')).toBeDefined()
   })
 
-  it('strips unsafe href links', () => {
-    render(<ChatMarkdown content="[evil](javascript:alert(1))" />)
-    const span = screen.getByText('evil')
+  it.each([
+    'javascript:alert(1)',
+    '/admin/delete',
+    '//evil.com/phish',
+    '/api/admin-chat/artifacts/../secret',
+    '/api/admin-chat/artifacts/abc?foo=1',
+    '/api/admin-chat/artifacts/abc#frag',
+    '/api/admin-chat/artifacts/',
+  ])('strips unsafe or malformed href %j to plain text', (href) => {
+    render(<ChatMarkdown content={`[bad](${href})`} />)
+    const span = screen.getByText('bad')
     expect(span.tagName).toBe('SPAN')
+    expect(screen.queryByRole('link')).toBeNull()
   })
 
-  it('does not render artifact download buttons when allowArtifactLinks is false', () => {
+  it('strips relative artifact links when allowArtifactLinks is false', () => {
     render(
       <ChatMarkdown
         content="See [Download Report](/api/admin-chat/artifacts/abc-123)"
         allowArtifactLinks={false}
       />,
     )
-    const link = screen.getByRole('link', { name: 'Download Report' })
-    expect(link.hasAttribute('download')).toBe(false)
-    expect(link.getAttribute('target')).toBe('_blank')
-    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+    const span = screen.getByText('Download Report')
+    expect(span.tagName).toBe('SPAN')
+    expect(screen.queryByRole('link')).toBeNull()
   })
 
   it('does not execute or render raw embedded HTML elements', () => {

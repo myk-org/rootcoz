@@ -2,20 +2,14 @@ import { describe, expect, it } from 'vitest'
 import { buildRepoOptions, formatRepoRef, normalizeRepoUrl } from '../repoOptions'
 
 describe('normalizeRepoUrl', () => {
-  it('strips trailing .git and trailing slashes while preserving path case', () => {
-    expect(normalizeRepoUrl('https://github.com/kubevirt/containerized-data-importer.git')).toBe(
-      'https://github.com/kubevirt/containerized-data-importer',
-    )
-    expect(normalizeRepoUrl('https://github.com/kubevirt/containerized-data-importer/')).toBe(
-      'https://github.com/kubevirt/containerized-data-importer',
-    )
-    expect(normalizeRepoUrl('https://GitHub.com/KubeVirt/containerized-data-importer.git/')).toBe(
-      'https://github.com/KubeVirt/containerized-data-importer',
-    )
-  })
-
-  it('handles non-URL git remotes cleanly', () => {
-    expect(normalizeRepoUrl('git@github.com:kubevirt/cdi.git/')).toBe('git@github.com:kubevirt/cdi')
+  it.each([
+    ['https://github.com/kubevirt/containerized-data-importer.git', 'https://github.com/kubevirt/containerized-data-importer'],
+    ['https://github.com/kubevirt/containerized-data-importer/', 'https://github.com/kubevirt/containerized-data-importer'],
+    ['https://GitHub.com/KubeVirt/containerized-data-importer.git/', 'https://github.com/KubeVirt/containerized-data-importer'],
+    ['https://user:pass@github.com/kubevirt/cdi.GIT///', 'https://github.com/kubevirt/cdi'], // pragma: allowlist secret
+    ['git@github.com:kubevirt/cdi.git/', 'git@github.com:kubevirt/cdi'],
+  ])('normalizes %j -> %j', (raw, expected) => {
+    expect(normalizeRepoUrl(raw)).toBe(expected)
   })
 })
 
@@ -132,5 +126,32 @@ describe('buildRepoOptions', () => {
     expect(options[0].label).toBe('cdi @ main (github.com/kubevirt/cdi)')
     expect(options[1].label).toBe('cdi @ main (gitlab.example.com/kubevirt/cdi)')
     expect(options[0].label).not.toBe(options[1].label)
+  })
+
+  it.each([
+    [undefined, 'https://github.com/kubevirt/cdi.git', 'cdi'],
+    ['', 'https://github.com/kubevirt/cdi/', 'cdi'],
+    ['   ', 'https://github.com/kubevirt/cdi.GIT///', 'cdi'],
+  ])('falls back to repoNameFromUrl when repo.name is %j', (name, url, expectedName) => {
+    const options = buildRepoOptions([{ name, url, ref: 'main' }])
+    expect(options).toHaveLength(1)
+    expect(options[0].name).toBe(expectedName)
+    expect(options[0].label).toBe(expectedName)
+  })
+
+  it('skips entries with blank URLs and guarantees distinct values and labels across colliding repos', () => {
+    expect(buildRepoOptions(undefined)).toEqual([])
+    expect(buildRepoOptions([])).toEqual([])
+
+    const options = buildRepoOptions([
+      { name: 'ignored', url: '   ', ref: 'main' },
+      { url: 'https://github.com/org-a/shared.git', ref: 'main' },
+      { url: 'https://github.com/org-b/shared', ref: 'main' },
+      { name: 'shared', url: 'http://github.com/org-a/shared', ref: 'main' },
+    ])
+
+    expect(options).toHaveLength(3)
+    expect(new Set(options.map((o) => o.value)).size).toBe(3)
+    expect(new Set(options.map((o) => o.label)).size).toBe(3)
   })
 })
