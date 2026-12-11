@@ -46,6 +46,9 @@ describe('ChatMarkdown', () => {
     'https:admin/delete',
     'https:/admin/delete',
     'https:///admin/delete',
+    'https://user:secret@example.com/leak', // pragma: allowlist secret
+    'https://token@example.com/x',
+    'https://:pass@example.com/x', // pragma: allowlist secret
     '/api/admin-chat/artifacts/../secret',
     '/api/admin-chat/artifacts/abc?foo=1',
     '/api/admin-chat/artifacts/abc#frag',
@@ -91,5 +94,16 @@ describe('ChatMarkdown', () => {
     expect(link.getAttribute('target')).toBe('_blank')
     expect(link.getAttribute('rel')).toBe('noopener noreferrer')
     expect(screen.getByText('Bad').tagName).toBe('SPAN')
+  })
+
+  it.each([
+    'https://user:secret@example.com/pixel.png', // pragma: allowlist secret
+    'https://token@example.com/pixel.png',
+    'https://:pass@example.com/pixel.png', // pragma: allowlist secret
+  ])('degrades credentialed Markdown image %j to plain text', (src) => {
+    const { container } = render(<ChatMarkdown content={`![Leak](${src})`} />)
+    expect(container.querySelector('img')).toBeNull()
+    expect(screen.queryByRole('link')).toBeNull()
+    expect(screen.getByText('Leak').tagName).toBe('SPAN')
   })
 })

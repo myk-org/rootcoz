@@ -80,6 +80,10 @@ describe('isSafeHref', () => {
     ['\ufeffhttps://example.com', false],
     ['https://example.com/\nfoo', false],
     ['https://example.com/\u202efoo', false],
+    // Embedded credentials must not be rendered verbatim into href attributes
+    ['https://user:secret@example.com/leak', false], // pragma: allowlist secret
+    ['https://token@example.com/x', false],
+    ['https://:pass@example.com/x', false], // pragma: allowlist secret
   ])('isSafeHref(%j) -> %s', (href, expected) => {
     expect(isSafeHref(href)).toBe(expected)
   })
@@ -156,6 +160,16 @@ describe('autoLinkAnalysis URL examples', () => {
       name: 'bare-scheme URL stripped by trailing punctuation stays plain text',
       text: 'Check https://. right here and http://) too',
       expected: [{ type: 'text', text: 'Check https://. right here and http://) too' }],
+    },
+    {
+      name: 'credentialed URLs stay plain text and are never emitted as links',
+      text: 'Do not link https://user:secret@example.com/leak or https://token@example.com/x or https://:pass@example.com/x here', // pragma: allowlist secret
+      expected: [
+        {
+          type: 'text',
+          text: 'Do not link https://user:secret@example.com/leak or https://token@example.com/x or https://:pass@example.com/x here', // pragma: allowlist secret
+        },
+      ],
     },
   ])('$name', ({ text, expected }) => {
     expect(autoLinkAnalysis(text, [])).toEqual(expected)

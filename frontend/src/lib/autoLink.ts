@@ -38,9 +38,11 @@ export interface RepoUrl {
   ref: string
 }
 
-/** Check if a URL is safe to render as a clickable link (absolute HTTP/HTTPS only). */
+/** Check if a URL is safe to render verbatim as a clickable link (absolute HTTP/HTTPS, no embedded credentials). */
 export function isSafeHref(href: string): boolean {
-  return sanitizeHttpHref(href) !== null
+  if (sanitizeHttpHref(href) === null) return false
+  const parsed = new URL(href.trim())
+  return parsed.username === '' && parsed.password === ''
 }
 
 export function trimTrailingPunctuation(url: string): string {
