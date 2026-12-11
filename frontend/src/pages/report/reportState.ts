@@ -159,17 +159,20 @@ function applyOverrideToResult(
   return {
     ...result,
     failures: childJobName ? result.failures : patchFailures(result.failures),
-    child_job_analyses: patchChildren(result.child_job_analyses),
+    child_job_analyses: childJobName ? patchChildren(result.child_job_analyses) : result.child_job_analyses,
   }
 }
 
 export function reportReducer(state: ReportState, action: ReportAction): ReportState {
   switch (action.type) {
-    case 'SET_RESULT':
-      // The selection survives background SSE refreshes (progress, usage, abort),
-      // reconciled against the refreshed result so removed or regrouped failures
-      // cannot linger in the bulk bar or feed dead test names to a mutation.
-      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, selection: reconcileSelection(action.payload.result, state.selection), graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
+    case 'SET_RESULT': {
+      // The selection survives background SSE refreshes (progress, usage, abort)
+      // for the same job, reconciled against the refreshed result so removed or
+      // regrouped failures cannot linger in the bulk bar or feed dead test names
+      // to a mutation. Switching to a different job_id resets selection.
+      const sameJob = !state.result?.job_id || !action.payload.result.job_id || state.result.job_id === action.payload.result.job_id
+      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, selection: sameJob ? reconcileSelection(action.payload.result, state.selection) : {}, graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
+    }
     case 'SET_COMMENTS_AND_REVIEWS':
       return { ...state, comments: action.payload.comments, reviews: action.payload.reviews }
     case 'ADD_COMMENT':
