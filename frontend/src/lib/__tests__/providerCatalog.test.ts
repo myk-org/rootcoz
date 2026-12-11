@@ -1,9 +1,18 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  allowsUnverified,
+  analysisAiUnavailablePart,
   buildProviderOptions,
+  completeAiPairOverride,
+  credentialLabel,
+  disambiguateProviderLabels,
   fetchModelsForProvider,
+  foldCatalogKeys,
+  formatProviderLabel,
+  formatProviderModelLabel,
   isAnalysisAiAvailable,
+  isAnalysisFormAiUnavailable,
   isModelReasoningSupported,
   refreshAdminProviderCatalog,
   resetProviderCatalogCache,
@@ -783,5 +792,267 @@ describe('isModelReasoningSupported', () => {
     expect(isModelReasoningSupported(providers, 'openai', 'gpt-4o')).toBe(false)
     expect(isModelReasoningSupported(providers, 'openai', 'unknown')).toBeUndefined()
     expect(isModelReasoningSupported(providers, 'missing', 'o3')).toBeUndefined()
+  })
+})
+
+describe('pure catalog invariants', () => {
+  it.each(['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty'])(
+    'prototype key %s never crashes or leaks inherited properties across pure lookups',
+    (protoKey) => {
+      const emptyProviders: Record<string, AiModel[]> = {}
+      const emptyStatus: Record<string, ProviderStatus> = {}
+
+      expect(isModelReasoningSupported(emptyProviders, protoKey, 'm1')).toBeUndefined()
+      expect(allowsUnverified(emptyStatus, protoKey, false)).toBe(false)
+      expect(usableModels(emptyProviders, protoKey, false, emptyStatus)).toEqual([])
+      expect(visibleModels(emptyProviders, protoKey, false, emptyStatus, true, false)).toEqual([])
+      expect(isAnalysisAiAvailable(emptyProviders, emptyStatus, protoKey, 'm1', false)).toBe(false)
+      expect(analysisAiUnavailablePart(emptyProviders, emptyStatus, protoKey, 'm1')).toBe('provider')
+      expect(formatProviderLabel(protoKey, {}, {})).toBe(protoKey)
+
+      const folded = foldCatalogKeys(Object.assign(Object.create(null), { [protoKey]: [1] }) as Record<string, number[]>)
+      expect(Object.getPrototypeOf(folded.folded)).toBeNull()
+      expect(Object.getPrototypeOf(folded.originalIds)).toBeNull()
+      expect(folded.folded[protoKey.toLowerCase()]).toEqual([1])
+      expect(folded.originalIds[protoKey.toLowerCase()]).toBe(protoKey)
+    },
+  )
+
+  it.each<{
+    name: string
+    input: Record<string, number[]> | undefined
+    expectedKeys: string[]
+    expectedOriginals: Record<string, string>
+  }>([
+    {
+      name: 'undefined input returns empty null-prototype maps',
+      input: undefined,
+      expectedKeys: [],
+      expectedOriginals: {},
+    },
+    {
+      name: 'omits blank and whitespace-only keys',
+      input: { '': [1], '   ': [2], OpenAI: [3] },
+      expectedKeys: ['openai'],
+      expectedOriginals: { openai: 'OpenAI' },
+    },
+    {
+      name: 'drops 2-way and 3-way case-distinct collisions while retaining unambiguous keys',
+      input: { Foo: [1], foo: [2], FOO: [3], Bar: [4], bar: [5], CleanGate: [6] },
+      expectedKeys: ['cleangate'],
+      expectedOriginals: { cleangate: 'CleanGate' },
+    },
+  ])('foldCatalogKeys: $name', ({ input, expectedKeys, expectedOriginals }) => {
+    const { folded, originalIds } = foldCatalogKeys(input)
+    expect(Object.keys(folded)).toEqual(expectedKeys)
+    expect({ ...originalIds }).toEqual(expectedOriginals)
+  })
+
+  it.each<{
+    name: string
+    ids: string[]
+    originalIds: Record<string, string> | undefined
+    expected: Record<string, string>
+  }>([
+    {
+      name: 'shared disambiguation hint falls back to raw IDs so every label stays unique',
+      ids: ['google-vertex-claude', 'vertex-claude'],
+      originalIds: undefined,
+      expected: {
+        'google-vertex-claude': 'Claude (google-vertex-claude)',
+        'vertex-claude': 'Claude (vertex-claude)',
+      },
+    },
+    {
+      name: 'non-colliding hint stays readable while colliding hints fall back to IDs',
+      ids: ['claude', 'google-vertex-claude', 'vertex-claude'],
+      originalIds: undefined,
+      expected: {
+        claude: 'Claude (Default)',
+        'google-vertex-claude': 'Claude (google-vertex-claude)',
+        'vertex-claude': 'Claude (vertex-claude)',
+      },
+    },
+    {
+      name: 'disambiguated hint colliding with a custom provider base label resolves uniquely',
+      ids: ['google', 'google-vertex', 'Gemini (API)'],
+      originalIds: { 'gemini (api)': 'Gemini (API)' },
+      expected: {
+        google: 'Gemini (google)',
+        'google-vertex': 'Gemini (Vertex)',
+        'gemini (api)': 'Gemini (API) (gemini (api))',
+      },
+    },
+  ])('disambiguateProviderLabels uniqueness: $name', ({ ids, originalIds, expected }) => {
+    const resolved = disambiguateProviderLabels(ids, originalIds)
+    expect({ ...resolved }).toEqual(expected)
+    const values = Object.values(resolved)
+    expect(new Set(values).size).toBe(values.length)
+  })
+
+  it.each([
+    { provider: 'openai', model: 'gpt-5', expectedOverride: { ai_provider: 'openai', ai_model: 'gpt-5' }, expectedLabel: 'OpenAI / gpt-5' },
+    { provider: '  openai  ', model: '  gpt-5  ', expectedOverride: { ai_provider: 'openai', ai_model: 'gpt-5' }, expectedLabel: 'OpenAI / gpt-5' },
+    { provider: '   ', model: 'gpt-5', expectedOverride: {}, expectedLabel: '' },
+    { provider: 'openai', model: '   ', expectedOverride: {}, expectedLabel: 'OpenAI' },
+  ])('completeAiPairOverride & formatProviderModelLabel trim (%s / %s)', ({ provider, model, expectedOverride, expectedLabel }) => {
+    expect(completeAiPairOverride(provider, model)).toEqual(expectedOverride)
+    expect(formatProviderModelLabel(provider, model)).toBe(expectedLabel)
+  })
+
+  it.each([
+    {
+      name: 'missing provider reports provider even if status has an entry',
+      providers: {} as Record<string, AiModel[]>,
+      status: { custom: { has_api_key: true, modelListingSupported: false } } as Record<string, ProviderStatus>,
+      provider: 'custom',
+      model: 'm1',
+      canUseServer: true,
+      canUseFree: false,
+      expected: 'provider',
+    },
+    {
+      name: 'blank provider reports provider',
+      providers: { openai: [] } as Record<string, AiModel[]>,
+      status: {} as Record<string, ProviderStatus>,
+      provider: '   ',
+      model: 'm1',
+      canUseServer: true,
+      canUseFree: false,
+      expected: 'provider',
+    },
+    {
+      name: 'listed model with session_supported=false reports session (ignoring stray spaces)',
+      providers: {
+        enmaas: [{ id: 'no-sess', name: 'No Sess', provider: 'enmaas', credential_sources: ['server'], session_supported: false }],
+      } as Record<string, AiModel[]>,
+      status: {} as Record<string, ProviderStatus>,
+      provider: 'EnMaaS',
+      model: ' no-sess ',
+      canUseServer: true,
+      canUseFree: false,
+      expected: 'session',
+    },
+    {
+      name: 'listed provider with missing or locked model reports model',
+      providers: {
+        enmaas: [{ id: 'paid', name: 'Paid', provider: 'enmaas', credential_sources: ['server'], session_supported: false }],
+      } as Record<string, AiModel[]>,
+      status: {} as Record<string, ProviderStatus>,
+      provider: 'enmaas',
+      model: 'paid',
+      canUseServer: false,
+      canUseFree: false,
+      expected: 'model',
+    },
+  ])('analysisAiUnavailablePart: $name', ({ providers, status, provider, model, canUseServer, canUseFree, expected }) => {
+    expect(analysisAiUnavailablePart(providers, status, provider, model, canUseServer, canUseFree)).toBe(expected)
+  })
+
+  it.each([
+    {
+      name: 'valid primary without peers is available',
+      primary: { ai_provider: 'openai', ai_model: 'paid' },
+      peers: [] as Array<{ ai_provider: string; ai_model: string }>,
+      enablePeers: false,
+      forceServer: false,
+      canUseServer: true,
+      canUseFree: false,
+      deferPrimary: false,
+      expectedUnavailable: false,
+    },
+    {
+      name: 'deferred empty primary without peers is available',
+      primary: { ai_provider: '', ai_model: '' },
+      peers: [],
+      enablePeers: false,
+      forceServer: false,
+      canUseServer: false,
+      canUseFree: false,
+      deferPrimary: true,
+      expectedUnavailable: false,
+    },
+    {
+      name: 'enabled peers with empty list is unavailable even when primary is deferred',
+      primary: { ai_provider: '', ai_model: '' },
+      peers: [],
+      enablePeers: true,
+      forceServer: false,
+      canUseServer: true,
+      canUseFree: false,
+      deferPrimary: true,
+      expectedUnavailable: true,
+    },
+    {
+      name: 'enabled peers fail when any peer lacks required grant',
+      primary: { ai_provider: 'openai', ai_model: 'free' },
+      peers: [
+        { ai_provider: 'openai', ai_model: 'free' },
+        { ai_provider: 'openai', ai_model: 'paid' },
+      ],
+      enablePeers: true,
+      forceServer: true,
+      canUseServer: false,
+      canUseFree: true,
+      deferPrimary: false,
+      expectedUnavailable: true,
+    },
+    {
+      name: 'enabled peers succeed when all peers satisfy free grant under forceServer',
+      primary: { ai_provider: 'openai', ai_model: 'free' },
+      peers: [{ ai_provider: 'openai', ai_model: 'free' }],
+      enablePeers: true,
+      forceServer: true,
+      canUseServer: false,
+      canUseFree: true,
+      deferPrimary: false,
+      expectedUnavailable: false,
+    },
+  ])('isAnalysisFormAiUnavailable: $name', ({ primary, peers, enablePeers, forceServer, canUseServer, canUseFree, deferPrimary, expectedUnavailable }) => {
+    const providers: Record<string, AiModel[]> = {
+      openai: [
+        { id: 'paid', name: 'Paid', provider: 'openai', credential_sources: ['server'], verified: true },
+        { id: 'free', name: 'Free', provider: 'openai', credential_sources: ['server'], verified: true, free: true },
+      ],
+    }
+    expect(
+      isAnalysisFormAiUnavailable(providers, {}, primary, peers, enablePeers, forceServer, canUseServer, canUseFree, deferPrimary),
+    ).toBe(expectedUnavailable)
+  })
+
+  it.each([
+    {
+      name: 'unverified server model is promoted to verified under forceServer when server grant holds',
+      forceServer: true,
+      status: {} as Record<string, ProviderStatus>,
+      expectedVerified: [true],
+    },
+    {
+      name: 'unverified server model is hidden when forceServer=false and listing is supported',
+      forceServer: false,
+      status: { custom: { has_api_key: true, modelListingSupported: true } } as Record<string, ProviderStatus>,
+      expectedVerified: [],
+    },
+    {
+      name: 'unverified server model stays unverified when forceServer=false and allowsUnverified holds',
+      forceServer: false,
+      status: { custom: { has_api_key: true, modelListingSupported: false } } as Record<string, ProviderStatus>,
+      expectedVerified: [false],
+    },
+  ])('usableModels unverified handling: $name', ({ forceServer, status, expectedVerified }) => {
+    const providers: Record<string, AiModel[]> = {
+      custom: [{ id: 'm1', name: 'M1', provider: 'custom', credential_sources: ['server'], verified: false }],
+    }
+    expect(usableModels(providers, 'custom', forceServer, status, true, false).map((m) => m.verified)).toEqual(expectedVerified)
+  })
+
+  it.each([
+    { sources: ['user'] as const, manualUser: false, forceServer: false, expected: 'User' },
+    { sources: ['server'] as const, manualUser: false, forceServer: false, expected: 'Server' },
+    { sources: ['user', 'server'] as const, manualUser: false, forceServer: false, expected: 'User + Server' },
+    { sources: ['user', 'server'] as const, manualUser: true, forceServer: true, expected: 'Server' },
+  ])('credentialLabel($sources, manualUser=$manualUser, forceServer=$forceServer) -> $expected', ({ sources, manualUser, forceServer, expected }) => {
+    const models: AiModel[] = [{ id: 'm1', name: 'M1', provider: 'openai', credential_sources: [...sources] }]
+    expect(credentialLabel(models, manualUser, forceServer)).toBe(expected)
   })
 })
