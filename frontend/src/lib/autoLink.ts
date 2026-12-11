@@ -2,7 +2,7 @@
 /*  Auto-link: convert URLs and file paths in text to clickable links  */
 /* ------------------------------------------------------------------ */
 
-import { repoNameFromUrl } from '@/lib/utils'
+import { repoNameFromUrl, sanitizeHttpHref } from '@/lib/utils'
 
 /** Pattern constant for GitHub PR URLs. Use new RegExp(...) for stateful operations. */
 export const GITHUB_PR_RE = /https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)\S*/g
@@ -38,14 +38,11 @@ export interface RepoUrl {
   ref: string
 }
 
-/** Check if a URL is safe to render as a clickable link (HTTP/HTTPS only). */
+/** Check if a URL is safe to render verbatim as a clickable link (absolute HTTP/HTTPS, no embedded credentials). */
 export function isSafeHref(href: string): boolean {
-  try {
-    const url = new URL(href, 'https://example.invalid')
-    return url.protocol === 'http:' || url.protocol === 'https:'
-  } catch {
-    return false
-  }
+  if (sanitizeHttpHref(href) === null) return false
+  const parsed = new URL(href.trim())
+  return parsed.username === '' && parsed.password === ''
 }
 
 export function trimTrailingPunctuation(url: string): string {
@@ -79,11 +76,16 @@ export function collectMatches(
   pattern: RegExp,
   matches: LinkMatch[],
   textFn: (m: RegExpMatchArray) => string,
+  blockedRanges?: Array<{ start: number; end: number }>,
 ) {
   for (const m of raw.matchAll(pattern)) {
     const start = m.index!
     const href = trimTrailingPunctuation(m[0])
     const end = start + href.length
+    if (!isSafeHref(href)) {
+      blockedRanges?.push({ start, end })
+      continue
+    }
     const text = textFn(m)
     matches.push({ start, end, text, href })
   }
@@ -106,23 +108,36 @@ function cloneRegex(pattern: RegExp): RegExp {
 }
 
 /** Run all URL matchers (GitHub PRs, issues, Jira, generic) and push results into matches. */
-function collectUrlMatches(text: string, matches: LinkMatch[]) {
-  collectMatches(text, cloneRegex(GITHUB_PR_RE), matches, (m) => `${m[1]}#${m[2]}`)
-  collectMatches(text, cloneRegex(GITHUB_ISSUE_RE), matches, (m) => `${m[1]}#${m[2]}`)
-  collectMatches(text, cloneRegex(JIRA_BROWSE_RE), matches, (m) => m[1])
-  collectMatches(text, cloneRegex(GENERIC_URL_RE), matches, (m) => trimTrailingPunctuation(m[0]))
+function collectUrlMatches(
+  text: string,
+  matches: LinkMatch[],
+  blockedRanges?: Array<{ start: number; end: number }>,
+) {
+  collectMatches(text, cloneRegex(GITHUB_PR_RE), matches, (m) => `${m[1]}#${m[2]}`, blockedRanges)
+  collectMatches(text, cloneRegex(GITHUB_ISSUE_RE), matches, (m) => `${m[1]}#${m[2]}`, blockedRanges)
+  collectMatches(text, cloneRegex(JIRA_BROWSE_RE), matches, (m) => m[1], blockedRanges)
+  collectMatches(text, cloneRegex(GENERIC_URL_RE), matches, (m) => trimTrailingPunctuation(m[0]), blockedRanges)
 }
 
 /**
  * Build a file URL from a base repo URL, file path, optional line number, and git ref.
- * Handles trailing-slash stripping and `/blob/{ref}/` + `#L` construction.
+ * Validates the base URL as HTTP/HTTPS, strips trailing slashes and `.git`, encodes each
+ * ref and path segment separately, and constructs `/blob/{ref}/{path}` + `#L{line}`.
+ * Returns `''` when `baseUrl` is not a valid HTTP/HTTPS URL.
  * Defaults to 'HEAD' when ref is empty or not provided.
  */
 export function buildFileUrl(baseUrl: string, filePath: string, lineNumber?: string | number, ref: string = 'HEAD'): string {
-  const normalized = baseUrl.replace(/\/$/, '')
+  const safeBase = sanitizeHttpHref(baseUrl)
+  if (!safeBase) return ''
+  const parsed = new URL(safeBase)
+  parsed.search = ''
+  parsed.hash = ''
+  parsed.pathname = parsed.pathname.replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '')
+  const normalized = parsed.toString().replace(/\/+$/, '')
   const anchor = lineNumber != null && lineNumber !== '' ? `#L${lineNumber}` : ''
-  const encodedRef = encodeURIComponent(ref || 'HEAD')
-  const encodedPath = filePath.split('/').map(encodeURIComponent).join('/')
+  const normalizedRef = (ref || '').trim().replace(/^\/+|\/+$/g, '') || 'HEAD'
+  const encodedRef = normalizedRef.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+  const encodedPath = filePath.replace(/^\/+/, '').split('/').filter(Boolean).map(encodeURIComponent).join('/')
   return `${normalized}/blob/${encodedRef}/${encodedPath}${anchor}`
 }
 
@@ -161,22 +176,26 @@ export function matchRepo(filePath: string, repos: RepoUrl[]): { repo?: RepoUrl;
 /** Convert plain text to link segments by detecting URLs AND file paths (for analysis text). */
 export function autoLinkAnalysis(text: string, repoUrls: RepoUrl[]): LinkSegment[] {
   const matches: LinkMatch[] = []
+  const blockedRanges: Array<{ start: number; end: number }> = []
 
   // URL matchers (added first so they take priority during dedup)
-  collectUrlMatches(text, matches)
+  collectUrlMatches(text, matches, blockedRanges)
 
   // File-path matcher (only if we have repo URLs to link to)
   if (repoUrls.length > 0) {
     for (const m of text.matchAll(cloneRegex(FILE_PATH_RE))) {
       const start = m.index!
       const fullMatch = m[0]
+      const end = start + fullMatch.length
+      if (blockedRanges.some((r) => start < r.end && end > r.start)) continue
       const lineNumber = m[1] // capture group for :lineNumber
       const filePath = lineNumber ? fullMatch.slice(0, fullMatch.lastIndexOf(':')) : fullMatch
       const { repo, prefixMatched } = matchRepo(filePath, repoUrls)
       if (!repo) continue
       const relPath = prefixMatched ? filePath.slice(repo.name.length + 1) : filePath
       const href = buildFileUrl(repo.url, relPath, lineNumber, repo.ref)
-      matches.push({ start, end: start + fullMatch.length, text: fullMatch, href })
+      if (!href) continue
+      matches.push({ start, end, text: fullMatch, href })
     }
   }
 

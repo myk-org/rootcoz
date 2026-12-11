@@ -210,27 +210,59 @@ describe('parseJobUrl', () => {
       })
     })
 
-    it('parses other Deck /view/gs/<bucket>/<prefix...>/<job>/<buildId> shapes', () => {
-      expect(
-        parseJobUrl(
-          'https://prow.example.com/view/gs/my-bucket/custom-root/sub/my-prow-job/123456',
-        ),
-      ).toEqual({
+    it.each([
+      [
+        'https://prow.example.com/view/gs/my-bucket/custom-root/sub/my-prow-job/123456',
+        'custom-root/sub/my-prow-job/123456',
+      ],
+      [
+        'https://prow.example.com/view/gs/my-bucket/custom-root/sub/my-prow-job/123456/artifacts/junit.xml',
+        'custom-root/sub/my-prow-job/123456',
+      ],
+      [
+        'https://prow.example.com/view/gs/my-bucket/custom-root/sub/my-prow-job/123456/artifacts/step/999/junit.xml',
+        'custom-root/sub/my-prow-job/123456',
+      ],
+      [
+        'https://prow.example.com/view/gs/my-bucket/custom-root/sub/my-prow-job/123456/artifacts/',
+        'custom-root/sub/my-prow-job/123456',
+      ],
+      [
+        'https://prow.example.com/view/gs/my-bucket/custom-root/sub/my-prow-job/123456/build-log.txt',
+        'custom-root/sub/my-prow-job/123456',
+      ],
+      [
+        'https://prow.example.com/view/gs/my-bucket/artifacts/my-prow-job/123456',
+        'artifacts/my-prow-job/123456',
+      ],
+      [
+        'https://prow.example.com/view/gs/my-bucket/custom-root/sub/999/artifacts/my-prow-job/123456',
+        'custom-root/sub/999/artifacts/my-prow-job/123456',
+      ],
+    ])('parses custom-root Deck /view/gs/ URL %s', (input, expectedPrefix) => {
+      expect(parseJobUrl(input)).toEqual({
         type: 'prow',
         prowUrl: 'https://prow.example.com',
         gcsBucket: 'my-bucket',
-        gcsPrefix: 'custom-root/sub/my-prow-job/123456',
+        gcsPrefix: expectedPrefix,
         prowJobName: 'my-prow-job',
         buildId: '123456',
       })
     })
 
-    it('parses direct storage.googleapis.com and gcsweb URLs with empty prowUrl', () => {
+    it('rejects custom-root Deck /view/gs/ URLs with unknown trailing subpaths', () => {
       expect(
         parseJobUrl(
-          'https://storage.googleapis.com/kubevirt-prow/logs/my-job/12345/build-log.txt',
+          'https://prow.example.com/view/gs/my-bucket/custom-root/sub/my-prow-job/123456/unknown-subpath',
         ),
-      ).toEqual({
+      ).toBeNull()
+    })
+
+    it.each([
+      'https://storage.googleapis.com/kubevirt-prow/logs/my-job/12345/build-log.txt',
+      'https://storage.googleapis.com:443/kubevirt-prow/logs/my-job/12345/build-log.txt',
+    ])('parses direct storage.googleapis.com URL on default HTTPS port: %s', (input) => {
+      expect(parseJobUrl(input)).toEqual({
         type: 'prow',
         prowUrl: '',
         gcsBucket: 'kubevirt-prow',
@@ -238,7 +270,9 @@ describe('parseJobUrl', () => {
         prowJobName: 'my-job',
         buildId: '12345',
       })
+    })
 
+    it('parses gcsweb URLs with empty prowUrl', () => {
       expect(
         parseJobUrl(
           'https://gcsweb.example.com/gcs/my-bucket/pr-logs/pull/org_repo/9/my-job/12345/',
@@ -251,6 +285,14 @@ describe('parseJobUrl', () => {
         prowJobName: 'my-job',
         buildId: '12345',
       })
+    })
+
+    it.each([
+      'https://storage.googleapis.com:8443/kubevirt-prow/logs/my-job/12345',
+      'https://storage.googleapis.com:8443/kubevirt-prow/logs/job/my-job/12345',
+      'https://storage.googleapis.com:80/kubevirt-prow/logs/my-job/12345',
+    ])('rejects direct storage.googleapis.com URLs on non-default ports without Jenkins fallback: %s', (input) => {
+      expect(parseJobUrl(input)).toBeNull()
     })
 
     it('strips userinfo, query string, and hash fragment from Prow URLs', () => {

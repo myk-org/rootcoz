@@ -4,6 +4,7 @@ import {
   deduplicateMatches,
   autoLinkAnalysis,
   buildFileUrl,
+  isSafeHref,
   matchRepo,
   type LinkMatch,
   type RepoUrl,
@@ -51,6 +52,43 @@ describe('deduplicateMatches', () => {
   })
 })
 
+describe('isSafeHref', () => {
+  it.each([
+    ['https://example.com', true],
+    ['http://jenkins.internal:8080/job/my-job/1', true],
+    ['https://github.com/org/repo/blob/release/4.19/src/a.py#L10', true],
+    ['javascript:alert(1)', false],
+    ['JAVASCRIPT:alert(1)', false],
+    ['data:text/html,<script>alert(1)</script>', false],
+    ['vbscript:msgbox(1)', false],
+    ['file:///etc/passwd', false],
+    ['ftp://example.com/file', false],
+    ['/admin/delete', false],
+    ['//evil.com/phish', false],
+    ['https:admin/delete', false],
+    ['https:/admin/delete', false],
+    ['https:///admin/delete', false],
+    ['https://\\admin/delete', false],
+    ['http:admin/delete', false],
+    ['http:/admin/delete', false],
+    ['', false],
+    ['   ', false],
+    ['https://', false],
+    ['http://', false],
+    ['\thttps://example.com', false],
+    ['https://example.com\n', false],
+    ['\ufeffhttps://example.com', false],
+    ['https://example.com/\nfoo', false],
+    ['https://example.com/\u202efoo', false],
+    // Embedded credentials must not be rendered verbatim into href attributes
+    ['https://user:secret@example.com/leak', false], // pragma: allowlist secret
+    ['https://token@example.com/x', false],
+    ['https://:pass@example.com/x', false], // pragma: allowlist secret
+  ])('isSafeHref(%j) -> %s', (href, expected) => {
+    expect(isSafeHref(href)).toBe(expected)
+  })
+})
+
 describe('buildFileUrl', () => {
   it.each([
     ['https://github.com/org/repo', 'src/main.py', undefined, 'HEAD', 'https://github.com/org/repo/blob/HEAD/src/main.py'],
@@ -60,6 +98,21 @@ describe('buildFileUrl', () => {
     ['https://github.com/org/repo/', 'conftest.py', undefined, 'HEAD', 'https://github.com/org/repo/blob/HEAD/conftest.py'],
     ['https://github.com/org/repo', 'file.ts', undefined, 'HEAD', 'https://github.com/org/repo/blob/HEAD/file.ts'],
     ['https://github.com/org/repo', 'src/main.py', undefined, 'develop', 'https://github.com/org/repo/blob/develop/src/main.py'],
+    // Slash-containing refs keep `/` path separators while still encoding segment chars
+    ['https://github.com/org/repo', 'src/main.py', 10, 'release/4.19', 'https://github.com/org/repo/blob/release/4.19/src/main.py#L10'],
+    ['https://github.com/org/repo', 'src/main.py', undefined, 'feature/my branch#1', 'https://github.com/org/repo/blob/feature/my%20branch%231/src/main.py'],
+    ['https://github.com/org/repo', 'src/main.py', undefined, '/release/4.19/', 'https://github.com/org/repo/blob/release/4.19/src/main.py'],
+    ['https://github.com/org/repo', 'src/main.py', undefined, '///', 'https://github.com/org/repo/blob/HEAD/src/main.py'],
+    // Strip trailing .git, slashes, credentials, and query/hash on base URL
+    ['https://github.com/org/repo.git', 'src/main.py', undefined, 'main', 'https://github.com/org/repo/blob/main/src/main.py'],
+    ['https://github.com/org/repo.GIT///', 'src/main.py', undefined, 'main', 'https://github.com/org/repo/blob/main/src/main.py'],
+    ['https://token@github.com/org/repo.git?tab=readme#top', 'src/main.py', undefined, 'main', 'https://github.com/org/repo/blob/main/src/main.py'],
+    // Reject non-HTTP(S) and relative base URLs
+    ['javascript:alert(1)', 'src/a.py', 10, 'main', ''],
+    ['data:text/html,evil', 'src/a.py', undefined, 'main', ''],
+    ['/admin/delete', 'src/a.py', undefined, 'main', ''],
+    ['//evil.com/org/repo', 'src/a.py', undefined, 'main', ''],
+    ['', 'src/a.py', undefined, 'main', ''],
   ])('buildFileUrl(%j, %j, %s, %j)', (baseUrl, filePath, line, ref, expected) => {
     expect(buildFileUrl(baseUrl, filePath, line, ref)).toBe(expected)
   })
@@ -103,6 +156,21 @@ describe('autoLinkAnalysis URL examples', () => {
       ],
     },
     { name: 'no URLs at all stays plain text', text: 'plain text without links', expected: [{ type: 'text', text: 'plain text without links' }] },
+    {
+      name: 'bare-scheme URL stripped by trailing punctuation stays plain text',
+      text: 'Check https://. right here and http://) too',
+      expected: [{ type: 'text', text: 'Check https://. right here and http://) too' }],
+    },
+    {
+      name: 'credentialed URLs stay plain text and are never emitted as links',
+      text: 'Do not link https://user:secret@example.com/leak or https://token@example.com/x or https://:pass@example.com/x here', // pragma: allowlist secret
+      expected: [
+        {
+          type: 'text',
+          text: 'Do not link https://user:secret@example.com/leak or https://token@example.com/x or https://:pass@example.com/x here', // pragma: allowlist secret
+        },
+      ],
+    },
   ])('$name', ({ text, expected }) => {
     expect(autoLinkAnalysis(text, [])).toEqual(expected)
   })
@@ -207,6 +275,26 @@ describe('autoLinkAnalysis with repoUrls', () => {
         { name: 'infra', url: 'https://github.com/org/infra', ref: 'develop' },
       ] as RepoUrl[],
       expectedLinks: [],
+    },
+    {
+      name: 'strips .git and preserves slash-containing branch ref in file links',
+      text: 'see src/a.py:10 for details',
+      repos: [{ name: 'my-repo', url: 'https://github.com/org/my-repo.git', ref: 'release/4.19' }] as RepoUrl[],
+      expectedLinks: [{ text: 'src/a.py:10', href: 'https://github.com/org/my-repo/blob/release/4.19/src/a.py#L10' }],
+    },
+    {
+      name: 'never emits file links from unsafe repo URLs',
+      text: 'see src/a.py:10 and conftest.py',
+      repos: [
+        { name: 'bad', url: 'javascript:alert(1)', ref: 'main' },
+      ] as RepoUrl[],
+      expectedLinks: [],
+    },
+    {
+      name: 'does not turn filenames inside blocked URLs into bogus repo file links while still linking outside files',
+      text: 'blocked https://user:secret@example.com/leak?file=report.py and real conftest.py', // pragma: allowlist secret
+      repos: repo,
+      expectedLinks: [{ text: 'conftest.py', href: 'https://github.com/org/my-repo/blob/main/conftest.py' }],
     },
     {
       name: 'does not match version-string directory paths (dot/digit lookbehinds)',
