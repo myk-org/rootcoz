@@ -18,19 +18,22 @@ describe('validateFileJobName', () => {
     expect(validateFileJobName('a'.repeat(MAX_FILE_JOB_NAME_LENGTH))).toBeNull()
   })
 
-  it('rejects names exceeding max length', () => {
-    expect(validateFileJobName('a'.repeat(MAX_FILE_JOB_NAME_LENGTH + 1))).toMatch(/at most 500/)
-  })
-
-  it('rejects path separators, traversal, leading dots, control chars, and disallowed chars', () => {
-    expect(validateFileJobName('../etc/passwd')).toMatch(/path separators/)
-    expect(validateFileJobName('a/b')).toMatch(/path separators/)
-    expect(validateFileJobName('a\\b')).toMatch(/path separators/)
-    expect(validateFileJobName('foo..bar')).toMatch(/\.\./)
-    expect(validateFileJobName('.hidden')).toMatch(/start with '\.'/)
-    expect(validateFileJobName('-leading-dash')).toMatch(/must start with a letter or digit/)
-    expect(validateFileJobName('suite<script>')).toMatch(/must start with a letter or digit/)
-    expect(validateFileJobName('suite\u0007bell')).toMatch(/control characters/)
+  it.each([
+    ['../etc/passwd', /path separators/],
+    ['a/b', /path separators/],
+    ['a\\b', /path separators/],
+    ['foo..bar', /\.\./],
+    ['.hidden', /start with '\.'/],
+    ['-leading-dash', /must start with a letter or digit/],
+    ['suite<script>', /must start with a letter or digit/],
+    ['suite\u0000nul', /control characters/],
+    ['suite\u0007bell', /control characters/],
+    ['suite\u007fdel', /control characters/],
+    ['suite\u0085nel', /control characters/],
+    ['suite\u00a0nbsp', /must start with a letter or digit/],
+    ['a'.repeat(MAX_FILE_JOB_NAME_LENGTH + 1), /at most 500/],
+  ])('rejects invalid backend-contract job name %j', (input, pattern) => {
+    expect(validateFileJobName(input)).toMatch(pattern)
   })
 })
 
@@ -142,5 +145,145 @@ describe('extractSuiteNameFromXml', () => {
       `<testsuites><system-out><![CDATA[<testsuite name="fake-inside-cdata"/>${'<a '.repeat(100)}]]></system-out>` +
       `<testsuite name="real-after-cdata"><testcase>${'x'.repeat(FAST_XML_PREFIX_BYTES)}</testcase></testsuite></testsuites>`
     expect(extractSuiteNameFromXml(xmlWithClosedCdata)).toBe('real-after-cdata')
+  })
+
+  it.each<{
+    label: string
+    build: (pad: string) => string
+    expected: string | null
+  }>([
+    {
+      label: 'mismatched closing tag inside prefix',
+      build: (pad) => `<testsuite name="my-suite"></wrong><!-- ${pad} -->`,
+      expected: null,
+    },
+    {
+      label: 'mismatched closing tag at tail after large body',
+      build: (pad) => `<testsuite name="my-suite"><testcase>${pad}</testcase></wrong>`,
+      expected: null,
+    },
+    {
+      label: 'unclosed root element at EOF',
+      build: (pad) => `<testsuite name="my-suite"><testcase>${pad}</testcase>`,
+      expected: null,
+    },
+    {
+      label: 'duplicate root elements',
+      build: (pad) => `<testsuite name="a"/><testsuite name="b"><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'non-whitespace text before root',
+      build: (pad) => `garbage<testsuite name="my-suite"><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'non-whitespace text after self-closed root',
+      build: (pad) => `<testsuite name="my-suite"/><!-- ${pad} -->trailing`,
+      expected: null,
+    },
+    {
+      label: 'non-whitespace text after closed root',
+      build: (pad) => `<testsuite name="my-suite"><testcase>${pad}</testcase></testsuite>trailing`,
+      expected: null,
+    },
+    {
+      label: 'unquoted attribute on start tag',
+      build: (pad) => `<testsuite name=my-suite><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'duplicate attribute on start tag',
+      build: (pad) => `<testsuite name="a" name="b"><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'double hyphen inside comment',
+      build: (pad) => `<!-- bad -- comment --><testsuite name="my-suite"><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'malformed short trailing comment <!-->',
+      build: (pad) => `<testsuite name="my-suite"><testcase>${pad}</testcase></testsuite><!-->`,
+      expected: null,
+    },
+    {
+      label: 'CDATA outside root element',
+      build: (pad) => `<![CDATA[x]]><testsuite name="my-suite"><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'unescaped ]]> in element text',
+      build: (pad) => `<testsuite name="my-suite">bad]]>text<testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'bare ampersand in element text',
+      build: (pad) => `<testsuite name="my-suite">a & b<testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'unknown entity reference in element text',
+      build: (pad) => `<testsuite name="my-suite">&bogus;<testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'leading whitespace before XML declaration',
+      build: (pad) => ` <?xml version="1.0"?><testsuite name="my-suite"><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'unbound namespace prefix on root',
+      build: (pad) => `<ns:testsuite name="ns-suite"><testcase>${pad}</testcase></ns:testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'unbound namespace prefix on nested element',
+      build: (pad) => `<testsuites name="outer"><ns:testsuite/><testcase>${pad}</testcase></testsuites>`,
+      expected: null,
+    },
+    {
+      label: 'bound namespace prefix on root',
+      build: (pad) =>
+        `<ns:testsuite xmlns:ns="http://example.com/junit" name="ns-suite"><testcase>${pad}</testcase></ns:testsuite>`,
+      expected: 'ns-suite',
+    },
+    {
+      label: 'inherited namespace prefix on nested testsuite and attribute',
+      build: (pad) =>
+        `<ns:testsuites xmlns:ns="http://example.com/junit"><ns:testsuite ns:id="1" name="inherited-ns"><testcase>${pad}</testcase></ns:testsuite></ns:testsuites>`,
+      expected: 'inherited-ns',
+    },
+    {
+      label: 'numeric character references in suite name',
+      build: (pad) => `<testsuite name="suite&#40;1&#41;"><testcase>${pad}</testcase></testsuite>`,
+      expected: 'suite(1)',
+    },
+    {
+      label: 'predefined entity in suite name producing disallowed char',
+      build: (pad) => `<testsuite name="a&amp;b"><testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'valid predefined entities in element text and trailing comment',
+      build: (pad) =>
+        `<?xml version="1.0"?><?custom-pi ok?><testsuite name="entity-ok">a &amp; b &lt; c<testcase>${pad}</testcase></testsuite><!-- done -->`,
+      expected: 'entity-ok',
+    },
+    {
+      label: 'DOCTYPE with internal subset before testsuites',
+      build: (pad) =>
+        `<?xml version="1.0"?><!DOCTYPE testsuites [<!ELEMENT testsuites ANY>]><testsuites name="outer"><testsuite name="doctype-suite"><testcase>${pad}</testcase></testsuite></testsuites>`,
+      expected: 'doctype-suite',
+    },
+  ])('matches small DOMParser and >64KB prefix scanner on: $label', ({ build, expected }) => {
+    const smallXml = build('x')
+    const largeXml = build('x'.repeat(FAST_XML_PREFIX_BYTES + 128))
+    expect(smallXml.length).toBeLessThanOrEqual(FAST_XML_PREFIX_BYTES)
+    expect(largeXml.length).toBeGreaterThan(FAST_XML_PREFIX_BYTES)
+    const smallResult = extractSuiteNameFromXml(smallXml)
+    const largeResult = extractSuiteNameFromXml(largeXml)
+    expect(smallResult).toBe(expected)
+    expect(largeResult).toBe(smallResult)
   })
 })

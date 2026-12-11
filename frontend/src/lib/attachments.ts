@@ -16,26 +16,50 @@ export interface AttachmentLimits {
   maxTotalBytes?: number
 }
 
+function isValidNonNegativeLimit(value: number): boolean {
+  return Number.isFinite(value) && value >= 0
+}
+
+function isValidPositiveLimit(value: number): boolean {
+  return Number.isFinite(value) && value > 0
+}
+
 export function validateAttachmentSelection(
   files: File[],
   limits: AttachmentLimits = {},
 ): string | null {
+  if (files.length === 0) return null
   const {
     maxFiles = DEFAULT_MAX_ATTACHMENT_FILES,
     maxFileBytes = DEFAULT_MAX_ATTACHMENT_FILE_BYTES,
     maxTotalBytes = DEFAULT_MAX_ATTACHMENT_TOTAL_BYTES,
   } = limits
-  if (files.length > maxFiles) {
-    return `Cannot attach more than ${maxFiles} ${maxFiles === 1 ? 'file' : 'files'} (${files.length} selected).`
+  if (
+    !isValidNonNegativeLimit(maxFiles) ||
+    !isValidNonNegativeLimit(maxFileBytes) ||
+    !isValidNonNegativeLimit(maxTotalBytes)
+  ) {
+    return 'Attachment limits are unavailable.'
   }
-  const oversized = files.filter((file) => file.size > maxFileBytes)
+  const normalizedMaxFiles = Math.floor(maxFiles)
+  const normalizedMaxFileBytes = Math.floor(maxFileBytes)
+  const normalizedMaxTotalBytes = Math.floor(maxTotalBytes)
+  if (files.length > normalizedMaxFiles) {
+    return `Cannot attach more than ${normalizedMaxFiles} ${normalizedMaxFiles === 1 ? 'file' : 'files'} (${files.length} selected).`
+  }
+  const invalidSize = files.filter((file) => !isValidNonNegativeLimit(file.size))
+  if (invalidSize.length > 0) {
+    const names = invalidSize.map((file) => file.name).join(', ')
+    return `${names} ${invalidSize.length === 1 ? 'has' : 'have'} an invalid file size.`
+  }
+  const oversized = files.filter((file) => file.size > normalizedMaxFileBytes)
   if (oversized.length > 0) {
     const names = oversized.map((file) => `${file.name} (${formatAttachmentBytes(file.size)})`).join(', ')
-    return `${names} ${oversized.length === 1 ? 'exceeds' : 'exceed'} the ${formatAttachmentBytes(maxFileBytes)} per-file limit.`
+    return `${names} ${oversized.length === 1 ? 'exceeds' : 'exceed'} the ${formatAttachmentBytes(normalizedMaxFileBytes)} per-file limit.`
   }
   const totalBytes = files.reduce((sum, file) => sum + file.size, 0)
-  if (totalBytes > maxTotalBytes) {
-    return `Selected files total ${formatAttachmentBytes(totalBytes)}, exceeding the ${formatAttachmentBytes(maxTotalBytes)} total limit.`
+  if (totalBytes > normalizedMaxTotalBytes) {
+    return `Selected files total ${formatAttachmentBytes(totalBytes)}, exceeding the ${formatAttachmentBytes(normalizedMaxTotalBytes)} total limit.`
   }
   return null
 }
@@ -119,10 +143,14 @@ export function useCapabilities(
 }
 
 export function formatAttachmentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 bytes'
+  }
+  const wholeBytes = Math.floor(bytes)
   const mib = 1024 * 1024
-  return bytes >= mib && bytes % mib === 0
-    ? `${bytes / mib} MiB`
-    : `${bytes.toLocaleString()} bytes`
+  return wholeBytes >= mib && wholeBytes % mib === 0
+    ? `${wholeBytes / mib} MiB`
+    : `${wholeBytes.toLocaleString()} bytes`
 }
 
 export type IssueAttachmentDialogSurface = 'report_github' | 'report_jira' | 'feedback'
@@ -158,11 +186,21 @@ export function attachmentPickerPropsFromCapability(
         return { disabledReason: 'Attachments are unavailable on this server.' }
     }
   }
+  if (
+    !isValidPositiveLimit(ia.max_files) ||
+    !isValidPositiveLimit(ia.max_file_bytes) ||
+    !isValidPositiveLimit(ia.max_total_bytes)
+  ) {
+    return { disabledReason: 'Attachment capabilities are unavailable right now.' }
+  }
+  const maxFiles = Math.floor(ia.max_files)
+  const maxFileBytes = Math.floor(ia.max_file_bytes)
+  const maxTotalBytes = Math.floor(ia.max_total_bytes)
   return {
-    hint: `Up to ${ia.max_files} files (${formatAttachmentBytes(ia.max_file_bytes)} each, ${formatAttachmentBytes(ia.max_total_bytes)} total).`,
-    maxFiles: ia.max_files,
-    maxFileBytes: ia.max_file_bytes,
-    maxTotalBytes: ia.max_total_bytes,
+    hint: `Up to ${maxFiles} ${maxFiles === 1 ? 'file' : 'files'} (${formatAttachmentBytes(maxFileBytes)} each, ${formatAttachmentBytes(maxTotalBytes)} total).`,
+    maxFiles,
+    maxFileBytes,
+    maxTotalBytes,
   }
 }
 
