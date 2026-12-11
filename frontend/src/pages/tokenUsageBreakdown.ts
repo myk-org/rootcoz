@@ -181,10 +181,12 @@ export function reconcileExpandedJobRow(
   if (!subRows || subRows.length === 0) return row
   const hasOverflow = subRows.some(sub => sub.cost_usd == null)
   const costUsd = hasOverflow ? null : sumValidCosts(subRows)
+  const calls = subRows.reduce((sum, sub) => sum + sub.calls, 0)
   const pricedCalls = subRows.reduce((sum, sub) => sum + sub.priced_calls, 0)
   const costPartial = hasOverflow || subRows.some(sub => sub.cost_partial)
   return {
     ...row,
+    calls,
     cost_usd: costUsd,
     priced_calls: pricedCalls,
     cost_partial: costPartial,

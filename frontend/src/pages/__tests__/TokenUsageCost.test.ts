@@ -165,13 +165,15 @@ describe('aggregateJobCallTypes', () => {
     expect(overflowGroup.share_pct).toBe(100)
   })
 
-  it('reconciles an expanded job row cost disclosure with its loaded sub-rows', () => {
+  it('reconciles an expanded job row cost and call counts with its loaded sub-rows', () => {
     const parent = row({ group: 'job-1', calls: 2, cost_usd: 0.2, priced_calls: 2, cost_partial: false })
     const subRows = aggregateJobCallTypes([
       rec({ call_type: 'primary', cost_usd: 0.3 }),
       rec({ call_type: 'peer', cost_usd: -0.1 }),
+      rec({ call_type: 'peer', cost_usd: null }),
     ])
     const reconciled = reconcileExpandedJobRow(parent, subRows)
+    expect(reconciled.calls).toBe(3)
     expect(reconciled.cost_usd).toBeCloseTo(0.3)
     expect(reconciled.priced_calls).toBe(1)
     expect(reconciled.cost_partial).toBe(true)

@@ -1220,7 +1220,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
                         </span>
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs text-text-secondary">
-                        {row.calls.toLocaleString()}
+                        {displayRow.calls.toLocaleString()}
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs text-text-secondary">
                         {formatCompactNumber(row.input_tokens)}
