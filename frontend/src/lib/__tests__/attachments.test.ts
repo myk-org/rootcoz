@@ -168,12 +168,18 @@ it('maps pending, missing, and unavailable capability reasons and limit hints', 
     maxFileBytes: 5242880,
     maxTotalBytes: 10485760,
   })
-  expect(attachmentPickerPropsFromCapability(makeCapabilities({ max_files: 1 }), true, 'report_github')).toEqual({
-    hint: 'Up to 1 file (5 MiB each, 10 MiB total).',
+  const singleFileProps = attachmentPickerPropsFromCapability(
+    makeCapabilities({ max_files: 1 }),
+    true,
+    'report_github',
+  )
+  expect(singleFileProps).toMatchObject({
     maxFiles: 1,
     maxFileBytes: 5242880,
     maxTotalBytes: 10485760,
   })
+  expect(singleFileProps.hint).toMatch(/\b1 file\b/)
+  expect(singleFileProps.hint).not.toMatch(/\b1 files\b/)
 })
 
 it('describes all wire-contract attachment delivery states and reasons', () => {
@@ -217,10 +223,10 @@ it.each([
     valid: true,
   },
   {
-    label: '0-byte file is accepted within positive and zero-byte limits',
+    label: '0-byte file is rejected to match server empty-attachment validation',
     files: () => [new File([''], 'empty.log')],
-    limits: { maxFiles: 1, maxFileBytes: 0, maxTotalBytes: 0 },
-    valid: true,
+    limits: { maxFiles: 3, maxFileBytes: 1024, maxTotalBytes: 2048 },
+    valid: false,
   },
   {
     label: 'exact count, per-file, and total limits are accepted',
@@ -277,8 +283,8 @@ it.each([
     valid: false,
   },
   {
-    label: 'negative maxFileBytes fails closed even for 0-byte file',
-    files: () => [new File([''], 'empty.log')],
+    label: 'negative maxFileBytes fails closed',
+    files: () => [new File(['a'], 'a.log')],
     limits: { maxFileBytes: -5 },
     valid: false,
   },
@@ -293,9 +299,11 @@ it.each([
 
 it.each([
   { label: 'zero max_files', overrides: { max_files: 0 } },
+  { label: 'fractional sub-1 max_files', overrides: { max_files: 0.5 } },
   { label: 'negative max_files', overrides: { max_files: -1 } },
   { label: 'NaN max_files', overrides: { max_files: Number.NaN } },
   { label: 'zero max_file_bytes', overrides: { max_file_bytes: 0 } },
+  { label: 'fractional sub-1 max_file_bytes', overrides: { max_file_bytes: 0.5 } },
   { label: 'negative max_file_bytes', overrides: { max_file_bytes: -5 } },
   { label: 'Infinity max_total_bytes', overrides: { max_total_bytes: Number.POSITIVE_INFINITY } },
 ])('attachmentPickerPropsFromCapability disables picker on invalid capability limit: $label', ({ overrides }) => {

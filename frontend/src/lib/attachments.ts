@@ -21,7 +21,7 @@ function isValidNonNegativeLimit(value: number): boolean {
 }
 
 function isValidPositiveLimit(value: number): boolean {
-  return Number.isFinite(value) && value > 0
+  return Number.isFinite(value) && Math.floor(value) >= 1
 }
 
 export function validateAttachmentSelection(
@@ -51,6 +51,11 @@ export function validateAttachmentSelection(
   if (invalidSize.length > 0) {
     const names = invalidSize.map((file) => file.name).join(', ')
     return `${names} ${invalidSize.length === 1 ? 'has' : 'have'} an invalid file size.`
+  }
+  const emptyFiles = files.filter((file) => file.size === 0)
+  if (emptyFiles.length > 0) {
+    const names = emptyFiles.map((file) => file.name).join(', ')
+    return `${names} ${emptyFiles.length === 1 ? 'is' : 'are'} empty and cannot be attached.`
   }
   const oversized = files.filter((file) => file.size > normalizedMaxFileBytes)
   if (oversized.length > 0) {

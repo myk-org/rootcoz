@@ -49,148 +49,59 @@ function validSuiteName(el: Element): string | null {
   return validateFileJobName(raw) === null ? raw : null
 }
 
-const PREDEFINED_XML_ENTITIES = new Set(['amp', 'lt', 'gt', 'quot', 'apos'])
-
 function isXmlWhitespace(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
 }
 
-function isXmlNameStartChar(code: number): boolean {
+function isXmlNCNameStartChar(cp: number): boolean {
   return (
-    (code >= 0x41 && code <= 0x5a) || // A-Z
-    (code >= 0x61 && code <= 0x7a) || // a-z
-    code === 0x5f || // _
-    code === 0x3a || // :
-    (code >= 0xc0 && code !== 0xd7 && code !== 0xf7)
+    (cp >= 0x41 && cp <= 0x5a) || // A-Z
+    cp === 0x5f || // _
+    (cp >= 0x61 && cp <= 0x7a) || // a-z
+    (cp >= 0xc0 && cp <= 0xd6) ||
+    (cp >= 0xd8 && cp <= 0xf6) ||
+    (cp >= 0xf8 && cp <= 0x2ff) ||
+    (cp >= 0x370 && cp <= 0x37d) ||
+    (cp >= 0x37f && cp <= 0x1fff) ||
+    (cp >= 0x200c && cp <= 0x200d) ||
+    (cp >= 0x2070 && cp <= 0x218f) ||
+    (cp >= 0x2c00 && cp <= 0x2fef) ||
+    (cp >= 0x3001 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfdcf) ||
+    (cp >= 0xfdf0 && cp <= 0xfffd) ||
+    (cp >= 0x10000 && cp <= 0xeffff)
   )
 }
 
-function isXmlNameChar(code: number): boolean {
+function isXmlNCNameChar(cp: number): boolean {
   return (
-    isXmlNameStartChar(code) ||
-    (code >= 0x30 && code <= 0x39) || // 0-9
-    code === 0x2d || // -
-    code === 0x2e || // .
-    code === 0xb7
+    isXmlNCNameStartChar(cp) ||
+    cp === 0x2d || // -
+    cp === 0x2e || // .
+    (cp >= 0x30 && cp <= 0x39) || // 0-9
+    cp === 0xb7 ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x203f && cp <= 0x2040)
   )
+}
+
+function isValidNCName(name: string): boolean {
+  if (!name) return false
+  let i = 0
+  while (i < name.length) {
+    const cp = name.codePointAt(i)
+    if (cp === undefined) return false
+    if (i === 0 ? !isXmlNCNameStartChar(cp) : !isXmlNCNameChar(cp)) return false
+    i += cp > 0xffff ? 2 : 1
+  }
+  return true
 }
 
 function isValidQName(name: string): boolean {
-  if (!name || !isXmlNameStartChar(name.charCodeAt(0))) return false
-  let colonCount = 0
-  for (let i = 0; i < name.length; i++) {
-    const code = name.charCodeAt(i)
-    if (i > 0 && !isXmlNameChar(code)) return false
-    if (code === 0x3a) {
-      if (i === 0 || i === name.length - 1) return false
-      colonCount++
-      if (colonCount > 1) return false
-    }
-  }
-  return true
-}
-
-function isValidXmlCodePoint(cp: number): boolean {
-  return (
-    cp === 0x09 ||
-    cp === 0x0a ||
-    cp === 0x0d ||
-    (cp >= 0x20 && cp <= 0xd7ff) ||
-    (cp >= 0xe000 && cp <= 0xfffd) ||
-    (cp >= 0x10000 && cp <= 0x10ffff)
-  )
-}
-
-function validateEntityRef(
-  text: string,
-  ampIndex: number,
-  hasDoctype: boolean,
-  allowTruncatedAtEnd: boolean,
-): { ok: boolean; nextIndex: number; truncated: boolean } {
-  const len = text.length
-  let p = ampIndex + 1
-  if (p >= len) {
-    return { ok: allowTruncatedAtEnd, nextIndex: len, truncated: allowTruncatedAtEnd }
-  }
-  if (text.charCodeAt(p) === 0x23) {
-    // Character reference: &#123; or &#x1F;
-    p++
-    if (p >= len) {
-      return { ok: allowTruncatedAtEnd, nextIndex: len, truncated: allowTruncatedAtEnd }
-    }
-    const isHex = text.charCodeAt(p) === 0x78 // 'x'
-    if (isHex) p++
-    const digitsStart = p
-    while (p < len) {
-      const c = text.charCodeAt(p)
-      if (c === 0x3b) break // ';'
-      const validDigit =
-        (c >= 0x30 && c <= 0x39) ||
-        (isHex && ((c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)))
-      if (!validDigit) return { ok: false, nextIndex: p, truncated: false }
-      p++
-    }
-    if (p >= len) {
-      return { ok: allowTruncatedAtEnd, nextIndex: len, truncated: allowTruncatedAtEnd }
-    }
-    if (p === digitsStart) return { ok: false, nextIndex: p, truncated: false }
-    const cp = Number.parseInt(text.slice(digitsStart, p), isHex ? 16 : 10)
-    if (!isValidXmlCodePoint(cp)) return { ok: false, nextIndex: p, truncated: false }
-    return { ok: true, nextIndex: p + 1, truncated: false }
-  }
-
-  // Named entity reference: &name;
-  if (!isXmlNameStartChar(text.charCodeAt(p))) {
-    return { ok: false, nextIndex: p, truncated: false }
-  }
-  const nameStart = p
-  p++
-  while (p < len && text.charCodeAt(p) !== 0x3b) {
-    if (!isXmlNameChar(text.charCodeAt(p))) {
-      return { ok: false, nextIndex: p, truncated: false }
-    }
-    p++
-  }
-  if (p >= len) {
-    return { ok: allowTruncatedAtEnd, nextIndex: len, truncated: allowTruncatedAtEnd }
-  }
-  const entityName = text.slice(nameStart, p)
-  if (!hasDoctype && !PREDEFINED_XML_ENTITIES.has(entityName)) {
-    return { ok: false, nextIndex: p, truncated: false }
-  }
-  return { ok: true, nextIndex: p + 1, truncated: false }
-}
-
-function validateTextSegment(
-  text: string,
-  inElement: boolean,
-  hasDoctype: boolean,
-  allowTruncatedAtEnd: boolean,
-): boolean {
-  if (!inElement) {
-    for (let i = 0; i < text.length; i++) {
-      if (!isXmlWhitespace(text.charCodeAt(i))) return false
-    }
-    return true
-  }
-  if (text.includes(']]>')) return false
-  let i = 0
-  while (i < text.length) {
-    const amp = text.indexOf('&', i)
-    if (amp === -1) break
-    const res = validateEntityRef(text, amp, hasDoctype, allowTruncatedAtEnd)
-    if (!res.ok) return false
-    i = res.nextIndex
-  }
-  return true
-}
-
-function escapeXmlAttr(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
+  const colon = name.indexOf(':')
+  if (colon === -1) return isValidNCName(name)
+  if (name.indexOf(':', colon + 1) !== -1) return false
+  return isValidNCName(name.slice(0, colon)) && isValidNCName(name.slice(colon + 1))
 }
 
 function parseXmlDocument(xml: string): Element | null {
@@ -204,138 +115,67 @@ function parseXmlDocument(xml: string): Element | null {
     ) {
       return null
     }
+    const elements = doc.getElementsByTagName('*')
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i]
+      if (!isValidQName(el.tagName)) return null
+      for (let j = 0; j < el.attributes.length; j++) {
+        if (!isValidQName(el.attributes[j].name)) return null
+      }
+    }
     return root
   } catch {
     return null
   }
 }
 
+function extractSuiteNameFromDom(xml: string): string | null {
+  const root = parseXmlDocument(xml)
+  if (!root) return null
+
+  if (root.localName === 'testsuite') {
+    return validSuiteName(root)
+  }
+
+  const suites = root.ownerDocument.getElementsByTagNameNS('*', 'testsuite')
+  for (let i = 0; i < suites.length; i++) {
+    const name = validSuiteName(suites[i])
+    if (name) return name
+  }
+
+  if (root.localName === 'testsuites') {
+    return validSuiteName(root)
+  }
+
+  return null
+}
+
 function isValidCommentBody(body: string): boolean {
   return !body.includes('--') && !body.endsWith('-')
 }
 
-function parseStartTagName(
-  fullTag: string,
-  attrsBody: string,
-  nsStack: readonly [string, string][],
-): { ok: boolean; suiteName: string | null } {
-  const inherited = new Map<string, string>()
-  for (const [prefix, uri] of nsStack) {
-    inherited.set(prefix, uri)
+function trimTrailingHighSurrogate(text: string, end: number): number {
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) return end - 1
   }
-  let wrapperAttrs = ''
-  for (const [prefix, uri] of inherited) {
-    const attr = prefix ? `xmlns:${prefix}` : 'xmlns'
-    wrapperAttrs += ` ${attr}="${escapeXmlAttr(uri)}"`
-  }
-  const root = parseXmlDocument(`<__root${wrapperAttrs}><${fullTag}${attrsBody}/></__root>`)
-  const target = root?.firstElementChild ?? null
-  if (!target) return { ok: false, suiteName: null }
-  return { ok: true, suiteName: validSuiteName(target) }
+  return end
 }
 
-function hasNamespaceBinding(
-  prefix: string,
-  localXmlns: readonly [string, string][],
-  nsStack: readonly [string, string][],
-): boolean {
-  if (prefix === '' || prefix === 'xml') return true
-  for (let i = localXmlns.length - 1; i >= 0; i--) {
-    if (localXmlns[i][0] === prefix) return localXmlns[i][1].length > 0
-  }
-  for (let i = nsStack.length - 1; i >= 0; i--) {
-    if (nsStack[i][0] === prefix) return nsStack[i][1].length > 0
-  }
-  return false
+function trimTruncatedEntityTail(text: string, start: number, end: number): number {
+  const tail = text.slice(start, end)
+  const match = /&(?:#[xX]?[0-9a-fA-F]*|[A-Za-z_:][A-Za-z0-9._:-]*)?$/.exec(tail)
+  const trimmed = match ? start + match.index : end
+  return trimTrailingHighSurrogate(text, trimmed)
 }
 
-function parseAndValidateAttributes(
-  attrsBody: string,
-  elementPrefix: string,
-  nsStack: readonly [string, string][],
-  hasDoctype: boolean,
-): { ok: boolean; hasNameAttr: boolean; localXmlns: [string, string][] } {
-  const len = attrsBody.length
-  const localXmlns: [string, string][] = []
-  const prefixedAttrs: string[] = []
-  const seenAttrs = new Set<string>()
-  let hasNameAttr = false
-  let pos = 0
-
-  while (pos < len) {
-    const wsStart = pos
-    while (pos < len && isXmlWhitespace(attrsBody.charCodeAt(pos))) pos++
-    if (pos >= len) break
-    // XML requires whitespace before every attribute (including the first after tag name).
-    if (pos === wsStart) return { ok: false, hasNameAttr: false, localXmlns: [] }
-
-    const nameStart = pos
-    if (!isXmlNameStartChar(attrsBody.charCodeAt(pos))) {
-      return { ok: false, hasNameAttr: false, localXmlns: [] }
-    }
-    pos++
-    while (pos < len && isXmlNameChar(attrsBody.charCodeAt(pos))) pos++
-    const attrName = attrsBody.slice(nameStart, pos)
-    if (!isValidQName(attrName) || seenAttrs.has(attrName)) {
-      return { ok: false, hasNameAttr: false, localXmlns: [] }
-    }
-    seenAttrs.add(attrName)
-    if (attrName === 'name') hasNameAttr = true
-
-    while (pos < len && isXmlWhitespace(attrsBody.charCodeAt(pos))) pos++
-    if (pos >= len || attrsBody.charCodeAt(pos) !== 0x3d) {
-      return { ok: false, hasNameAttr: false, localXmlns: [] }
-    }
-    pos++
-    while (pos < len && isXmlWhitespace(attrsBody.charCodeAt(pos))) pos++
-    if (pos >= len) return { ok: false, hasNameAttr: false, localXmlns: [] }
-
-    const quote = attrsBody.charCodeAt(pos)
-    if (quote !== 0x22 && quote !== 0x27) {
-      return { ok: false, hasNameAttr: false, localXmlns: [] }
-    }
-    pos++
-    const valStart = pos
-    while (pos < len && attrsBody.charCodeAt(pos) !== quote) {
-      const c = attrsBody.charCodeAt(pos)
-      if (c === 0x3c) return { ok: false, hasNameAttr: false, localXmlns: [] }
-      if (c === 0x26) {
-        const res = validateEntityRef(attrsBody, pos, hasDoctype, false)
-        if (!res.ok) return { ok: false, hasNameAttr: false, localXmlns: [] }
-        pos = res.nextIndex
-        continue
-      }
-      pos++
-    }
-    if (pos >= len) return { ok: false, hasNameAttr: false, localXmlns: [] }
-    const attrVal = attrsBody.slice(valStart, pos)
-    pos++
-
-    if (attrName === 'xmlns') {
-      localXmlns.push(['', attrVal])
-    } else if (attrName.startsWith('xmlns:')) {
-      const nsPrefix = attrName.slice(6)
-      if (!nsPrefix || nsPrefix === 'xmlns' || attrVal === '') {
-        return { ok: false, hasNameAttr: false, localXmlns: [] }
-      }
-      localXmlns.push([nsPrefix, attrVal])
-    } else {
-      const colon = attrName.indexOf(':')
-      if (colon > 0) {
-        prefixedAttrs.push(attrName.slice(0, colon))
-      }
-    }
-  }
-
-  if (!hasNamespaceBinding(elementPrefix, localXmlns, nsStack)) {
-    return { ok: false, hasNameAttr: false, localXmlns: [] }
-  }
-  for (const prefix of prefixedAttrs) {
-    if (!hasNamespaceBinding(prefix, localXmlns, nsStack)) {
-      return { ok: false, hasNameAttr: false, localXmlns: [] }
-    }
-  }
-  return { ok: true, hasNameAttr, localXmlns }
+function isTruncatedDeclarationOpener(head: string, lt: number): boolean {
+  const rem = head.slice(lt)
+  return (
+    '<!--'.startsWith(rem) ||
+    '<![CDATA['.startsWith(rem) ||
+    '<!DOCTYPE'.startsWith(rem)
+  )
 }
 
 /**
@@ -378,6 +218,12 @@ function findDoctypeClose(text: string, start: number): number {
       i = commentEnd + 2
       continue
     }
+    if (bracketDepth > 0 && text.startsWith('<?', i)) {
+      const piEnd = text.indexOf('?>', i + 2)
+      if (piEnd === -1) return -1
+      i = piEnd + 1
+      continue
+    }
     if (code === 0x22 || code === 0x27) {
       quote = code
     } else if (code === 0x5b) {
@@ -396,12 +242,7 @@ function extractValidPiTarget(text: string, contentStart: number, contentEnd: nu
   let targetEnd = contentStart
   while (targetEnd < contentEnd && !isXmlWhitespace(text.charCodeAt(targetEnd))) targetEnd++
   const target = text.slice(contentStart, targetEnd)
-  if (!target || !isXmlNameStartChar(target.charCodeAt(0))) return null
-  for (let i = 0; i < target.length; i++) {
-    const code = target.charCodeAt(i)
-    if (code === 0x3a || (i > 0 && !isXmlNameChar(code))) return null
-  }
-  return target
+  return isValidNCName(target) ? target : null
 }
 
 function validateTrailingMisc(text: string, start: number): boolean {
@@ -433,67 +274,45 @@ function validateTrailingMisc(text: string, start: number): boolean {
 }
 
 function validateRootTailClosed(rawXml: string, rootFullTag: string): boolean {
-  let end = rawXml.length
-  while (end > 0) {
-    while (end > 0 && isXmlWhitespace(rawXml.charCodeAt(end - 1))) end--
-    if (end >= 7 && rawXml.slice(end - 3, end) === '-->') {
-      const open = rawXml.lastIndexOf('<!--', end - 4)
-      if (open === -1 || open + 4 > end - 3) return false
-      if (!isValidCommentBody(rawXml.slice(open + 4, end - 3))) return false
-      end = open
-      continue
+  const closePrefix = `</${rootFullTag}`
+  let searchFrom = rawXml.length
+  for (let attempts = 0; attempts < 16 && searchFrom > 0; attempts++) {
+    const idx = rawXml.lastIndexOf(closePrefix, searchFrom - 1)
+    if (idx === -1) return false
+    let p = idx + closePrefix.length
+    while (p < rawXml.length && isXmlWhitespace(rawXml.charCodeAt(p))) p++
+    if (p < rawXml.length && rawXml.charCodeAt(p) === 0x3e) {
+      if (validateTrailingMisc(rawXml, p + 1)) {
+        return true
+      }
     }
-    if (end >= 4 && rawXml.slice(end - 2, end) === '?>') {
-      const open = rawXml.lastIndexOf('<?', end - 3)
-      if (open === -1 || open + 2 >= end - 2) return false
-      const target = extractValidPiTarget(rawXml, open + 2, end - 2)
-      if (!target || target.toLowerCase() === 'xml') return false
-      end = open
-      continue
-    }
-    break
+    searchFrom = idx
   }
-  if (end === 0 || rawXml.charCodeAt(end - 1) !== 0x3e) return false
-  let p = end - 1
-  while (p > 0 && isXmlWhitespace(rawXml.charCodeAt(p - 1))) p--
-  const tagStart = p - rootFullTag.length
-  if (tagStart < 2) return false
-  return (
-    rawXml.slice(tagStart - 2, tagStart) === '</' &&
-    rawXml.slice(tagStart, p) === rootFullTag
-  )
+  return false
 }
 
 function extractSuiteNameFromLargeXmlPrefix(rawXml: string): string | null {
   const head = rawXml.slice(0, FAST_XML_PREFIX_BYTES)
   const len = head.length
-  const docStart = head.charCodeAt(0) === 0xfeff ? 1 : 0
-  let i = docStart
+  let i = head.charCodeAt(0) === 0xfeff ? 1 : 0
   let sawRoot = false
-  let sawDoctype = false
   let rootFullTag = ''
   let rootClosed = false
   let rootCloseEnd = 0
-  let suiteResolved = false
-  let suiteName: string | null = null
-  let fallbackName: string | null = null
-  const stack: { fullTag: string; xmlnsAdded: number }[] = []
-  const nsStack: [string, string][] = []
+  let safeEnd = len
+  let closeCdataAtSafeEnd = false
+  const stack: string[] = []
 
   while (i < len) {
     const lt = head.indexOf('<', i)
     if (lt === -1) {
-      if (!validateTextSegment(head.slice(i), stack.length > 0, sawDoctype, true)) {
-        return null
-      }
+      safeEnd = trimTruncatedEntityTail(head, i, len)
       break
     }
-    if (lt > i) {
-      if (!validateTextSegment(head.slice(i, lt), stack.length > 0, sawDoctype, false)) {
-        return null
-      }
+    if (lt + 1 >= len) {
+      safeEnd = lt
+      break
     }
-    if (lt + 1 >= len) break
 
     const next = head.charCodeAt(lt + 1)
     // Comment: <!-- ... -->
@@ -501,11 +320,11 @@ function extractSuiteNameFromLargeXmlPrefix(rawXml: string): string | null {
       const end = head.indexOf('-->', lt + 4)
       if (end === -1) {
         const visible = head.slice(lt + 4)
-        const trimmedTrailingDash = visible.endsWith('-') ? visible.slice(0, -1) : visible
-        if (trimmedTrailingDash.includes('--')) return null
+        const withoutTrailingDash = visible.endsWith('-') ? visible.slice(0, -1) : visible
+        if (withoutTrailingDash.includes('--')) return null
+        safeEnd = lt
         break
       }
-      if (!isValidCommentBody(head.slice(lt + 4, end))) return null
       i = end + 3
       continue
     }
@@ -513,28 +332,34 @@ function extractSuiteNameFromLargeXmlPrefix(rawXml: string): string | null {
     if (head.startsWith('<![CDATA[', lt)) {
       if (stack.length === 0) return null
       const end = head.indexOf(']]>', lt + 9)
-      if (end === -1) break
+      if (end === -1) {
+        let cdataEnd = len
+        while (cdataEnd > lt + 9 && head.charCodeAt(cdataEnd - 1) === 0x5d) cdataEnd--
+        safeEnd = trimTrailingHighSurrogate(head, cdataEnd)
+        closeCdataAtSafeEnd = true
+        break
+      }
       i = end + 3
       continue
     }
     // Processing instruction or XML declaration: <? ... ?>
     if (next === 0x3f) {
       const end = head.indexOf('?>', lt + 2)
-      if (end === -1) break
-      const target = extractValidPiTarget(head, lt + 2, end)
-      if (!target) return null
-      if (target.toLowerCase() === 'xml') {
-        if (target !== 'xml' || lt !== docStart) return null
-        if (!parseXmlDocument(`${head.slice(lt, end + 2)}<r/>`)) return null
+      if (end === -1) {
+        safeEnd = lt
+        break
       }
       i = end + 2
       continue
     }
-    // Declaration: only <!DOCTYPE ...> before root is valid
+    // Declaration: <!DOCTYPE ...> or split <!-- / <![CDATA[ / <!DOCTYPE opener at prefix end
     if (next === 0x21) {
+      if (isTruncatedDeclarationOpener(head, lt)) {
+        safeEnd = lt
+        break
+      }
       if (
         sawRoot ||
-        sawDoctype ||
         !head.startsWith('<!DOCTYPE', lt) ||
         (lt + 9 < len && !isXmlWhitespace(head.charCodeAt(lt + 9)))
       ) {
@@ -542,83 +367,55 @@ function extractSuiteNameFromLargeXmlPrefix(rawXml: string): string | null {
       }
       const end = findDoctypeClose(head, lt + 9)
       if (end === -2) return null
-      if (end === -1) break
-      sawDoctype = true
+      if (end === -1) {
+        safeEnd = lt
+        break
+      }
       i = end + 1
       continue
     }
     // Closing tag: </tagName>
     if (next === 0x2f) {
       const closeEnd = head.indexOf('>', lt + 2)
-      if (closeEnd === -1) break
-      let nameEnd = lt + 2
-      if (nameEnd >= closeEnd || !isXmlNameStartChar(head.charCodeAt(nameEnd))) return null
-      nameEnd++
-      while (nameEnd < closeEnd && isXmlNameChar(head.charCodeAt(nameEnd))) nameEnd++
-      const closeTag = head.slice(lt + 2, nameEnd)
-      if (!isValidQName(closeTag)) return null
-      for (let ws = nameEnd; ws < closeEnd; ws++) {
-        if (!isXmlWhitespace(head.charCodeAt(ws))) return null
+      if (closeEnd === -1) {
+        safeEnd = lt
+        break
       }
+      const closeTag = head.slice(lt + 2, closeEnd).replace(/[ \t\r\n]+$/, '')
       const top = stack.pop()
-      if (!top || top.fullTag !== closeTag) return null
-      if (top.xmlnsAdded > 0) nsStack.length -= top.xmlnsAdded
+      if (!top || top !== closeTag) return null
+      i = closeEnd + 1
       if (stack.length === 0) {
         rootClosed = true
         rootCloseEnd = closeEnd + 1
+        break
       }
-      i = closeEnd + 1
       continue
     }
 
     // Opening or self-closing tag: <tagName ...>
-    if (rootClosed) return null
     let nameEnd = lt + 1
-    if (!isXmlNameStartChar(head.charCodeAt(nameEnd))) return null
-    nameEnd++
-    while (nameEnd < len && isXmlNameChar(head.charCodeAt(nameEnd))) nameEnd++
-    if (nameEnd >= len) break
-
-    const afterName = head.charCodeAt(nameEnd)
-    if (afterName !== 0x3e && afterName !== 0x2f && !isXmlWhitespace(afterName)) {
-      return null
+    while (nameEnd < len) {
+      const code = head.charCodeAt(nameEnd)
+      if (isXmlWhitespace(code) || code === 0x3e || code === 0x2f || code === 0x3c) break
+      nameEnd++
+    }
+    if (nameEnd === lt + 1) return null
+    if (nameEnd >= len) {
+      safeEnd = lt
+      break
     }
 
     const tagClose = findTagClose(head, nameEnd)
     if (tagClose === -2) return null
-    if (tagClose === -1) break
-
-    const fullTag = head.slice(lt + 1, nameEnd)
-    if (!isValidQName(fullTag)) return null
-
-    const colon = fullTag.indexOf(':')
-    const elementPrefix = colon >= 0 ? fullTag.slice(0, colon) : ''
-    const localName = colon >= 0 ? fullTag.slice(colon + 1) : fullTag
-    const rawAttrs = head.slice(nameEnd, tagClose)
-    const selfClosing = rawAttrs.endsWith('/')
-    const attrsBody = selfClosing ? rawAttrs.slice(0, -1) : rawAttrs
-
-    const parsedAttrs = parseAndValidateAttributes(attrsBody, elementPrefix, nsStack, sawDoctype)
-    if (!parsedAttrs.ok) return null
-
-    const isRoot = !sawRoot
-    if (localName === 'testsuite') {
-      if (parsedAttrs.hasNameAttr) {
-        const parsed = parseStartTagName(fullTag, attrsBody, nsStack)
-        if (!parsed.ok) return null
-        if (!suiteResolved && parsed.suiteName) {
-          suiteName = parsed.suiteName
-          suiteResolved = true
-        }
-      }
-      if (isRoot) suiteResolved = true
-    } else if (isRoot && localName === 'testsuites' && parsedAttrs.hasNameAttr) {
-      const parsed = parseStartTagName(fullTag, attrsBody, nsStack)
-      if (!parsed.ok) return null
-      fallbackName = parsed.suiteName
+    if (tagClose === -1) {
+      safeEnd = lt
+      break
     }
 
-    if (isRoot) {
+    const fullTag = head.slice(lt + 1, nameEnd)
+    const selfClosing = head.charCodeAt(tagClose - 1) === 0x2f
+    if (!sawRoot) {
       sawRoot = true
       rootFullTag = fullTag
     }
@@ -626,10 +423,10 @@ function extractSuiteNameFromLargeXmlPrefix(rawXml: string): string | null {
       if (stack.length === 0) {
         rootClosed = true
         rootCloseEnd = tagClose + 1
+        break
       }
     } else {
-      for (const binding of parsedAttrs.localXmlns) nsStack.push(binding)
-      stack.push({ fullTag, xmlnsAdded: parsedAttrs.localXmlns.length })
+      stack.push(fullTag)
     }
     i = tagClose + 1
   }
@@ -637,10 +434,16 @@ function extractSuiteNameFromLargeXmlPrefix(rawXml: string): string | null {
   if (!sawRoot) return null
   if (rootClosed) {
     if (!validateTrailingMisc(rawXml, rootCloseEnd)) return null
-  } else if (!validateRootTailClosed(rawXml, rootFullTag)) {
-    return null
+    return extractSuiteNameFromDom(head.slice(0, rootCloseEnd))
   }
-  return suiteName ?? fallbackName
+  if (!validateRootTailClosed(rawXml, rootFullTag)) return null
+  const cdataClose = closeCdataAtSafeEnd ? ']]>' : ''
+  const closingTags = stack
+    .slice()
+    .reverse()
+    .map((tag) => `</${tag}>`)
+    .join('')
+  return extractSuiteNameFromDom(`${head.slice(0, safeEnd)}${cdataClose}${closingTags}`)
 }
 
 /**
@@ -660,22 +463,5 @@ export function extractSuiteNameFromXml(rawXml: string): string | null {
     return extractSuiteNameFromLargeXmlPrefix(rawXml)
   }
 
-  const root = parseXmlDocument(rawXml)
-  if (!root) return null
-
-  if (root.localName === 'testsuite') {
-    return validSuiteName(root)
-  }
-
-  const suites = root.ownerDocument.getElementsByTagNameNS('*', 'testsuite')
-  for (let i = 0; i < suites.length; i++) {
-    const name = validSuiteName(suites[i])
-    if (name) return name
-  }
-
-  if (root.localName === 'testsuites') {
-    return validSuiteName(root)
-  }
-
-  return null
+  return extractSuiteNameFromDom(rawXml)
 }

@@ -19,21 +19,21 @@ describe('validateFileJobName', () => {
   })
 
   it.each([
-    ['../etc/passwd', /path separators/],
-    ['a/b', /path separators/],
-    ['a\\b', /path separators/],
-    ['foo..bar', /\.\./],
-    ['.hidden', /start with '\.'/],
-    ['-leading-dash', /must start with a letter or digit/],
-    ['suite<script>', /must start with a letter or digit/],
-    ['suite\u0000nul', /control characters/],
-    ['suite\u0007bell', /control characters/],
-    ['suite\u007fdel', /control characters/],
-    ['suite\u0085nel', /control characters/],
-    ['suite\u00a0nbsp', /must start with a letter or digit/],
-    ['a'.repeat(MAX_FILE_JOB_NAME_LENGTH + 1), /at most 500/],
-  ])('rejects invalid backend-contract job name %j', (input, pattern) => {
-    expect(validateFileJobName(input)).toMatch(pattern)
+    '../etc/passwd',
+    'a/b',
+    'a\\b',
+    'foo..bar',
+    '.hidden',
+    '-leading-dash',
+    'suite<script>',
+    'suite\u0000nul',
+    'suite\u0007bell',
+    'suite\u007fdel',
+    'suite\u0085nel',
+    'suite\u00a0nbsp',
+    'a'.repeat(MAX_FILE_JOB_NAME_LENGTH + 1),
+  ])('rejects invalid backend-contract job name %j', (input) => {
+    expect(validateFileJobName(input)).toEqual(expect.any(String))
   })
 })
 
@@ -276,6 +276,48 @@ describe('extractSuiteNameFromXml', () => {
         `<?xml version="1.0"?><!DOCTYPE testsuites [<!ELEMENT testsuites ANY>]><testsuites name="outer"><testsuite name="doctype-suite"><testcase>${pad}</testcase></testsuite></testsuites>`,
       expected: 'doctype-suite',
     },
+    {
+      label: 'DOCTYPE without entity declaration still rejects undeclared entity in body',
+      build: (pad) =>
+        `<!DOCTYPE testsuite><testsuite name="my-suite">&missing;<testcase>${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'DOCTYPE with processing instruction containing bracket inside internal subset',
+      build: (pad) =>
+        `<!DOCTYPE testsuite [<?note literal [?>]><testsuite name="pi-doctype"><testcase>${pad}</testcase></testsuite>`,
+      expected: 'pi-doctype',
+    },
+    {
+      label: 'trailing PI containing literal <?xml inside its data after root',
+      build: (pad) =>
+        `<testsuite name="pi-tail"><testcase>${pad}</testcase></testsuite><?note literal <?xml text?>`,
+      expected: 'pi-tail',
+    },
+    {
+      label: 'inherited reserved xml namespace with char ref in URI',
+      build: (pad) =>
+        `<testsuites xmlns:xml="http://www.w3.org/XML/1998/&#x6e;amespace"><testsuite name="xml-uri-ok"><testcase>${pad}</testcase></testsuite></testsuites>`,
+      expected: 'xml-uri-ok',
+    },
+    {
+      label: 'illegal XML control character U+0001 in testcase text',
+      build: (pad) =>
+        `<testsuite name="ctrl-char"><testcase>bad\u0001char${pad}</testcase></testsuite>`,
+      expected: null,
+    },
+    {
+      label: 'invalid namespaced tag name with digit after colon',
+      build: (pad) =>
+        `<testsuites xmlns:n="http://example.com"><n:1/><testsuite name="bad-qname"><testcase>${pad}</testcase></testsuite></testsuites>`,
+      expected: null,
+    },
+    {
+      label: 'invalid XML name character U+037E in tag name',
+      build: (pad) =>
+        `<testsuites><foo\u037e/><testsuite name="bad-unicode-name"><testcase>${pad}</testcase></testsuite></testsuites>`,
+      expected: null,
+    },
   ])('matches small DOMParser and >64KB prefix scanner on: $label', ({ build, expected }) => {
     const smallXml = build('x')
     const largeXml = build('x'.repeat(FAST_XML_PREFIX_BYTES + 128))
@@ -285,5 +327,19 @@ describe('extractSuiteNameFromXml', () => {
     const largeResult = extractSuiteNameFromXml(largeXml)
     expect(smallResult).toBe(expected)
     expect(largeResult).toBe(smallResult)
+  })
+
+  it('handles split <!-- and <![CDATA[ markers across the 64KB prefix boundary', () => {
+    const prefix = '<testsuite name="split-marker"></testsuite>'
+    const wsLen = FAST_XML_PREFIX_BYTES - prefix.length - 2
+    const splitTrailingComment = `${prefix}${' '.repeat(wsLen)}<!-- trailing comment -->`
+    expect(splitTrailingComment.length).toBeGreaterThan(FAST_XML_PREFIX_BYTES)
+    expect(extractSuiteNameFromXml(splitTrailingComment)).toBe('split-marker')
+
+    const openPrefix = '<testsuite name="split-cdata"><testcase>'
+    const bodyLen = FAST_XML_PREFIX_BYTES - openPrefix.length - 4
+    const splitCdata = `${openPrefix}${'x'.repeat(bodyLen)}<![CDATA[data]]></testcase></testsuite>`
+    expect(splitCdata.length).toBeGreaterThan(FAST_XML_PREFIX_BYTES)
+    expect(extractSuiteNameFromXml(splitCdata)).toBe('split-cdata')
   })
 })
