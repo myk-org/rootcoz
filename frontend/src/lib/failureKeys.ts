@@ -59,10 +59,13 @@ function countIncompleteFailures(
   walkChildTree(failures, children, (nodeFailures, jobName, buildNumber) => {
     for (const f of nodeFailures) {
       if (!include(f as FailureAnalysis)) continue
-      const stored = (f as FailureAnalysis).analysis?.classification ?? ''
-      const effective = classifications[reviewKey(f.test_name, jobName, buildNumber)] ?? stored
-      // The server strips before deciding (storage._effective_classification).
-      if (!effective.trim()) count += 1
+      const exact = classifications[reviewKey(f.test_name, jobName, buildNumber)]?.trim()
+      const wildcard = !exact && jobName && buildNumber
+        ? classifications[reviewKey(f.test_name, jobName, 0)]?.trim()
+        : ''
+      const stored = (f as FailureAnalysis).analysis?.classification?.trim() ?? ''
+      // The server strips before deciding and falls back to wildcard build 0 (storage.effective_override).
+      if (!(exact || wildcard || stored)) count += 1
     }
   })
   return count
@@ -116,12 +119,29 @@ export function countProviderFailures(
   )
 }
 
+/** Check whether a reviewKey string is marked reviewed, honoring the wildcard
+ *  build-0 fallback (`child#0::test`) for child-scoped keys so key-based counts
+ *  stay consistent with `countUnreviewedFailures` and `resolve_failure_review`. */
+function isReviewKeyReviewed(
+  key: string,
+  reviews: Record<string, ReviewState>,
+): boolean {
+  if (reviews[key]?.reviewed) return true
+  const sep = key.indexOf('::')
+  if (sep <= 0) return false
+  const hash = key.lastIndexOf('#', sep - 1)
+  if (hash <= 0) return false
+  const build = key.slice(hash + 1, sep)
+  if (!/^[1-9]\d*$/.test(build)) return false
+  return !!reviews[`${key.slice(0, hash)}#0${key.slice(sep)}`]?.reviewed
+}
+
 /** How many of the given review keys are marked reviewed. */
 export function reviewedKeyCount(
   keys: string[],
   reviews: Record<string, ReviewState>,
 ): number {
-  return keys.filter((k) => reviews[k]?.reviewed).length
+  return keys.filter((k) => isReviewKeyReviewed(k, reviews)).length
 }
 
 /** How many of the given review keys are NOT yet reviewed. */
@@ -184,6 +204,7 @@ export function countUnreviewedFailures(
   const node = scope?.childJobName
     ? findChildNode(children, scope.childJobName, scope.childBuildNumber)
     : undefined
+  if (scope?.childJobName && !node) return 0
   let unreviewed = 0
   walkChildTree(
     node ? node.failures ?? [] : failures,

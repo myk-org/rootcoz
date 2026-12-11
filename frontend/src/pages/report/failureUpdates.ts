@@ -114,20 +114,33 @@ export function getTrackedIn(jobId: string) {
   return api.get<{ tracked_in: Record<string, TrackedInEntry[]> }>(`/results/${jobId}/tracked-in`)
 }
 
+const INVALID_SCHEME_MSG = 'URL must start with http:// or https://'
+const INVALID_URL_MSG = 'Please enter a valid URL (e.g., https://github.com/org/repo/issues/123)'
+const HTTP_SCHEME_PREFIX_RE = /^https?:\/\//i
+const HTTP_EMPTY_AUTHORITY_RE = /^https?:\/\/(?:[/\\?#]|$)/i
+// Reject whitespace, control chars, and Unicode format chars (mirrors backend has_whitespace_or_control)
+const UNSAFE_URL_CHAR_RE = /[\s\p{Cc}\p{Cf}]/u
+
 /** Validate an issue URL before saving a tracked-in link.
  *  Empty input is not an error (callers handle "nothing typed"); returns the
  *  message to show, or null when the URL is usable as a link. */
 export function trackedInUrlError(url: string): string | null {
   const trimmed = url.trim()
   if (!trimmed) return null
+  if (UNSAFE_URL_CHAR_RE.test(trimmed)) {
+    return INVALID_URL_MSG
+  }
   try {
     const parsed = new URL(trimmed)
-    if (!['http:', 'https:'].includes(parsed.protocol)) {
-      return 'URL must start with http:// or https://'
+    if (!['http:', 'https:'].includes(parsed.protocol) || !HTTP_SCHEME_PREFIX_RE.test(trimmed)) {
+      return INVALID_SCHEME_MSG
+    }
+    if (HTTP_EMPTY_AUTHORITY_RE.test(trimmed) || !parsed.hostname) {
+      return INVALID_URL_MSG
     }
     return null
   } catch {
-    return 'Please enter a valid URL (e.g., https://github.com/org/repo/issues/123)'
+    return INVALID_URL_MSG
   }
 }
 
@@ -210,15 +223,15 @@ export function reconcileSelection(
 ): Record<string, SelectedGroup> {
   const scoped = scopedGroupPass(result)
   // Each entry reconciled on its own, with the live groups it resolves to.
-  const resolved = Object.entries(selection).map(([id, g]) => {
+  const resolved = Object.values(selection).map((g) => {
     const live = scoped(g.childJobName, g.childBuildNumber)
     const selected = new Set(g.testNames)
     const alive = new Set(groupNames(live))
     const siblings = live.filter((x) => x.tests.some((t) => selected.has(t.test_name)))
-    const testNames = g.narrowed
-      ? g.testNames.filter((n) => alive.has(n))
-      : groupNames(siblings)
-    return { id, g, testNames, liveIds: siblings.map((x) => x.id) }
+    const testNames = [
+      ...new Set(g.narrowed ? g.testNames.filter((n) => alive.has(n)) : groupNames(siblings)),
+    ]
+    return { g, testNames, liveIds: siblings.map((x) => x.id) }
   }).filter((r) => r.testNames.length > 0)
 
   // Fold: ONE entry per CONNECTED set of live groups — a merge (two selected groups
@@ -258,7 +271,7 @@ export function reconcileSelection(
     if (!existing) buckets.set(root, { ...resolved[i].g, testNames: resolved[i].testNames })
     else {
       existing.testNames = [...new Set([...existing.testNames, ...resolved[i].testNames])]
-      existing.narrowed = existing.narrowed || resolved[i].g.narrowed
+      if (resolved[i].g.narrowed) existing.narrowed = true
     }
   }
 
@@ -280,7 +293,7 @@ export function reconcileSelection(
     [...buckets].flatMap(([root, group]) => {
       const members = membersOf.get(root) ?? []
       const liveIds = members.flatMap((r) => r.liveIds)
-      const id = [members[0].id, ...liveIds].find((candidate) => liveIds.includes(candidate))
+      const id = [members[0].g.id, ...liveIds].find((candidate) => liveIds.includes(candidate))
       return id === undefined ? [] : [[scopeKey(group, id), { ...group, id }]]
     }),
   )
@@ -306,14 +319,14 @@ export function widenToSignatureGroups(
       ? [g]
       : siblings.map((x) => ({
         id: x.id,
-        testNames: groupNames([x]),
+        testNames: [...new Set(groupNames([x]))],
         childJobName: g.childJobName,
         childBuildNumber: g.childBuildNumber,
       }))
     for (const t of targets) {
       // One request per signature group: two selection entries that widen to the
       // same live group must not send it twice.
-      const key = `${t.childJobName ?? ''}#${t.childBuildNumber ?? 0}:${t.testNames.join(',')}`
+      const key = scopeKey(t, JSON.stringify(t.testNames))
       if (seen.has(key)) continue
       seen.add(key)
       widened.push(t)

@@ -20,7 +20,7 @@ export function isCommentInScope(
       (commentChildBuildNumber === 0 || commentChildBuildNumber === scopedChildBuildNumber)
     )
   }
-  return commentChildJobName === ''
+  return scopedChildBuildNumber === 0 && commentChildJobName === '' && commentChildBuildNumber === 0
 }
 
 /** Resolve the signature a failure is keyed by.
