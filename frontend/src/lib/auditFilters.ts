@@ -58,6 +58,16 @@ const COMPACT_DATE_RE = /^(\d{4})(\d{2})(\d{2})$/
 const COMPACT_TIMESTAMP_RE =
   /^(\d{4})(\d{2})(\d{2})([Tt ])(\d{2})(?::?(\d{2})(?::?(\d{2})(\.\d+)?)?)?(.*)$/
 
+function normalizeTimezoneOffset(iso: string): string {
+  // Expand ISO 8601 hour-only (±HH) and compact (±HHMM) offsets after a time
+  // component to ±HH:MM because JS Date rejects ±HH while Python accepts it.
+  return iso.replace(
+    /([Tt ][\d:.]+)([+-]\d{2})(?:(\d{2}))?$/,
+    (_match, timePart: string, hours: string, minutes?: string) =>
+      `${timePart}${hours}:${minutes ?? '00'}`,
+  )
+}
+
 function parseStrictTimestampMillis(trimmed: string): number {
   if (ISO_DATE_RE.test(trimmed)) {
     return parseIsoDateParts(trimmed) === null ? Number.NaN : parseApiTimestamp(trimmed).getTime()
@@ -74,7 +84,9 @@ function parseStrictTimestampMillis(trimmed: string): number {
     const seconds = compactTs[7] ?? '00'
     const frac = compactTs[8] ?? ''
     const tz = compactTs[9] ?? ''
-    return parseApiTimestamp(`${dashed}T${compactTs[5]}:${minutes}:${seconds}${frac}${tz}`).getTime()
+    return parseApiTimestamp(
+      normalizeTimezoneOffset(`${dashed}T${compactTs[5]}:${minutes}:${seconds}${frac}${tz}`),
+    ).getTime()
   }
   if (
     trimmed.length > 10 &&
@@ -84,7 +96,7 @@ function parseStrictTimestampMillis(trimmed: string): number {
   ) {
     return Number.NaN
   }
-  return parseApiTimestamp(trimmed).getTime()
+  return parseApiTimestamp(normalizeTimezoneOffset(trimmed)).getTime()
 }
 
 /**

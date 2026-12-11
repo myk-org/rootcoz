@@ -132,6 +132,20 @@ describe('matchesFilters', () => {
     const e = event({ created_at: '2025-03-02T12:00:00Z' })
     expect(matchesFilters(e, { ...EMPTY_FILTERS, ...override })).toBe(expected)
   })
+
+  it.each<[string, string, Partial<typeof EMPTY_FILTERS>, boolean]>([
+    // 20250302T110000+01 == 2025-03-02T10:00:00Z
+    ['compact +01 accepts event at converted UTC instant', '2025-03-02T10:00:00Z', { since: '20250302T110000+01' }, true],
+    ['compact +01 rejects event 1s before converted UTC instant', '2025-03-02T09:59:59Z', { since: '20250302T110000+01' }, false],
+    // 2025-03-02T11:00:00+01 == 2025-03-02T10:00:00Z
+    ['dashed +01 accepts event at converted UTC instant', '2025-03-02T10:00:00Z', { until: '2025-03-02T11:00:00+01' }, true],
+    ['dashed +01 rejects event 1s after converted UTC instant', '2025-03-02T10:00:01Z', { until: '2025-03-02T11:00:00+01' }, false],
+    // 20250302T153000+0530 == 2025-03-02T10:00:00Z
+    ['compact +0530 accepts event at converted UTC instant', '2025-03-02T10:00:00Z', { since: '20250302T153000+0530' }, true],
+    ['compact +0530 rejects event 1s before converted UTC instant', '2025-03-02T09:59:59Z', { since: '20250302T153000+0530' }, false],
+  ])('timezone-offset boundary: %s', (_label, createdAt, override, expected) => {
+    expect(matchesFilters(event({ created_at: createdAt }), { ...EMPTY_FILTERS, ...override })).toBe(expected)
+  })
 })
 
 describe('activeTimePreset', () => {
