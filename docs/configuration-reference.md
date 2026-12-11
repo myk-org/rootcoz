@@ -71,7 +71,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `500` | integer 1–2048 | no | no | yes |
    | `GET_JOB_ARTIFACTS` | `true` | boolean | no | no | yes |
 
-   An empty `JENKINS_URL` means Jenkins is not configured, and each request can still carry its own credentials.
+   An empty `JENKINS_URL` means Jenkins is not configured, and each request can still carry its own credentials. For the service account, API token, least-privilege permissions, and build artifact handling, see [Configure Jenkins and build artifacts](configure-jenkins.html).
 
 4. **AI category.**
 
@@ -823,5 +823,6 @@ Blank strings normalise consistently: optional strings become unset, `AI_PROVIDE
 - [Managing Users and Server Settings](manage-users-and-server-settings.html)
 - [Configuring Analysis Context](configure-analysis-context.html)
 - [Quickstart](quickstart.html)
+- [Configure Jenkins and build artifacts](configure-jenkins.html)
 - [API Endpoint Reference](api-reference.html)
 - [CLI Command Reference](cli-reference.html)
