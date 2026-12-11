@@ -88,11 +88,17 @@ export function TagFacetsEditor({ facets, onChange, disabled = false }: TagFacet
 
   const handleNameChange = (facetIndex: number, nextName: string) => {
     updateFacet(facetIndex, (facet) => {
-      const autoSlug = !manualIdIndices.has(facetIndex) && (!facet.id || facet.id === slugifyFacetId(facet.name))
+      const siblingIds = facets
+        .filter((_, i) => i !== facetIndex)
+        .map((f) => f.id.trim())
+        .filter(Boolean)
+      const autoSlug =
+        !manualIdIndices.has(facetIndex) &&
+        (!facet.id || facet.id === slugifyFacetId(facet.name, siblingIds))
       return {
         ...facet,
         name: nextName,
-        id: autoSlug ? slugifyFacetId(nextName) : facet.id,
+        id: autoSlug ? slugifyFacetId(nextName, siblingIds) : facet.id,
       }
     })
   }

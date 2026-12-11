@@ -101,4 +101,20 @@ describe('TagFacetsEditor (#658)', () => {
       facets[1],
     ])
   })
+
+  it('disambiguates auto-suggested facet IDs against existing sibling IDs', () => {
+    const facets: TagFacet[] = [
+      { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
+      { id: '', name: '', options: [{ label: '', tags: [] }] },
+    ]
+    const onChange = vi.fn()
+    render(<TagFacetsEditor facets={facets} onChange={onChange} />)
+
+    const nameInputs = screen.getAllByLabelText('Facet name')
+    fireEvent.change(nameInputs[1], { target: { value: 'Platform!' } })
+    expect(onChange).toHaveBeenLastCalledWith([
+      facets[0],
+      { id: 'platform-2', name: 'Platform!', options: [{ label: '', tags: [] }] },
+    ])
+  })
 })
