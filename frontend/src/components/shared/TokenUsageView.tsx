@@ -43,6 +43,7 @@ import {
   compareBreakdownRows,
   formatBreakdownCopyText,
   formatJobUsageLabel,
+  reconcileExpandedJobRow,
   type BreakdownRow,
   type JobUsageRecord,
 } from '@/pages/tokenUsageBreakdown'
@@ -1189,6 +1190,7 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
                 const isExpanded = isJobGroup && expandedJobs.has(row.group)
                 const isLoading = isJobGroup && jobDetailsLoading.has(row.group)
                 const subRows = isExpanded ? jobDetails[row.group] : undefined
+                const displayRow = reconcileExpandedJobRow(row, subRows)
                 const groupLabel = formatGroupCellLabel(row)
 
                 return (
@@ -1235,10 +1237,10 @@ export function TokenUsageView({ mode }: TokenUsageViewProps) {
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs text-signal-green">
                         <CostCell
-                          cost={row.cost_usd}
-                          partial={row.cost_partial}
-                          pricedCalls={row.priced_calls}
-                          totalCalls={row.calls}
+                          cost={displayRow.cost_usd}
+                          partial={displayRow.cost_partial}
+                          pricedCalls={displayRow.priced_calls}
+                          totalCalls={displayRow.calls}
                         />
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs text-text-secondary">

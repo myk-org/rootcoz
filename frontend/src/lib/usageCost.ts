@@ -38,13 +38,21 @@ export function nonNegativeFinite(value: number | null | undefined): number {
   return value != null && Number.isFinite(value) && value > 0 ? value : 0
 }
 
-/** Sum valid non-negative finite call costs, counting unpriced or invalid entries as $0. */
-export function sumValidCosts(calls: readonly { cost_usd: number | null }[]): number {
+/** Sum valid non-negative finite call costs, returning null if the sum overflows. */
+export function sumValidCosts(calls: readonly { cost_usd: number | null }[]): number | null {
   let total = 0
   for (const call of calls) {
-    if (isValidCost(call.cost_usd)) total += call.cost_usd
+    if (isValidCost(call.cost_usd)) {
+      total += call.cost_usd
+      if (!Number.isFinite(total)) return null
+    }
   }
   return total
+}
+
+/** Whether any call in the list carries a non-null invalid (negative/non-finite) cost. */
+function hasInvalidCallCost(calls: readonly { cost_usd: number | null }[]): boolean {
+  return calls.some(call => call.cost_usd != null && !isValidCost(call.cost_usd))
 }
 
 /** Whether any call in the list is flagged partial or lacks a valid recorded cost. */
@@ -73,14 +81,16 @@ export const LOWER_BOUND_FALLBACK_NOTE =
  *  figure stays unavailable. */
 export function resolveUsageCost(usage: UsageCost | null | undefined): ResolvedCost {
   if (!usage) return { value: null, partial: false }
-  if (usage.total_cost_usd != null) {
+  const calls = usage.calls ?? []
+  if (usage.total_cost_usd != null && !hasInvalidCallCost(calls)) {
     if (!isValidCost(usage.total_cost_usd)) return { value: null, partial: false }
     return { value: usage.total_cost_usd, partial: isPartial(usage.cost_partial) }
   }
-  const calls = usage.calls ?? []
   if (calls.length === 0) return { value: null, partial: false }
+  const total = sumValidCosts(calls)
+  if (total == null) return { value: null, partial: false }
   return {
-    value: sumValidCosts(calls),
+    value: total,
     partial: isPartial(usage.cost_partial) || hasPartialOrUnpricedCall(calls),
   }
 }
@@ -104,15 +114,13 @@ export function isFloorUsage(usage: UsageCost | null | undefined): boolean {
 /** Render a resolved cost. A numeric floor is always shown; an unavailable figure
  *  stays unavailable rather than masquerading as a free $0. */
 export function formatResolvedCost(resolved: ResolvedCost): string {
-  return resolved.value == null || !Number.isFinite(resolved.value)
-    ? UNAVAILABLE_COST
-    : formatCost(resolved.value)
+  return isValidCost(resolved.value) ? formatCost(resolved.value) : UNAVAILABLE_COST
 }
 
 /** A cost total from an aggregate: always a number, `null` only for a legacy row
  *  that recorded no spend at all. Genuine zero renders as $0.00, not a dash. */
 export function formatCostCell(cost: number | null | undefined): string {
-  return cost == null || !Number.isFinite(cost) ? UNAVAILABLE_COST : formatCost(cost)
+  return isValidCost(cost) ? formatCost(cost) : UNAVAILABLE_COST
 }
 
 /** The sentence explaining a numeric cost floor, or null when the split is unknown.

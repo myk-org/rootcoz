@@ -35,8 +35,8 @@ export interface StageUsage {
   failedCalls: number
   /** False when any call predates outcome tracking, so `failedCalls` is a lower bound. */
   outcomeKnown: boolean
-  /** Cost of failed calls; unpriced failed calls count as $0 (see `failedPartial`). */
-  failedCostUsd: number
+  /** Cost of failed calls; unpriced failed calls count as $0, null on overflow. */
+  failedCostUsd: number | null
   /** True when a call's recorded cost covers only some turns (a lower bound). */
   partial: boolean
   /** Partialness of the FAILED calls alone, which is what `failedCostUsd` sums.
@@ -56,6 +56,8 @@ export function stageBreakdown(usage: TokenUsageSummary | null | undefined): Sta
   }
   return [...byType.entries()].map(([callType, calls]) => {
     const failed = calls.filter(call => call.success === false)
+    const costUsd = sumValidCosts(calls)
+    const failedCostUsd = failed.length > 0 ? sumValidCosts(failed) : 0
     return {
       callType,
       calls: calls.length,
@@ -64,14 +66,14 @@ export function stageBreakdown(usage: TokenUsageSummary | null | undefined): Sta
       cacheReadTokens: calls.reduce((sum, c) => sum + nonNegativeFinite(c.cache_read_tokens), 0),
       cacheWriteTokens: calls.reduce((sum, c) => sum + nonNegativeFinite(c.cache_write_tokens), 0),
       totalTokens: calls.reduce((sum, c) => sum + nonNegativeFinite(c.total_tokens), 0),
-      costUsd: sumValidCosts(calls),
+      costUsd,
       failedCalls: failed.length,
       outcomeKnown: calls.every(call => call.success != null),
-      failedCostUsd: failed.length > 0 ? sumValidCosts(failed) : 0,
+      failedCostUsd,
       // A stage total is a floor when any call's price is unknown, not just
       // when pi-sidecar flagged a prompt as partially priced.
-      partial: hasPartialOrUnpricedCall(calls),
-      failedPartial: hasPartialOrUnpricedCall(failed),
+      partial: costUsd != null && hasPartialOrUnpricedCall(calls),
+      failedPartial: failedCostUsd != null && hasPartialOrUnpricedCall(failed),
     }
   })
 }
@@ -105,8 +107,8 @@ export interface PeerGroup {
   /** Other failures sharing this debate via the same signature. */
   siblingCount: number
   rounds: PeerCallRow[]
-  /** Attributable round cost; unpriced rounds count as $0 (see `partial`). */
-  costUsd: number
+  /** Attributable round cost; unpriced rounds count as $0, null on overflow (see `partial`). */
+  costUsd: number | null
   /** True when rounds were unattributable or unpriced, so `costUsd` is a floor. */
   partial: boolean
   /** Rounds that carried usage — the honest denominator for a per-debate average. */
@@ -215,14 +217,15 @@ function buildPeerGroup(key: string, childLabel: string, members: Failure[]): Pe
   // a floor rather than the debate's full cost.
   const unattributed = rounds.some(r => !r.usage && !reusesPrimaryCall(r))
   const usages = used.map(r => r.usage!)
+  const costUsd = sumValidCosts(usages)
   return {
     key,
     childLabel,
     testName: members[0].test_name,
     siblingCount: members.length - 1,
     rounds,
-    costUsd: sumValidCosts(usages),
-    partial: unattributed || hasPartialOrUnpricedCall(usages),
+    costUsd,
+    partial: costUsd == null || unattributed || hasPartialOrUnpricedCall(usages),
     attributedRounds: used.length,
   }
 }
@@ -260,6 +263,14 @@ export interface SpendAverages {
   peersWithFloorCost: number
 }
 
+function safeAverage(total: number | null, count: number): number | null {
+  if (total == null || !Number.isFinite(total) || !Number.isFinite(count) || count <= 0) {
+    return null
+  }
+  const avg = total / count
+  return Number.isFinite(avg) ? avg : null
+}
+
 export function spendAverages(
   usage: UsageCost | null | undefined,
   failedTests: number,
@@ -275,25 +286,22 @@ export function spendAverages(
   // from the numerator AND the denominator.
   const priced = groups.filter(g => isValidCost(g.usage?.total_cost_usd))
   const withCost = priced.filter(g => !isFloorUsage(g.usage))
-  const groupCost = withCost.reduce((sum, g) => sum + g.usage!.total_cost_usd!, 0)
+  const groupCost = sumValidCosts(withCost.map(g => ({ cost_usd: g.usage!.total_cost_usd! })))
   const peerPriced = peers.filter(
     p => Number.isFinite(p.attributedRounds) && p.attributedRounds > 0 && isValidCost(p.costUsd),
   )
   const peersWithCost = peerPriced.filter(p => !p.partial)
-  const peerCost = peersWithCost.reduce((sum, p) => sum + p.costUsd, 0)
+  const peerCost = sumValidCosts(peersWithCost.map(p => ({ cost_usd: p.costUsd })))
   return {
-    costPerFailingTest:
-      jobCost != null && Number.isFinite(failedTests) && failedTests > 0
-        ? jobCost / failedTests
-        : null,
+    costPerFailingTest: safeAverage(jobCost, failedTests),
     // The job total is itself a floor when any call was unpriced, so this average
     // inherits that and must be disclosed rather than shown as an exact mean.
     costPerFailingTestPartial: isFloorUsage(usage),
-    costPerUniqueGroup: withCost.length > 0 ? groupCost / withCost.length : null,
+    costPerUniqueGroup: safeAverage(groupCost, withCost.length),
     totalGroups: groups.length,
     groupsWithKnownCost: withCost.length,
     groupsWithFloorCost: priced.length - withCost.length,
-    peerCostPerDebatedGroup: peersWithCost.length > 0 ? peerCost / peersWithCost.length : null,
+    peerCostPerDebatedGroup: safeAverage(peerCost, peersWithCost.length),
     debatedGroups: peers.length,
     peersWithKnownCost: peersWithCost.length,
     peersWithFloorCost: peerPriced.length - peersWithCost.length,

@@ -231,17 +231,24 @@ describe('stageBreakdown', () => {
     expect(sum(s => s.totalTokens)).toBe(215)
     expect(sum(s => s.costUsd ?? 0)).toBeCloseTo(0.3)
     expect(sum(s => s.failedCalls)).toBe(2)
-    expect(sum(s => s.failedCostUsd)).toBeCloseTo(0.1)
+    expect(sum(s => s.failedCostUsd ?? 0)).toBeCloseTo(0.1)
 
     for (const s of stages) {
       expect(s.failedCalls).toBeGreaterThanOrEqual(0)
       expect(s.failedCalls).toBeLessThanOrEqual(s.calls)
-      expect(s.failedCostUsd).toBeGreaterThanOrEqual(0)
-      expect(s.failedCostUsd).toBeLessThanOrEqual(s.costUsd ?? 0)
+      expect(s.failedCostUsd ?? 0).toBeGreaterThanOrEqual(0)
+      expect(s.failedCostUsd ?? 0).toBeLessThanOrEqual(s.costUsd ?? 0)
     }
     const peerStage = stages.find(s => s.callType === 'peer')!
     expect(peerStage.partial).toBe(true)
     expect(peerStage.failedPartial).toBe(true)
+
+    const [overflowStage] = stageBreakdown(usageSummary([
+      call({ call_type: 'primary', cost_usd: Number.MAX_VALUE, success: false }),
+      call({ call_type: 'primary', cost_usd: Number.MAX_VALUE, success: false }),
+    ]))
+    expect(overflowStage.costUsd).toBeNull()
+    expect(overflowStage.failedCostUsd).toBeNull()
   })
 })
 
@@ -501,6 +508,26 @@ describe('spendAverages', () => {
         debatedGroups: 3,
         peersWithKnownCost: 1,
         peersWithFloorCost: 0,
+      },
+    },
+    {
+      name: 'returns null averages when summed group or peer costs overflow to Infinity',
+      run: () => spendAverages(
+        { total_cost_usd: Number.MAX_VALUE },
+        0.1,
+        [
+          ...primaryGroups(result({ failures: [failure({ error_signature: 'max1', token_usage: summary({ total_cost_usd: Number.MAX_VALUE }) })] })),
+          ...primaryGroups(result({ failures: [failure({ error_signature: 'max2', token_usage: summary({ total_cost_usd: Number.MAX_VALUE }) })] })),
+        ],
+        [
+          { key: 'p1', childLabel: '', testName: 'p1', siblingCount: 0, rounds: [], costUsd: Number.MAX_VALUE, partial: false, attributedRounds: 1 },
+          { key: 'p2', childLabel: '', testName: 'p2', siblingCount: 0, rounds: [], costUsd: Number.MAX_VALUE, partial: false, attributedRounds: 1 },
+        ],
+      ),
+      expected: {
+        costPerFailingTest: null,
+        costPerUniqueGroup: null,
+        peerCostPerDebatedGroup: null,
       },
     },
   ])('$name', ({ run, expected: exp }) => {

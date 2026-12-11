@@ -6,6 +6,7 @@ import {
   computeSharePct,
   formatBreakdownCopyText,
   formatJobUsageLabel,
+  reconcileExpandedJobRow,
   type JobUsageRecord,
 } from '../tokenUsageBreakdown'
 import {
@@ -146,6 +147,36 @@ describe('aggregateJobCallTypes', () => {
     }
     expect(aggregateJobCallTypes([])).toEqual([])
   })
+
+  it('excludes invalid durations from avg_duration_ms and guards cost sum overflow', () => {
+    const [timingGroup] = aggregateJobCallTypes([
+      rec({ call_type: 'primary', duration_ms: 100 }),
+      rec({ call_type: 'primary', duration_ms: -50 }),
+      rec({ call_type: 'primary', duration_ms: Number.NaN }),
+      rec({ call_type: 'primary', duration_ms: Number.POSITIVE_INFINITY }),
+    ])
+    expect(timingGroup.avg_duration_ms).toBe(100)
+
+    const [overflowGroup] = aggregateJobCallTypes([
+      rec({ call_type: 'primary', cost_usd: Number.MAX_VALUE, input_tokens: 100, output_tokens: 0 }),
+      rec({ call_type: 'primary', cost_usd: Number.MAX_VALUE, input_tokens: 100, output_tokens: 0 }),
+    ])
+    expect(overflowGroup.cost_usd).toBeNull()
+    expect(overflowGroup.share_pct).toBe(100)
+  })
+
+  it('reconciles an expanded job row cost disclosure with its loaded sub-rows', () => {
+    const parent = row({ group: 'job-1', calls: 2, cost_usd: 0.2, priced_calls: 2, cost_partial: false })
+    const subRows = aggregateJobCallTypes([
+      rec({ call_type: 'primary', cost_usd: 0.3 }),
+      rec({ call_type: 'peer', cost_usd: -0.1 }),
+    ])
+    const reconciled = reconcileExpandedJobRow(parent, subRows)
+    expect(reconciled.cost_usd).toBeCloseTo(0.3)
+    expect(reconciled.priced_calls).toBe(1)
+    expect(reconciled.cost_partial).toBe(true)
+    expect(reconcileExpandedJobRow(parent, undefined)).toBe(parent)
+  })
 })
 
 describe('cache hit %, share %, readable job labels, and copy formatter', () => {
@@ -236,8 +267,9 @@ describe('compareBreakdownRows by cost', () => {
     { key: 'input_tokens', dir: 1 as const },
     { key: 'calls', dir: 1 as const },
     { key: 'unknown_key', dir: -1 as const },
-  ])('satisfies strict weak ordering for $key (dir=$dir) including null, NaN, and Infinity', ({ key, dir }) => {
-    const sampleValues: (number | null)[] = [
+  ])('satisfies strict weak ordering for $key (dir=$dir) including undefined, null, NaN, and Infinity', ({ key, dir }) => {
+    const sampleValues: (number | null | undefined)[] = [
+      undefined,
       null,
       Number.NaN,
       Number.NEGATIVE_INFINITY,
@@ -250,9 +282,9 @@ describe('compareBreakdownRows by cost', () => {
     const items = sampleValues.map((v, i) =>
       row({
         group: `g${i}`,
-        cost_usd: v,
-        input_tokens: v ?? Number.NaN,
-        calls: v ?? Number.NaN,
+        cost_usd: v as number | null,
+        input_tokens: v as number,
+        calls: v as number,
       }),
     )
 
@@ -274,9 +306,9 @@ describe('compareBreakdownRows by cost', () => {
       }
     }
 
-    if (key === 'cost_usd') {
+    if (key === 'cost_usd' || key === 'input_tokens') {
       const sorted = [...items].sort((a, b) => compareBreakdownRows(a, b, key, dir))
-      const tail = sorted.slice(-2).map(r => r.cost_usd)
+      const tail = sorted.slice(-3).map(r => (key === 'cost_usd' ? r.cost_usd : r.input_tokens))
       expect(tail.every(v => v == null || Number.isNaN(v))).toBe(true)
     }
   })
@@ -285,7 +317,7 @@ describe('compareBreakdownRows by cost', () => {
 describe('formatCostCell', () => {
   it.each([
     [0, '$0.00'],
-    [-0.005, '-$0.0050'],
+    [-0.005, UNAVAILABLE_COST],
     [null, UNAVAILABLE_COST],
     [undefined, UNAVAILABLE_COST],
     [Number.NaN, UNAVAILABLE_COST],
@@ -307,6 +339,16 @@ describe('resolveUsageCost', () => {
     { name: 'treats a negative stored total as unavailable', summary: { total_cost_usd: -0.5, calls: [{ cost_usd: 0.2 }] }, expected: { value: null, partial: false } },
     { name: 'treats a NaN stored total as unavailable', summary: { total_cost_usd: Number.NaN }, expected: { value: null, partial: false } },
     { name: 'treats an infinite stored total as unavailable', summary: { total_cost_usd: Number.POSITIVE_INFINITY }, expected: { value: null, partial: false } },
+    {
+      name: 'recomputes from valid calls when stored total includes a negative call price',
+      summary: { total_cost_usd: 0.2, cost_partial: false, calls: [{ cost_usd: 0.3 }, { cost_usd: -0.1 }] },
+      expected: { value: 0.3, partial: true },
+    },
+    {
+      name: 'treats overflowing call sum as unavailable instead of $0',
+      summary: { total_cost_usd: null, calls: [{ cost_usd: Number.MAX_VALUE }, { cost_usd: Number.MAX_VALUE }] },
+      expected: { value: null, partial: false },
+    },
     {
       name: 'derives a floor and a partial flag from a legacy null total with calls',
       summary: { total_cost_usd: null, calls: [{ cost_usd: 0.4 }, { cost_usd: null }] },
