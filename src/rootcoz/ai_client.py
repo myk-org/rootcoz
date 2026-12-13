@@ -12,7 +12,14 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import replace
@@ -2988,12 +2995,22 @@ async def _stream_prompt_safely(
     return result
 
 
+async def _await_shielded[T](task: asyncio.Task[T]) -> T:
+    """Await *task* to completion even if the current task receives repeated cancellations."""
+    while not task.done():
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
 async def _run_session_prompt(
     prompt: str,
     *,
     ai_provider: str,
     ai_model: str,
-    create: Callable[[SidecarClient], Awaitable[str]],
+    create: Callable[[SidecarClient], Coroutine[Any, Any, str]],
     session_id: str | None = None,
     once: bool = False,
     on_delta: Callable[[str], None] | None = None,
@@ -3016,8 +3033,23 @@ async def _run_session_prompt(
                 success=False, text="Aborted by user.", error="Aborted by user."
             )
         if not session_id:
-            session_id = await create(client)
-            created = True
+            create_task = asyncio.create_task(create(client))
+            try:
+                session_id = await asyncio.shield(create_task)
+                created = True
+            except asyncio.CancelledError:
+                # Sidecar may already have persisted the session before disconnect;
+                # let the in-flight create finish so we capture its ID and delete it.
+                try:
+                    session_id = await _await_shielded(create_task)
+                    if session_id:
+                        created = True
+                except Exception:  # best-effort capture on cancel
+                    logger.debug(
+                        "In-flight AI session creation failed during cancellation",
+                        exc_info=True,
+                    )
+                raise
         if not session_id:
             raise ValueError("Missing AI session ID")
         if should_abort is not None and should_abort():
@@ -3059,11 +3091,7 @@ async def _run_session_prompt(
 
             cleanup_task = asyncio.create_task(_cleanup_cancelled())
             try:
-                while not cleanup_task.done():
-                    try:
-                        await asyncio.shield(cleanup_task)
-                    except asyncio.CancelledError:
-                        continue
+                await _await_shielded(cleanup_task)
             except Exception:  # noqa: BLE001 - best-effort cleanup on cancel
                 logger.warning("Unable to clean up cancelled AI session")
         raise

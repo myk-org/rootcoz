@@ -1177,6 +1177,59 @@ async def test_run_session_prompt_deletes_created_session_on_cancellation(
 
 
 @pytest.mark.asyncio
+async def test_run_session_prompt_deletes_session_cancelled_during_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_started, allow_create_finish = asyncio.Event(), asyncio.Event()
+    requests: list[httpx.Request] = []
+    prompt_called = False
+
+    async def _handle(r: httpx.Request) -> httpx.Response:
+        requests.append(r)
+        if r.method == "POST" and r.url.path == "/sessions":
+            create_started.set()
+            await allow_create_finish.wait()
+            return httpx.Response(200, json={"session_id": "s-cancel-during-create"})
+        return httpx.Response(204)
+
+    async def unexpected_prompt(*_args, **_kwargs):
+        nonlocal prompt_called
+        prompt_called = True
+        raise AssertionError("prompt must not be sent after cancellation during create")
+
+    client = pi_sidecar_client.SidecarClient(base_url="http://sidecar.invalid")
+    client._client = httpx.AsyncClient(
+        base_url="http://sidecar.invalid", transport=httpx.MockTransport(_handle)
+    )
+    monkeypatch.setattr(ai_client, "_prompt_safely", unexpected_prompt)
+    try:
+        real_call = _bind_internal_call_ai(monkeypatch, client)
+        task = asyncio.create_task(
+            real_call("hello", ai_provider="openai", ai_model="model", tools=[])
+        )
+        await create_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        # Repeated cancellation while create is still in flight must still finish cleanup.
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        allow_create_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await client.close()
+
+    assert prompt_called is False
+    assert [(r.method, r.url.path) for r in requests] == [
+        ("POST", "/sessions"),
+        ("POST", "/sessions/s-cancel-during-create/abort"),
+        ("DELETE", "/sessions/s-cancel-during-create"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_completed_turn_over_2048_chars_and_unusable_turns(
     initialized_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
