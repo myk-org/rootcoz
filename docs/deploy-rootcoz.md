@@ -1,6 +1,6 @@
 # Deploying RootCoz
 
-> **Note:** The Helm chart bootstraps RootCoz itself. Configure Jenkins, Jira, GitHub, Report Portal, and other runtime settings in the UI after first login. See [Configuration Reference](configuration-reference.html) and [Managing Users and Server Settings](manage-users-and-server-settings.html) for details.
+> **Note:** The Helm chart bootstraps RootCoz itself. Configure Jenkins, Jira, GitHub, Report Portal, and other runtime settings in the UI after first login. See [Configuration Reference](configuration-reference.html), [Managing Users and Server Settings](manage-users-and-server-settings.html), and [Configure Jenkins and build artifacts](configure-jenkins.html) for details.
 
 
 > **Warning:** The Helm chart is single-replica and expects one persistent volume. Enable either `route` or `ingress`, not both.
@@ -608,6 +608,7 @@ kubectl exec -n rootcoz deploy/rootcoz -- python -c \
 
 - [Quickstart](quickstart.html)
 - [Configuration Reference](configuration-reference.html)
+- [Configure Jenkins and build artifacts](configure-jenkins.html)
 - [Managing Users and Server Settings](manage-users-and-server-settings.html)
 - [API Endpoint Reference](api-reference.html)
 - [Submitting Analyses](submit-analyses.html)

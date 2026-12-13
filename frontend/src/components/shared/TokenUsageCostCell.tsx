@@ -2,6 +2,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import {
   formatCostCell,
   isPartial,
+  isValidCost,
   lowerBoundSentence,
   LOWER_BOUND_FALLBACK_NOTE,
 } from '@/lib/usageCost'
@@ -12,7 +13,7 @@ import {
 export function CostCell({ cost, partial, className, pricedCalls, totalCalls }: { cost: number | null; partial?: boolean | number; className?: string; pricedCalls?: number; totalCalls?: number }) {
   // A marker next to a figure we cannot show would claim a floor exists when
   // nothing is displayed at all, so an unavailable cost carries no marker.
-  const numericPartial = isPartial(partial) && cost != null
+  const numericPartial = isPartial(partial) && isValidCost(cost)
   return (
     <span className={className}>
       {formatCostCell(cost)}

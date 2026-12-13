@@ -13,7 +13,7 @@ interface ChatMarkdownProps {
   className?: string
 }
 
-const ARTIFACT_URL_PATTERN = '/api/admin-chat/artifacts/'
+const ARTIFACT_URL_RE = /^\/api\/admin-chat\/artifacts\/[A-Za-z0-9_-]+$/
 
 export function ChatMarkdown({ content, allowArtifactLinks = true, allowImages = true, className }: ChatMarkdownProps) {
   return (
@@ -32,10 +32,10 @@ export function ChatMarkdown({ content, allowArtifactLinks = true, allowImages =
         remarkPlugins={[remarkGfm]}
         components={{
           a: ({ href, children }) => {
-            if (!href || !isSafeHref(href)) {
+            if (!href) {
               return <span>{children}</span>
             }
-            if (allowArtifactLinks && href.startsWith(ARTIFACT_URL_PATTERN)) {
+            if (allowArtifactLinks && ARTIFACT_URL_RE.test(href)) {
               return (
                 <a
                   href={href}
@@ -48,6 +48,9 @@ export function ChatMarkdown({ content, allowArtifactLinks = true, allowImages =
                   {children}
                 </a>
               )
+            }
+            if (!isSafeHref(href)) {
+              return <span>{children}</span>
             }
             return (
               <a href={href} target="_blank" rel="noopener noreferrer">

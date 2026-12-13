@@ -137,7 +137,7 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
   The required fields for the selected mode are not filled in. Jenkins needs both `Job Name` and a positive `Build Number`; Prow needs a valid `Job Name` and a numeric `Build ID`; the XML modes need non-empty XML content.
 
 - **A Jenkins or Prow submission fails immediately.**  
-  The server could not reach CI. Check `Jenkins URL`, `Jenkins User`, and `Jenkins Password / Token`, or `Prow URL` and `GCS Bucket`, either in the form or in the server environment variables.
+  The server could not reach CI. Check `Jenkins URL`, `Jenkins User`, and `Jenkins Password / Token`, or `Prow URL` and `GCS Bucket`, either in the form or in the server environment variables. For Jenkins authentication, permissions, and artifacts, see [Configure Jenkins and build artifacts](configure-jenkins.html).
 
 - **The Prow job fails to find artifacts.**  
   Leave `GCS Prefix` empty so RootCoz resolves it, and confirm the `GCS Bucket` actually holds the build. Source-level problems such as denied GCS access are shown under `Source Warnings` on the status page rather than failing the run outright.
@@ -150,6 +150,7 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
 
 ## Related Pages
 - [Quickstart](quickstart.html)
+- [Configure Jenkins and build artifacts](configure-jenkins.html)
 - [Tracking Analysis Progress](track-analysis-progress.html)
 - [Reviewing and Classifying Failures](review-and-classify-failures.html)
 - [Configuring Analysis Context](configure-analysis-context.html)

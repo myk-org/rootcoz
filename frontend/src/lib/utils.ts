@@ -7,8 +7,10 @@ export function cn(...inputs: ClassValue[]) {
 
 /** Clamp a string to an integer within [min, max], returning fallback on invalid input. */
 export function toIntInRange(value: string, min: number, max: number, fallback: number): number {
-  const n = Number(value)
-  if (!value || Number.isNaN(n)) return fallback
+  const trimmed = value.trim()
+  if (!trimmed) return fallback
+  const n = Number(trimmed)
+  if (!Number.isFinite(n)) return fallback
   return Math.max(min, Math.min(max, Math.floor(n)))
 }
 
@@ -55,11 +57,13 @@ export function parseApiTimestamp(ts: string): Date {
   if (typeof ts !== 'string') return new Date(Number.NaN)
   const trimmed = ts.trim()
   if (!trimmed) return new Date(Number.NaN)
-  // Normalize: replace space separator with T, then append Z only when no
-  // timezone offset is present.  The regex handles Z, +HH:MM, -HH:MM, +HHMM,
-  // -HHMM, and bare +HH/-HH offsets.
-  let normalized = trimmed.includes('T') ? trimmed : trimmed.replace(' ', 'T')
-  if (!/(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$/.test(normalized)) {
+  // Normalize: replace SQLite space separator between date and time with T,
+  // expand bare +HH/-HH offsets to +HH:00/-HH:00 (V8 rejects 2-digit offsets),
+  // and append Z when a time component has no timezone offset.
+  let normalized = trimmed.replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T')
+  if (/[Tt].*[+-]\d{2}$/.test(normalized)) {
+    normalized += ':00'
+  } else if (/[Tt]/.test(normalized) && !/(?:[Zz]|[+-]\d{2}:?\d{2})$/.test(normalized)) {
     normalized += 'Z'
   }
   return new Date(normalized)
@@ -67,7 +71,14 @@ export function parseApiTimestamp(ts: string): Date {
 
 /** Extract a human-readable repository name from a Git URL. */
 export function repoNameFromUrl(url: string): string {
-  return url.replace(/\/$/, '').split('/').pop()?.replace(/\.git$/, '') || 'repo'
+  const stripped = url.trim().split(/[?#]/, 1)[0].replace(/\/+$/, '')
+  if (!stripped) return 'repo'
+  const tail = stripped.includes('://')
+    ? stripped.split('/').pop()
+    : stripped.split(/[/:]/).pop()
+  // Match backend repo_name_from_url() (removesuffix(".git")) so workspace
+  // checkout directory names stay aligned with autoLink repo prefixes.
+  return tail?.replace(/\.git$/, '') || 'repo'
 }
 
 /** Safely format a timestamp string for display, returning a dash for invalid values. */
@@ -114,12 +125,15 @@ export function ciSourceLabel(requestParams?: { [key: string]: unknown }): strin
 export const PROW_JOB_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
 export const PROW_BUILD_ID_RE = /^[0-9]+$/
 
-/** Sanitize an http(s) URL: strip userinfo, reject other schemes. */
+/** Sanitize an http(s) URL: strip userinfo, reject other schemes, shorthands, and control chars. */
 export function sanitizeHttpHref(raw: string | null | undefined): string | null {
-  if (!raw) return null
+  if (!raw || /[\p{Cc}\p{Cf}]/u.test(raw)) return null
+  const trimmed = raw.trim()
+  if (!trimmed || !/^https?:\/\/[^/\\]/i.test(trimmed)) return null
   try {
-    const url = new URL(raw)
+    const url = new URL(trimmed)
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    if (!url.hostname) return null
     url.username = ''
     url.password = ''
     return url.toString()

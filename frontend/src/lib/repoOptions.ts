@@ -1,7 +1,7 @@
 import { repoNameFromUrl } from '@/lib/utils'
 
 export interface RepoEntry {
-  name: string
+  name?: string
   url: string
   ref?: string
 }
@@ -91,7 +91,7 @@ export function buildRepoOptions(repos?: RepoEntry[]): RepoOption[] {
   }> = []
 
   for (const repo of repos) {
-    const rawUrl = repo.url.trim()
+    const rawUrl = (repo.url ?? '').trim()
     if (!rawUrl) continue
     const normalizedUrl = normalizeRepoUrl(rawUrl)
     const normalizedRef = (repo.ref ?? '').trim()
@@ -102,7 +102,7 @@ export function buildRepoOptions(repos?: RepoEntry[]): RepoOption[] {
       value,
       normalizedUrl,
       normalizedRef,
-      name: repo.name.trim() || repoNameFromUrl(rawUrl),
+      name: (repo.name ?? '').trim() || repoNameFromUrl(rawUrl),
       url: repo.url,
       ref: repo.ref,
     })

@@ -78,6 +78,18 @@ describe('TokenUsageBadge partial cost', () => {
     if (rejectPlus) expect(badge.textContent).not.toContain('+')
     if (rejectText) expect(badge.textContent).not.toContain(rejectText)
   })
+
+  it('counts invalid non-null call prices as excluded in the lower-bound tooltip', async () => {
+    renderBadge(usage({
+      total_cost_usd: 0.2,
+      cost_partial: false,
+      calls: [pricedCall(0.3), pricedCall(-0.1), pricedCall(null)] as TokenUsageSummary['calls'],
+    }))
+    const trigger = screen.getByText(/100 in \/ 50 out/)
+    expect(trigger).toHaveTextContent('$0.30+')
+    fireEvent.focus(trigger)
+    expect((await screen.findAllByText(/2 of 3 calls had no recorded price/)).length).toBeGreaterThan(0)
+  })
 })
 
 describe('CostCell lower-bound marker', () => {
@@ -94,6 +106,10 @@ describe('CostCell lower-bound marker', () => {
     {
       name: 'renders an unavailable cost as unavailable, with no floor to mark',
       cost: null, partial: true, priced: 1, total: 3, marker: false, text: 'Unavailable',
+    },
+    {
+      name: 'renders a negative cost as unavailable, with no floor to mark',
+      cost: -0.5, partial: true, priced: 1, total: 3, marker: false, text: 'Unavailable',
     },
     { name: 'shows no marker for a complete numeric cost', cost: 0.10, partial: false, marker: false },
   ])('$name', ({ cost, partial, priced, total, marker, text }) => {

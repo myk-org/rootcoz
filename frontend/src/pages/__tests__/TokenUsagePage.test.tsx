@@ -680,4 +680,86 @@ describe('UserTokenUsagePage (user mode)', () => {
       expect(screen.getByTestId('loc').textContent).toContain('group_by=provider')
     })
   })
+
+  it('refetches job details instead of replaying stale cached calls after switching group_by', async () => {
+    let jobPhase = 1
+    mockApiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/user/token-usage/job-uuid-1')) {
+        const records =
+          jobPhase === 1
+            ? [
+                { call_type: 'primary', input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.1, duration_ms: 100 },
+                { call_type: 'peer', input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: null, duration_ms: 100 },
+              ]
+            : [
+                { call_type: 'primary', input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.1, duration_ms: 100 },
+                { call_type: 'peer', input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: null, duration_ms: 100 },
+                { call_type: 'peer', input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: null, duration_ms: 100 },
+              ]
+        return Promise.resolve({ job_id: 'job-uuid-1', records })
+      }
+      if (url.includes('group_by=job')) {
+        const callCount = jobPhase === 1 ? 2 : 3
+        return Promise.resolve(
+          makeUsageResponse({
+            breakdown: [
+              {
+                group_key: 'job-uuid-1',
+                call_count: callCount,
+                input_tokens: callCount * 100,
+                output_tokens: callCount * 50,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cache_hit_pct: 0,
+                share_pct: 100,
+                cost_usd: 0.1,
+                priced_calls: 1,
+                cost_partial: true,
+                avg_duration_ms: 100,
+                job_name: 'mtv-e2e',
+                build_number: 42,
+              },
+            ],
+          }),
+        )
+      }
+      return defaultMockRouter(url)
+    })
+
+    render(
+      <MemoryRouter>
+        <UserTokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('claude / sonnet')).toBeDefined())
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Job' }))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('mtv-e2e #42')).toBeDefined())
+
+    // Expand once (2 calls cached)
+    fireEvent.click(within(screen.getByRole('table')).getByText('mtv-e2e #42'))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('Peer Debate')).toBeDefined())
+
+    // Job gains a 3rd call; switch group_by away and back
+    jobPhase = 2
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Model' }))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('claude / sonnet')).toBeDefined())
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Group by' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Job' }))
+    await waitFor(() => expect(within(screen.getByRole('table')).getByText('mtv-e2e #42')).toBeDefined())
+
+    // Re-expanding must fetch fresh details and preserve the 3-call total
+    fireEvent.click(within(screen.getByRole('table')).getByText('mtv-e2e #42'))
+    await waitFor(() => {
+      const detailCalls = mockApiGet.mock.calls.filter(([u]) =>
+        String(u).startsWith('/api/user/token-usage/job-uuid-1'),
+      )
+      expect(detailCalls).toHaveLength(2)
+      const parentRow = within(screen.getByRole('table')).getByText('mtv-e2e #42').closest('tr')!
+      expect(within(parentRow).getAllByRole('cell')[1].textContent).toBe('3')
+    })
+  })
 })

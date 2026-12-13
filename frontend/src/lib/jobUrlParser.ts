@@ -26,6 +26,15 @@ const GCS_PREFIX_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/
 const PR_NUM_RE = /^[0-9]+$/
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/
 const JENKINS_CONTEXT_FORBIDDEN_RE = /\s|[?#]/
+const PROW_BUILD_FILES = new Set([
+  'build-log.txt',
+  'started.json',
+  'finished.json',
+  'prowjob.json',
+  'podinfo.json',
+  'clone-records.json',
+  'clone-log.txt',
+])
 
 function safeDecodeSegment(seg: string): string | null {
   if (!seg) return null
@@ -77,6 +86,7 @@ function parseProwSegments(
   let requireKnownRoot = true
 
   if (shape.isDirectGcs) {
+    if (url.port !== '') return null
     bucket = segments[0]
     prefixSegments = segments.slice(1)
   } else if (shape.isViewGs) {
@@ -118,9 +128,33 @@ function parseProwSegments(
     }
   } else {
     if (requireKnownRoot || prefixSegments.length < 3) return null
-    prowJobName = prefixSegments[prefixSegments.length - 2]
-    buildId = prefixSegments[prefixSegments.length - 1]
-    matchedSegments = prefixSegments
+    let baseSegments = prefixSegments
+    const endsWithJobAndBuild =
+      PROW_JOB_NAME_RE.test(prefixSegments[prefixSegments.length - 2]) &&
+      PROW_BUILD_ID_RE.test(prefixSegments[prefixSegments.length - 1])
+    if (!endsWithJobAndBuild) {
+      let searchFrom = 3
+      while (searchFrom < prefixSegments.length) {
+        const idx = prefixSegments.indexOf('artifacts', searchFrom)
+        if (idx === -1) break
+        if (PROW_BUILD_ID_RE.test(prefixSegments[idx - 1])) {
+          baseSegments = prefixSegments.slice(0, idx)
+          break
+        }
+        searchFrom = idx + 1
+      }
+      if (
+        baseSegments === prefixSegments &&
+        baseSegments.length >= 4 &&
+        PROW_BUILD_FILES.has(baseSegments[baseSegments.length - 1]) &&
+        PROW_BUILD_ID_RE.test(baseSegments[baseSegments.length - 2])
+      ) {
+        baseSegments = baseSegments.slice(0, -1)
+      }
+    }
+    prowJobName = baseSegments[baseSegments.length - 2]
+    buildId = baseSegments[baseSegments.length - 1]
+    matchedSegments = baseSegments
   }
 
   if (!PROW_JOB_NAME_RE.test(prowJobName)) return null

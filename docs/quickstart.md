@@ -112,13 +112,14 @@ XML submissions open the result directly. Jenkins and Prow submissions open a li
 - If `docker compose up -d` fails with `AI_PROVIDER is required` or `AI_MODEL is required`, add both values to `.env` and start again.
 - If you can log in but do not see `New Analysis`, your account is not `operator` or `admin`. Set `DEFAULT_USER_ROLE=operator` for a local trial or ask an admin to change your role.
 - If registration succeeds but RootCoz says your account is awaiting approval, either disable approval for the local quickstart with `REQUIRE_APPROVAL=false` or have an admin approve the account.
-- If a Jenkins submission fails immediately, verify `JENKINS_URL`, `JENKINS_USER`, and `JENKINS_PASSWORD`, or enter them directly on the form for that run.
+- If a Jenkins submission fails immediately, verify `JENKINS_URL`, `JENKINS_USER`, and `JENKINS_PASSWORD`, or enter them directly on the form for that run. For service accounts, API tokens, permissions, and build artifacts, see [Configure Jenkins and build artifacts](configure-jenkins.html).
 - If a Prow submission fails immediately, provide `Prow URL` and `GCS Bucket` in the form or set `PROW_URL` and `GCS_BUCKET` in `.env` before restarting.
 - If an XML submission ends as `failed` with a parse error, you pasted or uploaded something that is not JUnit XML — console output or an HTML error page will not parse. If instead it completes with nothing to analyze, the XML was valid but contained no failing tests. RootCoz only analyzes failures and errors from the XML.
 
 ## Related Pages
 
 - [Deploying RootCoz](deploy-rootcoz.html)
+- [Configure Jenkins and build artifacts](configure-jenkins.html)
 - [Submitting Analyses](submit-analyses.html)
 - [Configuring Analysis Context](configure-analysis-context.html)
 - [Tracking Analysis Progress](track-analysis-progress.html)

@@ -211,6 +211,45 @@ describe('stageBreakdown', () => {
     expect(stageBreakdown(null)).toEqual([])
     expect(stageBreakdown(undefined)).toEqual([])
   })
+
+  it('conserves totals across stages and guards negative/non-finite call entries', () => {
+    const calls: TokenUsageEntry[] = [
+      call({ call_type: 'primary', input_tokens: 100, output_tokens: 50, cache_read_tokens: 20, cache_write_tokens: 10, total_tokens: 150, cost_usd: 0.2, success: true }),
+      call({ call_type: 'primary', input_tokens: 40, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 50, cost_usd: 0.1, success: false }),
+      call({ call_type: 'peer', input_tokens: -5, output_tokens: Number.NaN, cache_read_tokens: Number.POSITIVE_INFINITY, cache_write_tokens: -2, total_tokens: Number.NaN, cost_usd: -0.5, success: false }),
+      call({ call_type: '', input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 15, cost_usd: Number.NaN, success: true }),
+    ]
+    const stages = stageBreakdown(usageSummary(calls))
+    const sum = (fn: (s: typeof stages[number]) => number) => stages.reduce((acc, s) => acc + fn(s), 0)
+
+    expect(stages.map(s => s.callType)).toEqual(['primary', 'peer', 'unknown'])
+    expect(sum(s => s.calls)).toBe(calls.length)
+    expect(sum(s => s.inputTokens)).toBe(150)
+    expect(sum(s => s.outputTokens)).toBe(65)
+    expect(sum(s => s.cacheReadTokens)).toBe(20)
+    expect(sum(s => s.cacheWriteTokens)).toBe(10)
+    expect(sum(s => s.totalTokens)).toBe(215)
+    expect(sum(s => s.costUsd ?? 0)).toBeCloseTo(0.3)
+    expect(sum(s => s.failedCalls)).toBe(2)
+    expect(sum(s => s.failedCostUsd ?? 0)).toBeCloseTo(0.1)
+
+    for (const s of stages) {
+      expect(s.failedCalls).toBeGreaterThanOrEqual(0)
+      expect(s.failedCalls).toBeLessThanOrEqual(s.calls)
+      expect(s.failedCostUsd ?? 0).toBeGreaterThanOrEqual(0)
+      expect(s.failedCostUsd ?? 0).toBeLessThanOrEqual(s.costUsd ?? 0)
+    }
+    const peerStage = stages.find(s => s.callType === 'peer')!
+    expect(peerStage.partial).toBe(true)
+    expect(peerStage.failedPartial).toBe(true)
+
+    const [overflowStage] = stageBreakdown(usageSummary([
+      call({ call_type: 'primary', cost_usd: Number.MAX_VALUE, success: false }),
+      call({ call_type: 'primary', cost_usd: Number.MAX_VALUE, success: false }),
+    ]))
+    expect(overflowStage.costUsd).toBeNull()
+    expect(overflowStage.failedCostUsd).toBeNull()
+  })
 })
 
 describe('primaryGroups', () => {
@@ -444,8 +483,57 @@ describe('spendAverages', () => {
     { name: 'is N/A when no group has a known cost', run: () => spendAverages({ total_cost_usd: 0.5 }, 1, primaryGroups(result({ failures: [failure()] })), []), expected: { costPerUniqueGroup: null } },
     { name: 'averages peer cost only over debates with a known cost', run: () => spendAverages({ total_cost_usd: 0.5 }, 1, groups, singlePeerDebate()), expected: { debatedGroups: 1, peerCostPerDebatedGroup: 0.4, peersWithKnownCost: 1 } },
     { name: 'reports the peer denominator as debates with a known cost', run: () => spendAverages({ total_cost_usd: 0.9 }, 2, groups, [...singlePeerDebate(), ...unpricedPeerDebate()]), expected: { debatedGroups: 2, peersWithKnownCost: 1, peerCostPerDebatedGroup: 0.4 } },
+    { name: 'returns null per-failing-test cost for negative, NaN, and infinite denominators', run: () => spendAverages({ total_cost_usd: 0.5 }, -3, groups, []), expected: { costPerFailingTest: null } },
+    { name: 'returns null per-failing-test cost for NaN denominator', run: () => spendAverages({ total_cost_usd: 0.5 }, Number.NaN, groups, []), expected: { costPerFailingTest: null } },
+    { name: 'returns null per-failing-test cost for infinite denominator', run: () => spendAverages({ total_cost_usd: 0.5 }, Number.POSITIVE_INFINITY, groups, []), expected: { costPerFailingTest: null } },
+    {
+      name: 'excludes invalid group and peer costs without poisoning averages or denominator bounds',
+      run: () => spendAverages(
+        { total_cost_usd: Number.NaN },
+        2,
+        [...groups, ...primaryGroups(result({ failures: [failure({ error_signature: 'bad', token_usage: summary({ total_cost_usd: Number.NaN }) })] }))],
+        [
+          ...singlePeerDebate(),
+          { key: 'bad', childLabel: '', testName: 'bad', siblingCount: 0, rounds: [], costUsd: Number.NaN, partial: false, attributedRounds: 1 },
+          { key: 'neg', childLabel: '', testName: 'neg', siblingCount: 0, rounds: [], costUsd: -1, partial: false, attributedRounds: 1 },
+        ],
+      ),
+      expected: {
+        costPerFailingTest: null,
+        costPerUniqueGroup: 0.2,
+        totalGroups: 3,
+        groupsWithKnownCost: 1,
+        groupsWithFloorCost: 0,
+        peerCostPerDebatedGroup: 0.4,
+        debatedGroups: 3,
+        peersWithKnownCost: 1,
+        peersWithFloorCost: 0,
+      },
+    },
+    {
+      name: 'returns null averages when summed group or peer costs overflow to Infinity',
+      run: () => spendAverages(
+        { total_cost_usd: Number.MAX_VALUE },
+        0.1,
+        [
+          ...primaryGroups(result({ failures: [failure({ error_signature: 'max1', token_usage: summary({ total_cost_usd: Number.MAX_VALUE }) })] })),
+          ...primaryGroups(result({ failures: [failure({ error_signature: 'max2', token_usage: summary({ total_cost_usd: Number.MAX_VALUE }) })] })),
+        ],
+        [
+          { key: 'p1', childLabel: '', testName: 'p1', siblingCount: 0, rounds: [], costUsd: Number.MAX_VALUE, partial: false, attributedRounds: 1 },
+          { key: 'p2', childLabel: '', testName: 'p2', siblingCount: 0, rounds: [], costUsd: Number.MAX_VALUE, partial: false, attributedRounds: 1 },
+        ],
+      ),
+      expected: {
+        costPerFailingTest: null,
+        costPerUniqueGroup: null,
+        peerCostPerDebatedGroup: null,
+      },
+    },
   ])('$name', ({ run, expected: exp }) => {
     const averages = run()
+    expect(averages.groupsWithKnownCost + averages.groupsWithFloorCost).toBeLessThanOrEqual(averages.totalGroups)
+    expect(averages.peersWithKnownCost + averages.peersWithFloorCost).toBeLessThanOrEqual(averages.debatedGroups)
     const asRecord = averages as unknown as Record<string, number | null>
     for (const [key, value] of Object.entries(exp)) {
       if (value === null) expect(asRecord[key]).toBeNull()
