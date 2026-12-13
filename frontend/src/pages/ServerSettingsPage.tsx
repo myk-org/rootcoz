@@ -2453,7 +2453,7 @@ export function ServerSettingsPage() {
       // settings in server declaration order first, so a search that matches
       // only one exporter cannot reorder the sections alphabetically.
       // A section whose only setting owns a card instead of a row (an auth
-      // mode) also gets its block, so its card and state badge stay reachable.
+      // mode) also gets its block, so its card stays reachable.
       for (const s of settings) {
         if (!s.section || !s.section_collapsible || collapsible.has(s.section)) continue
         collapsible.set(s.section, { label: s.section_label || s.section, rows: [] })
@@ -2495,7 +2495,6 @@ export function ServerSettingsPage() {
 
       const hasAboveCollapsible = ungrouped.length > 0 || nonCollapsible.size > 0
       const isSsoProviderCategory = category === 'Auth & Security'
-      const showStatusBadge = isSsoProviderCategory || category === 'Results exporters'
 
       return (
         <>
@@ -2530,28 +2529,32 @@ export function ServerSettingsPage() {
               ? !(activeSearchCollapsed?.has(id) ?? false)
               : expandedSections.has(id)
             // The auth mode owns no row of its own, so it must only render and
-            // count toward the section's at-a-glance state when in view.
+            // count toward the section's settings count when in view.
             const showGreenwaveAuthCard = id === 'greenwave' && Boolean(greenwaveAuthInView)
             const enableGreenwaveRow =
               id === 'greenwave' ? rows.find((r) => r.key === 'enable_greenwave') : undefined
             const remainingRows = enableGreenwaveRow
               ? rows.filter((r) => r.key !== 'enable_greenwave')
               : rows
-            const stateRows =
-              showGreenwaveAuthCard && greenwaveAuthInView ? [...rows, greenwaveAuthInView] : rows
-            const setCount = stateRows.filter((r) => r.is_set ?? Boolean(r.value)).length
-            const badgeClass =
-              setCount === stateRows.length && stateRows.length > 0
-                ? 'border-signal-green/30 bg-signal-green/10 text-signal-green'
-                : setCount > 0
-                  ? 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber'
-                  : 'border-border-muted bg-surface-elevated text-text-tertiary'
-            const badgeText =
-              setCount === stateRows.length && stateRows.length > 0
-                ? 'Configured'
-                : setCount > 0
-                  ? `Partial (${setCount}/${stateRows.length})`
-                  : 'Not configured'
+            const settingCount = rows.length + (showGreenwaveAuthCard ? 1 : 0)
+            const ssoBadge = isSsoProviderCategory
+              ? (() => {
+                  const setCount = rows.filter((r) => r.is_set ?? Boolean(r.value)).length
+                  const badgeClass =
+                    setCount === rows.length && rows.length > 0
+                      ? 'border-signal-green/30 bg-signal-green/10 text-signal-green'
+                      : setCount > 0
+                        ? 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber'
+                        : 'border-border-muted bg-surface-elevated text-text-tertiary'
+                  const badgeText =
+                    setCount === rows.length && rows.length > 0
+                      ? 'Configured'
+                      : setCount > 0
+                        ? `Partial (${setCount}/${rows.length})`
+                        : 'Not configured'
+                  return { badgeClass, badgeText }
+                })()
+              : null
             const containerClass = hasAboveCollapsible
               ? 'mt-4'
               : index > 0
@@ -2602,14 +2605,14 @@ export function ServerSettingsPage() {
                     </span>
                     {!isSsoProviderCategory && (
                       <span className="text-xs text-text-tertiary">
-                        ({stateRows.length} {stateRows.length === 1 ? 'setting' : 'settings'})
+                        ({settingCount} {settingCount === 1 ? 'setting' : 'settings'})
                       </span>
                     )}
-                    {showStatusBadge && (
+                    {ssoBadge && (
                       <span
-                        className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+                        className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${ssoBadge.badgeClass}`}
                       >
-                        {badgeText}
+                        {ssoBadge.badgeText}
                       </span>
                     )}
                   </button>

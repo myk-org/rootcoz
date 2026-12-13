@@ -3102,13 +3102,13 @@ describe('ServerSettingsPage Results exporters sections', () => {
     await openExportersTab()
 
     const labels = sectionButtons().map((b) =>
-      b.textContent
-        ?.replace(/\s*\(\d+ settings?\)/, '')
-        .replace(/Not configured|Partial \(\d+\/\d+\)|Configured/, '')
-        .trim(),
+      b.textContent?.replace(/\s*\(\d+ settings?\)/, '').trim(),
     )
     expect(labels).toEqual(['Datadog', 'Greenwave', 'Report Portal'])
-    for (const btn of sectionButtons()) expect(btn).toHaveAttribute('aria-expanded', 'false')
+    for (const btn of sectionButtons()) {
+      expect(btn).toHaveAttribute('aria-expanded', 'false')
+      expect(within(btn).queryByText(/Configured|Partial|Not configured/)).toBeNull()
+    }
 
     // Nothing of an exporter is rendered until its section is opened — not
     // even the Greenwave auth method card, which owns its own setting.
@@ -3152,7 +3152,6 @@ describe('ServerSettingsPage Results exporters sections', () => {
     expect(greenwaveAuthSelect()).toBeInTheDocument()
     expect(shown('greenwave_url')).toBe(false)
     expect(greenwave).toHaveTextContent('(1 setting)')
-    expect(greenwave).toHaveTextContent('Not configured')
   })
 
   it('counts only the settings in view on the section header', async () => {
@@ -3169,7 +3168,6 @@ describe('ServerSettingsPage Results exporters sections', () => {
     expect(screen.queryByRole('combobox', { name: /Greenwave auth method/ })).toBeNull()
     expect(section).toHaveTextContent('(1 setting)')
     expect(section).not.toHaveTextContent('(2 settings)')
-    expect(section).toHaveTextContent('Configured')
   })
 
   it('keeps the section order when the search matches the auth mode plus another exporter', async () => {
@@ -3195,7 +3193,7 @@ describe('ServerSettingsPage Results exporters sections', () => {
 
     await waitFor(() => expect(sectionButtons()).toHaveLength(2))
     const labels = sectionButtons().map((b) =>
-      b.textContent?.replace(/\s*\(\d+ settings?\)/, '').replace(/Not configured|Partial \(\d+\/\d+\)|Configured/, '').trim(),
+      b.textContent?.replace(/\s*\(\d+ settings?\)/, '').trim(),
     )
     expect(labels).toEqual(['Greenwave', 'Report Portal'])
   })
