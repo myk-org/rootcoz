@@ -2995,6 +2995,52 @@ async def _stream_prompt_safely(
     return result
 
 
+_PENDING_CANCELLED_CLEANUPS: set[asyncio.Task[None]] = set()
+
+
+async def _abort_and_delete_cancelled_session(
+    client: SidecarClient, session_id: str
+) -> None:
+    """Best-effort abort then delete a sidecar session after cancellation."""
+    try:
+        await client.abort(session_id)
+    except Exception:  # noqa: BLE001 - best-effort abort before delete
+        logger.debug(
+            "Unable to abort cancelled AI session %s before delete",
+            session_id,
+        )
+    try:
+        await delete_ai_session(client, session_id)
+    except Exception:  # noqa: BLE001 - best-effort cleanup on cancel
+        logger.warning("Unable to clean up cancelled AI session")
+
+
+def _schedule_cancelled_create_cleanup(
+    client: SidecarClient, create_task: asyncio.Task[str]
+) -> None:
+    """Reap a session whose ``POST /sessions`` was still in flight on cancel
+    without blocking the cancelling caller (e.g. job deletion holding locks)."""
+
+    async def _reap() -> None:
+        try:
+            sid = await create_task
+        except asyncio.CancelledError:
+            create_task.cancel()
+            raise
+        except Exception:
+            logger.debug(
+                "In-flight AI session creation failed during cancellation",
+                exc_info=True,
+            )
+            return
+        if sid:
+            await _abort_and_delete_cancelled_session(client, sid)
+
+    reaper = asyncio.create_task(_reap())
+    _PENDING_CANCELLED_CLEANUPS.add(reaper)
+    reaper.add_done_callback(_PENDING_CANCELLED_CLEANUPS.discard)
+
+
 async def _await_shielded[T](task: asyncio.Task[T]) -> T:
     """Await *task* to completion even if the current task receives repeated cancellations."""
     while not task.done():
@@ -3038,17 +3084,7 @@ async def _run_session_prompt(
                 session_id = await asyncio.shield(create_task)
                 created = True
             except asyncio.CancelledError:
-                # Sidecar may already have persisted the session before disconnect;
-                # let the in-flight create finish so we capture its ID and delete it.
-                try:
-                    session_id = await _await_shielded(create_task)
-                    if session_id:
-                        created = True
-                except Exception:  # best-effort capture on cancel
-                    logger.debug(
-                        "In-flight AI session creation failed during cancellation",
-                        exc_info=True,
-                    )
+                _schedule_cancelled_create_cleanup(client, create_task)
                 raise
         if not session_id:
             raise ValueError("Missing AI session ID")
@@ -3077,23 +3113,10 @@ async def _run_session_prompt(
         result.transcript_session_id = session_id
     except asyncio.CancelledError:
         if created and session_id:
-            cancelled_session_id = session_id
-
-            async def _cleanup_cancelled() -> None:
-                try:
-                    await client.abort(cancelled_session_id)
-                except Exception:  # noqa: BLE001 - best-effort abort before delete
-                    logger.debug(
-                        "Unable to abort cancelled AI session %s before delete",
-                        cancelled_session_id,
-                    )
-                await delete_ai_session(client, cancelled_session_id)
-
-            cleanup_task = asyncio.create_task(_cleanup_cancelled())
-            try:
-                await _await_shielded(cleanup_task)
-            except Exception:  # noqa: BLE001 - best-effort cleanup on cancel
-                logger.warning("Unable to clean up cancelled AI session")
+            cleanup_task = asyncio.create_task(
+                _abort_and_delete_cancelled_session(client, session_id)
+            )
+            await _await_shielded(cleanup_task)
         raise
     except (
         httpx.HTTPError,

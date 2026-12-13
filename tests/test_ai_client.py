@@ -1202,6 +1202,8 @@ async def test_run_session_prompt_deletes_session_cancelled_during_create(
         base_url="http://sidecar.invalid", transport=httpx.MockTransport(_handle)
     )
     monkeypatch.setattr(ai_client, "_prompt_safely", unexpected_prompt)
+    pending_before = set(ai_client._PENDING_CANCELLED_CLEANUPS)
+    reapers: set[asyncio.Task[None]] = set()
     try:
         real_call = _bind_internal_call_ai(monkeypatch, client)
         task = asyncio.create_task(
@@ -1209,18 +1211,23 @@ async def test_run_session_prompt_deletes_session_cancelled_during_create(
         )
         await create_started.wait()
         task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done()
-        # Repeated cancellation while create is still in flight must still finish cleanup.
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done()
-        allow_create_finish.set()
+        # Cancellation must propagate immediately while POST /sessions is still
+        # blocked so callers (e.g. job deletion) never wait on sidecar setup.
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=1.0)
+        reapers = ai_client._PENDING_CANCELLED_CLEANUPS - pending_before
+        assert len(reapers) == 1
+        assert [(r.method, r.url.path) for r in requests] == [("POST", "/sessions")]
+
+        allow_create_finish.set()
+        await asyncio.gather(*reapers)
     finally:
+        allow_create_finish.set()
+        if reapers:
+            await asyncio.gather(*reapers, return_exceptions=True)
         await client.close()
 
+    assert reapers.isdisjoint(ai_client._PENDING_CANCELLED_CLEANUPS)
     assert prompt_called is False
     assert [(r.method, r.url.path) for r in requests] == [
         ("POST", "/sessions"),
