@@ -73,7 +73,11 @@ afterEach(() => {
   for (const id of liveTimers) rawClearTimeout(id)
   liveTimers.clear()
   localStorage.clear()
-  cleanup(); grant = true; currentRole = 'reviewer'; act(() => resetProviderCatalogCache()); get.mockReset(); post.mockReset(); remove.mockReset()
+  cleanup()
+  // A still-registered composer bar (or an unmount outside act) can leak the
+  // offset into the next test, so always drop it after the tree is gone.
+  document.documentElement.style.removeProperty('--bottom-bar-offset')
+  grant = true; currentRole = 'reviewer'; act(() => resetProviderCatalogCache()); get.mockReset(); post.mockReset(); remove.mockReset()
 })
 
 it.each([
@@ -2006,4 +2010,78 @@ it('ChatPage renders display_name and build number in header', async () => {
   expect(
     await screen.findByRole('heading', { name: 'Chat: cli-suite-8.3.3-ga-direct #310' }),
   ).toBeInTheDocument()
+})
+
+// The page chat's composer sits at the bottom of the viewport: its height
+// feeds --bottom-bar-offset so floating bottom-right controls lift above it.
+// The drawer support chat renders inside an overlay panel, so it must never
+// publish a height of its own nor disturb a page chat registered alongside it
+// (#794).
+const bottomBarOffset = () => document.documentElement.style.getPropertyValue('--bottom-bar-offset')
+
+it.each<{
+  variant: 'page' | 'drawer'
+  serverManagedModel: boolean
+  apiBasePath: string
+  sseTopic: string
+  afterMount: string
+  afterResize: string
+}>([
+  { variant: 'page', serverManagedModel: false, apiBasePath: '/api/chat/job', sseTopic: 'chat:job', afterMount: '69px', afterResize: '140px' },
+  { variant: 'page', serverManagedModel: false, apiBasePath: '/api/admin/chat', sseTopic: 'admin-chat', afterMount: '69px', afterResize: '140px' },
+  { variant: 'drawer', serverManagedModel: true, apiBasePath: '/api/admin/support-chat', sseTopic: 'support-chat', afterMount: '', afterResize: '' },
+])('keeps --bottom-bar-offset in sync with the $variant composer lifecycle ($apiBasePath)', ({ variant, serverManagedModel, apiBasePath, sseTopic, afterMount, afterResize }) => {
+  setup()
+  const renderChat = (path: string, topic: string, v: 'page' | 'drawer', managed: boolean) =>
+    render(
+      <ChatUI
+        variant={v}
+        serverManagedModel={managed}
+        apiBasePath={path}
+        sseTopic={topic}
+        header={<h1>Chat</h1>}
+        defaultProvider="openai"
+        defaultModel="gpt"
+      />,
+    )
+  // jsdom lays out every element at height 0, so the real useRegisterBottomBar
+  // would measure nothing: patch getBoundingClientRect only on the composer
+  // wrapper (a DIV whose first child is the composer FORM) and pass every other
+  // element through to the untouched implementation.
+  let composerHeight = 69
+  const realRect = HTMLElement.prototype.getBoundingClientRect
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.tagName === 'DIV' && this.firstElementChild?.tagName === 'FORM') {
+      return { width: 400, height: composerHeight, top: 0, left: 0, right: 400, bottom: composerHeight, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+    }
+    return realRect.call(this)
+  })
+  try {
+    const { unmount } = renderChat(apiBasePath, sseTopic, variant, serverManagedModel)
+    expect(bottomBarOffset()).toBe(afterMount)
+    composerHeight = 140
+    window.dispatchEvent(new Event('resize'))
+    expect(bottomBarOffset()).toBe(afterResize)
+    unmount()
+    expect(bottomBarOffset()).toBe('')
+
+    if (variant === 'drawer') {
+      // Mounted concurrently over an active page chat, the drawer neither
+      // overrides nor clears the page chat's offset — including on unmount.
+      composerHeight = 69
+      const page = renderChat('/api/chat/job', 'chat:job', 'page', false)
+      expect(bottomBarOffset()).toBe('69px')
+      // Mount the drawer taller than the page chat: if it (wrongly)
+      // registered, the max-based sync would lift the offset to 140px.
+      composerHeight = 140
+      const drawer = renderChat(apiBasePath, sseTopic, 'drawer', true)
+      expect(bottomBarOffset()).toBe('69px')
+      drawer.unmount()
+      expect(bottomBarOffset()).toBe('69px')
+      page.unmount()
+      expect(bottomBarOffset()).toBe('')
+    }
+  } finally {
+    rectSpy.mockRestore()
+  }
 })
