@@ -1610,31 +1610,48 @@ class TestFactorySettingsAndAutoPush:
 
     def test_settings_category_and_sensitive_registration(self):
         from rootcoz.settings_registry import (
-            DEFAULTS_HIDDEN_SETTINGS,
-            FIELD_TO_CATEGORY,
-            RESTART_REQUIRED_SETTINGS,
-            SENSITIVE_SETTINGS,
+            DEFAULTS_HIDDEN_SETTINGS as _DEFAULTS_HIDDEN_SETTINGS,
+        )
+        from rootcoz.settings_registry import (
+            FIELD_TO_CATEGORY as _FIELD_TO_CATEGORY,
+        )
+        from rootcoz.settings_registry import (
+            REGISTRY as _REGISTRY,
+        )
+        from rootcoz.settings_registry import (
+            RESTART_REQUIRED_SETTINGS as _RESTART_REQUIRED_SETTINGS,
+        )
+        from rootcoz.settings_registry import (
+            SENSITIVE_SETTINGS as _SENSITIVE_SETTINGS,
         )
 
-        for field in ("datadog_api_key", "datadog_app_key", "enable_datadog"):
-            assert FIELD_TO_CATEGORY[field] == "Datadog"
-        assert {"datadog_api_key", "datadog_app_key"} <= SENSITIVE_SETTINGS
+        assert "Results exporters" == _FIELD_TO_CATEGORY["datadog_api_key"]
+        assert "Results exporters" == _FIELD_TO_CATEGORY["datadog_app_key"]
+        assert _FIELD_TO_CATEGORY["enable_datadog"] == "Results exporters"
+        assert "datadog" == _REGISTRY["datadog_api_key"].section
+        assert "datadog" == _REGISTRY["datadog_app_key"].section
+        assert _REGISTRY["enable_datadog"].section == "datadog"
+        assert "datadog_api_key" in _SENSITIVE_SETTINGS
+        assert "datadog_app_key" in _SENSITIVE_SETTINGS
         for field in (
             "dd_push_classifications",
             "dd_push_rootcoz_url",
             "dd_push_tracker_links",
             "dd_allow_unreviewed_push",
         ):
-            assert FIELD_TO_CATEGORY[field] == "Datadog"
-            assert field in DEFAULTS_HIDDEN_SETTINGS
-            assert (
-                field not in SENSITIVE_SETTINGS
-                and field not in RESTART_REQUIRED_SETTINGS
-            )
-        assert FIELD_TO_CATEGORY["rp_allow_unreviewed_push"] == "Report Portal"
-        assert "rp_allow_unreviewed_push" in DEFAULTS_HIDDEN_SETTINGS
-        assert "rp_allow_unreviewed_push" not in SENSITIVE_SETTINGS
-        assert "rp_allow_unreviewed_push" not in RESTART_REQUIRED_SETTINGS
+            assert _FIELD_TO_CATEGORY[field] == "Results exporters", field
+            assert _REGISTRY[field].section == "datadog", field
+            # Same registries as the rp_push_* trio: hidden from the
+            # any-role defaults payload, not sensitive.
+            assert field in _DEFAULTS_HIDDEN_SETTINGS, field
+            assert field not in _SENSITIVE_SETTINGS, field
+            # Runtime-tunable: no restart needed.
+            assert field not in _RESTART_REQUIRED_SETTINGS, field
+        assert _FIELD_TO_CATEGORY["rp_allow_unreviewed_push"] == "Results exporters"
+        assert _REGISTRY["rp_allow_unreviewed_push"].section == "reportportal"
+        assert "rp_allow_unreviewed_push" in _DEFAULTS_HIDDEN_SETTINGS
+        assert "rp_allow_unreviewed_push" not in _SENSITIVE_SETTINGS
+        assert "rp_allow_unreviewed_push" not in _RESTART_REQUIRED_SETTINGS
 
     def test_app_key_encrypted_at_rest(self):
         """DO NOT CUT: Datadog keys are encrypted at rest."""

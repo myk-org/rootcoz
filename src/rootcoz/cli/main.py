@@ -10,7 +10,7 @@ import socket
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
@@ -31,7 +31,9 @@ from rootcoz.cli.config import (
 )
 from rootcoz.cli.output import print_output
 from rootcoz.config import (
+    MAX_GREENWAVE_TESTCASES,
     MAX_SAFE_BUILD_NUMBER,
+    MAX_WAIVER_TESTCASE_LEN,
     RESULTS_RETENTION_DAYS_MAX,
     SQLITE_INT_MAX,
     parse_additional_repos,
@@ -164,6 +166,14 @@ _ANALYZE_LABEL_OPTION = typer.Option(
     "--label",
     "-l",
     help="Job metadata label to merge on analyze (repeatable). Distinct from --tag.",
+)
+_WAIVER_TESTCASE_OPTION = typer.Option(
+    [],
+    "--waiver-testcase",
+    help=(
+        "WaiverDB gating testcase name to attach to this job (repeatable; "
+        "requires all 4 --waiver-* options)."
+    ),
 )
 
 # ---------------------------------------------------------------------------
@@ -1510,6 +1520,45 @@ def results_tests(
         typer.echo(f"\n  ... {remaining} more (use --offset {offset + limit})")
 
 
+@results_app.command("greenwave-status")
+def results_greenwave_status(
+    job_id: str = typer.Argument(help="Job ID to check WaiverDB waiver status for."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Show WaiverDB waiver status for a job's configured testcases."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_greenwave_status(job_id),
+        emit_output=False,
+    )
+    if _state.get("json", False):
+        return
+
+    typer.echo(f"Job ID: {data.get('job_id', job_id)}")
+    typer.echo(f"Subject type: {data.get('subject_type', '')}")
+    typer.echo(f"Subject identifier: {data.get('subject_identifier', '')}")
+    typer.echo(f"Product version: {data.get('product_version', '')}")
+    testcases = data.get("testcases") or []
+    if not testcases:
+        typer.echo("No testcases.")
+        return
+    typer.echo(f"Testcases ({len(testcases)}):")
+    for entry in testcases:
+        tc = sanitize_terminal_text(str(entry.get("testcase", "")))
+        if entry.get("waived"):
+            waiver_id = entry.get("waiver_id")
+            username = sanitize_terminal_text(str(entry.get("username") or "unknown"))
+            details = [
+                f"waiver #{waiver_id}" if waiver_id is not None else "waived",
+                f"by {username}",
+            ]
+            if timestamp := entry.get("timestamp"):
+                details.append(sanitize_terminal_text(str(timestamp)))
+            typer.echo(f"  [waived] {tc} ({', '.join(details)})")
+        else:
+            typer.echo(f"  [unwaived] {tc}")
+
+
 @results_app.command("full")
 def results_full(
     ctx: typer.Context,
@@ -1909,6 +1958,64 @@ def _emit_queued_output(data: dict[str, Any]) -> None:
         _echo_queued_job(data)
 
 
+def _build_waiver_payload(
+    *,
+    subject_type: str = "",
+    subject_identifier: str = "",
+    product_version: str = "",
+    testcases: Sequence[str] | None = None,
+) -> dict[str, Any] | None:
+    """Validate and build the optional ``waiver`` dict for analyze/submit."""
+    raw_testcases = list(testcases) if testcases is not None else []
+    if not (subject_type or subject_identifier or product_version or raw_testcases):
+        return None
+
+    st = subject_type.strip()
+    si = subject_identifier.strip()
+    pv = product_version.strip()
+
+    missing: list[str] = []
+    if not st:
+        missing.append("--waiver-subject-type")
+    if not si:
+        missing.append("--waiver-subject-identifier")
+    if not pv:
+        missing.append("--waiver-product-version")
+    if not raw_testcases:
+        missing.append("--waiver-testcase")
+    if missing:
+        raise click.UsageError(
+            "All 4 waiver options (--waiver-subject-type, "
+            "--waiver-subject-identifier, --waiver-product-version, "
+            f"--waiver-testcase) are required together; missing: {', '.join(missing)}."
+        )
+
+    if len(raw_testcases) > MAX_GREENWAVE_TESTCASES:
+        raise click.UsageError(
+            f"--waiver-testcase supports at most {MAX_GREENWAVE_TESTCASES} entries "
+            f"(got {len(raw_testcases)})."
+        )
+
+    cleaned_testcases: list[str] = []
+    for entry in raw_testcases:
+        cleaned = entry.strip()
+        if not cleaned:
+            raise click.UsageError("--waiver-testcase must not contain blank entries.")
+        if len(cleaned) > MAX_WAIVER_TESTCASE_LEN:
+            raise click.UsageError(
+                f"--waiver-testcase entries must be at most "
+                f"{MAX_WAIVER_TESTCASE_LEN} characters."
+            )
+        cleaned_testcases.append(cleaned)
+
+    return {
+        "subject_type": st,
+        "subject_identifier": si,
+        "product_version": pv,
+        "testcases": list(dict.fromkeys(cleaned_testcases)),
+    }
+
+
 @app.command()
 def analyze(
     ctx: typer.Context,
@@ -2074,6 +2181,31 @@ def analyze(
             "metadata-rules.yaml when unset)."
         ),
     ),
+    waiver_subject_type: str = typer.Option(
+        "",
+        "--waiver-subject-type",
+        help=(
+            "WaiverDB subject_type (e.g. 'koji_build', 'product-build'); "
+            "requires all 4 --waiver-* options."
+        ),
+    ),
+    waiver_subject_identifier: str = typer.Option(
+        "",
+        "--waiver-subject-identifier",
+        help=(
+            "WaiverDB subject_identifier (e.g. build NVR); "
+            "requires all 4 --waiver-* options."
+        ),
+    ),
+    waiver_product_version: str = typer.Option(
+        "",
+        "--waiver-product-version",
+        help=(
+            "WaiverDB product_version (e.g. 'rhel-9', 'my-product-4.2'); "
+            "requires all 4 --waiver-* options."
+        ),
+    ),
+    waiver_testcase: list[str] = _WAIVER_TESTCASE_OPTION,
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Submit an analysis job (Jenkins, JUnit XML file, Prow CI, or raw failures)."""
@@ -2268,6 +2400,15 @@ def analyze(
 
     if tags:
         extras["tags"] = tags
+
+    waiver_payload = _build_waiver_payload(
+        subject_type=waiver_subject_type,
+        subject_identifier=waiver_subject_identifier,
+        product_version=waiver_product_version,
+        testcases=waiver_testcase,
+    )
+    if waiver_payload is not None:
+        extras["waiver"] = waiver_payload
 
     # Raw test lists (type=raw only — API validates and rejects for other types)
     for raw_field, raw_json in (
@@ -3909,7 +4050,10 @@ def push_rp_cmd(
 def push_cmd(
     job_id: str = typer.Argument(help="Job ID to push results for."),
     plugin: str = typer.Option(
-        ..., "--plugin", "-p", help="Exporter plugin name (e.g. 'reportportal')."
+        ...,
+        "--plugin",
+        "-p",
+        help="Exporter plugin name: 'reportportal', 'datadog' or 'greenwave'.",
     ),
     child_job_name: str | None = typer.Option(
         None, "--child-job-name", help="Child job name (for pipeline child push)."
@@ -3919,9 +4063,41 @@ def push_cmd(
         "--child-build-number",
         help="Child build number (for pipeline child push).",
     ),
+    waiver_comment: str | None = typer.Option(
+        None,
+        "--waiver-comment",
+        help=(
+            "Optional additional WaiverDB comment. When non-empty, appended on "
+            "a new line after the admin-generated waiver comment rendered from "
+            "server GREENWAVE_DEFAULT_WAIVER_COMMENT. When omitted, uses "
+            "greenwave_waiver_comment from config.toml if configured; pass "
+            'blank ("") to suppress config.toml and send only the '
+            "admin-generated waiver comment."
+        ),
+    ),
+    testcase: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--testcase",
+            help=(
+                "Optional subset of gating testcase name(s) from the job's "
+                "waiver metadata to waive in WaiverDB (repeatable). Omit to "
+                "waive all testcases configured on the job."
+            ),
+        ),
+    ] = None,
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Push analysis results to an exporter plugin."""
+    cfg = _state.get("server_config")
+    if waiver_comment is not None:
+        effective_waiver_comment: str | None = waiver_comment.strip()
+    elif plugin == "greenwave":
+        effective_waiver_comment = (
+            (cfg.greenwave_waiver_comment or "").strip() if cfg else ""
+        ) or None
+    else:
+        effective_waiver_comment = None
     data = _run_client_command(
         json_output,
         lambda c: c.push_to_exporter(
@@ -3929,6 +4105,8 @@ def push_cmd(
             plugin,
             child_job_name=child_job_name,
             child_build_number=child_build_number,
+            waiver_comment=effective_waiver_comment,
+            testcase=list(testcase) if testcase else None,
         ),
         emit_output=False,
     )
@@ -5119,7 +5297,7 @@ def admin_settings_import(
 @admin_settings_app.command("test")
 def admin_settings_test(
     integration: str = typer.Argument(
-        help="Integration to test (jenkins, jira, github, reportportal, datadog, prow)."
+        help="Integration to test (jenkins, jira, github, reportportal, datadog, greenwave, prow)."
     ),
     json_output: bool = _JSON_OPTION,
 ) -> None:

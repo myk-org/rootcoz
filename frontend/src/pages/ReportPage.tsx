@@ -34,6 +34,7 @@ import { JobAttribution } from '@/components/shared/JobAttribution'
 import { ReAnalyzeDialog } from './report/ReAnalyzeDialog'
 import { ReportPortalButton } from './report/ReportPortalButton'
 import { DatadogButton } from './report/DatadogButton'
+import { GreenwaveButton } from './report/GreenwaveButton'
 import { TokenUsageBadge } from '@/components/shared/TokenUsageBadge'
 import { OriginJobBanner, ReanalyzedForwardBanner } from '@/components/shared/ReanalysisBanner'
 import { formatProviderLabel, formatProviderModelLabel } from '@/lib/providerCatalog'
@@ -161,6 +162,8 @@ function ReportContent() {
         datadog: exporters.find((e) => e.name === 'datadog')?.allow_unreviewed_push ?? false,
       },
     })
+    // Greenwave reads the same advertised exporter list.
+    dispatch({ type: 'SET_EXPORTERS', payload: exporters })
   }, [dispatch])
 
   const applyResultResponse = useCallback((resultRes: ResultResponse) => {
@@ -170,6 +173,8 @@ function ReportContent() {
       payload: {
         result: resultRes.result,
         metadata: resultRes.metadata ?? null,
+        childMetadata: resultRes.child_metadata ?? {},
+        waiver: resultRes.waiver ?? resultRes.result.waiver ?? null,
         createdAt: resultRes.created_at,
         completedAt: resultRes.completed_at ?? '',
         analysisStartedAt: resultRes.analysis_started_at ?? '',
@@ -486,6 +491,8 @@ function ReportContent() {
 
   const buildUrl = resolveBuildUrl(result)
   const buildDisplayId = resolveBuildDisplayId(result)
+  const hasRootFailures = (result.failures ?? []).length > 0
+  const showRootPushActions = (result.child_job_analyses ?? []).length === 0 || hasRootFailures
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -563,11 +570,17 @@ function ReportContent() {
             <TokenUsageBadge graftEstimatedTokensSaved={state.graftEstimatedTokensSaved} />
           ) : null}
           <div className="ml-auto flex items-center gap-3">
-            {isOperator && state.reportportalAvailable && (result.child_job_analyses ?? []).length === 0 && (
-              <ReportPortalButton jobId={result.job_id} jobName={result.job_name ?? result.job_id} buildNumber={resolveBuildDisplayId(result) ?? result.build_number} hasFailures={(result.failures ?? []).length > 0} />
+            {isOperator && state.reportportalAvailable && showRootPushActions && (
+              <ReportPortalButton jobId={result.job_id} jobName={result.job_name ?? result.job_id} buildNumber={resolveBuildDisplayId(result) ?? result.build_number} hasFailures={hasRootFailures} />
             )}
-            {isOperator && state.datadogAvailable && (result.child_job_analyses ?? []).length === 0 && (
-              <DatadogButton jobId={result.job_id} jobName={result.job_name ?? result.job_id} buildNumber={resolveBuildDisplayId(result) ?? result.build_number} hasFailures={(result.failures ?? []).length > 0} />
+            {isOperator && state.datadogAvailable && showRootPushActions && (
+              <DatadogButton jobId={result.job_id} jobName={result.job_name ?? result.job_id} buildNumber={resolveBuildDisplayId(result) ?? result.build_number} hasFailures={hasRootFailures} />
+            )}
+            {isOperator && showRootPushActions && (
+              <GreenwaveButton
+                jobId={result.job_id}
+                failures={result.failures ?? []}
+              />
             )}
             {!isViewer && (
               <Button variant="ghost" size="sm" className="gap-1.5 text-xs" asChild>

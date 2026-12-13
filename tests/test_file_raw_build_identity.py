@@ -537,6 +537,7 @@ class TestFileRawEndToEndIdentityAndExport:
                 pushed_by="alice",
                 fetch_history=False,
                 fetch_tracked_in_links=False,
+                fetch_effective_classifications=False,
                 build_url="https://ci.example.com/job/parent/100/",
             )
         )

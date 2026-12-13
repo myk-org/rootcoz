@@ -161,6 +161,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
 7. **Report Portal category.**
 
+   The three exporter categories — `Report Portal`, `Datadog` and `Greenwave` — are one Server Settings tab, `Results exporters`, holding them as three collapsible sections collapsed by default and in alphabetical order (`Datadog`, `Greenwave`, `Report Portal`). Each section carries its own `Test connection` button.
+
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
    | `REPORTPORTAL_URL` | unset | string | no | no | yes |
@@ -175,7 +177,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Auto-detection mirrors GitHub: with the toggle unset, Report Portal is on when URL, token, and project are all set. `RP_PUSH_CLASSIFICATIONS` maps RootCoz classifications to Report Portal defect types (`PRODUCT_BUG`, `AUTOMATION_BUG`, `SYSTEM_ISSUE`). `RP_ALLOW_UNREVIEWED_PUSH` is the escape hatch for the manual-push review gate: by default a manual push is refused with `409 job has N unreviewed failure(s) — review them before pushing` until every failure in the pushed scope is reviewed; set it to `true` to let Report Portal pushes through regardless. The gate covers the scope the push is about, not the whole job: a child-scoped push (`child_job_name` + `child_build_number`) is reviewed against that child's failures alone, so a fully reviewed child can be published while a sibling or the parent still waits. The `409` names this setting, so an operator reading the error knows the hatch exists. It is a server-level toggle (env var or Server Settings) with no request-payload or CLI equivalent.
 
-8. **Datadog category.**
+8. **Datadog category** (UI: `Server Settings → Results exporters → Datadog`).
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -196,7 +198,62 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Every push also writes a metrics scoreboard: one `POST https://api.{site}/api/v2/series` after the events, carrying two gauges (series type `3`). `rootcoz.failures.classification` is tagged `job_name`, `build_number`, and `tfa.classification`; `rootcoz.failures.pattern` is tagged `job_name`, `build_number`, and `tfa.failure_pattern`. A child-scoped push adds `child_job_name`, `child_build_number` and `rootcoz.scope_id` to that identity — the same scope tags its events carry — so a child writes its own series instead of overwriting the parent build's scoreboard or another child's. `rootcoz.scope_id` is a hash of the child job name and child build number: the readable `child_job_name` tag is lossy by construction (`linux/py311` and `linux_py311` collapse to the same value), and a gauge is keyed on its tags, so the pair needs one value that cannot collide. Every category the vocabulary can produce is sent on every push, zeros included, because Datadog keeps the last value of a series it stops receiving — a skipped category would leave the previous build's count in place and the dashboard would double-count. A value is the current number of that build's failed tests in that category within the pushed scope: a re-push sets the same counts instead of adding, and a child-scoped push counts only that child. Points carry the push time, the same second the events of that run carry. A value outside the stored vocabulary is folded into an `unknown` series rather than published under its own name: the series list has to stay enumerable, or nothing can ever reset that value. With `DD_PUSH_CLASSIFICATIONS` off the classification gauges are still sent, all zeros — a gauge is overwritten or not, and omitting it leaves the counts a previous push published in place. A push with no failures still posts the zero-filled series, so a job that re-runs clean resets its scoreboard instead of keeping the last failed counts. `rootcoz.push_id` and `rootcoz.analysis_id` are deliberately **not** metric tags — a tag that changes every push would leave the previous push's last value in place (the double-count returns) and each new tag combination would bill as a new custom metric; both ids remain on the events. Metric tag values are lowercase and identical to the event tags (`CODE ISSUE` → `code_issue`; `tfa.classification` on events is lowercase too), so one dashboard filter matches either. The events also carry `team`, `tier`, and `version` when the job declares them (`--team`/`--tier`/`--version`, `metadata-rules.yaml`, the UI, or the API; an undeclared dimension is omitted, never empty) and `reviewed_by` when the test was human-reviewed. The `--tag` and `--label` CLI flags stay RootCoz-only and are never forwarded to Datadog, and `--source file` and `--source raw` pushes export `build_number:0` because neither source has a CI build number. The same metrics request also carries one count series, `rootcoz.jobs.by_metadata` (series type `1`, `interval` `1`, value `1.0`), tagged **only** with the declared `team`, `tier`, and `version`: no `job_name`, no `build_number`, no other per-build identity, so a series is not minted per job. Summed with `.as_count()` and grouped by `team`, it counts pushes — it is sent on every push, including a child-scoped push and a run with no failures, and it is append-only, so a re-push adds a point and a changed metadata value starts a point on its own series. The scoreboard is skipped when the push aborted on rejected credentials (`401`/`403`), and a metrics failure never undoes the events already sent: it is reported in the push result as `series` (the count Datadog accepted) and `series_error`, and the dialog says the events went through.
 
-9. **Auth and Security category.**
+9. **Greenwave category** (UI: `Server Settings → Results exporters → Greenwave`).
+
+   | Variable | Default | Type | Secret | Restart | After login |
+   | --- | --- | --- | --- | --- | --- |
+   | `ENABLE_GREENWAVE` | `false` | boolean | no | no | yes |
+   | `GREENWAVE_URL` | unset | string | no | no | yes |
+   | `GREENWAVE_API_TOKEN` | unset | string | yes | no | yes |
+   | `GREENWAVE_OIDC_TOKEN_URL` | unset | string | no | no | yes |
+   | `GREENWAVE_OIDC_CLIENT_ID` | unset | string | no | no | yes |
+   | `GREENWAVE_OIDC_CLIENT_SECRET` | unset | string | yes | no | yes |
+   | `GREENWAVE_KEYTAB_PATH` | unset | string | no | no | yes |
+   | `GREENWAVE_KEYTAB_PRINCIPAL` | unset | string | no | no | yes |
+   | `GREENWAVE_KRB5_SERVICE` | `HTTP` | string | no | no | yes |
+   | `GREENWAVE_KRB5_REALM` | unset | string | no | no | yes |
+   | `GREENWAVE_CLIENT_CERT` | unset | string | no | no | yes |
+   | `GREENWAVE_CLIENT_KEY` | unset | string | no | no | yes |
+   | `GREENWAVE_CA_BUNDLE` | unset | string | no | no | yes |
+   | `GREENWAVE_BASIC_USER` | unset | string | no | no | yes |
+   | `GREENWAVE_BASIC_PASSWORD` | unset | string | yes | no | yes |
+   | `GREENWAVE_SSO_AUDIENCE` | unset | string | no | no | yes |
+   | `GREENWAVE_DEFAULT_WAIVER_COMMENT` | built-in template (see below) | string | no | no | yes |
+   | `GREENWAVE_VERIFY_SSL` | `true` | boolean | no | no | yes |
+
+   The Greenwave exporter is **WaiverDB-only**: it submits waivers to `POST <GREENWAVE_URL>/api/v1.0/waivers/` to lift failed gating testcases (CI owns ResultsDB results). Every Greenwave setting is editable at runtime through Server Settings — none are server-only or restart-required. The Greenwave section of `Results exporters` holds 19 settings — 18 env-backed settings plus the DB-only `greenwave_auth_mode`, which has no environment variable. `GREENWAVE_SSO_AUDIENCE` is visible and editable only while `sso` is the selected auth mode, and each auth mode exposes only its own credential fields.
+
+   **Enable Greenwave first.** `ENABLE_GREENWAVE` is a plain boolean, default `false`: the exporter is off until it is explicitly set to `true`, and it must be turned on together with `GREENWAVE_URL` and a selected auth method whose required fields are configured. `ENABLE_GREENWAVE=true` never bypasses a missing prerequisite — when the selected method's fields, the URL scheme, or the token shape are still bad, the server logs a warning and the exporter stays off (a push or test-connection is refused with the reason, and the exporter is reported as not enabled).
+
+   The auth method is selected by the **Server Settings** `greenwave_auth_mode` row (UI: `Results exporters → Greenwave → Auth method`): `bearer`, `oidc`, `kerberos`, `mtls`, `basic`, `none`, or `sso`. There is no `GREENWAVE_AUTH_MODE` environment variable — like `JIRA_AUTH_MODE`, the selection is deliberately database-only, and an env var of that name is ignored, so an operator who sets it will see nothing happen. **An auth method selection is required for the Greenwave exporter** — only the selected method's fields are used, with no credential sniffing and no fallback. With no method selected, the exporter is disabled entirely regardless of which credentials are configured.
+
+   `GREENWAVE_URL` (the WaiverDB URL), `GREENWAVE_CA_BUNDLE`, `GREENWAVE_VERIFY_SSL`, and `GREENWAVE_DEFAULT_WAIVER_COMMENT` are shared across methods:
+
+   - **`bearer`** (static WaiverDB API token): `GREENWAVE_API_TOKEN`
+   - **`oidc`** (OIDC client-credentials grant): `GREENWAVE_OIDC_TOKEN_URL`, `GREENWAVE_OIDC_CLIENT_ID`, `GREENWAVE_OIDC_CLIENT_SECRET`
+   - **`kerberos`** (SPNEGO/Negotiate with a static client keytab): `GREENWAVE_KEYTAB_PATH`, `GREENWAVE_KEYTAB_PRINCIPAL`, `GREENWAVE_KRB5_SERVICE`, `GREENWAVE_KRB5_REALM`
+   - **`mtls`** (TLS client certificate): `GREENWAVE_CLIENT_CERT`, `GREENWAVE_CLIENT_KEY`
+   - **`basic`** (HTTP Basic): `GREENWAVE_BASIC_USER`, `GREENWAVE_BASIC_PASSWORD`
+   - **`none`** (no authentication): only `GREENWAVE_URL` — for unauthenticated or test WaiverDB instances
+   - **`sso`** (Red Hat SSO user OIDC token): `GREENWAVE_URL` (strict HTTPS) plus the Red Hat SSO provider (`SSO_REDHAT_ISSUER`, `SSO_REDHAT_CLIENT_ID`, `SSO_REDHAT_CLIENT_SECRET`), and optionally `GREENWAVE_SSO_AUDIENCE` — each push authenticates as the **requesting caller's own active Red Hat SSO browser session**. An expired access token is refreshed with Red Hat SSO's `refresh_token` and written back to the session row; the browser session's encrypted token blob (`sessions.sso_tokens_enc`, Fernet-encrypted at rest) is deleted with the session on logout, expiry, account disable, or deletion, cleared immediately when Red Hat SSO is unlinked, and rendered unreadable — so refused — after a `ROOTCOZ_ENCRYPTION_KEY` rotation. `GREENWAVE_SSO_AUDIENCE` is an optional target audience for an RFC 8693 token exchange against Red Hat SSO for the WaiverDB write; when unset, the caller's refreshed access token is forwarded directly. There is no fallback to any deployment/server credential: `sso` mode is **browser-session only**, so a CLI, API-key, proxy, or non-Red-Hat-SSO caller is refused with an actionable error telling them to sign in through Red Hat SSO in the browser (CLI device-flow sessions deliberately do not store IdP OIDC tokens). The `Test connection` button in this mode probes WaiverDB with the calling admin's own Red Hat SSO browser session.
+
+   `GREENWAVE_API_TOKEN` applies **only** in `bearer` mode (as the WaiverDB bearer token); in every other mode it is neither required nor used.
+
+   **Upgrade note (auth mode and enable toggle required):** the Greenwave exporter no longer auto-enables from configured credentials — an admin must set `ENABLE_GREENWAVE=true` and select an auth method in Server Settings (`Results exporters → Greenwave`) or via `PUT /api/admin/settings`. With `ENABLE_GREENWAVE=false` (the default) or no method selected, the exporter is **disabled** no matter what is configured. A deployment that previously worked with only `GREENWAVE_URL` and `GREENWAVE_API_TOKEN` in the environment is disabled after upgrading until an admin enables the toggle and selects `bearer` there. This is a breaking change: plan the Server Settings visit as part of the upgrade.
+
+   URL validation: `GREENWAVE_URL` must be HTTPS with a hostname, and must not embed userinfo, a query string, a fragment, or an invalid port — a malformed or credential-bearing URL is a configuration error, not a silent skip. `none` is the sole mode allowing plain `http://` on loopback hosts — `localhost` / `127.0.0.1` / `::1`; remote WaiverDB hosts always require `https://`, every other mode requires HTTPS, and `GREENWAVE_OIDC_TOKEN_URL` is HTTPS-only in all modes. Structural problems (userinfo, query, fragment, invalid port, no hostname) reject the value when it is saved or the server starts. The **scheme** rule is deliberately enforced one step later — at the push boundary and in the settings write path — because the URL can come from the environment while the auth mode only ever comes from the database: validating the scheme at startup would make a merged environment+database configuration unbuildable, which would discard every database override. The settings write path includes the env→DB **save-to-database** action on a Server Settings row: promoting an environment value is a settings write, so a value the current mode would refuse is refused there too, with the same reason a PUT gives. The visible effect of a credential-bearing mode over plain HTTP is therefore an exporter reported as **not enabled** (and a push or test-connection refused with the reason), never a silently accepted configuration.
+
+   Kerberos operational setup: the keytab must be **mounted into the container** — `GREENWAVE_KEYTAB_PATH` points at the mounted file and `GREENWAVE_KEYTAB_PRINCIPAL` is the client principal it holds (`user@REALM`). `GREENWAVE_KRB5_SERVICE` is the service class of the target SPN (default `HTTP`). When `GREENWAVE_KRB5_REALM` is unset (the default), RootCoz passes the bare target hostname as a GSSAPI hostbased service (`<service>@<host>`) so `krb5.conf` (`[domain_realm]` / `default_realm`) resolves the service realm (this avoids MIT Kerberos escaping `@REALM` into the hostname). Set `GREENWAVE_KRB5_REALM` only when you need to explicitly pin the Kerberos service principal `<service>/<host>@<REALM>` (for example, in cross-realm deployments where `krb5.conf`'s `[domain_realm]` does not map the target host to the desired service realm). A `krb5.conf` describing your realm and KDC is required — set the standard `KRB5_CONFIG` environment variable to its path. The container image ships `pyspnego[kerberos]` and the krb5 runtime libraries, so no extra install is needed. A Kubernetes deployment mounts these files through the Helm chart: set `greenwave.keytabBase64` and `greenwave.krb5Conf` (the raw `krb5.conf` contents) in the chart values — the chart writes `krb5.conf` into the mounted Secret and exports `KRB5_CONFIG=<greenwave.mountPath>/krb5.conf` automatically, so Kerberos mode works on Kubernetes/OpenShift without relying on DNS SRV records to discover the realm. See `chart/README.md`; where the chart values differ from this description, follow the chart.
+
+   **Waiver metadata is per-job, not server-side.** The settings above configure the connection only. The WaiverDB gating metadata travels with each analysis request: `POST /analyze` and `POST /submit` accept an optional `waiver` object — `{"waiver": {"subject_type": "product-build", "subject_identifier": "my-package-1.0.0-1", "product_version": "product-1.0", "testcases": ["ci.tier-1.smoke"]}}` — persisted on the job (CLI `rootcoz analyze` / `rootcoz submit --waiver-subject-type`, `--waiver-subject-identifier`, `--waiver-product-version`, repeatable `--waiver-testcase`; Report UI New Analysis collapsible `Greenwave / Waiver` section). All 4 fields are required together when a `waiver` is sent, with at most 50 testcases. Server Settings holds no `subject_type`, build-tag pattern, or default subject/testcase/product-version templates: a Greenwave push (`POST /results/{job_id}/push/greenwave`, CLI `rootcoz push --plugin greenwave`) reads them from the stored `job.waiver` and returns `422` for a job that has none. The push accepts optional repeatable `testcase` query params — a subset of `job.waiver.testcases` (omit to waive all) — and an optional `waiver_comment` (the user's additional comment — see `GREENWAVE_DEFAULT_WAIVER_COMMENT` below). Before pushing, `GET /api/results/{job_id}/greenwave-status` (CLI `rootcoz results greenwave-status JOB_ID`) queries WaiverDB for each configured testcase's latest waiver state, including `waived: false` un-waives.
+
+   `GREENWAVE_DEFAULT_WAIVER_COMMENT` (`greenwave_default_waiver_comment`, non-sensitive, runtime-editable) is the default WaiverDB comment template. Its built-in default is the three-line, newline-separated template `Reviewed by: {reviewed_by}.\nWaived by: {waived_by}.\nGenerated by RootCoz (AI).` (one sentence per line), and it supports `{reviewed_by}` (the unique human reviewers of the pushed scope), `{waived_by}` (the pushing user), `{report_url}`, `{classification}` (the unique effective classifications of the pushed scope), `{job_name}`, and `{build_number}`. The template is always rendered and always included in the WaiverDB comment. A non-blank `waiver_comment` on a push (API `waiver_comment`, CLI `--waiver-comment`, the push dialog's `Additional comment` field) is the optional user comment, **appended on a new line at the end** of the admin-generated comment — it never replaces or removes it. On the CLI, an omitted `--waiver-comment` falls back to the CLI-side `greenwave_waiver_comment` value from `config.toml`; a blank `--waiver-comment ""` suppresses that config value and sends only the admin-generated comment. A template that renders empty falls back to the built-in default. The comment is rendered once for the whole push and sent with every waiver.
+
+   > **Tip:** You can inspect WaiverDB permissions read-only via `GET <waiverdb-url>/api/v1.0/permissions` to verify allowed `testcases` prefixes and authorized groups/users. The `Test connection` button (and `rootcoz settings test greenwave`) exercises the selected auth mode end-to-end against WaiverDB with one read-only authenticated `GET {GREENWAVE_URL}/api/v1.0/waivers/?limit=1` — WaiverDB write permission for a specific gating testcase is proven only on the push itself.
+
+   In the Report UI, the `Push to Greenwave` button does not appear when Greenwave is disabled or not configured on the server — it is hidden even for a job that carries `waiver` metadata. When Greenwave **is** enabled on the server, the button is visible but disabled with a tooltip when the job has no `waiver` metadata, has no failures, or still has unreviewed failures in scope; it is enabled only when the job has `waiver` metadata, has failures to waive, and every failure in scope is human-reviewed. The push dialog shows the read-only `subject_type`, `subject_identifier`, and `product_version` from `job.waiver`, checks existing waivers via `/api/results/{job_id}/greenwave-status` (already-waived testcases appear with a `Waived` badge and no checkbox; un-waived — `waived: false` — testcases appear with checkboxes checked by default), shows the optional `Additional comment` field first, followed by the read-only `Waiver comment` preview — the admin-generated comment rendered from the default template, which the backend always includes in the push — and the preview live-updates so that text typed in the `Additional comment` field is appended on a new line at its end (it never replaces the admin-generated comment), supports narrowing the testcase selection on a partial-failure retry (`failed_testcases` only), and ends in a post-push confirmation view with a single `Done` button. The authenticated identity (service account or, in `sso` mode, the caller) must also hold **WaiverDB write permission for the target gating testcase** — without it, WaiverDB rejects the waiver with HTTP `403`. Waivers are submitted only when failures were reviewed by a human; any human-reviewed failure may be waived, while a failure reviewed only by `rootcoz-ai` is never waived — lifting a gate requires a human decision, and no setting re-enables it.
+
+10. **Auth and Security category.**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -231,7 +288,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    The audit trail also records the events an operator needs to explain a job or an account after the fact, each as its own id: `analysis.rerun` (target `job`, details `provider`, `model`, `trigger`, and `previous_classification` when the job already had a classified failure), `auth.logout`, `comment.delete` (target `comment`, details `job_id`), and `user.tracker_token_set` / `user.tracker_token_delete` (details name the tracker — `jira` or `github` — never the token). Comment edits are not audited because no comment-edit endpoint exists, and there is no session-revocation endpoint to audit: sessions end by logging out, rotating a key, or deleting the account, and each of those is recorded.
 
-10. **Prow settings (CI Sources tab, Prow section).**
+11. **Prow settings (CI Sources tab, Prow section).**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -240,7 +297,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Both are validated on load rather than transformed. `PROW_URL` must start with `https://`, must contain a hostname, and must not embed credentials (`prow_validation.normalize_prow_url`) — surrounding whitespace is trimmed, but a trailing slash is left in place, so `https://prow.example.com/` and `https://prow.example.com` are both accepted and stay as written. `GCS_BUCKET` must match `[a-z0-9][a-z0-9._-]*` after trimming (`normalize_gcs_bucket`), so a `gs://` prefix is **rejected** rather than stripped; pass the bare bucket name. Both are also request-tunable, so a per-build submission can override the server default.
 
-11. **Server category.**
+12. **Server category.**
 
     | Variable | Default | Type | Secret | Restart | After login |
     | --- | --- | --- | --- | --- | --- |
@@ -278,7 +335,6 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    **Chat sessions have a second, independent reason a graph can be skipped: a time limit.** Indexing a chat workspace is bounded (about three minutes), and repositories the clock did not reach get the same backoff marker — so raising `MAX_WORKSPACE_GRAPH_MB` cannot prevent it. The chat still starts: the model keeps `read`, `ls`, `find` and `grep` and simply has no code-graph tools for those repositories. This applies to chat only; an analysis workspace is indexed with no deadline.
 
-
     `ADDITIONAL_REPOS` uses `name:url,name:url`, with an optional `:ref` and `@token` suffix per entry; names must be unique. `MAX_WAIT_MINUTES=0` means wait indefinitely. `PUBLIC_BASE_URL` is the only origin RootCoz builds absolute links from; request `Host` and `X-Forwarded-*` headers are never trusted, which blocks host-header injection in result and tracker links. `PUBLIC_BASE_URL` must use `http://` or `https://` with a hostname and no userinfo, query string, or fragment, and any configured deployment path prefix is preserved. Setting `PUBLIC_BASE_URL` is required whenever attaching files to any GitHub, Jira, direct-chat, or feedback issue because RootCoz publishes absolute `/api/issue-attachments/{attachment_id}` links in the issue body, including pre-published fallback links on Jira. Without `PUBLIC_BASE_URL`, file-bearing creates fail with `400` before any tracker write and `GET /api/capabilities` reports `reason: "public_base_url_required"`, while text-only issue creation remains available. Hosted attachment links require RootCoz authentication with no anonymous exception or signed bearer URL: run-scoped attachments allow `viewer` and above while the job exists and expire when the job is deleted or pruned by retention, whereas run-less feedback and unbound chat attachments allow only the active immutable uploader account or an `admin` and expire when that account is deleted. Native copies uploaded to Jira follow Jira's own permissions and retention.
 
     `MAX_CONCURRENT_REPO_CLONES` is the clone width for **both** paths — analysis and chat clone through the same fan-out and compete for the same process-wide slots. It is the only clone limit: `max_concurrent_ai_calls` describes LLM call width and has no bearing on cloning, so raising the clone ceiling raises the observed concurrency (and lowering it lowers it) with no other setting to cap it. Extra clone slots are consumed by the prompt's resource section, `copy_rootcoz_pi_resources` and graph indexing before the first AI call, not wasted.
@@ -303,7 +359,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    `AMBIENT_AUTH_PROVIDERS` lists provider IDs that authenticate via ambient credentials (ADC, OAuth, CLI login) and never consume a per-session user API key. They are excluded from the user credential flow even when the sidecar reports them as key-capable — without this, users can store a key the provider ignores (and any garbage key passes verification, because the provider authenticates via ADC regardless). Their models remain available with server credentials. Set it to an empty string to trust the sidecar's capability reporting entirely.
 
-12. **Web Push category.**
+13. **Web Push category.**
 
     | Variable | Default | Type | Secret | Restart | After login |
     | --- | --- | --- | --- | --- | --- |
@@ -313,7 +369,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
     Leave both keys empty to auto-generate a pair on first use. Setting only one of them logs a partial-configuration warning but does **not** disable Web Push: the missing key is auto-generated and persisted, and the pair in effect may therefore not match what you set. Because notification signing resolves keys through `get_vapid_config()`, which reads environment variables or the generated key file and never the database, a `VAPID_PRIVATE_KEY` saved through Server Settings is not used for signing. Set the keys in the environment to take effect. Note also that changing the public key or claim email invalidates subscriptions already registered with browsers — they are restart-required and best managed at deployment time.
 
-13. **Notifications category** (added with #347).
+14. **Notifications category** (added with #347).
 
     | Variable | Default | Type | Secret | Restart | After login |
     | --- | --- | --- | --- | --- | --- |
@@ -353,7 +409,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
     Which mechanism is authoritative: the in-app monitor, for the three conditions it owns, wherever it is enabled; the chart's CronJob is the alternative for deployments that will not enable it, and the two cannot see each other, so choose one. The instantaneous in-process 5xx trigger (`> 50 %` 5xx in the window) is not part of that choice — it keeps firing in both configurations, because a 50 % instant burst is a different signal from a 10 % share held for ten minutes.
 
-14. **Sidecar category** (added with #347 — restart required).
+15. **Sidecar category** (added with #347 — restart required).
 
     The pi-sidecar starts **once** at container boot and reads these from its process environment. A value saved here is persisted to `/data/pi-sidecar/env`, which the container entrypoint sources before starting the sidecar — the same bridge `RECORD_TRANSCRIPTS` uses. Having no database override lets the deployment environment govern, and `Reset` (or `DELETE /api/admin/settings/{key}`) removes the override and falls back to it. Saving `""` is a different thing: on the string fields above it stores an explicit blank override that beats the deployment environment (that is how you clear, say, `PI_SIDECAR_LOG_LEVEL`), while the integer fields (`PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS`, `PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB`, `SIDECAR_PORT`) and `sidecar_host`/`sidecar_port` reject an empty save with `400`. On both retention budgets `0` disables that budget.
 
@@ -370,7 +426,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
     `SIDECAR_HOST` accepts only values the container's loopback health probe can still reach: loopback addresses, `0.0.0.0`/`::` (wildcard binds that also answer on `127.0.0.1`), or empty. A specific non-loopback address is rejected with a `400` on save — the entrypoint probes `http://127.0.0.1:$SIDECAR_PORT` before every boot and aborts when it fails, so such a value would brick every restart. `0.0.0.0` is accepted with a trust warning: the sidecar will listen on an external interface, the same trust class as `TRUST_PROXY_HEADERS` — only do it on a network you control. `SIDECAR_PORT` must be an integer between 1 and 65535. When `SIDECAR_PORT` is overridden and `SIDECAR_URL` is not set, rootcoz derives `SIDECAR_URL=http://127.0.0.1:<port>` so the Python client follows the listener; an explicit `SIDECAR_URL` always wins. Because the derived value is exported into the process environment, `SIDECAR_URL` shows as env-sourced in Server Settings, but the persist path rejects it — persisting the derived URL would pin it and silently beat the port derivation after a later `sidecar_port` change. Persist `sidecar_port` instead. The two transcript retention budgets have no runtime toggle in the sidecar — unlike `RECORD_TRANSCRIPTS` — so a saved budget applies at the next restart; see [Transcript retention](#transcript-retention).
 
-15. **Storage category** (added with #455).
+16. **Storage category** (added with #455).
 
     Retention for **stored analysis results**. Both limits default to `0`, which keeps every analysis forever, so an upgrade changes no behaviour. This is operator policy, never a default.
 
@@ -430,25 +486,43 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `TESTS_REPO_TOKEN` | `tests_repo_token` | GitHub | runtime (sensitive) |
 | `FEEDBACK_REPO_URL` | `feedback_repo_url` | GitHub | runtime |
 | `ENABLE_GITHUB_ISSUES` | `enable_github_issues` | GitHub | runtime |
+| `ENABLE_REPORTPORTAL` | `enable_reportportal` | Report Portal | runtime |
 | `REPORTPORTAL_URL` | `reportportal_url` | Report Portal | runtime |
 | `REPORTPORTAL_API_TOKEN` | `reportportal_api_token` | Report Portal | runtime (sensitive) |
 | `REPORTPORTAL_PROJECT` | `reportportal_project` | Report Portal | runtime |
 | `REPORTPORTAL_VERIFY_SSL` | `reportportal_verify_ssl` | Report Portal | runtime |
-| `ENABLE_REPORTPORTAL` | `enable_reportportal` | Report Portal | runtime |
 | `RP_PUSH_CLASSIFICATIONS` | `rp_push_classifications` | Report Portal | runtime |
 | `RP_PUSH_ROOTCOZ_URL` | `rp_push_rootcoz_url` | Report Portal | runtime |
 | `RP_PUSH_TRACKER_LINKS` | `rp_push_tracker_links` | Report Portal | runtime |
 | `RP_ALLOW_UNREVIEWED_PUSH` | `rp_allow_unreviewed_push` | Report Portal | runtime |
+| `ENABLE_DATADOG` | `enable_datadog` | Datadog | runtime |
 | `DATADOG_API_KEY` | `datadog_api_key` | Datadog | runtime (sensitive) |
 | `DATADOG_APP_KEY` | `datadog_app_key` | Datadog | runtime (sensitive) |
 | `DATADOG_SITE` | `datadog_site` | Datadog | runtime |
 | `DATADOG_SERVICE` | `datadog_service` | Datadog | runtime |
 | `DATADOG_ENV` | `datadog_env` | Datadog | runtime |
-| `ENABLE_DATADOG` | `enable_datadog` | Datadog | runtime |
 | `DD_PUSH_CLASSIFICATIONS` | `dd_push_classifications` | Datadog | runtime |
 | `DD_PUSH_ROOTCOZ_URL` | `dd_push_rootcoz_url` | Datadog | runtime |
 | `DD_PUSH_TRACKER_LINKS` | `dd_push_tracker_links` | Datadog | runtime |
 | `DD_ALLOW_UNREVIEWED_PUSH` | `dd_allow_unreviewed_push` | Datadog | runtime |
+| `ENABLE_GREENWAVE` | `enable_greenwave` | Greenwave | runtime |
+| `GREENWAVE_URL` | `greenwave_url` | Greenwave | runtime |
+| `GREENWAVE_API_TOKEN` | `greenwave_api_token` | Greenwave | runtime (sensitive) |
+| `GREENWAVE_OIDC_TOKEN_URL` | `greenwave_oidc_token_url` | Greenwave | runtime |
+| `GREENWAVE_OIDC_CLIENT_ID` | `greenwave_oidc_client_id` | Greenwave | runtime |
+| `GREENWAVE_OIDC_CLIENT_SECRET` | `greenwave_oidc_client_secret` | Greenwave | runtime (sensitive) |
+| `GREENWAVE_KEYTAB_PATH` | `greenwave_keytab_path` | Greenwave | runtime |
+| `GREENWAVE_KEYTAB_PRINCIPAL` | `greenwave_keytab_principal` | Greenwave | runtime |
+| `GREENWAVE_KRB5_REALM` | `greenwave_krb5_realm` | Greenwave | runtime |
+| `GREENWAVE_KRB5_SERVICE` | `greenwave_krb5_service` | Greenwave | runtime |
+| `GREENWAVE_CLIENT_CERT` | `greenwave_client_cert` | Greenwave | runtime |
+| `GREENWAVE_CLIENT_KEY` | `greenwave_client_key` | Greenwave | runtime |
+| `GREENWAVE_BASIC_USER` | `greenwave_basic_user` | Greenwave | runtime |
+| `GREENWAVE_BASIC_PASSWORD` | `greenwave_basic_password` | Greenwave | runtime (sensitive) |
+| `GREENWAVE_SSO_AUDIENCE` | `greenwave_sso_audience` | Greenwave | runtime |
+| `GREENWAVE_VERIFY_SSL` | `greenwave_verify_ssl` | Greenwave | runtime |
+| `GREENWAVE_CA_BUNDLE` | `greenwave_ca_bundle` | Greenwave | runtime |
+| `GREENWAVE_DEFAULT_WAIVER_COMMENT` | `greenwave_default_waiver_comment` | Greenwave | runtime |
 | `ADMIN_KEY` | `admin_key` | Auth & Security | env-only (read-only display) |
 | `SECURE_COOKIES` | `secure_cookies` | Auth & Security | restart |
 | `TRUST_PROXY_HEADERS` | `trust_proxy_headers` | Auth & Security | restart |
@@ -550,7 +624,7 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `ROOTCOZ_BUILD_REF` | — (no setting) | Build | restart (image build) |
 | `ROOTCOZ_BUILD_BUILT_AT` | — (no setting) | Build | restart (image build) |
 
-`ADMIN_KEY` also bootstraps the `admin` superuser before any settings exist; keep the env var authoritative for bootstrap. Admin-managed server provider API keys (the `GEMINI_API_KEY` replacement for server-credential sessions) live in the encrypted `server_ai_providers` table, managed under Server Settings → AI — they are not env vars.
+`ADMIN_KEY` also bootstraps the `admin` superuser before any settings exist; keep the env var authoritative for bootstrap. Admin-managed server provider API keys (the `GEMINI_API_KEY` replacement for server-credential sessions) live in the encrypted `server_ai_providers` table, managed under Server Settings → AI — they are not env vars. Likewise, `greenwave_auth_mode` (and `jira_auth_mode`) is DB-only in Server Settings and has no environment variable.
 
 ### Variables that never reach the Server Settings UI
 
@@ -789,9 +863,9 @@ Change settings after login without touching a restart. Open Server Settings, ed
 
 Sensitive values are returned masked as `••••••••`. `GET /api/admin/settings?reveal_key=ADMIN_KEY` unmasks one key, and `reveal_key=__all__` unmasks everything. Responses also report whether the value came from the database, the environment, or the code default, and flag when an environment variable of the same name also exists. See [API Endpoint Reference](api-reference.html).
 
-Encryption uses Fernet (AES-128-CBC plus HMAC-SHA256). Sensitive fields are `JENKINS_USER`, `JENKINS_PASSWORD`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `ADMIN_KEY`, and `VAPID_PRIVATE_KEY`. They are encrypted before storage and never logged at any level. They are stripped from ordinary API responses, with one exception an administrator should know about: `GET /api/admin/settings` decrypts them and masks them by default, but returns them in full when called with `reveal_key`. Treat that response as secret-bearing.
+Encryption uses Fernet (AES-128-CBC plus HMAC-SHA256). Sensitive fields are `JENKINS_USER`, `JENKINS_PASSWORD`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, `GREENWAVE_BASIC_PASSWORD`, `SMTP_PASSWORD`, `SLACK_WEBHOOK_URL`, `ADMIN_KEY`, and `VAPID_PRIVATE_KEY`. They are encrypted before storage and never logged at any level. They are stripped from ordinary API responses, with one exception an administrator should know about: `GET /api/admin/settings` decrypts them and masks them by default, but returns them in full when called with `reveal_key`. Treat that response as secret-bearing.
 
-Blank strings normalise consistently: optional strings become unset, `AI_PROVIDER` is lowercased and normalised, `DEFAULT_USER_ROLE` is validated against the three allowed roles, and secret strings lose surrounding whitespace — but only eight of them: `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, and `DATADOG_APP_KEY`. `ADMIN_KEY` and `VAPID_PRIVATE_KEY` are **not** trimmed, so a value pasted with surrounding whitespace keeps it, and a trailing newline — easy to pick up from a mounted Kubernetes Secret or `echo` — stays part of the value and will not match on comparison. Pass those two without surrounding whitespace.
+Blank strings normalise consistently: optional strings become unset, `AI_PROVIDER` is lowercased and normalised, `DEFAULT_USER_ROLE` is validated against the three allowed roles, and secret strings lose surrounding whitespace — but only twelve of them: `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, and `GREENWAVE_BASIC_PASSWORD`. `ADMIN_KEY`, `VAPID_PRIVATE_KEY`, `SMTP_PASSWORD`, and `SLACK_WEBHOOK_URL` are **not** trimmed, so a value pasted with surrounding whitespace keeps it, and a trailing newline — easy to pick up from a mounted Kubernetes Secret or `echo` — stays part of the value and will not match on comparison. Pass those without surrounding whitespace.
 
 ## Troubleshooting
 - `AI_PROVIDER is required` at startup.  

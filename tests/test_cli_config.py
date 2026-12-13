@@ -48,6 +48,7 @@ github_token = "ghp_dev123"
 wait_for_completion = true
 poll_interval_minutes = 2
 max_wait_minutes = 45
+greenwave_waiver_comment = "known flake"
 
 [servers.prod]
 url = "https://rootcoz.example.com"
@@ -219,6 +220,7 @@ class TestServerLookup:
             2,
             45,
         )
+        assert dev.greenwave_waiver_comment == "known flake"
 
         prod = get_server_config("prod", config)
         assert prod is not None
@@ -244,6 +246,7 @@ class TestServerLookup:
             prod.poll_interval_minutes,
             prod.max_wait_minutes,
         ) == (None, 0, 0)
+        assert prod.greenwave_waiver_comment == ""
         assert (
             prod.additional_repos,
             prod.labels,
@@ -367,6 +370,11 @@ class TestServerFieldParsing:
                 TypeError,
                 r"max_concurrent_ai_calls.*must be an integer",
             ),
+            (
+                "greenwave_waiver_comment = 42\n",
+                TypeError,
+                r"greenwave_waiver_comment.*must be a string",
+            ),
         ],
         ids=[
             "additional_repos_int",
@@ -377,6 +385,7 @@ class TestServerFieldParsing:
             "max_ai_calls_neg",
             "max_ai_calls_bool",
             "max_ai_calls_str",
+            "greenwave_comment_int",
         ],
     )
     def test_invalid_field_types_rejected(

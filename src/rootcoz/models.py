@@ -27,7 +27,9 @@ from rootcoz import get_child_logger
 from rootcoz.ai_client import validate_optional_thinking_level
 from rootcoz.config import (
     JENKINS_ARTIFACTS_MAX_SIZE_MB_MAX,
+    MAX_GREENWAVE_TESTCASES,
     MAX_SAFE_BUILD_NUMBER,
+    MAX_WAIVER_TESTCASE_LEN,
     atlassian_cloud_id_error,
     jira_site_url_error,
     validate_tests_repo_url,
@@ -51,6 +53,7 @@ from rootcoz.url_utils import (
     validate_http_url,
     validate_public_https_url,
 )
+from rootcoz.utils import sanitize_gating_identifier
 
 logger = get_child_logger(__name__)
 
@@ -323,6 +326,57 @@ class AdditionalRepo(BaseModel):
         return v
 
 
+class WaiverConfig(BaseModel):
+    """WaiverDB gating metadata attached to an analysis job."""
+
+    subject_type: str = Field(
+        description="WaiverDB subject_type (e.g. 'koji_build', 'product-build')."
+    )
+    subject_identifier: str = Field(
+        description="WaiverDB subject_identifier (e.g. build NVR)."
+    )
+    product_version: str = Field(
+        description="WaiverDB product_version (e.g. 'rhel-9', 'my-product-4.2')."
+    )
+    testcases: list[str] = Field(
+        description="Non-empty list of WaiverDB gating testcase names for this job."
+    )
+
+    @field_validator("subject_type", "subject_identifier", "product_version")
+    @classmethod
+    def _validate_waiver_identifier(cls, v: str, info: ValidationInfo) -> str:
+        field_name = info.field_name or "field"
+        max_len = 512 if field_name == "subject_identifier" else 256
+        cleaned = sanitize_gating_identifier(v)
+        if not cleaned:
+            raise ValueError(f"{field_name} must not be blank")
+        if len(cleaned) > max_len:
+            raise ValueError(f"{field_name} must be at most {max_len} characters")
+        return cleaned
+
+    @field_validator("testcases")
+    @classmethod
+    def _validate_waiver_testcases(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("testcases must not be empty")
+        if len(v) > MAX_GREENWAVE_TESTCASES:
+            raise ValueError(
+                f"testcases supports at most {MAX_GREENWAVE_TESTCASES} entries "
+                f"(got {len(v)})"
+            )
+        cleaned_list: list[str] = []
+        for entry in v:
+            cleaned = sanitize_gating_identifier(entry)
+            if not cleaned:
+                raise ValueError("testcases must not contain blank or invalid entries")
+            if len(cleaned) > MAX_WAIVER_TESTCASE_LEN:
+                raise ValueError(
+                    f"testcases entries must be at most {MAX_WAIVER_TESTCASE_LEN} characters"
+                )
+            cleaned_list.append(cleaned)
+        return list(dict.fromkeys(cleaned_list))
+
+
 class BaseAnalysisRequest(BaseModel):
     """Shared fields for all analysis request types."""
 
@@ -448,6 +502,13 @@ class BaseAnalysisRequest(BaseModel):
         description=(
             "Job-side metadata labels to merge into job_metadata.labels "
             "(appended and deduplicated; does not replace rule-assigned labels)."
+        ),
+    )
+    waiver: WaiverConfig | None = Field(
+        default=None,
+        description=(
+            "Optional WaiverDB gating metadata (subject_type, subject_identifier, "
+            "product_version, testcases) persisted with the job for Greenwave waiver pushes."
         ),
     )
 

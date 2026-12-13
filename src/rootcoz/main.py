@@ -122,6 +122,7 @@ from rootcoz.auth.base import (
 )
 from rootcoz.auth.sso import flows as auth_sso_flows
 from rootcoz.auth.sso import state as auth_sso_state
+from rootcoz.auth.sso import tokens as auth_sso_tokens
 from rootcoz.bug_creation import (
     create_github_issue,
     create_jira_bug,
@@ -141,12 +142,16 @@ from rootcoz.comment_enrichment import (
     fetch_jira_ticket_status,
 )
 from rootcoz.config import (
+    DEFAULT_GREENWAVE_WAIVER_COMMENT,
     RESULTS_RETENTION_DAYS_MAX,
     SQLITE_INT_MAX,
     Settings,
     get_settings,
+    greenwave_method_missing_fields,
+    greenwave_scheme_error,
     jira_availability,
     jira_unavailable_reason,
+    normalize_greenwave_auth_mode,
     normalize_jira_auth_mode,
     parse_peer_configs,
     parse_repo_ref,
@@ -210,11 +215,24 @@ from rootcoz.exporters.base import (
     JOB_METADATA_DIMENSIONS,
     ExportContext,
     Exporter,
+    ExporterPrerequisiteError,
+    ReviewersUnavailable,
 )
 from rootcoz.exporters.datadog import (
     DatadogExporter,
     _auth_headers,
     validate_datadog_credentials,
+)
+from rootcoz.exporters.greenwave_auth import (
+    GreenwaveAuthError,
+    UserSSOGreenwaveTokens,
+    build_greenwave_auth,
+    scrub_greenwave_paths,
+)
+from rootcoz.exporters.greenwave_exporter import (
+    MAX_GREENWAVE_TESTCASES,
+    GreenwaveExporter,
+    normalize_waiverdb_api_base,
 )
 from rootcoz.exporters.reportportal import (
     INVALID_STORED_FAILURES,
@@ -443,7 +461,11 @@ from rootcoz.url_utils import (
 from rootcoz.utils import (
     is_sensitive_key,
     mask_sensitive_fields,
+    sanitize_gating_free_text,
+    sanitize_gating_identifier,
     single_line_diagnostic,
+    strip_control_chars,
+    strip_gating_text,
 )
 from rootcoz.vapid import get_vapid_config
 from rootcoz.xml_enrichment import (
@@ -1051,6 +1073,9 @@ _AUDIT_SAFE_DETAIL_KEYS: frozenset[str] = frozenset(
         # A yes/no fact about a provider's stored credential, added by the
         # details matrix (#379) — the credential itself is never recorded.
         "had_stored_key",
+        # Likewise a yes/no fact: whether a delegated SSO session token was
+        # refreshed during a push (the token value itself is never recorded).
+        "sso_token_refreshed",
     }
 )
 
@@ -1441,11 +1466,21 @@ _AUDIT_REASON_BY_STATUS = {
 _AUDIT_DENIED_STATUSES = frozenset({401, 403})
 
 
-def _audit_rejection(exc: HTTPException) -> tuple[Literal["failure", "denied"], str]:
-    """``(outcome, reason)`` for a request the handler refused."""
+def _audit_rejection(
+    exc: HTTPException, reason: str | None = None
+) -> tuple[Literal["failure", "denied"], str]:
+    """``(outcome, reason)`` for a request the handler refused.
+
+    *reason* overrides the global status-code map for a status whose code has
+    endpoint-specific meaning (exporter push endpoints — ``push_to_exporter``
+    and ``push_to_reportportal`` — map 503 to ``service_unavailable`` when
+    required push/gate state is unreadable; every other 503 stays
+    ``http_503``).
+    """
     return (
         "denied" if exc.status_code in _AUDIT_DENIED_STATUSES else "failure",
-        _AUDIT_REASON_BY_STATUS.get(exc.status_code, f"http_{exc.status_code}"),
+        reason
+        or _AUDIT_REASON_BY_STATUS.get(exc.status_code, f"http_{exc.status_code}"),
     )
 
 
@@ -1459,6 +1494,7 @@ async def _record_refused_attempt(
     exc: HTTPException,
     details: dict[str, Any] | None = None,
     denied: bool = False,
+    reason: str | None = None,
 ) -> None:
     """Audit one attempt the handler refused, so an early exit still leaves a row.
 
@@ -1473,17 +1509,17 @@ async def _record_refused_attempt(
     write with no single job), and an unnamed target stays NULL rather than
     being invented.
     """
-    outcome, reason = _audit_rejection(exc)
+    outcome, audit_reason = _audit_rejection(exc, reason)
     if denied:
         outcome = "denied"
     await record_audit(
         action=action,
         actor=auth_principal.get_principal(request).username,
-        message=f"{message} ({outcome}: {reason})",
+        message=f"{message} ({outcome}: {audit_reason})",
         target_type=target_type,
         target_id=target_id or None,
         outcome=outcome,
-        details={"reason": reason, **(details or {})},
+        details={"reason": audit_reason, **(details or {})},
         request=request,
     )
 
@@ -1870,12 +1906,7 @@ def _build_internal_server_url() -> str:
     return url
 
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-
-
-def _sanitize_control_chars(value: str) -> str:
-    """Strip control characters from a string."""
-    return _CONTROL_CHAR_RE.sub("", value)
+_sanitize_control_chars = strip_control_chars
 
 
 # Brackets let a caller-supplied value forge a bracketed log tag when it is
@@ -5134,17 +5165,99 @@ async def _auto_review_matching_failures(
 
         # Check if ALL failures are now reviewed → auto-push to configured exporters
         _raw_names = [
-            _sanitize_control_chars(n.strip())
+            strip_control_chars(n.strip())
             for n in (settings.auto_push_exporters or "").split(",")
         ]
         auto_push_names = list(
             dict.fromkeys(n for n in _raw_names if n and n in _EXPORTER_CLASSES)
         )
-        if (
-            auto_push_names
-            and total_failures > 0
-            and await _unreviewed_failure_count(job_id, result_data) == 0
-        ):
+        # Gating exporters write records whose subject must identify a
+        # build/artifact; the automatic path has no explicit subject
+        # identifier and must never fall back to the CI job name. Drop them
+        # here rather than inside the loop: the per-scope capability flags
+        # below (history, tracked-in, classification overrides) must describe
+        # only the exporters that will actually run, or one skipped exporter
+        # makes every scope pay for data none of them read.
+        excluded_exporters = [
+            name
+            for name in auto_push_names
+            if getattr(_EXPORTER_CLASSES[name], "requires_subject_identifier", False)
+        ]
+        for plugin_name in excluded_exporters:
+            auto_push_names.remove(plugin_name)
+            logger.info(
+                "Exporter '%s' is never auto-pushed: it requires an explicit "
+                "subject identifier, which the automatic path cannot supply",
+                plugin_name,
+            )
+        # A configured auto-push that does not run must say why — in the log
+        # and in the trail: "nothing was pushed" otherwise looks like a bug to
+        # the operator reading the job afterwards. The job-level gates evaluated
+        # here are named in one place; the per-scope overrides-unavailable
+        # refusal is audited where it is caught, below.
+        suppression_reason: str | None = None
+        unscopable_children = _unscopable_failure_children(result_data)
+        if excluded_exporters and not auto_push_names and total_failures > 0:
+            # Every configured exporter was excluded above (e.g.
+            # AUTO_PUSH_EXPORTERS=greenwave): there is nothing left to run, but
+            # the operator still needs to see why in the trail, which the gate
+            # block below would skip because the list is empty.
+            suppression_reason = "gating_exporter_only"
+        elif auto_push_names and total_failures > 0:
+            if unscopable_children:
+                suppression_reason = "unscopable_children"
+            else:
+                try:
+                    reviews = await _fetch_reviews_for_gate(
+                        job_id, gate="auto-push gate"
+                    )
+                    unreviewed_ok = (
+                        await _unreviewed_failure_count(
+                            job_id, result_data, reviews=reviews
+                        )
+                        == 0
+                    )
+                except ReviewersUnavailable:
+                    suppression_reason = "reviews_unavailable"
+                else:
+                    if not unreviewed_ok:
+                        suppression_reason = "unreviewed"
+                    # Attribution: every pushed failure must carry an AI review,
+                    # not merely "some" review — a human review stops the
+                    # automatic push.
+                    elif not _all_failures_ai_reviewed(result_data, reviews):
+                        suppression_reason = "not_ai_reviewed"
+
+        if suppression_reason is not None:
+            if suppression_reason == "unscopable_children":
+                # Un-exportable failures are a real warning: the analysis
+                # succeeded, but part of it can never reach an exporter.
+                detail = (
+                    "failure-bearing children cannot be scoped for export "
+                    f"({', '.join(unscopable_children)})"
+                )
+                logger.warning(f"Auto-push skipped for job_id={job_id}: {detail}")
+            elif suppression_reason == "reviews_unavailable":
+                detail = "review data is unavailable"
+                logger.warning(f"Auto-push skipped for job_id={job_id}: {detail}")
+            else:
+                detail = f"reason={suppression_reason}"
+                logger.info(f"Auto-push skipped for job_id={job_id}: {detail}")
+            await record_audit(
+                action="export.push",
+                actor=AI_SYSTEM_USERNAME,
+                message=(f"Auto-push suppressed for job {job_id}: {detail}"),
+                target_type="job",
+                target_id=job_id,
+                outcome="failure",
+                details={
+                    "plugin": ",".join(auto_push_names or excluded_exporters),
+                    "trigger": "auto",
+                    "reason": suppression_reason,
+                    "suppressed_exporters": ",".join(excluded_exporters),
+                },
+            )
+        elif auto_push_names and total_failures > 0:
             # Auto-push must emit the same event timestamp as the manual
             # push endpoint: reuse the stored analysis timestamp instead
             # of push time.
@@ -5153,22 +5266,57 @@ async def _auto_review_matching_failures(
             # One context per scope: a whole-job context carries only the
             # top-level failures, so a child-only pipeline would push nothing.
             for scope_job, scope_build in _push_scopes(result_data):
-                context = await _build_export_context(
-                    job_id=job_id,
-                    result_data=result_data,
-                    settings=settings,
-                    child_job_name=scope_job,
-                    child_build_number=scope_build,
-                    pushed_by=AI_SYSTEM_USERNAME,
-                    fetch_history=_exporter_needs_history_classifications(
-                        auto_push_names
-                    ),
-                    fetch_tracked_in_links=_exporter_needs_tracked_in_links(
-                        auto_push_names, settings
-                    ),
-                    analysis_timestamp=analysis_timestamp,
-                    build_url=str((stored or {}).get("build_url") or ""),
-                )
+                try:
+                    context = await _build_export_context(
+                        job_id=job_id,
+                        result_data=result_data,
+                        settings=settings,
+                        child_job_name=scope_job,
+                        child_build_number=scope_build,
+                        pushed_by=AI_SYSTEM_USERNAME,
+                        fetch_history=_exporter_needs_history_classifications(
+                            auto_push_names
+                        ),
+                        fetch_tracked_in_links=_exporter_needs_tracked_in_links(
+                            auto_push_names, settings
+                        ),
+                        analysis_timestamp=analysis_timestamp,
+                        fetch_effective_classifications=(
+                            _exporter_needs_effective_classifications(auto_push_names)
+                        ),
+                        build_url=str((stored or {}).get("build_url") or ""),
+                    )
+                except EffectiveClassificationsUnavailable:
+                    # The pipeline already succeeded; an exporter that cannot
+                    # be given safe inputs is skipped for this scope rather
+                    # than failing the analysis — but it is a refusal like the
+                    # gates above, so it leaves a row too.
+                    logger.warning(
+                        "Auto-push skipped for job_id=%s scope %s#%s: "
+                        "classification overrides are unavailable",
+                        job_id,
+                        scope_job or "root",
+                        scope_build or 0,
+                    )
+                    await record_audit(
+                        action="export.push",
+                        actor=AI_SYSTEM_USERNAME,
+                        message=(
+                            f"Auto-push suppressed for job {job_id} "
+                            f"(scope {scope_job or 'root'}#{scope_build or 0}): "
+                            f"classification overrides are unavailable"
+                        ),
+                        target_type="job",
+                        target_id=job_id,
+                        outcome="failure",
+                        details={
+                            "plugin": ",".join(auto_push_names),
+                            "trigger": "auto",
+                            "reason": "overrides_unavailable",
+                            "scope": f"{scope_job or 'root'}#{scope_build or 0}",
+                        },
+                    )
+                    continue
                 for plugin_name in auto_push_names:
                     logger.info(
                         "All failures auto-reviewed for job %s%s, pushing to "
@@ -6356,7 +6504,10 @@ async def _enqueue_ci_source_analysis(
             initial_result["request_params"]["reanalyzed_to_job_ids"] = list(
                 prior_links
             )
-    await save_result(job_id, initial_build_url, initial_status, initial_result)
+    waiver_dict = body.waiver.model_dump() if body.waiver else None
+    await save_result(
+        job_id, initial_build_url, initial_status, initial_result, waiver=waiver_dict
+    )
     notify_active_count_changed()
     notify_dashboard_changed()
 
@@ -8108,6 +8259,8 @@ async def analyze_submitted_job(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    if stored.get("waiver") is not None:
+        unified_fields["waiver"] = stored["waiver"]
     if body is not None:
         for field_name in body.model_fields_set:
             unified_fields[field_name] = getattr(body, field_name)
@@ -8269,6 +8422,8 @@ async def re_analyze(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    if stored.get("waiver") is not None:
+        unified_fields["waiver"] = stored["waiver"]
     source_cls = CI_SOURCE_REGISTRY.get(analysis_type)
     if source_cls is None:
         raise HTTPException(
@@ -8348,6 +8503,56 @@ async def re_analyze(
     return queued
 
 
+def _scope_walk(
+    result_data: dict[str, Any],
+) -> tuple[list[tuple[str | None, int | None]], list[str]]:
+    """One traversal of the job tree, for every consumer of push scopes.
+
+    Returns ``(scopes, unscopable)``. A scope is
+    ``(child_job_name, child_build_number)``, with ``(None, None)`` for the
+    root; duplicates (two nodes sharing a name/build pair resolve to the same
+    subtree) are emitted once.
+
+    A child scope needs an identifiable build: the scoped export context is
+    addressed by ``(job_name, build_number)``, so a node without a job name or
+    with a non-positive/non-integer build would resolve to the *root* context
+    and push the parent's failures a second time. Such failure-bearing nodes
+    are reported in ``unscopable`` instead — their own failures can never be
+    exported, which is why auto-push refuses to run at all rather than drop
+    them silently (see ``_auto_review_matching_failures``). Their children are
+    still walked, so a scopable grandchild is not lost.
+    """
+    scopes: list[tuple[str | None, int | None]] = []
+    if result_data.get("failures"):
+        scopes.append((None, None))
+    seen: set[tuple[str | None, int | None]] = {(None, None)}
+    unscopable: list[str] = []
+
+    def _walk(children: list[Any]) -> None:
+        for child in children:
+            if not isinstance(child, dict):
+                continue
+            name = child.get("job_name") or None
+            try:
+                build = int(child.get("build_number") or 0)
+            except TypeError, ValueError:
+                build = 0
+            if child.get("failures"):
+                if name and build > 0:
+                    if (name, build) not in seen:
+                        seen.add((name, build))
+                        scopes.append((name, build))
+                else:
+                    unscopable.append(
+                        f"child {name or ''!r} "
+                        f"(build_number={child.get('build_number')!r})"
+                    )
+            _walk(child.get("failed_children", []))
+
+    _walk(result_data.get("child_job_analyses", []))
+    return scopes, unscopable
+
+
 def _push_scopes(
     result_data: dict[str, Any],
 ) -> list[tuple[str | None, int | None]]:
@@ -8355,28 +8560,49 @@ def _push_scopes(
 
     Auto-push must build one context per scope — a whole-job context contains
     only the top-level ``failures`` list, so a pipeline whose failures live in
-    child jobs would push nothing at all. Two child nodes can share a
-    (name, build) pair; they resolve to the same subtree, so a duplicate
-    scope is pushed once.
+    child jobs would push nothing at all. Thin projection over
+    :func:`_scope_walk`, so the scoping rules live in one place.
     """
-    scopes: list[tuple[str | None, int | None]] = []
-    if result_data.get("failures"):
-        scopes.append((None, None))
-    seen: set[tuple[str | None, int | None]] = set(scopes)
-
-    def _walk(children: list[Any]) -> None:
-        for child in children:
-            if not isinstance(child, dict):
-                continue
-            if child.get("failures"):
-                scope = (child.get("job_name") or None, child.get("build_number"))
-                if scope not in seen:
-                    seen.add(scope)
-                    scopes.append(scope)
-            _walk(child.get("failed_children", []))
-
-    _walk(result_data.get("child_job_analyses", []))
+    scopes, _ = _scope_walk(result_data)
     return scopes
+
+
+def _unscopable_failure_children(result_data: dict[str, Any]) -> list[str]:
+    """Failure-bearing children that no export scope can address.
+
+    One entry per offending node, nested children included. Auto-push refuses
+    to run when this is non-empty: those failures can never be exported, and
+    pushing every other scope would attribute the result to the AI while
+    silently dropping them. Projection over :func:`_scope_walk`.
+    """
+    _, unscopable = _scope_walk(result_data)
+    return unscopable
+
+
+def _all_failures_ai_reviewed(
+    result_data: dict[str, Any], reviews: dict[str, dict[str, Any]]
+) -> bool:
+    """Whether every failure in the job tree was reviewed by the AI itself.
+
+    Auto-push attributes its writes to ``AI_SYSTEM_USERNAME``, so it may only
+    run when every failure that would be pushed carries an AI-authored review.
+    "No unreviewed failures" is not enough: one AI auto-review plus human
+    reviews satisfies that count and would produce an AI-attributed push.
+    Review resolution reuses :func:`resolve_failure_review`, so the
+    child-scoping semantics match the report page exactly.
+    """
+    for failure, child_job_name, child_build_number in _iter_scoped_failures(
+        result_data
+    ):
+        entry = resolve_failure_review(
+            reviews,
+            failure.get("test_name", ""),
+            child_job_name,
+            child_build_number,
+        )
+        if not entry or entry.get("username") != AI_SYSTEM_USERNAME:
+            return False
+    return True
 
 
 def _iter_scoped_failures(
@@ -8572,6 +8798,39 @@ async def get_job_result(
         else None
     )
     settings = get_settings()
+    child_metadata: dict[str, dict[str, Any]] = {}
+    if isinstance(result.get("result"), dict) and (
+        field_list is None or "child_metadata" in field_list
+    ):
+        child_names = [
+            n
+            for n in _collect_child_job_names(
+                result["result"].get("child_job_analyses")
+            )
+            if n != job_name
+        ]
+        if child_names:
+            rows_by_name: dict[str, dict[str, Any]] = {}
+            try:
+                rows_by_name = await storage.get_job_metadata_bulk(child_names)
+            except Exception:
+                logger.debug(
+                    "Failed to fetch child job metadata for job '%s'",
+                    job_id,
+                    exc_info=True,
+                )
+            rules = _load_configured_metadata_rules(settings)
+            child_metadata = {
+                name: resolved
+                for name in child_names
+                if (
+                    resolved := _resolve_declared_metadata_for_job(
+                        name, rows_by_name.get(name), rules
+                    )
+                )
+                is not None
+            }
+    result["child_metadata"] = child_metadata
     result["capabilities"] = _build_capabilities(settings)
     _attach_slot_queue(result, job_id)
     if result.get("status") in IN_PROGRESS_STATUSES:
@@ -9925,6 +10184,170 @@ def _find_child_job_in_result(
     )
 
 
+def _has_declared_metadata_dimensions(row: dict[str, Any] | None) -> bool:
+    """Return True when a job_metadata row declares any non-empty dimension."""
+    return isinstance(row, dict) and any(
+        isinstance(val := row.get(dimension), str)
+        and bool(strip_gating_text(val).strip())
+        for dimension in JOB_METADATA_DIMENSIONS
+    )
+
+
+def _collect_child_job_names(children: Any) -> list[str]:
+    """Collect distinct non-empty child job_names across child_job_analyses/failed_children."""
+    if not isinstance(children, list):
+        return []
+    names: list[str] = []
+    seen_names: set[str] = set()
+    visited_nodes: set[int] = set()
+    stack: list[Any] = list(reversed(children))
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        node_id = id(node)
+        if node_id in visited_nodes:
+            continue
+        visited_nodes.add(node_id)
+        name = node.get("job_name")
+        if isinstance(name, str) and name and name not in seen_names:
+            seen_names.add(name)
+            names.append(name)
+        nested = node.get("failed_children")
+        if isinstance(nested, list):
+            stack.extend(reversed(nested))
+    return names
+
+
+def _load_configured_metadata_rules(
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    """Return configured metadata rules safely without raising on missing/invalid files."""
+    active_settings = settings if settings is not None else get_settings()
+    try:
+        rules = active_settings.metadata_rules
+    except Exception:
+        logger.debug("Failed to load metadata rules", exc_info=True)
+        return []
+    return rules if isinstance(rules, list) else []
+
+
+def _resolve_declared_metadata_for_job(
+    job_name: str,
+    db_row: dict[str, Any] | None,
+    rules: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Resolve declared metadata for one job: DB row first, then metadata-rules fallback."""
+    if _has_declared_metadata_dimensions(db_row):
+        return db_row
+    if not rules:
+        return None
+    try:
+        matched = match_job_metadata(job_name, rules)
+    except Exception:
+        logger.debug(
+            "Failed to match metadata rules for job '%s'",
+            job_name,
+            exc_info=True,
+        )
+        return None
+    if not _has_declared_metadata_dimensions(matched):
+        return None
+    assert matched is not None
+    return {"job_name": job_name, **matched}
+
+
+async def _fetch_declared_job_metadata(job_name: str) -> dict[str, Any] | None:
+    """Fetch a job's metadata row if it declares at least one dimension, else None."""
+    try:
+        row = await storage.get_job_metadata(job_name)
+    except Exception:
+        logger.debug("Failed to fetch job metadata for '%s'", job_name, exc_info=True)
+        return None
+    return row if _has_declared_metadata_dimensions(row) else None
+
+
+async def _resolve_effective_job_metadata(
+    child_job_name: str | None,
+    parent_job_name: str | None,
+    *,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Return effective declared metadata, 1:1 with ``GET /results/{job_id}``.
+
+    Child candidates check their DB ``job_metadata`` row first and fall back to
+    ``metadata-rules.yaml``; ``parent_job_name`` checks DB ``job_metadata``
+    only (matching ``result["metadata"]`` and dashboard rows).
+    """
+    child = (
+        child_job_name if isinstance(child_job_name, str) and child_job_name else None
+    )
+    parent = (
+        parent_job_name
+        if isinstance(parent_job_name, str) and parent_job_name
+        else None
+    )
+    if child and child != parent:
+        row = await _fetch_declared_job_metadata(child)
+        if row is not None:
+            return row
+        rules = _load_configured_metadata_rules(settings)
+        matched = _resolve_declared_metadata_for_job(child, None, rules)
+        if matched is not None:
+            return matched
+    if parent:
+        row = await _fetch_declared_job_metadata(parent)
+        if row is not None:
+            return row
+    return {}
+
+
+_ENCODE_URI_COMPONENT_SAFE = "-_.!~*'()"
+
+
+def _child_report_anchor(
+    children: list[dict[str, Any]],
+    child_job_name: str,
+    child_build_number: int,
+) -> str:
+    """URL fragment identifying a child job's report section.
+
+    Must stay in sync with ``frontend/src/lib/childJobHash.ts``
+    (``childJobHashId``): the report page assigns each child the id
+    ``child-<encodeURIComponent(job_name)>-<build_number>``, prefixed
+    with every ancestor's id joined by ``--``.  The child is located by
+    ``(child_job_name, child_build_number)`` via the shared
+    ``_child_matches`` matcher — no second matcher.  If the child is not
+    in the tree, the legacy single-segment anchor is kept rather than
+    emitting nothing (the caller has already rejected missing children;
+    this guards a stale scope drifting in later).
+    """
+
+    def _chain(nodes: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        for node in nodes:
+            if _child_matches(node, child_job_name, child_build_number):
+                return [node]
+            nested = _chain(node.get("failed_children", []))
+            if nested:
+                return [node, *nested]
+        return None
+
+    chain = _chain(children)
+    if not chain:
+        return f"child-{_urlquote(child_job_name, safe='')}-{child_build_number}"
+    for node in chain:
+        # An ancestor is on the chain because it CONTAINS the matched child,
+        # not because it has a usable identity of its own — fall back to the
+        # single-segment anchor rather than raising on a malformed node.
+        if not node.get("job_name") or node.get("build_number") is None:
+            return f"child-{_urlquote(child_job_name, safe='')}-{child_build_number}"
+    return "--".join(
+        f"child-{_urlquote(str(node['job_name']), safe=_ENCODE_URI_COMPONENT_SAFE)}"
+        f"-{node['build_number']}"
+        for node in chain
+    )
+
+
 def _resolve_push_scope(
     result_data: dict[str, Any],
     child_job_name: str | None,
@@ -11108,6 +11531,11 @@ def _rp_has_push_content(settings: Settings) -> bool:
     return bool(rp.push_classifications or rp.push_rootcoz_url or rp.push_tracker_links)
 
 
+def _greenwave_ready(settings: Settings) -> bool:
+    """Whether GreenwaveExporter can be constructed with current settings."""
+    return settings.greenwave_enabled
+
+
 def _available_exporters(settings: Settings) -> list[ExporterInfo]:
     """Build the list of available exporter plugins with their status."""
     rp_enabled = settings.reportportal_enabled
@@ -11132,6 +11560,16 @@ def _available_exporters(settings: Settings) -> list[ExporterInfo]:
             enabled=settings.datadog_enabled,
             allow_unreviewed_push=_allows_unreviewed_push(
                 DatadogExporter.NAME, settings
+            ),
+        ),
+        ExporterInfo(
+            name=GreenwaveExporter.NAME,
+            display_name=GreenwaveExporter.DISPLAY_NAME,
+            enabled=_greenwave_ready(settings),
+            # Greenwave has no unreviewed-push escape hatch: its pushes stay
+            # gated on review completion (the waiver guard depends on it).
+            allow_unreviewed_push=_allows_unreviewed_push(
+                GreenwaveExporter.NAME, settings
             ),
         ),
     ]
@@ -11188,7 +11626,8 @@ def _build_capabilities(settings: Settings) -> dict[str, Any]:
     """Build the capabilities dict for API responses."""
     github_on = settings.enable_github_issues is not False
     jira_on = _jira_issue_creation_enabled(settings)
-    has_base_url = _attachment_public_base_url(settings) is not None
+    public_base_url = _attachment_public_base_url(settings)
+    has_base_url = public_base_url is not None
     return {
         "github_issues_enabled": github_on,
         "jira_issues_enabled": jira_on,
@@ -11212,6 +11651,11 @@ def _build_capabilities(settings: Settings) -> dict[str, Any]:
         "datadog": settings.datadog_enabled,
         "exporters": _available_exporters(settings),
         "reportportal_project": settings.reportportal_project or "",
+        "public_base_url": public_base_url or "",
+        "greenwave_default_waiver_comment": (
+            sanitize_gating_free_text(settings.greenwave_default_waiver_comment)
+            or DEFAULT_GREENWAVE_WAIVER_COMMENT
+        ),
         "feedback_enabled": settings.feedback_enabled
         and bool(settings.ai_provider)
         and bool(settings.ai_model),
@@ -14388,12 +14832,33 @@ async def delete_tracked_in_endpoint(
     return {"status": "ok", "deleted_id": link_id}
 
 
+async def _fetch_reviews_for_gate(
+    job_id: str,
+    *,
+    gate: str = "push gate",
+) -> dict[str, dict[str, Any]]:
+    """Read job reviews for a push/auto-push gate, failing closed on storage errors."""
+    try:
+        return await storage.get_reviews_for_job(job_id)
+    except Exception as exc:
+        logger.warning(
+            "Failed to fetch reviews for job %s during %s: %s",
+            job_id,
+            gate,
+            exc,
+        )
+        raise ReviewersUnavailable(
+            "Review lookup failed; retry once the review data is readable."
+        ) from exc
+
+
 async def _unreviewed_failure_count(
     job_id: str,
     result_data: dict[str, Any],
     *,
     child_job_name: str | None = None,
     child_build_number: int | None = None,
+    reviews: dict[str, dict[str, Any]] | None = None,
 ) -> int:
     """Count a job's failures that have no completed review.
 
@@ -14414,17 +14879,20 @@ async def _unreviewed_failure_count(
         result_data: Stored result dict containing failures.
         child_job_name: Child job name when the push is child-scoped.
         child_build_number: Child build number for that child.
+        reviews: Pre-fetched job reviews to reuse instead of querying storage.
 
     Returns:
         Number of failures lacking a review.
 
     Raises:
         ValueError: Invalid child job parameters, or no such child.
+        ReviewersUnavailable: Review lookup failed against storage.
     """
     scope_data, scope_job, scope_build = _resolve_push_scope(
         result_data, child_job_name, child_build_number
     )
-    reviews = await storage.get_reviews_for_job(job_id)
+    if reviews is None:
+        reviews = await _fetch_reviews_for_gate(job_id, gate="push gate")
     unreviewed = 0
     for failure, job_name, build_number in _iter_scoped_failures(
         scope_data, scope_job=scope_job, scope_build=scope_build
@@ -14476,8 +14944,15 @@ async def _gate_unreviewed_push(
     Raises:
         HTTPException: 400 for invalid child parameters, 409 when any
             failure in the pushed scope is unreviewed and the exporter's
-            per-plugin toggle does not allow unreviewed pushes.
+            per-plugin toggle does not allow unreviewed pushes, 503 when
+            review lookup fails against storage.
     """
+    try:
+        _resolve_push_scope(result_data, child_job_name, child_build_number)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if _allows_unreviewed_push(plugin_name, settings):
+        return
     try:
         unreviewed = await _unreviewed_failure_count(
             job_id,
@@ -14487,7 +14962,9 @@ async def _gate_unreviewed_push(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if unreviewed and not _allows_unreviewed_push(plugin_name, settings):
+    except ReviewersUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if unreviewed:
         scope = (
             f"child job '{child_job_name}' #{child_build_number}"
             if child_job_name
@@ -14511,6 +14988,11 @@ async def _gate_unreviewed_push(
                 f" — review them before pushing{escape_hatch}"
             ),
         )
+
+
+def _invalid_stored_failures_detail(errors: list[str], message: str) -> str:
+    """422 detail for a push refused because the stored failures are corrupt."""
+    return (errors[0] if errors else message) or "Invalid stored failures"
 
 
 @app.post(
@@ -14540,7 +15022,7 @@ async def push_to_reportportal(
     username = auth_principal.get_principal(request).username
     # Sanitize control characters to prevent log forging (trusted-proxy
     # mode populates username from X-Forwarded-User with minimal validation)
-    safe_username = _sanitize_control_chars(username)
+    safe_username = strip_control_chars(username)
     try:
         logger.info("RP push requested by '%s' for job %s", safe_username, job_id)
         if not settings.reportportal_enabled:
@@ -14574,10 +15056,12 @@ async def push_to_reportportal(
                 pushed_by=safe_username,
             )
             if push_result.get("error_type") == INVALID_STORED_FAILURES:
-                errors = push_result.get("errors") or []
-                detail = errors[0] if errors else push_result.get("message", "")
                 raise HTTPException(
-                    status_code=422, detail=detail or "Invalid stored failures"
+                    status_code=422,
+                    detail=_invalid_stored_failures_detail(
+                        push_result.get("errors") or [],
+                        push_result.get("message", ""),
+                    ),
                 )
             outcome: Literal["success", "failure"] = (
                 "failure" if push_result.get("errors") else "success"
@@ -14616,8 +15100,104 @@ async def push_to_reportportal(
             target_id=job_id,
             exc=exc,
             details={"plugin": "reportportal"},
+            reason="service_unavailable" if exc.status_code == 503 else None,
         )
         raise
+
+
+def _normalize_preserving_blank(
+    value: str | None,
+    normalizer: Callable[[str | None], str | None],
+) -> str | None:
+    """Normalize an optional input while preserving explicit blank as ``""``."""
+    if value is None:
+        return None
+    return normalizer(value) or ""
+
+
+@app.get(
+    "/api/results/{job_id}/greenwave-status",
+    operation_id="getGreenwaveStatus",
+)
+async def get_greenwave_status(
+    job_id: str,
+    request: Request,
+    settings: Settings = _SETTINGS_DEP,
+    _job: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Query WaiverDB for the current waiver status of a job's testcases (viewer+)."""
+    _require_authenticated(request)
+
+    stored = await get_result(job_id)
+    if not stored:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    if not settings.greenwave_enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="Greenwave integration is disabled or not configured",
+        )
+
+    stored_waiver = stored.get("waiver")
+    if not isinstance(stored_waiver, dict) or not stored_waiver:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "This job has no waiver metadata. "
+                "Send a waiver object when submitting the analysis."
+            ),
+        )
+
+    def _safe_waiverdb_error(exc: Exception) -> str:
+        raw = str(exc) or exc.__class__.__name__
+        return scrub_greenwave_paths(
+            redact_urls_in_text(strip_control_chars(raw)),
+            settings,
+        )
+
+    try:
+        subject_type, subject_identifier, product_version, _ = (
+            GreenwaveExporter.validate_waiver_metadata(stored_waiver)
+        )
+        user_sso_tokens: UserSSOGreenwaveTokens | None = None
+        if normalize_greenwave_auth_mode(settings.greenwave_auth_mode) == "sso":
+            principal = auth_principal.get_principal(request)
+            delegated = await auth_sso_tokens.resolve_redhat_sso_tokens(
+                settings,
+                session_token=principal.auth_session_token,
+                auth_strategy=principal.auth_strategy,
+                auth_provider=principal.auth_provider,
+            )
+            user_sso_tokens = UserSSOGreenwaveTokens.from_delegated(delegated)
+        exporter = GreenwaveExporter(settings, user_sso_tokens=user_sso_tokens)
+    except auth_sso_tokens.DelegatedTokenError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except ExporterPrerequisiteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (TimeoutError, OSError, TypeError, RuntimeError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=_safe_waiverdb_error(exc)) from exc
+
+    try:
+        with exporter:
+            testcases_status = await exporter.fetch_waiver_status(stored_waiver)
+    except ExporterPrerequisiteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (RuntimeError, httpx.HTTPError, TimeoutError, OSError) as exc:
+        safe_detail = _safe_waiverdb_error(exc)
+        logger.warning(
+            "WaiverDB status check failed for job %s: %s",
+            job_id,
+            safe_detail,
+        )
+        raise HTTPException(status_code=502, detail=safe_detail) from exc
+
+    return {
+        "job_id": job_id,
+        "subject_type": subject_type,
+        "subject_identifier": subject_identifier,
+        "product_version": product_version,
+        "testcases": testcases_status,
+    }
 
 
 @app.post(
@@ -14634,6 +15214,24 @@ async def push_to_exporter(
     child_build_number: int | None = Query(
         default=None, description="Child build number for pipeline child push"
     ),
+    waiver_comment: str | None = Query(
+        default=None,
+        description=(
+            "Optional additional WaiverDB comment. When non-empty, appended on "
+            "a new line after the admin-generated waiver comment rendered from "
+            "GREENWAVE_DEFAULT_WAIVER_COMMENT."
+        ),
+    ),
+    testcase: Annotated[
+        list[str] | None,
+        Query(
+            description=(
+                "Optional subset of gating testcase name(s) from the job's "
+                "waiver metadata to waive in WaiverDB (repeatable: "
+                "?testcase=a&testcase=b). Omit to waive all testcases on the job."
+            ),
+        ),
+    ] = None,
     settings: Settings = _SETTINGS_DEP,
     _job: None = Depends(_bind_job_id),
 ) -> dict[str, Any]:
@@ -14645,8 +15243,39 @@ async def push_to_exporter(
     _require_operator(request)
     _check_allow_list(request)
     username = auth_principal.get_principal(request).username
-    safe_username = _sanitize_control_chars(username)
+    safe_username = strip_gating_text(username)
+    is_greenwave = _EXPORTER_CLASSES.get(plugin_name) is GreenwaveExporter
+    effective_waiver_comment = _normalize_preserving_blank(
+        waiver_comment, sanitize_gating_free_text
+    )
+    effective_testcases: list[str] | None = None
+    effective_testcase: str | None = None
+    user_sso_tokens: UserSSOGreenwaveTokens | None = None
+    stored_waiver: dict[str, Any] | None = None
+    resolved_subject_type: str | None = None
+    resolved_subject: str | None = None
+    resolved_testcases: list[str] | None = None
+    resolved_product_version: str | None = None
     try:
+        if (
+            is_greenwave
+            and testcase is not None
+            and len(testcase) > MAX_GREENWAVE_TESTCASES
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Greenwave waiver supports at most {MAX_GREENWAVE_TESTCASES} "
+                    f"testcases per push (got {len(testcase)})"
+                ),
+            )
+        if testcase is not None:
+            effective_testcases = [
+                _normalize_preserving_blank(tc, sanitize_gating_identifier) or ""
+                for tc in testcase
+            ]
+            if len(effective_testcases) == 1:
+                effective_testcase = effective_testcases[0]
         logger.info(
             "Exporter push requested by '%s' for job %s, plugin=%s",
             safe_username,
@@ -14659,6 +15288,16 @@ async def push_to_exporter(
             raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
 
         result_data = stored["result"]
+        if isinstance(stored.get("waiver"), dict):
+            stored_waiver = stored["waiver"]
+
+        if is_greenwave and not settings.greenwave_enabled:
+            # Refuse the disabled integration before the unreviewed gate so a
+            # disabled deployment never tells the user to review failures first.
+            raise HTTPException(
+                status_code=400,
+                detail="Greenwave integration is disabled or not configured",
+            )
 
         await _gate_unreviewed_push(
             job_id,
@@ -14677,18 +15316,63 @@ async def push_to_exporter(
                 child_job_name=child_job_name,
                 child_build_number=child_build_number,
                 pushed_by=safe_username,
+                waiver=stored_waiver,
+                waiver_comment=effective_waiver_comment,
+                testcase=effective_testcase,
+                testcases=effective_testcases,
                 fetch_history=_exporter_needs_history_classifications([plugin_name]),
                 fetch_tracked_in_links=_exporter_needs_tracked_in_links(
                     [plugin_name], settings
                 ),
                 analysis_timestamp=_stored_analysis_timestamp(stored),
+                fetch_effective_classifications=(
+                    _exporter_needs_effective_classifications([plugin_name])
+                ),
                 build_url=str(stored.get("build_url") or ""),
             )
+        except EffectiveClassificationsUnavailable as exc:
+            # 503, not 400: the request is fine, the server cannot read the
+            # override table it needs to make a safe gating write.
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        # Greenwave 'sso' mode delegates: the push authenticates as THIS caller's
+        # browser Red Hat SSO session, never as a deployment credential. Resolve
+        # its token before building the exporter so a caller without a usable
+        # session is refused with a clear, auditable reason.
         try:
-            exporter = _create_exporter(plugin_name, settings)
+            if is_greenwave and settings.greenwave_enabled:
+                (
+                    resolved_subject_type,
+                    resolved_subject,
+                    resolved_testcases,
+                    resolved_product_version,
+                    _,
+                ) = GreenwaveExporter.validate_push_fields(context, settings=settings)
+            if (
+                settings.greenwave_enabled
+                and plugin_name == GreenwaveExporter.NAME
+                and normalize_greenwave_auth_mode(settings.greenwave_auth_mode) == "sso"
+            ):
+                principal = auth_principal.get_principal(request)
+                delegated = await auth_sso_tokens.resolve_redhat_sso_tokens(
+                    settings,
+                    session_token=principal.auth_session_token,
+                    auth_strategy=principal.auth_strategy,
+                    auth_provider=principal.auth_provider,
+                )
+                user_sso_tokens = UserSSOGreenwaveTokens.from_delegated(delegated)
+            exporter = _create_exporter(
+                plugin_name, settings, user_sso_tokens=user_sso_tokens
+            )
+        except auth_sso_tokens.DelegatedTokenError as exc:
+            # The caller's own Red Hat SSO session is unusable — 400/401 for
+            # them, 502 when the IdP refused a refresh or an exchange.
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except ExporterPrerequisiteError as exc:
+            # Missing prerequisite (waiver metadata, testcase, or config).
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (TimeoutError, OSError, TypeError, RuntimeError) as exc:
@@ -14698,6 +15382,14 @@ async def push_to_exporter(
         try:
             with exporter:
                 result = await exporter.push(context)
+        except ReviewersUnavailable as exc:
+            # 503, not 422: the request is fine, the server could not read the
+            # reviewer table a gating write needs. Retryable.
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ExporterPrerequisiteError as exc:
+            # Missing push input (e.g. Greenwave missing any required waiver
+            # field) — the client request, not the server, is wrong.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             # Guard against unexpected exporter failures leaking as raw 500s.
             # Expected error modes are already returned inside push() as a
@@ -14712,8 +15404,63 @@ async def push_to_exporter(
                 detail=f"Exporter '{plugin_name}' failed unexpectedly",
             ) from exc
 
+        if result.details.get("error_type") == INVALID_STORED_FAILURES:
+            raise HTTPException(
+                status_code=422,
+                detail=_invalid_stored_failures_detail(
+                    result.details.get("errors") or [], result.message
+                ),
+            )
+
         outcome: Literal["success", "failure"] = (
             "success" if result.success else "failure"
+        )
+        exporter_details = (result.details.get("details") or {}) if is_greenwave else {}
+        audited_subject_type = (
+            (exporter_details.get("subject_type") or resolved_subject_type or "")
+            if is_greenwave
+            else ""
+        )
+        audited_subject_identifier = (
+            (exporter_details.get("subject_identifier") or resolved_subject or "")
+            if is_greenwave
+            else ""
+        )
+        audited_testcases: list[str] | None = None
+        if is_greenwave:
+            raw_audited_testcases = exporter_details.get("testcases")
+            if isinstance(raw_audited_testcases, list) and raw_audited_testcases:
+                audited_testcases = list(raw_audited_testcases)
+            elif resolved_testcases:
+                audited_testcases = list(resolved_testcases)
+            elif context.testcases:
+                audited_testcases = [tc for tc in context.testcases if tc]
+            elif exporter_details.get("testcase"):
+                audited_testcases = [exporter_details["testcase"]]
+            elif context.testcase:
+                audited_testcases = [context.testcase]
+        audited_testcase = (
+            (
+                exporter_details.get("testcase")
+                or (
+                    audited_testcases[0]
+                    if audited_testcases and len(audited_testcases) == 1
+                    else context.testcase
+                )
+            )
+            if is_greenwave
+            else None
+        )
+        audited_product_version = (
+            (exporter_details.get("product_version") or resolved_product_version)
+            if is_greenwave
+            else None
+        )
+        audited_waived_testcases = (
+            list(exporter_details.get("waived_testcases") or []) if is_greenwave else []
+        )
+        audited_failed_testcases = (
+            list(exporter_details.get("failed_testcases") or []) if is_greenwave else []
         )
         await record_audit(
             action="export.push",
@@ -14729,13 +15476,119 @@ async def push_to_exporter(
                 "plugin": plugin_name,
                 "pushed": int(result.details.get("pushed") or 0),
                 "outcome": outcome,
+                # Gating writers: name the subject the write landed on and how
+                # many waivers were filed — reproducing an audit question
+                # ("which build did we waive?") otherwise needs the exporter's
+                # own result, which is not kept.
+                **(
+                    {
+                        **(
+                            {"subject_type": audited_subject_type}
+                            if audited_subject_type
+                            else {}
+                        ),
+                        "subject_identifier": audited_subject_identifier,
+                        "waived": int(result.details.get("waived") or 0),
+                        "waiver_ids": list(exporter_details.get("waiver_ids") or []),
+                        **({"testcase": audited_testcase} if audited_testcase else {}),
+                        **(
+                            {"testcases": audited_testcases}
+                            if audited_testcases
+                            else {}
+                        ),
+                        **(
+                            {"waived_testcases": audited_waived_testcases}
+                            if audited_waived_testcases
+                            else {}
+                        ),
+                        **(
+                            {"failed_testcases": audited_failed_testcases}
+                            if audited_failed_testcases
+                            else {}
+                        ),
+                        **(
+                            {"product_version": audited_product_version}
+                            if audited_product_version
+                            else {}
+                        ),
+                        # Only when it happened: a rotated IdP token explains a
+                        # later "session still valid" question. The tokens
+                        # themselves are never recorded.
+                        **(
+                            {"sso_token_refreshed": True}
+                            if user_sso_tokens is not None
+                            and user_sso_tokens.token_refreshed
+                            else {}
+                        ),
+                    }
+                    if is_greenwave
+                    else {}
+                ),
             },
             request=request,
         )
         return {**result.details, "success": result.success, "message": result.message}
     except HTTPException as exc:
         # One row per attempt: a push that never reached the exporter still
-        # says who tried what and why it stopped.
+        # says who tried what and why it stopped (never recording waiver_comment).
+        refused_details: dict[str, Any] = {"plugin": plugin_name}
+        if is_greenwave:
+            refused_subject_type = resolved_subject_type or (
+                sanitize_gating_identifier(stored_waiver.get("subject_type"))
+                if stored_waiver and isinstance(stored_waiver.get("subject_type"), str)
+                else None
+            )
+            refused_subject = resolved_subject or (
+                sanitize_gating_identifier(stored_waiver.get("subject_identifier"))
+                if stored_waiver
+                and isinstance(stored_waiver.get("subject_identifier"), str)
+                else None
+            )
+            raw_refused_testcases: list[str] | None = None
+            if resolved_testcases:
+                raw_refused_testcases = resolved_testcases
+            elif effective_testcases:
+                raw_refused_testcases = [tc for tc in effective_testcases if tc]
+            elif testcase:
+                # Bound raw input work and audit_log size when a 422 rejected
+                # an oversized testcase list before full normalization.
+                raw_refused_testcases = [
+                    cleaned
+                    for tc in testcase[:MAX_GREENWAVE_TESTCASES]
+                    if (
+                        cleaned := _normalize_preserving_blank(
+                            tc, sanitize_gating_identifier
+                        )
+                    )
+                ]
+            refused_testcases = (
+                list(dict.fromkeys(raw_refused_testcases))[:MAX_GREENWAVE_TESTCASES]
+                if raw_refused_testcases
+                else None
+            )
+            refused_testcase = (
+                refused_testcases[0]
+                if refused_testcases and len(refused_testcases) == 1
+                else effective_testcase
+            )
+            refused_product_version = resolved_product_version or (
+                sanitize_gating_identifier(stored_waiver.get("product_version"))
+                if stored_waiver
+                and isinstance(stored_waiver.get("product_version"), str)
+                else None
+            )
+            if refused_subject_type:
+                refused_details["subject_type"] = refused_subject_type
+            if refused_subject:
+                refused_details["subject_identifier"] = refused_subject
+            if refused_testcase:
+                refused_details["testcase"] = refused_testcase
+            if refused_testcases:
+                refused_details["testcases"] = refused_testcases
+            if refused_product_version:
+                refused_details["product_version"] = refused_product_version
+            if user_sso_tokens is not None and user_sso_tokens.token_refreshed:
+                refused_details["sso_token_refreshed"] = True
         await _record_refused_attempt(
             action="export.push",
             request=request,
@@ -14746,7 +15599,12 @@ async def push_to_exporter(
             target_type="job",
             target_id=job_id,
             exc=exc,
-            details={"plugin": plugin_name},
+            details=refused_details,
+            # Exporter push endpoints (push_to_exporter and
+            # push_to_reportportal) map 503 to service_unavailable when
+            # required push/gate state is unreadable, so a retry is the right
+            # client response.
+            reason="service_unavailable" if exc.status_code == 503 else None,
         )
         raise
 
@@ -14835,6 +15693,19 @@ def _stored_analysis_timestamp(stored: dict[str, Any]) -> int | None:
     return None
 
 
+class EffectiveClassificationsUnavailable(RuntimeError):
+    """Human classification overrides could not be read for a gating export.
+
+    Exporters that declare ``needs_effective_classifications`` write
+    gating-relevant records (WaiverDB waivers), and the
+    stored result JSON is only a best-effort mirror of the authoritative
+    override table. Falling back to it could file a waiver for a classification
+    a reviewer overruled, so the
+    push is refused instead (HTTP 503) — a failed push is recoverable, a
+    wrong gating write is not.
+    """
+
+
 def _extract_user_export_tags(result_data: dict[str, Any]) -> list[str]:
     """Return user-provided tags from *result_data*, excluding system/submitter tags."""
     raw_tags = result_data.get("tags")
@@ -14870,9 +15741,14 @@ async def _build_export_context(
     child_job_name: str | None = None,
     child_build_number: int | None = None,
     pushed_by: str = "",
+    waiver: dict[str, Any] | None = None,
+    waiver_comment: str | None = None,
+    testcase: str | None = None,
+    testcases: list[str] | None = None,
     fetch_history: bool = True,
     fetch_tracked_in_links: bool = True,
     analysis_timestamp: int | None = None,
+    fetch_effective_classifications: bool = True,
     build_url: str = "",
 ) -> ExportContext:
     """Build an ExportContext from stored result data.
@@ -14887,6 +15763,16 @@ async def _build_export_context(
         child_job_name: Optional child job name for scoped push.
         child_build_number: Optional child build number.
         pushed_by: Username of the user who triggered the push.
+        waiver: Optional WaiverDB gating metadata dict stored with the job
+            (``subject_type``, ``subject_identifier``, ``product_version``,
+            ``testcases``).
+        waiver_comment: Optional additional WaiverDB comment. When non-empty,
+            appended on a new line after the admin-generated waiver comment
+            rendered from ``greenwave_default_waiver_comment``.
+        testcase: Optional single gating testcase name (must be in
+            ``waiver["testcases"]``) to waive in WaiverDB.
+        testcases: Optional ordered list of gating testcase names (subset of
+            ``waiver["testcases"]``) to waive in WaiverDB.
         fetch_history: When ``False``, skip the per-test history classification
             lookups (they hit the DB once per unique test name).  Set to
             ``False`` when no target exporter reads
@@ -14899,12 +15785,24 @@ async def _build_export_context(
         analysis_timestamp: Unix timestamp of the analysis, when the caller
             knows it (e.g. from the stored results row).  ``None`` lets
             exporters fall back to push time.
+        fetch_effective_classifications: When ``True``, fetch the human
+            classification overrides (``storage.get_all_effective_classifications``)
+            into ``ExportContext.effective_classifications``.  Set to
+            ``True`` when a target exporter writes gating records — see
+            :func:`_exporter_needs_effective_classifications`.  A storage
+            failure raises :class:`EffectiveClassificationsUnavailable`
+            instead of falling back to the stored result JSON: the JSON is
+            only a best-effort mirror, and a gating write made from it can
+            publish an overruled outcome or file a waiver for a rejected
+            classification.
 
     Returns:
         Populated ExportContext.
 
     Raises:
         ValueError: Invalid child job parameters.
+        EffectiveClassificationsUnavailable: A gating exporter needs the human
+            classification overrides and the override table cannot be read.
     """
     base_url = sanitize_http_href(_extract_base_url()).rstrip("/")
     report_url = f"{base_url}/results/{job_id}" if base_url else ""
@@ -14916,42 +15814,62 @@ async def _build_export_context(
     # Scope to child job when requested. The same resolver serves the push
     # gate, so a push can never be reviewed against a different subtree
     # than the one it exports.
+    root_children = result_data.get("child_job_analyses", [])
     result_data, scope_job, scope_build = _resolve_push_scope(
         result_data, child_job_name, child_build_number
     )
     if scope_job and report_url:
-        anchor = f"child-{_urlquote(scope_job, safe='')}-{scope_build}"
+        # Ancestry-qualified fragment id — the format the report page assigns
+        # (frontend/src/lib/childJobHash.ts), so a pushed link resolves for
+        # nested children too.
+        anchor = _child_report_anchor(root_children, scope_job, scope_build)
         report_url = f"{report_url}#{anchor}"
 
     failures_data = result_data.get("failures", [])
 
     # Declared job metadata (team/tier/version) travels on the context because
     # exporters never touch storage. A child-scoped push prefers the child's
-    # own declaration and falls back to the parent job's, so a pipeline whose
-    # children have no row of their own still exports its team. A row that
-    # declares only labels is not a declaration — it must not shadow the
-    # parent's team, so the fallback keys on the dimensions themselves.
-    job_metadata: dict[str, Any] = {}
-    for metadata_job in dict.fromkeys(
-        name for name in (child_job_name, parent_job_name) if name
-    ):
-        try:
-            row = await storage.get_job_metadata(metadata_job) or {}
-        except Exception:
-            logger.debug(
-                "Failed to fetch job metadata for '%s'", metadata_job, exc_info=True
-            )
-            continue
-        if any(row.get(dimension) for dimension in JOB_METADATA_DIMENSIONS):
-            job_metadata = row
-            break
+    # own declaration (DB row, then metadata-rules.yaml) and falls back to the
+    # parent job's, so a pipeline whose children have no row of their own still
+    # exports its team. A row that declares only labels is not a declaration —
+    # it must not shadow the parent's team, so the fallback keys on the
+    # dimensions themselves.
+    job_metadata = await _resolve_effective_job_metadata(
+        child_job_name, parent_job_name, settings=settings
+    )
 
     # Build history classifications, tracked-in links, and reviewer data
     history_classifications: dict[str, str] = {}
     tracked_in_data: dict[str, list[dict[str, Any]]] = {}
     reviewed_by: dict[str, str] = {}
+    reviews_unavailable = False
+    effective_classifications: dict[tuple[str, str, int], str] = {}
 
     if failures_data:
+        if fetch_effective_classifications:
+            try:
+                effective_classifications = (
+                    await storage.get_all_effective_classifications(job_id)
+                )
+            except Exception as exc:
+                # Fail closed: the target exporter writes gating records, and
+                # the result JSON is only a best-effort mirror of the override
+                # table — pushing either could publish an overruled outcome or
+                # file a waiver for a rejected classification. The caller maps
+                # this to 503 so the operator can retry once the DB recovers.
+                logger.warning(
+                    "Refusing export push for job_id=%s: classification "
+                    "overrides are unavailable and the target exporter writes "
+                    "gating records",
+                    job_id,
+                    exc_info=True,
+                )
+                raise EffectiveClassificationsUnavailable(
+                    "Classification overrides are unavailable, so this push "
+                    "could write an out-of-date classification to a gating "
+                    "system. Retry once the database is reachable."
+                ) from exc
+
         if fetch_history:
             seen: set[str] = set()
             test_names: list[str] = []
@@ -15010,11 +15928,21 @@ async def _build_export_context(
                     continue
                 entry = resolve_failure_review(reviews, name, scope_name, scope_build)
                 if entry:
-                    safe = _sanitize_control_chars(entry["username"])
+                    safe = strip_gating_text(entry["username"])
                     if safe:
                         reviewed_by[name] = safe
         except Exception:
-            logger.debug("Failed to fetch reviews for job %s", job_id, exc_info=True)
+            # Not the same as "nobody reviewed this": a reader that needs
+            # reviewer identity (Greenwave waivers) must be able to tell the
+            # two apart, or it silently omits the gating writes it was asked
+            # for while still succeeding at the informational ones.
+            reviews_unavailable = True
+            logger.warning(
+                "Failed to fetch reviews for job %s — reviewers unknown, "
+                "gating exports will refuse",
+                job_id,
+                exc_info=True,
+            )
 
         if reviewed_by:
             logger.debug("Export push reviewed_by for job %s: %s", job_id, reviewed_by)
@@ -15035,13 +15963,28 @@ async def _build_export_context(
         report_url=report_url,
         child_job_name=child_job_name,
         child_build_number=child_build_number,
-        pushed_by=pushed_by,
+        pushed_by=strip_gating_text(pushed_by),
         history_classifications=history_classifications,
         tracked_in_links=tracked_in_data,
         reviewed_by=reviewed_by,
+        reviews_unavailable=reviews_unavailable,
         analysis_timestamp=analysis_timestamp,
         job_metadata=job_metadata,
         tags=user_tags,
+        waiver=waiver,
+        waiver_comment=_normalize_preserving_blank(
+            waiver_comment, sanitize_gating_free_text
+        ),
+        testcase=_normalize_preserving_blank(testcase, sanitize_gating_identifier),
+        testcases=(
+            [
+                _normalize_preserving_blank(tc, sanitize_gating_identifier) or ""
+                for tc in testcases
+            ]
+            if testcases is not None
+            else None
+        ),
+        effective_classifications=effective_classifications,
     )
 
 
@@ -15052,7 +15995,27 @@ async def _build_export_context(
 _EXPORTER_CLASSES: dict[str, type[Exporter]] = {
     ReportPortalClient.NAME: ReportPortalClient,
     DatadogExporter.NAME: DatadogExporter,
+    GreenwaveExporter.NAME: GreenwaveExporter,
 }
+
+
+def _any_exporter_needs(plugin_names: Iterable[str], capability: str) -> bool:
+    """Whether any named exporter class declares a static capability.
+
+    Unknown names are ignored here — :func:`_create_exporter` raises for
+    them when the push is actually attempted.
+
+    Args:
+        plugin_names: Exporter identifiers to check.
+        capability: Class attribute name (e.g. ``needs_history_classifications``).
+
+    Returns:
+        ``True`` if at least one known exporter declares the capability.
+    """
+    return any(
+        name in _EXPORTER_CLASSES and getattr(_EXPORTER_CLASSES[name], capability)
+        for name in plugin_names
+    )
 
 
 def _exporter_needs_history_classifications(plugin_names: Iterable[str]) -> bool:
@@ -15069,11 +16032,23 @@ def _exporter_needs_history_classifications(plugin_names: Iterable[str]) -> bool
     Returns:
         ``True`` if at least one known exporter needs history classifications.
     """
-    return any(
-        name in _EXPORTER_CLASSES
-        and _EXPORTER_CLASSES[name].needs_history_classifications
-        for name in plugin_names
-    )
+    return _any_exporter_needs(plugin_names, "needs_history_classifications")
+
+
+def _exporter_needs_effective_classifications(plugin_names: Iterable[str]) -> bool:
+    """Whether any named exporter consumes human classification overrides.
+
+    Lets the push pipeline skip ``storage.get_all_effective_classifications``
+    in :func:`_build_export_context` when no target exporter will read
+    ``ExportContext.effective_classifications``.
+
+    Args:
+        plugin_names: Exporter identifiers to check.
+
+    Returns:
+        ``True`` if at least one known exporter needs the overrides.
+    """
+    return _any_exporter_needs(plugin_names, "needs_effective_classifications")
 
 
 # Exporter name → Settings field gating tracked-in link fetches: when the
@@ -15114,12 +16089,19 @@ def _exporter_needs_tracked_in_links(
     return False
 
 
-def _create_exporter(plugin_name: str, settings: Settings) -> Exporter:
+def _create_exporter(
+    plugin_name: str,
+    settings: Settings,
+    *,
+    user_sso_tokens: UserSSOGreenwaveTokens | None = None,
+) -> Exporter:
     """Create an exporter instance by plugin name.
 
     Args:
         plugin_name: Exporter identifier (e.g. ``'reportportal'``).
         settings: Application settings for exporter configuration.
+        user_sso_tokens: The calling user's browser Red Hat SSO tokens (Greenwave
+            ``sso`` mode only; other exporters ignore it).
 
     Returns:
         Configured exporter instance.
@@ -15157,7 +16139,7 @@ def _create_exporter(plugin_name: str, settings: Settings) -> Exporter:
             push_rootcoz_url=rp.push_rootcoz_url,
             push_tracker_links=rp.push_tracker_links,
         )
-    if plugin_name == DatadogExporter.NAME:
+    elif plugin_name == DatadogExporter.NAME:
         if not settings.datadog_enabled:
             raise ValueError("Datadog integration is disabled or not configured")
         api_key = settings.datadog_api_key
@@ -15174,6 +16156,13 @@ def _create_exporter(plugin_name: str, settings: Settings) -> Exporter:
             push_rootcoz_url=settings.dd_push_rootcoz_url,
             push_tracker_links=settings.dd_push_tracker_links,
         )
+    elif plugin_name == GreenwaveExporter.NAME:
+        if not settings.greenwave_enabled:
+            raise ValueError("Greenwave integration is disabled or not configured")
+        # Prerequisite validation (WaiverDB URL and selected auth mode fields)
+        # lives in GreenwaveExporter.__init__; it raises
+        # ExporterPrerequisiteError (HTTP 422) when configuration is incomplete.
+        return GreenwaveExporter(settings=settings, user_sso_tokens=user_sso_tokens)
     raise ValueError(f"Unknown exporter plugin: '{plugin_name}'")
 
 
@@ -15214,6 +16203,9 @@ async def _execute_rp_push(
         fetch_history=_exporter_needs_history_classifications(["reportportal"]),
         fetch_tracked_in_links=_exporter_needs_tracked_in_links(
             ["reportportal"], settings
+        ),
+        fetch_effective_classifications=_exporter_needs_effective_classifications(
+            ["reportportal"]
         ),
     )
 
@@ -22428,6 +23420,9 @@ async def update_admin_settings(request: Request) -> JSONResponse:
             "redacted_keys": result.redacted_keys,
             # Kept for consumers of the original shape.
             "keys": result.changed_keys,
+            # The non-secret Greenwave auth mode, named old/new explicitly
+            # by the registry (read before the save).
+            **result.audit_details,
         },
         request=request,
     )
@@ -22512,6 +23507,9 @@ async def import_server_settings(request: Request) -> JSONResponse:
             "redacted_keys": result.redacted_keys,
             # Kept for consumers of the original shape.
             "keys": result.changed_keys,
+            # The non-secret Greenwave auth mode, named old/new explicitly
+            # by the registry (read before the save).
+            **result.audit_details,
         },
         request=request,
     )
@@ -22520,8 +23518,29 @@ async def import_server_settings(request: Request) -> JSONResponse:
 
 @app.post("/api/admin/settings/{key}/persist", operation_id="persistAdminSetting")
 async def persist_admin_setting(request: Request, key: str) -> JSONResponse:
-    """Persist an env-sourced setting's current value to the DB store."""
+    """Persist an env-sourced setting's current value to the DB store.
+
+    A REFUSED promotion leaves an audit row like any other attempt: declining
+    to store an env value is a security-relevant decision (the value may be one
+    the PUT path forbids), not a no-op.
+    """
     _require_admin(request)
+    try:
+        return await _persist_env_setting(request, key)
+    except HTTPException as exc:
+        await _record_refused_attempt(
+            action="admin.setting_persist",
+            request=request,
+            message=f"Persisting setting '{key}' from the environment was refused",
+            target_type="setting",
+            target_id=key,
+            exc=exc,
+        )
+        raise
+
+
+async def _persist_env_setting(request: Request, key: str) -> JSONResponse:
+    """The persist body: validate, save, and record the successful attempt."""
     username = auth_principal.get_principal(request).username or "admin"
     result = await settings_registry.persist_setting(
         key,
@@ -22582,7 +23601,11 @@ async def reset_admin_setting(request: Request, key: str) -> JSONResponse:
             message=f"Admin setting reset: key={first_key}, by={actor_display}",
             target_type="setting",
             target_id=first_key,
-            details={**_audit_setting_details(first_key), **shared_details},
+            details={
+                **_audit_setting_details(first_key),
+                **shared_details,
+                **result.audit_details,
+            },
             request=request,
         )
         for extra_key in extra_keys:
@@ -22626,23 +23649,33 @@ async def _integration_test_request(
     url: str,
     *,
     headers: dict[str, str] | None = None,
-    auth: tuple[str, str] | None = None,
+    auth: tuple[str, str] | httpx.Auth | None = None,
     verify: bool = True,
     params: dict[str, Any] | None = None,
+    client_kwargs: dict[str, Any] | None = None,
 ) -> httpx.Response:
     """GET a URL for a connection test; never follows redirects into errors.
+
+    ``auth`` accepts an :class:`httpx.Auth` strategy as well as basic-auth
+    credentials, and ``client_kwargs`` carries transport-level settings
+    (``cert``, a CA bundle via ``verify``) so strategy-based integrations
+    reuse this transport instead of hand-rolling a client.
 
     Raises :class:`_IntegrationTestError` with a human-readable, secret-free
     message on transport failure — the caller turns that into ``ok: false``.
     """
+    # Merged rather than splatted: a strategy may itself supply ``verify``
+    # (a CA bundle), which would otherwise be a duplicate keyword.
+    options: dict[str, Any] = {
+        "verify": verify,
+        "timeout": _INTEGRATION_TEST_TIMEOUT,
+        "auth": auth,
+        "headers": headers,
+        "follow_redirects": True,
+    }
+    options.update(client_kwargs or {})
     try:
-        async with httpx.AsyncClient(
-            verify=verify,
-            timeout=_INTEGRATION_TEST_TIMEOUT,
-            auth=auth,
-            headers=headers,
-            follow_redirects=True,
-        ) as client:
+        async with httpx.AsyncClient(**options) as client:
             return await client.get(url, params=params)
     except httpx.HTTPError as exc:
         raise _IntegrationTestError(
@@ -23016,6 +24049,114 @@ async def _test_datadog_connection(settings: Settings) -> dict[str, Any]:
     )
 
 
+async def _test_greenwave_connection(
+    settings: Settings, *, principal: auth_principal.Principal | None = None
+) -> dict[str, Any]:
+    """Authenticated WaiverDB ping exercising the selected auth mode.
+
+    Runs a read-only ``GET <waiver_api_base>/waivers/?limit=1`` through the
+    same :func:`build_greenwave_auth` strategy a push uses (including
+    ``GREENWAVE_CA_BUNDLE`` and ``GREENWAVE_VERIFY_SSL``). Write permissions
+    are only proven by a real push.
+
+    ``sso`` mode can only be tested as somebody: *principal* is the calling
+    admin, whose browser Red Hat SSO session supplies the token.
+    """
+    mode = normalize_greenwave_auth_mode(settings.greenwave_auth_mode)
+    if not mode:
+        return _test_result(
+            False,
+            "No Greenwave auth method selected — choose one in Server Settings",
+        )
+    missing = greenwave_method_missing_fields(settings)
+    if missing:
+        return _test_result(
+            False,
+            f"Greenwave auth method '{mode}' is active "
+            f"but missing: {', '.join(missing)}",
+        )
+    user_sso_tokens: UserSSOGreenwaveTokens | None = None
+    # Before any outbound Red Hat SSO refresh/exchange: a target the mode's
+    # credentials cannot be sent to fails locally, not after network round
+    # trips.
+    scheme_err = greenwave_scheme_error(settings, mode)
+    if scheme_err:
+        return _test_result(False, scheme_err, auth_mode=mode)
+    if mode == "sso":
+        try:
+            delegated = await auth_sso_tokens.resolve_redhat_sso_tokens(
+                settings,
+                session_token=principal.auth_session_token if principal else "",
+                auth_strategy=principal.auth_strategy if principal else "",
+                auth_provider=principal.auth_provider if principal else None,
+            )
+        except auth_sso_tokens.DelegatedTokenError as exc:
+            return _test_result(False, str(exc), auth_mode=mode)
+        user_sso_tokens = UserSSOGreenwaveTokens.from_delegated(delegated)
+    try:
+        # Built ONCE — this also fails fast on a missing optional pyspnego
+        # dependency for kerberos mode or an unsendable bearer token.
+        auth = build_greenwave_auth(settings, user_sso_tokens=user_sso_tokens)
+    except ExporterPrerequisiteError as exc:
+        return _test_result(False, str(exc))
+    waiver_api_base = normalize_waiverdb_api_base(str(settings.greenwave_url))
+    try:
+        response = await _integration_test_request(
+            f"{waiver_api_base}/waivers/",
+            auth=auth.auth,
+            params={"limit": 1},
+            client_kwargs=auth.client_kwargs(),
+        )
+        if response.status_code >= 400:
+            return _test_result(
+                False,
+                f"WaiverDB connection failed: HTTP {response.status_code}",
+                auth_mode=mode,
+            )
+    except GreenwaveAuthError as exc:
+        return _test_result(False, f"WaiverDB connection failed: {exc}", auth_mode=mode)
+    except OSError as exc:
+        detail = scrub_greenwave_paths(
+            redact_urls_in_text(
+                strip_gating_text(f"connection failed ({type(exc).__name__}): {exc}")
+            ),
+            settings,
+        )
+        return _test_result(
+            False, f"WaiverDB connection failed: {detail}", auth_mode=mode
+        )
+    except _IntegrationTestError as exc:
+        return _test_result(False, f"WaiverDB connection failed: {exc}", auth_mode=mode)
+    mode = auth.mode
+    redacted_url = redact_urls_in_text(waiver_api_base)
+    if mode == "kerberos":
+        if auth.spnego_exchange_completed:
+            message = (
+                f"WaiverDB at {redacted_url} is reachable and "
+                "authenticated via kerberos (SPNEGO exchange completed)"
+            )
+        else:
+            message = (
+                f"WaiverDB at {redacted_url} is reachable; the "
+                "endpoint did not request Negotiate authentication, so the "
+                "keytab was not exercised by this check"
+            )
+    elif mode == "none":
+        message = (
+            f"WaiverDB at {redacted_url} is reachable "
+            "(read-only probe; no authentication configured)"
+        )
+    else:
+        message = (
+            f"WaiverDB at {redacted_url} is reachable and authenticated via {mode}"
+        )
+    return _test_result(
+        True,
+        message,
+        auth_mode=mode,
+    )
+
+
 async def _test_prow_connection(settings: Settings) -> dict[str, Any]:
     """Prow deck reachability plus GCS bucket listability check.
 
@@ -23075,6 +24216,7 @@ _INTEGRATION_TESTERS: dict[str, Callable[[Settings], Awaitable[dict[str, Any]]]]
     "github": _test_github_settings_connection,
     "reportportal": _test_reportportal_connection,
     "datadog": _test_datadog_connection,
+    "greenwave": _test_greenwave_connection,
     "prow": _test_prow_connection,
 }
 
@@ -23138,9 +24280,15 @@ async def test_integration_connection(
         raise HTTPException(
             status_code=400, detail=f"Unknown integration: {integration}"
         )
-    return await _finish_integration_test(
-        key, auth_principal.get_principal(request).username, tester(get_settings())
+    principal = auth_principal.get_principal(request)
+    # Only the Greenwave probe authenticates AS the calling admin ('sso' mode);
+    # every other tester uses the deployment's own settings.
+    probe = (
+        _test_greenwave_connection(get_settings(), principal=principal)
+        if key == "greenwave"
+        else tester(get_settings())
     )
+    return await _finish_integration_test(key, principal.username, probe)
 
 
 #: Integrations a caller may test against their OWN saved credential row.
@@ -24045,7 +25193,7 @@ def _upstream_error_message(response: httpx.Response) -> str:
             for item in error_messages
             if isinstance(item, str) and item.strip()
         )
-    return _sanitize_control_chars(" ".join(parts))[:UPSTREAM_ERROR_MESSAGE_LIMIT]
+    return strip_control_chars(" ".join(parts))[:UPSTREAM_ERROR_MESSAGE_LIMIT]
 
 
 def _upstream_status(exc: BaseException) -> int | None:
@@ -26160,6 +27308,7 @@ async def apply_support_chat_proposal(
         )
 
     warnings: list[str] = []
+    audit_details: dict[str, Any] = {}
     # Lock order: chat_lock -> settings_mutation_lock (clear/init/enqueue/cancel
     # hold chat_lock and never acquire settings_mutation_lock, so deadlock is impossible).
     async with (
@@ -26445,6 +27594,7 @@ async def apply_support_chat_proposal(
                     )
                     raise
                 warnings = list(update_res.warnings)
+                audit_details = dict(update_res.audit_details)
             elif action == "reset":
                 restored_val = settings_registry.settings_env_value(
                     key
@@ -26503,6 +27653,7 @@ async def apply_support_chat_proposal(
                     )
                     raise
                 warnings = list(reset_res.content.get("warnings") or [])
+                audit_details = dict(reset_res.audit_details)
             else:
                 await _release_claim_once()
                 await record_audit(
@@ -26575,6 +27726,7 @@ async def apply_support_chat_proposal(
             "key": key,
             "action": action,
             "restart_required": bool(claimed.get("restart_required", False)),
+            **audit_details,
         },
         request=request,
     )

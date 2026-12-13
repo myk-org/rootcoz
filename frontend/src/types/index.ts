@@ -279,6 +279,8 @@ export interface AnalysisResult {
   tracker_search?: { jira: TrackerSearch; github: TrackerSearch }
   /** Per-job user and system tags (e.g. 're-analyze', submitter, custom tags). */
   tags?: string[]
+  /** Optional WaiverDB waiver metadata attached to this job. */
+  waiver?: WaiverConfig | null
 }
 
 // -- Dashboard ------------------------------------------------------
@@ -575,6 +577,10 @@ export interface ResultResponse {
   tracked_in?: Record<string, TrackedInEntry[]>
   /** Job-level metadata (team, tier, version, labels) keyed by job_name. */
   metadata?: JobMetadata | null
+  /** Child job metadata keyed by child job_name. */
+  child_metadata?: Record<string, JobMetadata>
+  /** Optional WaiverDB waiver metadata attached to this job. */
+  waiver?: WaiverConfig | null
   capabilities?: {
     github_issues_enabled: boolean
     jira_issues_enabled: boolean
@@ -589,10 +595,14 @@ export interface ResultResponse {
     /** Available exporter plugins (`GET /api/exporters` entries, job-scoped). */
     exporters?: ExporterInfo[]
     feedback_enabled?: boolean
+    greenwave_default_waiver_comment?: string
+    public_base_url?: string
   }
 }
 
 export type Capabilities = NonNullable<ResultResponse['capabilities']>
+
+// -- Exporters ------------------------------------------------------
 
 /** Entry of `GET /api/exporters` — also embedded in result `capabilities.exporters`. */
 export interface ExporterInfo {
@@ -602,6 +612,51 @@ export interface ExporterInfo {
   /** Escape hatch for the unreviewed-failure push gate. Absent on older
    *  servers — read as false so the gate stays on (matches backend default). */
   allow_unreviewed_push?: boolean
+}
+
+/** Generic POST /results/{job_id}/push/{plugin} response. */
+export interface ExporterPushResult {
+  success: boolean
+  message: string
+  pushed?: number
+  skipped?: number
+  waived?: number
+  unmatched?: string[]
+  errors?: string[]
+  launch_id?: number | null
+  details?: {
+    waiver_ids?: number[]
+    testcases?: string[]
+    waived_testcases?: string[]
+    failed_testcases?: string[]
+    [key: string]: unknown
+  }
+}
+
+// -- WaiverDB metadata ----------------------------------------------
+
+export interface WaiverConfig {
+  subject_type: string
+  subject_identifier: string
+  product_version: string
+  testcases: string[]
+}
+
+export interface GreenwaveTestcaseStatus {
+  testcase: string
+  waived: boolean
+  waiver_id: number | null
+  username: string | null
+  timestamp: string | null
+  comment: string | null
+}
+
+export interface GreenwaveStatusResponse {
+  job_id: string
+  subject_type: string
+  subject_identifier: string
+  product_version: string
+  testcases: GreenwaveTestcaseStatus[]
 }
 
 // -- Report Portal --------------------------------------------------
@@ -808,6 +863,69 @@ export interface FeedbackCreateResponse {
   issue_number: number
   title: string
   attachments?: IssueAttachmentSummary | null
+}
+
+/** Dynamic option source keys accepted by GET /api/admin/settings rows. */
+export type ServerSettingOptionSource = 'exporters' | 'providers' | 'users'
+
+/** Admin setting row returned by GET /api/admin/settings. */
+export interface ServerSetting {
+  key: string
+  /** Human name for the row title (E2E-F27) — the machine key is secondary. */
+  label: string
+  env_var: string
+  value: string
+  default: string
+  description: string
+  type: 'string' | 'boolean' | 'integer'
+  min?: number
+  max?: number
+  category: string
+  sensitive: boolean
+  /** Whether a value is stored at all (#379 E2E-F31). Older servers omit it. */
+  is_set?: boolean
+  restart_required: boolean
+  source: 'default' | 'env' | 'db'
+  updated_by: string
+  updated_at: string
+  has_env_var?: boolean
+  env_var_value?: string
+  // Enumerated-setting contract (#379): a fixed set of choices, or the name
+  // of the set only another endpoint knows.
+  options?: string[] | null
+  options_source?: ServerSettingOptionSource | null
+  multiple?: boolean
+  allow_custom?: boolean
+  /** True when the string setting edits as a multiline textarea (backend SettingSpec(multiline=True)). */
+  multiline?: boolean
+  jira_verified_method?: string
+  server_only?: boolean
+  derived?: boolean
+  persistable?: boolean
+  /** Canonical tab order index from the backend settings registry (#663). */
+  category_order?: number
+  /** Logical setting group from the backend registry (e.g. 'transcripts'). */
+  group?: string
+  /** Optional inline hint text from the backend registry. */
+  hint?: string
+  /** Value -> warning text map for non-obvious values (e.g. '0' waits forever). */
+  value_traps?: Record<string, string>
+  /**
+   * Render only while the controlling setting holds one of these values
+   * (#585, e.g. the Jira fields by `jira_auth_mode`). Older servers omit it,
+   * so a missing field means "always visible".
+   */
+  visible_when?: { key: string; in: string[] }
+  /**
+   * Which SSO provider owns this row, when one does. Sent by the server from the
+   * provider registry (`settings_fields`), so a provider this UI has never heard
+   * of still reaches its own section — the frontend must not enumerate providers.
+   */
+  section?: string
+  /** Display name for that section (the provider's own label). */
+  section_label?: string
+  /** True when this section should render as a collapsible block (provider rows). */
+  section_collapsible?: boolean
 }
 
 /** Non-sensitive server settings returned by GET /api/default-server-settings. */
