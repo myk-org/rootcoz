@@ -1298,7 +1298,7 @@ class TestPushReportPortalEndpoint:
                 "nested-child",
                 5,
                 "https://jenkins.example.com/job/nested-child/5/",
-                "#child-nested-child-5",
+                "#child-child-job-42--child-nested-child-5",
             ),
         ],
         ids=["direct-child", "nested-child"],

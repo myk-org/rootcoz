@@ -1,3 +1,4 @@
+import { ISO_DATE_RE, parseIsoDateParts, utcEndOfDateInput, utcStartOfDateInput } from '@/lib/dateRange'
 import { parseApiTimestamp } from '@/lib/utils'
 
 export interface AuditEvent {
@@ -53,18 +54,63 @@ export const EMPTY_FILTERS: AuditFilters = {
   event: '',
 }
 
+const COMPACT_DATE_RE = /^(\d{4})(\d{2})(\d{2})$/
+const COMPACT_TIMESTAMP_RE =
+  /^(\d{4})(\d{2})(\d{2})([Tt ])(\d{2})(?::?(\d{2})(?::?(\d{2})(\.\d+)?)?)?(.*)$/
+
+function normalizeTimezoneOffset(iso: string): string {
+  // Expand ISO 8601 hour-only (±HH) and compact (±HHMM) offsets after a time
+  // component to ±HH:MM because JS Date rejects ±HH while Python accepts it.
+  return iso.replace(
+    /([Tt ][\d:.]+)([+-]\d{2})(?:(\d{2}))?$/,
+    (_match, timePart: string, hours: string, minutes?: string) =>
+      `${timePart}${hours}:${minutes ?? '00'}`,
+  )
+}
+
+function parseStrictTimestampMillis(trimmed: string): number {
+  if (ISO_DATE_RE.test(trimmed)) {
+    return parseIsoDateParts(trimmed) === null ? Number.NaN : parseApiTimestamp(trimmed).getTime()
+  }
+  if (COMPACT_DATE_RE.test(trimmed)) {
+    const dashed = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`
+    return utcStartOfDateInput(dashed).getTime()
+  }
+  const compactTs = COMPACT_TIMESTAMP_RE.exec(trimmed)
+  if (compactTs) {
+    const dashed = `${compactTs[1]}-${compactTs[2]}-${compactTs[3]}`
+    if (parseIsoDateParts(dashed) === null) return Number.NaN
+    const minutes = compactTs[6] ?? '00'
+    const seconds = compactTs[7] ?? '00'
+    const frac = compactTs[8] ?? ''
+    const tz = compactTs[9] ?? ''
+    return parseApiTimestamp(
+      normalizeTimezoneOffset(`${dashed}T${compactTs[5]}:${minutes}:${seconds}${frac}${tz}`),
+    ).getTime()
+  }
+  if (
+    trimmed.length > 10 &&
+    (trimmed[10] === 'T' || trimmed[10] === 't' || trimmed[10] === ' ') &&
+    ISO_DATE_RE.test(trimmed.slice(0, 10)) &&
+    parseIsoDateParts(trimmed.slice(0, 10)) === null
+  ) {
+    return Number.NaN
+  }
+  return parseApiTimestamp(normalizeTimezoneOffset(trimmed)).getTime()
+}
+
 /**
- * A filter bound in epoch millis, or null when unbounded. Stored timestamps and
- * the bounds are both UTC; a date-only bound covers that whole UTC day.
+ * A filter bound in epoch millis, `null` when unbounded (blank), or `NaN` when
+ * non-empty but malformed (including impossible calendar dates like `2025-02-30`).
+ * Stored timestamps and bounds are both UTC; a date-only bound covers that whole UTC day.
  */
 function boundMillis(value: string, endOfDay: boolean): number | null {
   const trimmed = value.trim()
   if (!trimmed) return null
-  const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-    ? `${trimmed}T${endOfDay ? '23:59:59.999' : '00:00:00'}`
-    : trimmed
-  const millis = parseApiTimestamp(iso).getTime()
-  return Number.isNaN(millis) ? null : millis
+  if (ISO_DATE_RE.test(trimmed)) {
+    return (endOfDay ? utcEndOfDateInput(trimmed) : utcStartOfDateInput(trimmed)).getTime()
+  }
+  return parseStrictTimestampMillis(trimmed)
 }
 
 /**
@@ -100,12 +146,17 @@ export function matchesFilters(event: AuditEvent, filters: AuditFilters): boolea
 
   // Compare instants, not strings: live events carry a `T`-separated UTC stamp
   // while a date-only bound used to be space-separated, and `T` sorts after ` `
-  // — that dropped every event on the bound's own day.
-  const createdAt = parseApiTimestamp(event.created_at).getTime()
-  if (!Number.isNaN(createdAt)) {
-    const since = boundMillis(filters.since, false)
+  // — that dropped every event on the bound's own day. Malformed non-empty
+  // bounds fail closed (match nothing) instead of silently disabling the filter.
+  const since = boundMillis(filters.since, false)
+  const until = boundMillis(filters.until, true)
+  if (since !== null || until !== null) {
+    if ((since !== null && Number.isNaN(since)) || (until !== null && Number.isNaN(until))) {
+      return false
+    }
+    const createdAt = parseStrictTimestampMillis(event.created_at.trim())
+    if (Number.isNaN(createdAt)) return false
     if (since !== null && createdAt < since) return false
-    const until = boundMillis(filters.until, true)
     if (until !== null && createdAt > until) return false
   }
 
@@ -159,7 +210,8 @@ export function activeTimePreset(
   if (filters.until.trim()) return null
   const since = filters.since.trim()
   if (!since) return 'all'
-  const millis = parseApiTimestamp(since).getTime()
+  if (ISO_DATE_RE.test(since) || COMPACT_DATE_RE.test(since)) return null
+  const millis = parseStrictTimestampMillis(since)
   if (Number.isNaN(millis)) return null
   for (const preset of TIME_PRESETS) {
     if (preset.hours && Math.abs(now - millis - preset.hours * 3_600_000) <= PRESET_DRIFT_MS) {

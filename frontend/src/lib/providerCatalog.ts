@@ -96,6 +96,20 @@ export function normalizeProvider(provider: string): string {
   return provider.toLowerCase().trim()
 }
 
+function ownModels(
+  providers: Record<string, AiModel[]>,
+  provider: string,
+  allowExactKey = false,
+): AiModel[] {
+  const norm = normalizeProvider(provider)
+  if (!norm) return []
+  if (Object.hasOwn(providers, norm) && Array.isArray(providers[norm])) return providers[norm]
+  if (allowExactKey && Object.hasOwn(providers, provider) && Array.isArray(providers[provider])) {
+    return providers[provider]
+  }
+  return []
+}
+
 /**
  * Look up a model's `reasoning` capability flag from the folded catalog.
  * Returns `true`, `false`, or `undefined` when unknown / not in catalog.
@@ -105,11 +119,10 @@ export function isModelReasoningSupported(
   provider: string,
   model: string,
 ): boolean | undefined {
-  const norm = normalizeProvider(provider)
   const trimmedModel = model.trim()
-  if (!norm || !trimmedModel) return undefined
-  const entries = providers[norm] ?? providers[provider]
-  if (!entries) return undefined
+  if (!trimmedModel) return undefined
+  const entries = ownModels(providers, provider, true)
+  if (entries.length === 0) return undefined
   const match = entries.find((m) => m.id === trimmedModel)
   return typeof match?.reasoning === 'boolean' ? match.reasoning : undefined
 }
@@ -145,6 +158,7 @@ export function foldCatalogKeys<T>(
   if (!record) return { folded, originalIds }
   for (const [key, value] of Object.entries(record)) {
     const normalized = normalizeProvider(key)
+    if (!normalized) continue
     const existing = seen.get(normalized)
     if (existing === undefined) {
       seen.set(normalized, key)
@@ -257,15 +271,51 @@ export function disambiguateProviderLabels(
     else byLabel.set(label, [id])
   }
 
-  const resolved: Record<string, string> = Object.create(null) as Record<string, string>
+  const candidates = new Map<string, string>()
   for (const [id, base] of baseLabels) {
     const collisions = byLabel.get(base)
-    if (collisions && collisions.length > 1) {
-      const hint = ownRecordValue(LABEL_DISAMBIGUATION_HINTS, id) ?? id
-      resolved[id] = `${base} (${hint})`
-    } else {
-      resolved[id] = base
+    const candidate = collisions && collisions.length > 1
+      ? `${base} (${ownRecordValue(LABEL_DISAMBIGUATION_HINTS, id) ?? id})`
+      : base
+    candidates.set(id, candidate)
+  }
+
+  const countLabels = () => {
+    const counts = new Map<string, number>()
+    for (const label of candidates.values()) {
+      counts.set(label, (counts.get(label) ?? 0) + 1)
     }
+    return counts
+  }
+
+  let changed = true
+  while (changed) {
+    changed = false
+    const counts = countLabels()
+    for (const [id, label] of candidates) {
+      if ((counts.get(label) ?? 0) <= 1) continue
+      const fallback = `${baseLabels.get(id) ?? id} (${id})`
+      if (label !== fallback) {
+        candidates.set(id, fallback)
+        changed = true
+      }
+    }
+  }
+
+  const reserved = new Set(candidates.values())
+  const used = new Set<string>()
+  const resolved: Record<string, string> = Object.create(null) as Record<string, string>
+  for (const [id, label] of candidates) {
+    let unique = label
+    if (used.has(unique)) {
+      let suffix = 2
+      while (used.has(`${label} #${suffix}`) || reserved.has(`${label} #${suffix}`)) {
+        suffix++
+      }
+      unique = `${label} #${suffix}`
+    }
+    used.add(unique)
+    resolved[id] = unique
   }
   return resolved
 }
@@ -283,7 +333,8 @@ export function formatProviderModelLabel(
 ): string {
   const label = provider ? formatProviderLabel(provider, originalIds, disambiguatedLabels) : ''
   if (!label) return ''
-  return model ? `${label}${separator}${model}` : label
+  const trimmedModel = model?.trim()
+  return trimmedModel ? `${label}${separator}${trimmedModel}` : label
 }
 
 /** Providers advertised by the server, plus any legacy current selection. */
@@ -323,11 +374,14 @@ export function buildProviderOptions(
  * Spread into the payload; a partial selection yields an empty object.
  */
 export function completeAiPairOverride(provider: string, model: string): Partial<{ ai_provider: string; ai_model: string }> {
-  return provider && model ? { ai_provider: provider, ai_model: model } : {}
+  const ai_provider = provider.trim()
+  const ai_model = model.trim()
+  return ai_provider && ai_model ? { ai_provider, ai_model } : {}
 }
 
 export function allowsUnverified(status: Record<string, ProviderStatus>, provider: string, forceServer: boolean): boolean {
-  const state = status[normalizeProvider(provider)]
+  const key = normalizeProvider(provider)
+  const state = key && Object.hasOwn(status, key) ? status[key] : undefined
   return !forceServer && state?.has_api_key === true && state.modelListingSupported === false
 }
 
@@ -343,8 +397,7 @@ export function usableModels(
   // pair when they hold the free-providers grant; free models pass the
   // server-credential filter in both toggle states.
   const serverAllowed = (model: AiModel) => canUseServer || (canUseFree && model.free === true)
-  const key = normalizeProvider(provider)
-  const entries = Object.hasOwn(providers, key) && Array.isArray(providers[key]) ? providers[key] : []
+  const entries = ownModels(providers, provider)
   return entries.filter((model) =>
     model.credential_sources?.some((source) =>
       forceServer
@@ -367,9 +420,11 @@ export function visibleModels(
   canUseServer: boolean,
   canUseFree = false,
 ) {
-  const available = usableModels(providers, provider, forceServer, status, canUseServer, canUseFree)
+  const availableIds = new Set(
+    usableModels(providers, provider, forceServer, status, canUseServer, canUseFree).map((item) => item.id),
+  )
   const all = usableModels(providers, provider, forceServer, status)
-  return all.map((model) => ({ ...model, serverLocked: !available.some((item) => item.id === model.id) }))
+  return all.map((model) => ({ ...model, serverLocked: !availableIds.has(model.id) }))
 }
 
 export function analysisProviderIds(
@@ -384,7 +439,7 @@ export function analysisProviderIds(
 
 export function credentialLabel(models: AiModel[], manualUser = false, forceServer = false): string {
   const sources = new Set(models.flatMap((model) => model.credential_sources ?? []).filter((source) => !forceServer || source === 'server'))
-  if (manualUser) sources.add('user')
+  if (manualUser && !forceServer) sources.add('user')
   return sources.has('user') && sources.has('server') ? 'User + Server' : sources.has('user') ? 'User' : 'Server'
 }
 
@@ -398,14 +453,15 @@ export function isAnalysisAiAvailable(
   canUseFree = false,
 ): boolean {
   if (forceServer && !canUseServer && !canUseFree) return false
+  const trimmedModel = model.trim()
+  if (!provider.trim() || !trimmedModel) return false
   const models = usableModels(providers, provider, forceServer, status, canUseServer, canUseFree)
-  if (!provider.trim() || !model.trim()) return false
   // A pair the sidecar would refuse to open a session for is not available:
   // a saved or preselected pair must not enable Start just because it is listed
   // or because the provider's listing is unavailable.
-  if (models.some((option) => option.id === model && option.session_supported === false)) return false
+  if (models.some((option) => option.id === trimmedModel && option.session_supported === false)) return false
   if (allowsUnverified(status, provider, forceServer)) return true
-  return models.some((option) => option.id === model && option.verified !== false)
+  return models.some((option) => option.id === trimmedModel && option.verified !== false)
 }
 
 /**
@@ -427,9 +483,10 @@ export function analysisAiUnavailablePart(
   const id = normalizeProvider(provider)
   // `providers` is what the picker offers; a provider_status key alone is not
   // enough to consider the provider available (#591).
-  if (!(id in providers)) return 'provider'
+  if (!id || !Object.hasOwn(providers, id)) return 'provider'
+  const trimmedModel = model.trim()
   const listed = usableModels(providers, provider, false, status, canUseServer, canUseFree)
-  return listed.some((option) => option.id === model && option.session_supported === false) ? 'session' : 'model'
+  return listed.some((option) => option.id === trimmedModel && option.session_supported === false) ? 'session' : 'model'
 }
 
 export function isAnalysisFormAiUnavailable(

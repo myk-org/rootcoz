@@ -101,4 +101,73 @@ describe('TagFacetsEditor (#658)', () => {
       facets[1],
     ])
   })
+
+  it('disambiguates auto-suggested facet IDs against existing sibling IDs and updates them while editing a new facet', () => {
+    const initial: TagFacet[] = [
+      { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
+      { id: '', name: '', options: [{ label: '', tags: [] }] },
+    ]
+    const onChange = vi.fn()
+    const { rerender } = render(<TagFacetsEditor facets={initial} onChange={onChange} />)
+
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Platform!' } })
+    const afterFirstEdit = onChange.mock.lastCall?.[0] as TagFacet[]
+    expect(afterFirstEdit).toEqual([
+      initial[0],
+      { id: 'platform-2', name: 'Platform!', options: [{ label: '', tags: [] }] },
+    ])
+
+    rerender(<TagFacetsEditor facets={afterFirstEdit} onChange={onChange} />)
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
+    expect(onChange).toHaveBeenLastCalledWith([
+      initial[0],
+      { id: 'cloud', name: 'Cloud', options: [{ label: '', tags: [] }] },
+    ])
+  })
+
+  it('preserves pre-existing saved facet IDs on rename even when they match a sibling-disambiguated slug', () => {
+    const saved: TagFacet[] = [
+      { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
+      { id: 'platform-2', name: 'Platform!', options: [{ label: 'Bare metal', tags: ['bare-metal'] }] },
+    ]
+    const onChange = vi.fn()
+    render(<TagFacetsEditor facets={saved} onChange={onChange} />)
+
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
+    expect(onChange).toHaveBeenLastCalledWith([
+      saved[0],
+      { ...saved[1], name: 'Cloud', id: 'platform-2' },
+    ])
+  })
+
+  it('preserves restored facet IDs after Cancel or Reset even when restored JSON matches the draft', () => {
+    const saved: TagFacet[] = [
+      { id: 'platform', name: 'Platform', options: [{ label: 'AWS', tags: ['aws'] }] },
+      { id: 'platform-2', name: 'Platform!', options: [{ label: 'Bare metal', tags: ['bare-metal'] }] },
+    ]
+    const onChange = vi.fn()
+    const { rerender } = render(<TagFacetsEditor facets={saved} onChange={onChange} />)
+
+    // Delete last saved facet, add a draft in its slot, and name it identically
+    fireEvent.click(screen.getByRole('button', { name: 'Delete facet Platform!' }))
+    rerender(<TagFacetsEditor facets={onChange.mock.lastCall?.[0] as TagFacet[]} onChange={onChange} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /Add facet/i }))
+    rerender(<TagFacetsEditor facets={onChange.mock.lastCall?.[0] as TagFacet[]} onChange={onChange} />)
+
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Platform!' } })
+    const draftMatchingDefault = onChange.mock.lastCall?.[0] as TagFacet[]
+    rerender(<TagFacetsEditor facets={draftMatchingDefault} onChange={onChange} />)
+
+    // Simulate Reset/Cancel restoring freshly parsed facets with identical JSON (new object instances)
+    const restoredIdentical = JSON.parse(JSON.stringify(draftMatchingDefault)) as TagFacet[]
+    rerender(<TagFacetsEditor facets={restoredIdentical} onChange={onChange} />)
+
+    // Renaming the restored facet must keep its saved ID `platform-2`
+    fireEvent.change(screen.getAllByLabelText('Facet name')[1], { target: { value: 'Cloud' } })
+    expect(onChange).toHaveBeenLastCalledWith([
+      restoredIdentical[0],
+      { ...restoredIdentical[1], name: 'Cloud', id: 'platform-2' },
+    ])
+  })
 })

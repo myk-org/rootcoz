@@ -135,18 +135,29 @@ export function filtersToQueryString(filters: FilterValues): string {
   return params.toString()
 }
 
-const asSortedArray = (value: string | string[]): string[] =>
-  (Array.isArray(value) ? [...value] : [value]).sort()
+const normalizedValues = (value: string | string[] | undefined): string[] =>
+  (Array.isArray(value) ? value : value ? [value] : [])
+    .filter((v) => typeof v === 'string' && v !== '')
+    .sort()
 
-/** Deep-compare two filter value maps (order-insensitive for lists). */
+const normalizedEntries = (filters: FilterValues): Array<[string, string[]]> => {
+  const entries: Array<[string, string[]]> = []
+  for (const [key, value] of Object.entries(filters)) {
+    const values = normalizedValues(value)
+    if (values.length > 0) entries.push([key, values])
+  }
+  entries.sort(([ka], [kb]) => (ka < kb ? -1 : ka > kb ? 1 : 0))
+  return entries
+}
+
+/** Deep-compare two filter value maps (order-insensitive, ignoring empty arrays and empty strings). */
 export function filtersEqual(a: FilterValues, b: FilterValues): boolean {
-  const ka = Object.keys(a).sort()
-  const kb = Object.keys(b).sort()
-  if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i])) return false
-  return ka.every((k) => {
-    const va = asSortedArray(a[k])
-    const vb = asSortedArray(b[k])
-    return va.length === vb.length && va.every((v, i) => v === vb[i])
+  const ea = normalizedEntries(a)
+  const eb = normalizedEntries(b)
+  if (ea.length !== eb.length) return false
+  return ea.every(([ka, va], i) => {
+    const [kb, vb] = eb[i]
+    return ka === kb && va.length === vb.length && va.every((v, j) => v === vb[j])
   })
 }
 

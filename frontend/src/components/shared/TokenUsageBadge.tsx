@@ -5,6 +5,7 @@ import {
   formatResolvedCost,
   lowerBoundSentence,
   LOWER_BOUND_FALLBACK_NOTE,
+  pricedCallCount,
   resolveUsageCost,
 } from '@/lib/usageCost'
 import type { TokenUsageSummary } from '@/types'
@@ -37,7 +38,7 @@ export function TokenUsageBadge({ usage, graftEstimatedTokensSaved }: TokenUsage
   const resolved = resolveUsageCost(usage)
   const cost = formatResolvedCost(resolved)
   const showPartial = resolved.partial
-  const pricedCalls = usage.calls.filter(c => c.cost_usd != null).length
+  const pricedCalls = pricedCallCount(usage)
   const partialNote = showPartial && (
     lowerBoundSentence(usage.calls.length, pricedCalls) ?? LOWER_BOUND_FALLBACK_NOTE
   )

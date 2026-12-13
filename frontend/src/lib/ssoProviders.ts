@@ -50,7 +50,7 @@ export interface BrowserSignIn {
  * browser-flow control is never rendered on a deployment that would refuse it.
  */
 export function browserSignIn(data?: SsoProvidersResponse | null): BrowserSignIn {
-  const configured = data?.providers ?? []
+  const configured = Array.isArray(data?.providers) ? data.providers : []
   if (data?.browser_login === false) {
     return { providers: [], cliOnly: configured.length > 0 }
   }
@@ -72,19 +72,27 @@ export async function fetchBrowserSignIn(): Promise<BrowserSignIn> {
   }
 }
 
+const MANAGE_SIGN_IN_ROLES = new Set(['reviewer', 'operator', 'admin'])
+
 /**
  * Whether an account may connect or disconnect SSO sign-in methods.
  *
  * Single source of truth shared by SignInMethodsCard and ConnectSignInMethodBanner:
- * viewers cannot perform account-security writes, and the bootstrap `admin` has no
- * users row to hold external identities.
+ * only reviewer/operator/admin roles may perform account-security writes, and the
+ * bootstrap `admin` has no users row to hold external identities.
  */
 export function canManageSignInMethods(
   role: string | undefined,
   username: string | undefined,
   authenticated = true,
 ): boolean {
-  return authenticated && role !== 'viewer' && username !== 'admin'
+  if (authenticated !== true) return false
+  if (!role || !MANAGE_SIGN_IN_ROLES.has(role)) return false
+  if (username !== undefined) {
+    const normalizedUsername = username.trim().toLowerCase()
+    if (!normalizedUsername || normalizedUsername === 'admin') return false
+  }
+  return true
 }
 
 /**
@@ -98,7 +106,8 @@ export function isIdentityUnlinkable(
   identities: readonly unknown[],
   hasApiKey?: boolean,
 ): boolean {
-  return identities.length > 1 || (identities.length === 1 && Boolean(hasApiKey))
+  if (!Array.isArray(identities)) return false
+  return identities.length > 1 || (identities.length === 1 && hasApiKey === true)
 }
 
 /**
@@ -112,6 +121,9 @@ export function resolveProviderDisplayName(
   providers: readonly SsoProvider[] = [],
   identityDisplayName?: string,
 ): string {
-  if (identityDisplayName) return identityDisplayName
-  return providers.find((item) => item.name === provider)?.display_name ?? provider
+  const trimmedIdentity = identityDisplayName?.trim()
+  if (trimmedIdentity) return trimmedIdentity
+  const catalogLabel = providers.find((item) => item.name === provider)?.display_name?.trim()
+  if (catalogLabel) return catalogLabel
+  return provider
 }

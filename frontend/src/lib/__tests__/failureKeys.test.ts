@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   PROVIDER_FAILURE_DETAILS,
+  collectAllTestKeys,
+  countAllFailures,
   countProviderFailures,
   countUnclassifiedFailures,
   countUnreviewedFailures,
+  findChildNode,
+  reviewedKeyCount,
+  unreviewedKeyCount,
 } from '@/lib/failureKeys'
 import type { ChildJobAnalysis, FailureAnalysis, ReviewState } from '@/types'
 
@@ -101,12 +106,156 @@ describe('countUnreviewedFailures', () => {
       scope: { childJobName: 'inner', childBuildNumber: 9 },
       expected: 0,
     },
+    // Fail closed for the push gate: an unmatched child scope falls back to the full tree.
+    {
+      name: 'falls back to full tree (fail closed) when scoped child job does not exist',
+      reviews: {},
+      failures: [{ test_name: 'test-parent' }],
+      children: [makeChild('child', 5)],
+      scope: { childJobName: 'nonexistent', childBuildNumber: 5 },
+      expected: 2,
+    },
+    {
+      name: 'falls back to full tree (fail closed) when scoped child build does not match any node',
+      reviews: {},
+      failures: [{ test_name: 'test-parent' }],
+      children: [makeChild('child', 5)],
+      scope: { childJobName: 'child', childBuildNumber: 999 },
+      expected: 2,
+    },
   ])('$name', ({ reviews, failures = [] as Array<{ test_name: string }>, children = child5(), scope, expected }) => {
     const reviewState: Record<string, ReviewState> = {}
     for (const [key, reviewed] of Object.entries(reviews)) {
       reviewState[key] = { reviewed, username: 'user', updated_at: '2025-01-01T00:00:00Z' }
     }
     expect(countUnreviewedFailures(failures, children, reviewState, scope)).toBe(expected)
+  })
+
+  it.each<
+    { name: string; reviews: Record<string, ReviewState>; expected: number }
+  >([
+    {
+      name: 'rejects unattributed exact review (empty username)',
+      reviews: { 'child#5::test-x': { reviewed: true, username: '', updated_at: '2025-01-01T00:00:00Z' } },
+      expected: 1,
+    },
+    {
+      name: 'rejects unattributed wildcard build-0 review (empty username)',
+      reviews: { 'child#0::test-x': { reviewed: true, username: '', updated_at: '2025-01-01T00:00:00Z' } },
+      expected: 1,
+    },
+    {
+      name: 'falls back to attributed wildcard review when exact review has empty username',
+      reviews: {
+        'child#5::test-x': { reviewed: true, username: '', updated_at: '2025-01-01T00:00:00Z' },
+        'child#0::test-x': { reviewed: true, username: 'alice', updated_at: '2025-01-01T00:00:00Z' },
+      },
+      expected: 0,
+    },
+  ])('$name', ({ reviews, expected }) => {
+    expect(countUnreviewedFailures([], child5(), reviews)).toBe(expected)
+  })
+})
+
+describe('tree counting conservation', () => {
+  const buildReviewMap = (entries: Record<string, boolean>): Record<string, ReviewState> =>
+    Object.fromEntries(
+      Object.entries(entries).map(([k, reviewed]) => [
+        k,
+        { reviewed, username: 'alice', updated_at: '2025-01-01T00:00:00Z' },
+      ]),
+    )
+
+  const deepTree = (): { failures: FailureAnalysis[]; children: ChildJobAnalysis[] } => ({
+    failures: [makeFailure('shared-test', 'CODE ISSUE'), makeFailure('suite#1::case', 'PRODUCT BUG')],
+    children: [
+      {
+        ...makeChild('child-a', 5),
+        failures: [makeFailure('shared-test', 'CODE ISSUE'), makeFailure('tests/a.py::test_x[p#1]', 'CODE ISSUE')],
+        failed_children: [
+          {
+            ...makeChild('grandchild', 9),
+            failures: [makeFailure('shared-test', 'CODE ISSUE')],
+          },
+        ],
+      },
+      {
+        ...makeChild('child-a', 7),
+        failures: [makeFailure('shared-test', 'PRODUCT BUG')],
+      },
+    ],
+  })
+
+  it.each([
+    { name: 'empty tree', failures: [] as FailureAnalysis[], children: [] as ChildJobAnalysis[], reviews: {} as Record<string, boolean>, expectedUnreviewed: 0 },
+    { name: 'deep tree with no reviews', ...deepTree(), reviews: {} as Record<string, boolean>, expectedUnreviewed: 6 },
+    {
+      name: 'duplicate test names across parent and two child builds isolate cleanly',
+      ...deepTree(),
+      reviews: { 'shared-test': true, 'child-a#5::shared-test': true } as Record<string, boolean>,
+      expectedUnreviewed: 4,
+    },
+    {
+      name: 'parent test name containing #1:: does not match a suite#0::case review',
+      ...deepTree(),
+      reviews: { 'suite#0::case': true } as Record<string, boolean>,
+      expectedUnreviewed: 6,
+    },
+    {
+      name: 'fully reviewed nested tree with exact keys',
+      ...deepTree(),
+      reviews: {
+        'shared-test': true,
+        'suite#1::case': true,
+        'child-a#5::shared-test': true,
+        'child-a#7::shared-test': true,
+        'child-a#5::tests/a.py::test_x[p#1]': true,
+        'grandchild#9::shared-test': true,
+      } as Record<string, boolean>,
+      expectedUnreviewed: 0,
+    },
+  ])('$name', ({ failures, children, reviews, expectedUnreviewed }) => {
+    const reviewMap = buildReviewMap(reviews)
+    const total = countAllFailures(failures, children)
+    const keys = collectAllTestKeys(failures, children)
+    const reviewed = reviewedKeyCount(keys, reviewMap)
+    const unreviewedByKey = unreviewedKeyCount(keys, reviewMap)
+    const unreviewedByTree = countUnreviewedFailures(failures, children, reviewMap)
+
+    expect(keys).toHaveLength(total)
+    expect(unreviewedByKey).toBe(expectedUnreviewed)
+    expect(unreviewedByTree).toBe(expectedUnreviewed)
+    expect(reviewed + unreviewedByKey).toBe(total)
+    expect(reviewed + unreviewedByTree).toBe(total)
+  })
+
+  it('conserves reviewed + unreviewed === subtree total at every child scope', () => {
+    const { failures, children } = deepTree()
+    const reviewMap = buildReviewMap({
+      'child-a#5::shared-test': true,
+      'grandchild#9::shared-test': true,
+    })
+
+    for (const scope of [
+      { childJobName: 'child-a', childBuildNumber: 5 },
+      { childJobName: 'child-a', childBuildNumber: 7 },
+      { childJobName: 'grandchild', childBuildNumber: 9 },
+    ]) {
+      const node = findChildNode(children, scope.childJobName, scope.childBuildNumber)
+      expect(node).toBeDefined()
+      const subtreeKeys = collectAllTestKeys(
+        node!.failures,
+        node!.failed_children,
+        node!.job_name,
+        node!.build_number,
+      )
+      const subtreeTotal = countAllFailures(node!.failures, node!.failed_children)
+      const subtreeReviewed = reviewedKeyCount(subtreeKeys, reviewMap)
+      const subtreeUnreviewed = countUnreviewedFailures(failures, children, reviewMap, scope)
+
+      expect(subtreeKeys).toHaveLength(subtreeTotal)
+      expect(subtreeReviewed + subtreeUnreviewed).toBe(subtreeTotal)
+    }
   })
 })
 
@@ -121,6 +270,8 @@ describe('countUnclassifiedFailures', () => {
     // Child failures resolve overrides through their own review key…
     { name: 'counts child failures through their own review key', children: [{ ...makeChild('child', 5), failures: [makeFailure('test-x', '')] }], overrides: {}, expected: 1 },
     { name: 'a child-scoped review key clears the child failure', children: [{ ...makeChild('child', 5), failures: [makeFailure('test-x', '')] }], overrides: { 'child#5::test-x': 'CODE ISSUE' }, expected: 0 },
+    { name: 'a wildcard child override clears any build of that child, matching server effective_override', children: [{ ...makeChild('child', 5), failures: [makeFailure('test-x', '')] }], overrides: { 'child#0::test-x': 'PRODUCT BUG' }, expected: 0 },
+    { name: 'a whitespace-only override falls back to wildcard or stored classification', children: [{ ...makeChild('child', 5), failures: [makeFailure('test-x', 'CODE ISSUE')] }], overrides: { 'child#5::test-x': '   ' }, expected: 0 },
     // …a top-level override for the same test name never covers a child scope.
     { name: 'a top-level override never covers a child scope', children: [{ ...makeChild('child', 5), failures: [makeFailure('test-x', '')] }], overrides: { 'test-x': 'CODE ISSUE' }, expected: 1 },
     // Pins the shared `walkChildTree` traversal: a hand-rolled walk that stops

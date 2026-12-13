@@ -12,6 +12,7 @@ import secrets
 import stat
 import sys
 import tempfile
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote
 
@@ -494,6 +495,7 @@ class RootCozClient:
         accept_statuses: tuple[int, ...] = (200,),
         timeout: float | None = None,
         may_have_filed_issue: bool = False,
+        preserve_empty_params: bool = False,
     ) -> Any:
         """Send an HTTP request and return parsed JSON.
 
@@ -506,6 +508,9 @@ class RootCozClient:
             accept_statuses: HTTP status codes treated as success.
             timeout: Optional per-request timeout override in seconds.
             may_have_filed_issue: Append duplicate-filing warning when request times out.
+            preserve_empty_params: Keep explicit empty-string query values so
+                endpoints that distinguish omitted from blank (e.g. Greenwave
+                push overrides) receive ``""`` instead of ``None``.
 
         Returns:
             Parsed JSON response.
@@ -513,9 +518,13 @@ class RootCozClient:
         Raises:
             RootCozError: On HTTP errors or connection failures.
         """
-        # Strip None values from params
+        # Strip None values from params (and empty strings unless preserved)
         if params:
-            params = {k: v for k, v in params.items() if v is not None and v != ""}
+            params = {
+                k: v
+                for k, v in params.items()
+                if v is not None and (preserve_empty_params or v != "")
+            }
 
         try:
             response = self._client.request(
@@ -1490,6 +1499,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         build_url: str = "",
     ) -> None:
         """Attach optional display/metadata/build fields to an analyze/submit payload."""
@@ -1505,6 +1515,8 @@ class RootCozClient:
             body["tier"] = tier
         if version:
             body["version"] = version
+        if waiver is not None:
+            body["waiver"] = waiver
         if build_url:
             body["build_url"] = build_url
 
@@ -1537,6 +1549,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         build_url: str = "",
         endpoint: str = "/analyze",
         **kwargs: Any,
@@ -1558,6 +1571,9 @@ class RootCozClient:
             team: Optional owning team for ``job_metadata.team``.
             tier: Optional service tier for ``job_metadata.tier``.
             version: Optional version label for ``job_metadata.version``.
+            waiver: Optional WaiverDB gating metadata dict
+                (``subject_type``, ``subject_identifier``, ``product_version``,
+                ``testcases``).
             build_url: Optional CI build URL (for type=raw).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields (type, prow_job_name, build_id, etc.).
@@ -1585,6 +1601,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
             build_url=build_url,
         )
         return self._request(
@@ -1605,6 +1622,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         build_url: str = "",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1618,6 +1636,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
             build_url=build_url,
             endpoint="/submit",
             **kwargs,
@@ -1636,6 +1655,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         endpoint: str = "/analyze",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1653,6 +1673,9 @@ class RootCozClient:
             team: Optional owning team for ``job_metadata.team``.
             tier: Optional service tier for ``job_metadata.tier``.
             version: Optional version label for ``job_metadata.version``.
+            waiver: Optional WaiverDB gating metadata dict
+                (``subject_type``, ``subject_identifier``, ``product_version``,
+                ``testcases``).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields for the UnifiedAnalyzeRequest body.
 
@@ -1674,6 +1697,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
             build_url=build_url,
         )
         return self._request(
@@ -1696,6 +1720,7 @@ class RootCozClient:
         team: str = "",
         tier: str = "",
         version: str = "",
+        waiver: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue JUnit XML ingest without AI. POST /submit with type=file"""
@@ -1710,6 +1735,7 @@ class RootCozClient:
             team=team,
             tier=tier,
             version=version,
+            waiver=waiver,
             endpoint="/submit",
             **kwargs,
         )
@@ -1901,6 +1927,17 @@ class RootCozClient:
         if child_build_number is not None:
             params["child_build_number"] = str(child_build_number)
         return self._request("GET", f"/api/results/{job_id}/tests", params=params)
+
+    def get_greenwave_status(self, job_id: str) -> dict[str, Any]:
+        """Get WaiverDB waiver status for a job's configured testcases.
+
+        GET /api/results/{job_id}/greenwave-status
+        """
+        encoded_job_id = quote(job_id, safe="")
+        return self._request(
+            "GET",
+            f"/api/results/{encoded_job_id}/greenwave-status",
+        )
 
     def get_full_result(
         self,
@@ -2395,7 +2432,10 @@ class RootCozClient:
         if child_build_number is not None:
             params["child_build_number"] = child_build_number
         return self._request(
-            "POST", f"/results/{job_id}/push-reportportal", params=params
+            "POST",
+            f"/results/{job_id}/push-reportportal",
+            params=params,
+            preserve_empty_params=True,
         )
 
     def push_to_exporter(
@@ -2405,15 +2445,43 @@ class RootCozClient:
         *,
         child_job_name: str | None = None,
         child_build_number: int | None = None,
+        waiver_comment: str | None = None,
+        testcase: str | Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Push results to an exporter plugin. POST /results/{job_id}/push/{plugin_name}"""
-        params: dict[str, str | int] = {}
+        """Push results to an exporter plugin. POST /results/{job_id}/push/{plugin_name}
+
+        Args:
+            job_id: The rootcoz analysis job ID.
+            plugin_name: Exporter plugin name (e.g. 'reportportal', 'greenwave').
+            child_job_name: Optional child job name for scoped push.
+            child_build_number: Optional child build number for scoped push.
+            waiver_comment: Optional additional WaiverDB comment. When
+                non-empty, appended on a new line after the admin-generated
+                waiver comment rendered from ``GREENWAVE_DEFAULT_WAIVER_COMMENT``;
+                when omitted (``None``) or blank (``""``), sends only the
+                admin-generated waiver comment.
+            testcase: Optional subset of gating testcase name(s) from the job's
+                waiver metadata to waive in WaiverDB (repeatable). Omit to waive
+                all testcases configured on the job.
+        """
+        params: dict[str, str | int | list[str]] = {}
         if child_job_name is not None:
             params["child_job_name"] = child_job_name
         if child_build_number is not None:
             params["child_build_number"] = child_build_number
+        if waiver_comment is not None:
+            params["waiver_comment"] = waiver_comment.strip()
+        if testcase is not None:
+            if isinstance(testcase, str):
+                params["testcase"] = testcase.strip()
+            else:
+                stripped = [tc.strip() for tc in testcase]
+                params["testcase"] = stripped if stripped else ""
         return self._request(
-            "POST", f"/results/{job_id}/push/{plugin_name}", params=params
+            "POST",
+            f"/results/{job_id}/push/{plugin_name}",
+            params=params,
+            preserve_empty_params=True,
         )
 
     def list_exporters(self) -> list[dict[str, Any]]:

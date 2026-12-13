@@ -49,13 +49,63 @@ export function serializeTagFacets(facets: TagFacet[]): string {
   )
 }
 
-/** Suggest a valid facet slug from a human-readable facet name. */
-export function slugifyFacetId(name: string): string {
-  return name
+const MAX_FACET_ID_LENGTH = 32
+
+function hasNonAscii(value: string): boolean {
+  for (const ch of value) {
+    if ((ch.codePointAt(0) ?? 0) > 0x7f) return true
+  }
+  return false
+}
+
+function hashFacetHex(input: string, hexLength: number): string {
+  // FNV-1a 64-bit over canonical UTF-8 bytes (injective across Unicode strings)
+  // for deterministic, collision-resistant ASCII slugs.
+  let hash = 0xcbf29ce484222325n
+  for (const byte of new TextEncoder().encode(input)) {
+    hash ^= BigInt(byte)
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n)
+  }
+  return hash.toString(16).padStart(16, '0').slice(0, hexLength)
+}
+
+function disambiguateSlug(base: string, existingIds?: Iterable<string>): string {
+  if (!existingIds) return base
+  const taken = new Set<string>()
+  for (const id of existingIds) {
+    const normalized = id.trim()
+    if (normalized) taken.add(normalized)
+  }
+  if (!taken.has(base)) return base
+  for (let suffix = 2; ; suffix += 1) {
+    const tail = `-${suffix}`
+    const prefix = base.slice(0, MAX_FACET_ID_LENGTH - tail.length).replace(/-+$/, '')
+    const candidate = `${prefix || 'facet'}${tail}`
+    if (!taken.has(candidate)) return candidate
+  }
+}
+
+/** Suggest a valid facet slug from a human-readable facet name, optionally disambiguated against sibling IDs. */
+export function slugifyFacetId(name: string, existingIds?: Iterable<string>): string {
+  const trimmed = name.trim()
+  if (!trimmed) return ''
+  const rawSlug = trimmed
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 32)
+
+  let base: string
+  if (!rawSlug) {
+    base = `facet-${hashFacetHex(trimmed, 16)}`
+  } else if (hasNonAscii(trimmed) || rawSlug.length > MAX_FACET_ID_LENGTH) {
+    const hash = hashFacetHex(trimmed, 8)
+    const prefix = rawSlug.slice(0, MAX_FACET_ID_LENGTH - hash.length - 1).replace(/-+$/, '')
+    base = `${prefix || 'facet'}-${hash}`
+  } else {
+    base = rawSlug
+  }
+
+  return disambiguateSlug(base, existingIds)
 }
 
 /** Whether a facet option should be hidden (all its tags disappeared and it is not selected). */

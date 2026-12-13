@@ -11,7 +11,9 @@ Provides:
   ``ROOTCOZ_DOCS_SITE_DIR`` or ``/usr/share/rootcoz/docs-site``, falling back
   to ``docs/*.md`` outside a container).
 - Sanitized server settings serialization (sensitive keys expose only
-  ``sensitive: true`` + ``is_set: bool``, never values or masked dots).
+  ``sensitive: true`` + ``is_set: bool`` and ``GREENWAVE_CREDENTIAL_PATH_SETTINGS``
+  (Greenwave credential/TLS file-path settings) expose only ``is_set: bool``,
+  never values or masked dots).
 - Custom HTTP tool declarations, system prompt builder, and AI invocation with
   explicit ``builtin_tools=()`` (``tools=[]``).
 """
@@ -902,8 +904,9 @@ def sanitize_settings_for_support_chat(
 ) -> list[dict[str, Any]]:
     """Build a secret-free view of server settings for Support Chat tools.
 
-    - ``SENSITIVE_SETTINGS`` rows keep only non-secret metadata + ``is_set: bool``
-      and NEVER contain a ``value`` key or masked placeholder dots.
+    - ``SENSITIVE_SETTINGS`` and ``GREENWAVE_CREDENTIAL_PATH_SETTINGS`` rows keep
+      only non-secret metadata + ``is_set: bool`` and NEVER contain a ``value``
+      key or masked placeholder dots.
     - Non-sensitive rows scrub embedded URL/repo credentials via
       ``settings_registry.sanitize_export_value`` + ``strip_url_userinfo``.
     """
@@ -913,13 +916,13 @@ def sanitize_settings_for_support_chat(
         is_sensitive = bool(
             row.get("sensitive") or key in settings_registry.SENSITIVE_SETTINGS
         )
-        if is_sensitive:
+        if is_sensitive or key in settings_registry.GREENWAVE_CREDENTIAL_PATH_SETTINGS:
             sanitized_rows.append(
                 {
                     "key": key,
                     "label": row.get("label", ""),
                     "category": row.get("category", ""),
-                    "sensitive": True,
+                    "sensitive": is_sensitive,
                     "is_set": bool(row.get("is_set", False)),
                     "source": row.get("source", "default"),
                     "restart_required": bool(row.get("restart_required", False)),
@@ -1086,7 +1089,9 @@ def build_support_custom_tools(
             "name": "list_server_settings",
             "description": (
                 "Inspect current RootCoz server settings, sources (db/env/default), "
-                "and restart requirements. Sensitive keys report only is_set (never values)."
+                "and restart requirements. Sensitive keys and Greenwave credential/TLS "
+                "file-path settings (GREENWAVE_CREDENTIAL_PATH_SETTINGS) report only "
+                "is_set (values omitted)."
             ),
             "parameters": {
                 "type": "object",
@@ -1301,8 +1306,12 @@ def build_support_system_prompt(
         "- Proposals NEVER apply automatically; they render an inline Apply/Cancel "
         "confirmation card that only the admin can approve.\n"
         "- Blocked settings (secrets/credentials, Auth & Security, Support Chat "
-        "governance keys, server-only/derived keys, and `additional_repos`) cannot "
-        "be proposed — instruct the admin to edit them directly in Server Settings.\n"
+        "governance keys, server-only/derived keys, `additional_repos`, and "
+        "Greenwave auth/TLS/credential-path settings: `greenwave_auth_mode`, "
+        "`greenwave_keytab_path`, `greenwave_keytab_principal`, "
+        "`greenwave_client_cert`, `greenwave_client_key`, `greenwave_ca_bundle`, "
+        "`greenwave_verify_ssl`) cannot be proposed — instruct the admin to edit "
+        "them directly in Server Settings.\n"
         "- Always inspect the current setting via `list_server_settings` before proposing."
         if allow_writes
         else "## Write Mode: READ-ONLY\n"

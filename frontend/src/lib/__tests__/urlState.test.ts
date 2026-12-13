@@ -95,6 +95,18 @@ describe('urlState parsers', () => {
     expect(emojiBound).not.toContain('\uFFFD')
   })
 
+  it.each([
+    ['hello', 0, ''],
+    ['hello', -1, ''],
+    ['hello', -100, ''],
+    ['hello', Number.NaN, ''],
+    ['hello', 0.5, ''],
+    ['hello', 2.9, 'he'],
+    ['hello', Number.POSITIVE_INFINITY, 'hello'],
+  ])('readStringParam(%j, maxLength=%s) returns %j', (raw, maxLength, expected) => {
+    expect(readStringParam(new URLSearchParams({ q: raw }), 'q', maxLength)).toBe(expected)
+  })
+
   it('dateRangePatch omits empty bounds and merges companion keys', () => {
     expect(dateRangePatch('2025-01-01', '', { page: null })).toEqual({
       page: null,
