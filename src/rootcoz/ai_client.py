@@ -3015,6 +3015,33 @@ async def _abort_and_delete_cancelled_session(
         logger.warning("Unable to clean up cancelled AI session")
 
 
+def _track_cleanup_task(task: asyncio.Task[None]) -> asyncio.Task[None]:
+    """Track a background cleanup task until it finishes."""
+    _PENDING_CANCELLED_CLEANUPS.add(task)
+    task.add_done_callback(_PENDING_CANCELLED_CLEANUPS.discard)
+    return task
+
+
+async def _delete_session_or_reap(client: SidecarClient, session_id: str) -> None:
+    """Delete *session_id*, handing off to a tracked background reaper if cancelled."""
+    delete_task = asyncio.create_task(delete_ai_session(client, session_id))
+    try:
+        await asyncio.shield(delete_task)
+    except asyncio.CancelledError:
+
+        async def _reap_delete() -> None:
+            try:
+                await delete_task
+            except asyncio.CancelledError:
+                delete_task.cancel()
+                raise
+            except Exception:
+                logger.warning("Unable to clean up AI session", exc_info=True)
+
+        _track_cleanup_task(asyncio.create_task(_reap_delete()))
+        raise
+
+
 def _schedule_cancelled_create_cleanup(
     client: SidecarClient, create_task: asyncio.Task[str]
 ) -> None:
@@ -3036,9 +3063,7 @@ def _schedule_cancelled_create_cleanup(
         if sid:
             await _abort_and_delete_cancelled_session(client, sid)
 
-    reaper = asyncio.create_task(_reap())
-    _PENDING_CANCELLED_CLEANUPS.add(reaper)
-    reaper.add_done_callback(_PENDING_CANCELLED_CLEANUPS.discard)
+    _track_cleanup_task(asyncio.create_task(_reap()))
 
 
 async def _await_shielded[T](task: asyncio.Task[T]) -> T:
@@ -3148,7 +3173,7 @@ async def _run_session_prompt(
         # An unusable turn on a session we just created leaves nothing to resume,
         # so it is always cleaned up — before the source row would be written.
         try:
-            await delete_ai_session(client, session_id)
+            await _delete_session_or_reap(client, session_id)
             result.session_id = None
         except httpx.HTTPError, OSError, RuntimeError, ValueError:
             logger.warning("Unable to clean up AI session")
@@ -3660,11 +3685,39 @@ async def call_ai(
     return result
 
 
+def make_once_usage_recorder(
+    *,
+    job_id: str,
+    call_type: str,
+    prompt_chars: int,
+    ai_provider: str,
+    ai_model: str,
+) -> Callable[[AIResult], Awaitable[None]]:
+    """Return an idempotent single-shot usage recorder for ``call_ai_once``."""
+    recorded = False
+
+    async def _record(ai_result: AIResult) -> None:
+        nonlocal recorded
+        if recorded or not job_id:
+            return
+        recorded = True
+        await ai_result.record_usage(
+            request_id=job_id,
+            call_type=call_type,
+            prompt_chars=prompt_chars,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+        )
+
+    return _record
+
+
 async def call_ai_once(
     *args: Any,
     ai_provider: str = "",
     ai_model: str = "",
     thinking_level: str | None = None,
+    record_usage: Callable[[AIResult], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> AIResult:
     """Call Pi-sidecar once with a validated, unchanged catalog pair."""
@@ -3685,7 +3738,6 @@ async def call_ai_once(
     if user_key is not None:
         redact_key = key
         kwargs["api_key"] = key
-        kwargs["once"] = True
         sidecar_call = _call_user_session
     else:
         server_redact_keys = await _collect_server_redact_keys(provider, server_key)
@@ -3718,26 +3770,58 @@ async def call_ai_once(
         ai_model=model,
         **kwargs,
     )
-    if user_key is None and result.session_id:
-        result.transcript_session_id = result.session_id
-        try:
-            await delete_ai_session(get_sidecar_client(), result.session_id)
-            result.session_id = None
-        except httpx.HTTPError, OSError, RuntimeError, ValueError:
-            logger.warning("Unable to clean up one-shot AI session")
-    if user_key is None and pre_server_gen is not None:
-        # Same rule as `call_ai`: an untracked baseline cannot rotate (#569).
-        from rootcoz.storage import get_server_credential_generation
-
-        if await get_server_credential_generation(provider) != pre_server_gen:
-            return await _fail_closed_on_rotation(result, get_sidecar_client())
     result.credential_source = source_label
-    result.thinking_level = await _resolve_result_thinking_level(
-        result,
-        provider=provider,
-        model=model,
-        fallback_thinking=effective_thinking,
-    )
+    usage_recorded = False
+    usage_task: asyncio.Task[None] | None = None
+
+    async def _record_usage_once() -> None:
+        nonlocal usage_recorded
+        if usage_recorded or record_usage is None:
+            return
+        usage_recorded = True
+        if getattr(result, "thinking_level", None) is None:
+            result.thinking_level = effective_thinking
+        try:
+            await record_usage(result)
+        except Exception:
+            logger.debug("Failed to record AI usage for one-shot call", exc_info=True)
+
+    try:
+        if result.session_id:
+            sid = result.session_id
+            if not getattr(result, "transcript_session_id", None):
+                result.transcript_session_id = sid
+            try:
+                await _delete_session_or_reap(get_sidecar_client(), sid)
+                result.session_id = None
+            except asyncio.CancelledError:
+                result.session_id = None
+                raise
+            except httpx.HTTPError, OSError, RuntimeError, ValueError:
+                logger.warning("Unable to clean up one-shot AI session")
+        if user_key is None and pre_server_gen is not None:
+            # Same rule as `call_ai`: an untracked baseline cannot rotate (#569).
+            from rootcoz.storage import get_server_credential_generation
+
+            if await get_server_credential_generation(provider) != pre_server_gen:
+                usage_recorded = True
+                return await _fail_closed_on_rotation(result, get_sidecar_client())
+        result.thinking_level = await _resolve_result_thinking_level(
+            result,
+            provider=provider,
+            model=model,
+            fallback_thinking=effective_thinking,
+        )
+        if record_usage is not None:
+            usage_task = asyncio.create_task(_record_usage_once())
+            await asyncio.shield(usage_task)
+    except asyncio.CancelledError:
+        if usage_task is not None:
+            if not usage_task.done():
+                _track_cleanup_task(usage_task)
+        elif record_usage is not None and not usage_recorded:
+            _track_cleanup_task(asyncio.create_task(_record_usage_once()))
+        raise
     return result
 
 

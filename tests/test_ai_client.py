@@ -1237,6 +1237,90 @@ async def test_run_session_prompt_deletes_session_cancelled_during_create(
 
 
 @pytest.mark.asyncio
+async def test_call_ai_once_post_turn_cancel_reaps_delete_and_records_usage(
+    initialized_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = "s-cancel-post-turn"
+    delete_started, allow_delete_finish = asyncio.Event(), asyncio.Event()
+    requests: list[httpx.Request] = []
+    recorded: list[AIResult] = []
+
+    async def _handle(r: httpx.Request) -> httpx.Response:
+        requests.append(r)
+        if r.method == "POST" and r.url.path == "/sessions":
+            return httpx.Response(200, json={"session_id": session_id})
+        if r.method == "POST" and r.url.path == f"/sessions/{session_id}/prompt":
+            return httpx.Response(
+                200,
+                json={
+                    "text": "Title\n\nBody",
+                    "usage": {"input_tokens": 12, "output_tokens": 5},
+                },
+            )
+        if r.method == "DELETE" and r.url.path == f"/sessions/{session_id}":
+            delete_started.set()
+            await allow_delete_finish.wait()
+            return httpx.Response(204)
+        return httpx.Response(204)
+
+    async def _record_usage(res: AIResult) -> None:
+        recorded.append(res)
+
+    client = pi_sidecar_client.SidecarClient(base_url="http://sidecar.invalid")
+    client._client = httpx.AsyncClient(
+        base_url="http://sidecar.invalid", transport=httpx.MockTransport(_handle)
+    )
+    _bind_internal_call_ai(monkeypatch, client)
+    _mock_server_selection(monkeypatch, server_key=(None, None), redact_keys=())
+    pending_before = set(ai_client._PENDING_CANCELLED_CLEANUPS)
+    task: asyncio.Task[AIResult] | None = None
+    try:
+        with _as_user("admin"):
+            task = asyncio.create_task(
+                real_call_ai_once(
+                    "hello",
+                    ai_provider="openai",
+                    ai_model="model",
+                    tools=[],
+                    thinking_level=ai_client.DEFAULT_THINKING_LEVEL,
+                    record_usage=_record_usage,
+                )
+            )
+        await asyncio.wait_for(delete_started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1.0)
+
+        allow_delete_finish.set()
+        pending = ai_client._PENDING_CANCELLED_CLEANUPS - pending_before
+        assert pending
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=2.0)
+    finally:
+        allow_delete_finish.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        leftover = ai_client._PENDING_CANCELLED_CLEANUPS - pending_before
+        if leftover:
+            await asyncio.gather(*leftover, return_exceptions=True)
+        await client.close()
+
+    assert [(r.method, r.url.path) for r in requests] == [
+        ("POST", "/sessions"),
+        ("POST", f"/sessions/{session_id}/prompt"),
+        ("DELETE", f"/sessions/{session_id}"),
+    ]
+    assert len(recorded) == 1
+    assert recorded[0].success is True
+    assert recorded[0].text == "Title\n\nBody"
+    assert recorded[0].credential_source == "server"
+    assert recorded[0].transcript_session_id == session_id
+    assert recorded[0].session_id is None
+    assert recorded[0].thinking_level == ai_client.DEFAULT_THINKING_LEVEL
+    assert ai_client._PENDING_CANCELLED_CLEANUPS == pending_before
+
+
+@pytest.mark.asyncio
 async def test_completed_turn_over_2048_chars_and_unusable_turns(
     initialized_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:

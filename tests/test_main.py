@@ -4683,6 +4683,24 @@ class TestTrackerCredentialComesFromTheRow:
         monkeypatch.setattr(bug_creation, "call_ai_once", _call_via_run_session_prompt)
         return client, requests
 
+    @staticmethod
+    async def _cleanup_preview_test(
+        client: Any,
+        release_event: asyncio.Event,
+        app_task: asyncio.Task[None] | None,
+        pending_before: set[asyncio.Task[None]],
+    ) -> None:
+        from rootcoz import ai_client
+
+        release_event.set()
+        if app_task is not None and not app_task.done():
+            app_task.cancel()
+            await asyncio.gather(app_task, return_exceptions=True)
+        pending_reapers = ai_client._PENDING_CANCELLED_CLEANUPS - pending_before
+        if pending_reapers:
+            await asyncio.gather(*pending_reapers, return_exceptions=True)
+        await client.close()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tracker", ["github", "jira"])
     async def test_preview_mid_prompt_disconnect_through_full_asgi_stack(
@@ -4693,6 +4711,8 @@ class TestTrackerCredentialComesFromTheRow:
         tracker: str,
     ):
         """Real ASGI disconnect mid-prompt cancels AI, aborts+deletes session, skips duplicates, returns 499."""
+        from rootcoz import ai_client
+
         job_id = f"job-prev-disconnect-{tracker}"
         await self._stored_run(job_id)
         tokens = (
@@ -4726,6 +4746,8 @@ class TestTrackerCredentialComesFromTheRow:
             return httpx.Response(204)
 
         client, requests = self._bind_preview_sidecar(monkeypatch, _sidecar_handler)
+        pending_before = set(ai_client._PENDING_CANCELLED_CLEANUPS)
+        app_task: asyncio.Task[None] | None = None
         try:
             with (
                 patch(dup_fn) as mock_dup,
@@ -4750,8 +4772,9 @@ class TestTrackerCredentialComesFromTheRow:
                 send_disconnect()
                 await asyncio.wait_for(app_task, timeout=2.0)
         finally:
-            prompt_release.set()
-            await client.close()
+            await self._cleanup_preview_test(
+                client, prompt_release, app_task, pending_before
+            )
 
         assert captured["status"] == 499, captured["body"].decode("utf-8", "replace")
         assert [(r.method, r.url.path) for r in requests] == [
@@ -4790,7 +4813,7 @@ class TestTrackerCredentialComesFromTheRow:
 
         client, requests = self._bind_preview_sidecar(monkeypatch, _sidecar_handler)
         pending_before = set(ai_client._PENDING_CANCELLED_CLEANUPS)
-        reapers: set[asyncio.Task[None]] = set()
+        app_task: asyncio.Task[None] | None = None
         try:
             with (
                 patch("rootcoz.main.search_github_duplicates") as mock_dup,
@@ -4828,10 +4851,9 @@ class TestTrackerCredentialComesFromTheRow:
                 allow_create_finish.set()
                 await asyncio.wait_for(asyncio.gather(*reapers), timeout=2.0)
         finally:
-            allow_create_finish.set()
-            if reapers:
-                await asyncio.gather(*reapers, return_exceptions=True)
-            await client.close()
+            await self._cleanup_preview_test(
+                client, allow_create_finish, app_task, pending_before
+            )
 
         assert not any(r.url.path.endswith("/prompt") for r in requests)
         assert [(r.method, r.url.path) for r in requests] == [
