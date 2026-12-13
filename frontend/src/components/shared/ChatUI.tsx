@@ -2,6 +2,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, typ
 import { api, ApiError, extractApiDetail } from '@/lib/api'
 import { useSSE } from '@/lib/useSSE'
 import { useLatestRef } from '@/lib/useLatestRef'
+import { useRegisterBottomBar } from '@/lib/bottomBar'
 import { Button } from '@/components/ui/button'
 import { AnalysisModelNotice, AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
 import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
@@ -269,6 +270,8 @@ export function ChatUI({
   const [copiedAll, setCopiedAll] = useState(false)
 
   const messagesContainerRef = useRef<HTMLDivElement>(null)
+  const composerRef = useRef<HTMLDivElement | null>(null)
+  useRegisterBottomBar(composerRef, !isDrawer)
   const pinnedToBottomRef = useRef(true)
   const lastScrollTopRef = useRef(0)
   const programmaticScrollTopRef = useRef<number | null>(null)
@@ -1483,7 +1486,7 @@ export function ChatUI({
         )}
 
         {/* Input area */}
-        <div className={`border-t border-border-muted shrink-0 ${isDrawer ? 'px-4 py-3' : 'px-6 py-3'}`}>
+        <div ref={composerRef} className={`border-t border-border-muted shrink-0 ${isDrawer ? 'px-4 py-3' : 'px-6 py-3'}`}>
           <form onSubmit={handleSend} className="flex gap-2">
             <Textarea
               ref={inputRef}
