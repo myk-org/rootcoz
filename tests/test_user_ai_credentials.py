@@ -1101,7 +1101,10 @@ async def test_preview_endpoints_bind_and_reset_ai_username(
         return {"title": "test", "body": "test"}
 
     monkeypatch.setattr(main, generator, generate)
-    request = SimpleNamespace(state=principal_state(username="alice", role="reviewer"))
+    request = SimpleNamespace(
+        state=principal_state(username="alice", role="reviewer"),
+        is_disconnected=AsyncMock(return_value=False),
+    )
     with _as_user("prior"):
         if endpoint == "preview_feedback":
             await main.preview_feedback(
