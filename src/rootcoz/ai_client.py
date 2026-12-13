@@ -3045,7 +3045,19 @@ async def _run_session_prompt(
         result.transcript_session_id = session_id
     except asyncio.CancelledError:
         if created and session_id:
-            cleanup_task = asyncio.create_task(delete_ai_session(client, session_id))
+            cancelled_session_id = session_id
+
+            async def _cleanup_cancelled() -> None:
+                try:
+                    await client.abort(cancelled_session_id)
+                except Exception:  # noqa: BLE001 - best-effort abort before delete
+                    logger.debug(
+                        "Unable to abort cancelled AI session %s before delete",
+                        cancelled_session_id,
+                    )
+                await delete_ai_session(client, cancelled_session_id)
+
+            cleanup_task = asyncio.create_task(_cleanup_cancelled())
             try:
                 while not cleanup_task.done():
                     try:

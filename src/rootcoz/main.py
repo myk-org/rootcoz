@@ -11243,6 +11243,58 @@ async def _read_user_tokens_for_preview(username: str, job_id: str) -> dict[str,
         return {}
 
 
+_DISCONNECT_POLL_INTERVAL = 0.25
+
+
+async def _run_until_disconnect[T](
+    request: Request,
+    coro: Coroutine[Any, Any, T],
+    *,
+    poll_interval: float | None = None,
+) -> T:
+    """Run *coro* until completion or client disconnect, cancelling work on disconnect."""
+    effective_poll = (
+        _DISCONNECT_POLL_INTERVAL if poll_interval is None else poll_interval
+    )
+
+    async def _watch_disconnect() -> None:
+        while True:
+            try:
+                if await request.is_disconnected():
+                    return
+            except Exception:
+                logger.debug("Disconnect probe failed", exc_info=True)
+                return
+            await asyncio.sleep(effective_poll)
+
+    work_task = asyncio.create_task(coro)
+    disconnect_task = asyncio.create_task(_watch_disconnect())
+    try:
+        done, _ = await asyncio.wait(
+            {work_task, disconnect_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if work_task in done:
+            if work_task.cancelled():
+                raise HTTPException(status_code=499, detail="Client disconnected")
+            return work_task.result()
+        work_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await work_task
+        raise HTTPException(status_code=499, detail="Client disconnected")
+    except BaseException:
+        if not work_task.done():
+            work_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await work_task
+        raise
+    finally:
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await disconnect_task
+
+
 # NOTE: Preview/create bug endpoints intentionally bypass _merge_settings().
 # These are server-level operations (GITHUB_TOKEN, TESTS_REPO_URL, Jira config)
 # that act on behalf of the server, not per-request analysis overrides. The
@@ -11283,50 +11335,56 @@ async def preview_github_issue(
     )
 
     issue_prompt = (body.issue_prompt or "").strip()
-    token = ai_username.set(auth_principal.get_principal(request).username)
-    try:
-        content = await generate_github_issue_content(
-            failure=failure,
-            report_url=report_url,
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-            jenkins_url=jenkins_url,
-            include_links=effective_include_links,
-            job_id=job_id,
-            issue_prompt=issue_prompt,
-        )
-    finally:
-        ai_username.reset(token)
+    username = auth_principal.get_principal(request).username
 
-    # Duplicate detection (best-effort: failures must not break preview)
-    # Uses the caller's stored token — no body token, no server token.
-    # If no stored token, skip duplicate detection (preview still works).
-    tests_repo_url = _resolve_github_repo_url(settings)
-    user_tokens = await _read_user_tokens_for_preview(
-        auth_principal.get_principal(request).username, job_id
-    )
-    github_token = (user_tokens.get("github_token", "") or "").strip()
-    _debug_credential_source("github", bool(github_token))
-    similar: list[dict[str, Any]] = []
-    if tests_repo_url and github_token:
+    async def _generate_and_search() -> dict[str, Any]:
+        token = ai_username.set(username)
         try:
-            similar = await search_github_duplicates(
-                title=content["title"],
-                repo_url=tests_repo_url,
-                github_token=github_token,
+            content = await generate_github_issue_content(
+                failure=failure,
+                report_url=report_url,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                jenkins_url=jenkins_url,
+                include_links=effective_include_links,
+                job_id=job_id,
+                issue_prompt=issue_prompt,
             )
-        except Exception:
-            logger.warning(
-                "GitHub duplicate search failed for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
+        finally:
+            ai_username.reset(token)
 
-    return {
-        "title": content["title"],
-        "body": content["body"],
-        "similar_issues": similar,
-    }
+        if await request.is_disconnected():
+            raise asyncio.CancelledError()
+
+        # Duplicate detection (best-effort: failures must not break preview)
+        # Uses the caller's stored token — no body token, no server token.
+        # If no stored token, skip duplicate detection (preview still works).
+        tests_repo_url = _resolve_github_repo_url(settings)
+        user_tokens = await _read_user_tokens_for_preview(username, job_id)
+        github_token = (user_tokens.get("github_token", "") or "").strip()
+        _debug_credential_source("github", bool(github_token))
+        similar: list[dict[str, Any]] = []
+        if tests_repo_url and github_token:
+            try:
+                similar = await search_github_duplicates(
+                    title=content["title"],
+                    repo_url=tests_repo_url,
+                    github_token=github_token,
+                )
+            except Exception:
+                logger.warning(
+                    "GitHub duplicate search failed for job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
+
+        return {
+            "title": content["title"],
+            "body": content["body"],
+            "similar_issues": similar,
+        }
+
+    return await _run_until_disconnect(request, _generate_and_search())
 
 
 @app.post("/results/{job_id}/preview-jira-bug", operation_id="previewJiraBug")
@@ -11345,9 +11403,8 @@ async def preview_jira_bug(
         raise _tracker_refusal("jira", "server_disabled")
     # A legacy (non-ATOA) service-account secret must be rejected, not
     # silently dropped (which would fall back to the server credentials).
-    user_tokens = await _read_user_tokens_for_preview(
-        auth_principal.get_principal(request).username, job_id
-    )
+    username = auth_principal.get_principal(request).username
+    user_tokens = await _read_user_tokens_for_preview(username, job_id)
     user_jira_token = (user_tokens.get("jira_token", "") or "").strip()
     user_jira_sa_token = (user_tokens.get("jira_sa_token", "") or "").strip()
     _debug_credential_source("jira", bool(user_jira_token or user_jira_sa_token))
@@ -11366,9 +11423,7 @@ async def preview_jira_bug(
         settings,
         effective_jira_settings,
         caller_has_credential=bool(user_jira_token or user_jira_sa_token),
-        has_profile=await _account_has_profile(
-            auth_principal.get_principal(request).username
-        ),
+        has_profile=await _account_has_profile(username),
     )
     # The deployment's answer precedes any verdict on this caller's credential:
     # the legacy service-account sentence points at Profile Settings, which
@@ -11394,94 +11449,99 @@ async def preview_jira_bug(
     )
 
     issue_prompt = (body.issue_prompt or "").strip()
-    token = ai_username.set(auth_principal.get_principal(request).username)
-    try:
-        content = await generate_jira_bug_content(
-            failure=failure,
-            report_url=report_url,
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-            jenkins_url=jenkins_url,
-            include_links=effective_include_links,
-            job_id=job_id,
-            issue_prompt=issue_prompt,
-        )
-    finally:
-        ai_username.reset(token)
 
-    # Duplicate detection (best-effort: failures must not break preview)
-    # Uses the caller's stored credential — no body token, no server token.
-    # If no stored credential, skip duplicate detection (preview still works).
-    similar: list[dict[str, Any]] = []
-    if (
-        (user_jira_token or user_jira_sa_token)
-        and jira_availability(effective_jira_settings)[0]
-        and jira_method_url(effective_jira_settings)
-        and effective_jira_settings.jira_project_key
-    ):
+    async def _generate_and_search() -> dict[str, Any]:
+        token = ai_username.set(username)
         try:
-            candidates = await search_jira_duplicates(
-                title=content["title"],
-                settings=effective_jira_settings,
+            content = await generate_jira_bug_content(
+                failure=failure,
+                report_url=report_url,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                jenkins_url=jenkins_url,
+                include_links=effective_include_links,
+                job_id=job_id,
+                issue_prompt=issue_prompt,
             )
-            # AI relevance filtering — reuse the exact AI pair resolved for the draft above
-            if candidates and ai_provider and ai_model:
-                try:
-                    token = ai_username.set(
-                        auth_principal.get_principal(request).username
-                    )
+        finally:
+            ai_username.reset(token)
+
+        if await request.is_disconnected():
+            raise asyncio.CancelledError()
+
+        # Duplicate detection (best-effort: failures must not break preview)
+        # Uses the caller's stored credential — no body token, no server token.
+        # If no stored credential, skip duplicate detection (preview still works).
+        similar: list[dict[str, Any]] = []
+        if (
+            (user_jira_token or user_jira_sa_token)
+            and jira_availability(effective_jira_settings)[0]
+            and jira_method_url(effective_jira_settings)
+            and effective_jira_settings.jira_project_key
+        ):
+            try:
+                candidates = await search_jira_duplicates(
+                    title=content["title"],
+                    settings=effective_jira_settings,
+                )
+                # AI relevance filtering — reuse the exact AI pair resolved for the draft above
+                if candidates and ai_provider and ai_model:
                     try:
-                        matches = await filter_matches_with_ai(
-                            bug_title=content["title"],
-                            bug_description=content["body"],
-                            candidates=candidates,
-                            ai_provider=ai_provider,
-                            ai_model=ai_model,
-                            job_id=job_id,
-                        )
-                    finally:
-                        ai_username.reset(token)
-                    if matches is None:
-                        # The filter could not judge — not the same as judging
-                        # every candidate irrelevant.
+                        token = ai_username.set(username)
+                        try:
+                            matches = await filter_matches_with_ai(
+                                bug_title=content["title"],
+                                bug_description=content["body"],
+                                candidates=candidates,
+                                ai_provider=ai_provider,
+                                ai_model=ai_model,
+                                job_id=job_id,
+                            )
+                        finally:
+                            ai_username.reset(token)
+                        if matches is None:
+                            # The filter could not judge — not the same as judging
+                            # every candidate irrelevant.
+                            logger.warning(
+                                "Jira relevance filter returned no verdict for %d "
+                                "candidate(s) for job_id=%s, returning unfiltered "
+                                "candidates",
+                                len(candidates),
+                                job_id,
+                            )
+                            similar = candidates
+                        else:
+                            # Merge AI score into original candidate data to preserve all fields
+                            candidate_by_key = {c["key"]: c for c in candidates}
+                            similar = [
+                                {**candidate_by_key[m.key], "score": m.score}
+                                for m in matches
+                                if m.key in candidate_by_key
+                            ]
+                    except Exception:
                         logger.warning(
-                            "Jira relevance filter returned no verdict for %d "
-                            "candidate(s) for job_id=%s, returning unfiltered "
-                            "candidates",
-                            len(candidates),
+                            "AI relevance filtering failed for job_id=%s, "
+                            "returning unfiltered candidates",
                             job_id,
+                            exc_info=True,
                         )
                         similar = candidates
-                    else:
-                        # Merge AI score into original candidate data to preserve all fields
-                        candidate_by_key = {c["key"]: c for c in candidates}
-                        similar = [
-                            {**candidate_by_key[m.key], "score": m.score}
-                            for m in matches
-                            if m.key in candidate_by_key
-                        ]
-                except Exception:
-                    logger.warning(
-                        "AI relevance filtering failed for job_id=%s, "
-                        "returning unfiltered candidates",
-                        job_id,
-                        exc_info=True,
-                    )
+                else:
                     similar = candidates
-            else:
-                similar = candidates
-        except Exception:
-            logger.warning(
-                "Jira duplicate search failed for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
+            except Exception:
+                logger.warning(
+                    "Jira duplicate search failed for job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
 
-    return {
-        "title": content["title"],
-        "body": content["body"],
-        "similar_issues": similar,
-    }
+        return {
+            "title": content["title"],
+            "body": content["body"],
+            "similar_issues": similar,
+        }
+
+    return await _run_until_disconnect(request, _generate_and_search())
 
 
 def _require_jira_available(

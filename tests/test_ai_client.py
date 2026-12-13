@@ -1130,25 +1130,28 @@ async def test_run_session_prompt_deletes_created_session_on_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cleanup_started, allow_cleanup_finish = asyncio.Event(), asyncio.Event()
-    cleanup_completed, deleted_sessions = False, []
+    cleanup_completed, deleted_sessions, events = False, [], []
 
     async def cancelling_prompt(*_args, **_kwargs):
         raise asyncio.CancelledError()
 
     async def slow_delete(_client, session_id: str) -> None:
         nonlocal cleanup_completed
+        events.append(f"delete:{session_id}")
         deleted_sessions.append(session_id)
         cleanup_started.set()
         await allow_cleanup_finish.wait()
         cleanup_completed = True
 
-    client, _ = _make_sidecar(
-        lambda r: (
-            httpx.Response(200, json={"session_id": "s-cancel-mid-prompt"})
-            if r.url.path == "/sessions"
-            else httpx.Response(204)
-        )
-    )
+    def _handle(r: httpx.Request) -> httpx.Response:
+        if r.url.path == "/sessions":
+            return httpx.Response(200, json={"session_id": "s-cancel-mid-prompt"})
+        if r.method == "POST" and r.url.path == "/sessions/s-cancel-mid-prompt/abort":
+            events.append("abort")
+            return httpx.Response(204)
+        return httpx.Response(204)
+
+    client, requests = _make_sidecar(_handle)
     monkeypatch.setattr(ai_client, "_prompt_safely", cancelling_prompt)
     monkeypatch.setattr(ai_client, "delete_ai_session", slow_delete)
     try:
@@ -1165,6 +1168,11 @@ async def test_run_session_prompt_deletes_created_session_on_cancellation(
             await task
     finally:
         await client.close()
+    assert events == ["abort", "delete:s-cancel-mid-prompt"]
+    assert any(
+        r.method == "POST" and r.url.path == "/sessions/s-cancel-mid-prompt/abort"
+        for r in requests
+    )
     assert deleted_sessions == ["s-cancel-mid-prompt"] and cleanup_completed is True
 
 

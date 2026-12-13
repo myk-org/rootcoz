@@ -20,7 +20,7 @@ import aiosqlite
 import httpx
 import jenkins
 import pytest
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import BackgroundTasks, HTTPException, Request
 from pydantic import SecretStr
 
 from rootcoz import storage
@@ -4572,6 +4572,67 @@ class TestTrackerCredentialComesFromTheRow:
         else:
             mock_dup.assert_not_called()
             assert response.json()["similar_issues"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tracker", ["github", "jira"])
+    async def test_preview_client_disconnect_cancels_ai_and_skips_duplicates(
+        self, test_client, monkeypatch: pytest.MonkeyPatch, tracker: str
+    ):
+        """Client disconnect mid-preview cancels AI generation, skips duplicate search, and returns 499."""
+        job_id = f"job-prev-disconnect-{tracker}"
+        await self._stored_run(job_id)
+        tokens = (
+            {"github_token": "ghp_row"}
+            if tracker == "github"
+            else {"jira_token": "row-jira-pat"}
+        )
+        headers = await _tracker_user(f"prev-disconnect-{tracker}", **tokens)
+        gen_fn = (
+            "rootcoz.main.generate_github_issue_content"
+            if tracker == "github"
+            else "rootcoz.main.generate_jira_bug_content"
+        )
+        dup_fn = (
+            "rootcoz.main.search_github_duplicates"
+            if tracker == "github"
+            else "rootcoz.main.search_jira_duplicates"
+        )
+        feature = "github_issues_enabled" if tracker == "github" else "jira_enabled"
+        endpoint = "preview-github-issue" if tracker == "github" else "preview-jira-bug"
+
+        gen_started = False
+        gen_cancelled = False
+
+        async def _slow_generate(**_kwargs):
+            nonlocal gen_started, gen_cancelled
+            gen_started = True
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                gen_cancelled = True
+                raise
+            return {"title": "T", "body": "B"}
+
+        async def _fake_is_disconnected(_self: Request) -> bool:
+            return gen_started
+
+        monkeypatch.setattr("rootcoz.main._DISCONNECT_POLL_INTERVAL", 0.005)
+        monkeypatch.setattr(Request, "is_disconnected", _fake_is_disconnected)
+        with (
+            patch(gen_fn, side_effect=_slow_generate),
+            patch(dup_fn) as mock_dup,
+            _enable_feature(feature),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json={"test_name": "test_row"},
+                headers=headers,
+            )
+
+        assert response.status_code == 499, response.text
+        assert gen_started is True
+        assert gen_cancelled is True
+        mock_dup.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
