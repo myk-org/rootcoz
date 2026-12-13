@@ -20,7 +20,7 @@ import aiosqlite
 import httpx
 import jenkins
 import pytest
-from fastapi import BackgroundTasks, HTTPException, Request
+from fastapi import BackgroundTasks, HTTPException
 from pydantic import SecretStr
 
 from rootcoz import storage
@@ -4573,12 +4573,126 @@ class TestTrackerCredentialComesFromTheRow:
             mock_dup.assert_not_called()
             assert response.json()["similar_issues"] == []
 
+    @staticmethod
+    def _start_asgi_post(
+        path: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        multi_chunk: bool = False,
+    ) -> tuple[asyncio.Task[None], Any, dict[str, Any]]:
+        """Drive the real ``main.app`` ASGI stack with queue-controlled disconnect."""
+        from rootcoz import main
+
+        raw_body = json.dumps(payload).encode("utf-8")
+        parts = (
+            [raw_body[: len(raw_body) // 2], raw_body[len(raw_body) // 2 :]]
+            if multi_chunk
+            else [raw_body]
+        )
+        receive_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        for idx, chunk in enumerate(parts):
+            receive_queue.put_nowait(
+                {
+                    "type": "http.request",
+                    "body": chunk,
+                    "more_body": idx < len(parts) - 1,
+                }
+            )
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(raw_body)).encode("ascii")),
+                *(
+                    (k.lower().encode("ascii"), v.encode("ascii"))
+                    for k, v in headers.items()
+                ),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        captured: dict[str, Any] = {"status": None, "body": bytearray()}
+
+        async def _send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                captured["status"] = message["status"]
+            elif message["type"] == "http.response.body":
+                captured["body"].extend(message.get("body", b""))
+
+        def _disconnect() -> None:
+            receive_queue.put_nowait({"type": "http.disconnect"})
+
+        task = asyncio.create_task(main.app(scope, receive_queue.get, _send))
+        return task, _disconnect, captured
+
+    @staticmethod
+    def _bind_preview_sidecar(
+        monkeypatch: pytest.MonkeyPatch,
+        handler: Any,
+    ) -> tuple[Any, list[httpx.Request]]:
+        """Wire preview AI generation through real ``_run_session_prompt`` + mock sidecar."""
+        import pi_sidecar_client
+
+        from rootcoz import ai_client, bug_creation
+
+        requests: list[httpx.Request] = []
+
+        async def _record_and_handle(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return await handler(request)
+
+        client = pi_sidecar_client.SidecarClient(base_url="http://sidecar.invalid")
+        client._client = httpx.AsyncClient(
+            base_url="http://sidecar.invalid",
+            transport=httpx.MockTransport(_record_and_handle),
+        )
+
+        async def _call_via_run_session_prompt(
+            prompt: str,
+            *,
+            ai_provider: str = "",
+            ai_model: str = "",
+            **_kwargs: Any,
+        ) -> ai_client.AIResult:
+            provider = ai_provider or "claude"
+            model = ai_model or "test-model"
+            return await ai_client._run_session_prompt(
+                prompt,
+                ai_provider=provider,
+                ai_model=model,
+                create=lambda c: c.create_session(
+                    provider=provider,
+                    model=model,
+                    system_prompt="test",
+                ),
+                once=True,
+            )
+
+        monkeypatch.setattr(ai_client, "get_sidecar_client", lambda: client)
+        monkeypatch.setattr(bug_creation, "call_ai_once", _call_via_run_session_prompt)
+        return client, requests
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tracker", ["github", "jira"])
-    async def test_preview_client_disconnect_cancels_ai_and_skips_duplicates(
-        self, test_client, monkeypatch: pytest.MonkeyPatch, tracker: str
+    async def test_preview_mid_prompt_disconnect_through_full_asgi_stack(
+        self,
+        test_client,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        tracker: str,
     ):
-        """Client disconnect mid-preview cancels AI generation, skips duplicate search, and returns 499."""
+        """Real ASGI disconnect mid-prompt cancels AI, aborts+deletes session, skips duplicates, returns 499."""
         job_id = f"job-prev-disconnect-{tracker}"
         await self._stored_run(job_id)
         tokens = (
@@ -4587,11 +4701,6 @@ class TestTrackerCredentialComesFromTheRow:
             else {"jira_token": "row-jira-pat"}
         )
         headers = await _tracker_user(f"prev-disconnect-{tracker}", **tokens)
-        gen_fn = (
-            "rootcoz.main.generate_github_issue_content"
-            if tracker == "github"
-            else "rootcoz.main.generate_jira_bug_content"
-        )
         dup_fn = (
             "rootcoz.main.search_github_duplicates"
             if tracker == "github"
@@ -4600,39 +4709,139 @@ class TestTrackerCredentialComesFromTheRow:
         feature = "github_issues_enabled" if tracker == "github" else "jira_enabled"
         endpoint = "preview-github-issue" if tracker == "github" else "preview-jira-bug"
 
-        gen_started = False
-        gen_cancelled = False
+        session_id = f"s-disconnect-prompt-{tracker}"
+        prompt_started = asyncio.Event()
+        prompt_release = asyncio.Event()
 
-        async def _slow_generate(**_kwargs):
-            nonlocal gen_started, gen_cancelled
-            gen_started = True
-            try:
-                await asyncio.sleep(30)
-            except asyncio.CancelledError:
-                gen_cancelled = True
-                raise
-            return {"title": "T", "body": "B"}
+        async def _sidecar_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/sessions":
+                return httpx.Response(200, json={"session_id": session_id})
+            if (
+                request.method == "POST"
+                and request.url.path == f"/sessions/{session_id}/prompt"
+            ):
+                prompt_started.set()
+                await prompt_release.wait()
+                return httpx.Response(200, json={"text": "Title\n\nBody"})
+            return httpx.Response(204)
 
-        async def _fake_is_disconnected(_self: Request) -> bool:
-            return gen_started
+        client, requests = self._bind_preview_sidecar(monkeypatch, _sidecar_handler)
+        try:
+            with (
+                patch(dup_fn) as mock_dup,
+                _enable_feature(feature),
+                capture_main_logs(
+                    caplog,
+                    logging.ERROR,
+                    logger=(
+                        "rootcoz.main",
+                        "rootcoz.ai_client",
+                        "rootcoz.bug_creation",
+                    ),
+                ),
+            ):
+                app_task, send_disconnect, captured = self._start_asgi_post(
+                    f"/results/{job_id}/{endpoint}",
+                    {"test_name": "test_row"},
+                    headers,
+                    multi_chunk=True,
+                )
+                await asyncio.wait_for(prompt_started.wait(), timeout=2.0)
+                send_disconnect()
+                await asyncio.wait_for(app_task, timeout=2.0)
+        finally:
+            prompt_release.set()
+            await client.close()
 
-        monkeypatch.setattr("rootcoz.main._DISCONNECT_POLL_INTERVAL", 0.005)
-        monkeypatch.setattr(Request, "is_disconnected", _fake_is_disconnected)
-        with (
-            patch(gen_fn, side_effect=_slow_generate),
-            patch(dup_fn) as mock_dup,
-            _enable_feature(feature),
-        ):
-            response = test_client.post(
-                f"/results/{job_id}/{endpoint}",
-                json={"test_name": "test_row"},
-                headers=headers,
-            )
-
-        assert response.status_code == 499, response.text
-        assert gen_started is True
-        assert gen_cancelled is True
+        assert captured["status"] == 499, captured["body"].decode("utf-8", "replace")
+        assert [(r.method, r.url.path) for r in requests] == [
+            ("POST", "/sessions"),
+            ("POST", f"/sessions/{session_id}/prompt"),
+            ("POST", f"/sessions/{session_id}/abort"),
+            ("DELETE", f"/sessions/{session_id}"),
+        ]
         mock_dup.assert_not_called()
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+    @pytest.mark.asyncio
+    async def test_preview_mid_create_disconnect_through_full_asgi_stack(
+        self,
+        test_client,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """Real ASGI disconnect during POST /sessions returns 499 immediately and reaps session in background."""
+        from rootcoz import ai_client
+
+        job_id = "job-prev-disconnect-mid-create"
+        await self._stored_run(job_id)
+        headers = await _tracker_user("prev-disconnect-create", github_token="ghp_row")
+
+        session_id = "s-disconnect-mid-create"
+        create_started = asyncio.Event()
+        allow_create_finish = asyncio.Event()
+
+        async def _sidecar_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/sessions":
+                create_started.set()
+                await allow_create_finish.wait()
+                return httpx.Response(200, json={"session_id": session_id})
+            return httpx.Response(204)
+
+        client, requests = self._bind_preview_sidecar(monkeypatch, _sidecar_handler)
+        pending_before = set(ai_client._PENDING_CANCELLED_CLEANUPS)
+        reapers: set[asyncio.Task[None]] = set()
+        try:
+            with (
+                patch("rootcoz.main.search_github_duplicates") as mock_dup,
+                _enable_feature("github_issues_enabled"),
+                capture_main_logs(
+                    caplog,
+                    logging.ERROR,
+                    logger=(
+                        "rootcoz.main",
+                        "rootcoz.ai_client",
+                        "rootcoz.bug_creation",
+                    ),
+                ),
+            ):
+                app_task, send_disconnect, captured = self._start_asgi_post(
+                    f"/results/{job_id}/preview-github-issue",
+                    {"test_name": "test_row"},
+                    headers,
+                    multi_chunk=False,
+                )
+                await asyncio.wait_for(create_started.wait(), timeout=2.0)
+                send_disconnect()
+                # Must return 499 immediately while POST /sessions is still blocked.
+                await asyncio.wait_for(app_task, timeout=1.0)
+                assert captured["status"] == 499, captured["body"].decode(
+                    "utf-8", "replace"
+                )
+                assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+                assert [(r.method, r.url.path) for r in requests] == [
+                    ("POST", "/sessions")
+                ]
+
+                reapers = ai_client._PENDING_CANCELLED_CLEANUPS - pending_before
+                assert len(reapers) == 1
+                allow_create_finish.set()
+                await asyncio.wait_for(asyncio.gather(*reapers), timeout=2.0)
+        finally:
+            allow_create_finish.set()
+            if reapers:
+                await asyncio.gather(*reapers, return_exceptions=True)
+            await client.close()
+
+        assert not any(r.url.path.endswith("/prompt") for r in requests)
+        assert [(r.method, r.url.path) for r in requests] == [
+            ("POST", "/sessions"),
+            ("POST", f"/sessions/{session_id}/abort"),
+            ("DELETE", f"/sessions/{session_id}"),
+        ]
+        mock_dup.assert_not_called()
+        assert ai_client._PENDING_CANCELLED_CLEANUPS == set()
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
