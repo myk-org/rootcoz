@@ -47,17 +47,19 @@ describe('api', () => {
     expect(options?.headers).toEqual({ 'Content-Type': 'application/json', 'If-Match': 'opaque-version' })
   })
 
-  it('post sends JSON body', async () => {
+  it('post sends JSON body and forwards the abort signal to fetch', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ id: 1 }), {
         status: 201,
         headers: { 'Content-Type': 'application/json' },
       }),
     )
-    await api.post('/create', { name: 'test' })
+    const controller = new AbortController()
+    await api.post('/create', { name: 'test' }, { signal: controller.signal })
     const [, options] = fetchSpy.mock.calls[0]
     expect(options?.method).toBe('POST')
     expect(options?.body).toBe(JSON.stringify({ name: 'test' }))
+    expect(options?.signal).toBe(controller.signal)
   })
 
   it('tracks failed API calls (status >= 400)', async () => {

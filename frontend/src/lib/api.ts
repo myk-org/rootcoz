@@ -137,8 +137,8 @@ export const api = {
     return raw
   },
 
-  post: <T>(path: string, body?: unknown) =>
-    requestWithJsonBody<T>('POST', path, body),
+  post: <T>(path: string, body?: unknown, options?: RequestInit) =>
+    requestWithJsonBody<T>('POST', path, body, options),
 
   put: <T>(path: string, body?: unknown) =>
     requestWithJsonBody<T>('PUT', path, body),

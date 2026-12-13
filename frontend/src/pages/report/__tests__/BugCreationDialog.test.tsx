@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { ReportProvider } from '../ReportContext'
 import { useReportDispatch, useReportState } from '../reportState'
 import { BugCreationDialog } from '../BugCreationDialog'
@@ -170,7 +170,8 @@ describe('BugCreationDialog AI picker', () => {
     await user.click(screen.getByRole('button', { name: /continue/i }))
     await waitFor(() => expect(post).toHaveBeenCalled())
     expect(post).toHaveBeenCalledWith('/results/job-1/preview-github-issue',
-      expect.objectContaining({ ai_provider: '', ai_model: '' }))
+      expect.objectContaining({ ai_provider: '', ai_model: '' }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }))
   })
   it('sends an explicit override for that dialog instance without persisting or carrying over to later opens', async () => {
     const user = userEvent.setup()
@@ -186,7 +187,8 @@ describe('BugCreationDialog AI picker', () => {
     await user.click(screen.getByRole('button', { name: /continue/i }))
     await waitFor(() => expect(post).toHaveBeenCalled())
     expect(post).toHaveBeenCalledWith('/results/job-1/preview-github-issue',
-      expect.objectContaining({ ai_provider: 'claude', ai_model: 'sonnet' }))
+      expect.objectContaining({ ai_provider: 'claude', ai_model: 'sonnet' }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }))
     cleanup()
 
     // Reopening starts fresh on Server default.
@@ -988,6 +990,189 @@ describe('BugCreationDialog repository picker', () => {
     expect(post).toHaveBeenCalledWith(
       '/results/job-1/preview-github-issue',
       expect.objectContaining({ github_repo_url: singleUrl }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
+  })
+})
+
+describe('BugCreationDialog loading cancel and close', () => {
+  /** A promise the test settles on demand, so nothing lands in the dialog before we ask. */
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+    return { promise, resolve, reject }
+  }
+
+  /** The dialog driven by its parent: "Open dialog" flips `open`, onOpenChange is spied. */
+  function renderControlledDialog() {
+    const onOpenChange = vi.fn()
+    function Harness() {
+      const [open, setOpen] = useState(false)
+      return (
+        <MemoryRouter>
+          <ReportProvider>
+            <button type="button" onClick={() => setOpen(true)}>Open dialog</button>
+            <BugCreationDialog
+              open={open}
+              onOpenChange={(next) => { onOpenChange(next); setOpen(next) }}
+              jobId="job-1"
+              testName="test-a"
+              target="github"
+            />
+          </ReportProvider>
+        </MemoryRouter>
+      )
+    }
+    render(<Harness />)
+    return { onOpenChange }
+  }
+
+  const dismissals = {
+    'cancel-button': (user: ReturnType<typeof userEvent.setup>) =>
+      user.click(screen.getByRole('button', { name: 'Cancel' })),
+    'close-button': (user: ReturnType<typeof userEvent.setup>) =>
+      user.click(screen.getByRole('button', { name: 'Close' })),
+    escape: (user: ReturnType<typeof userEvent.setup>) => user.keyboard('{Escape}'),
+  } as const
+
+  /** Defers every preview POST, recording each request's AbortSignal in flight order. */
+  function deferPreview() {
+    const requests: Array<{ settle: ReturnType<typeof deferred<unknown>>; signal?: AbortSignal }> = []
+    post.mockImplementation((path: string, _body: unknown, opts?: { signal?: AbortSignal }) => {
+      if (path !== previewPathFor('github')) return Promise.resolve({})
+      const settle = deferred()
+      requests.push({ settle, signal: opts?.signal })
+      return settle.promise
+    })
+    return requests
+  }
+
+  /** Opens the dialog through the parent button and waits for the prompt step. */
+  async function openToPrompt(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole('button', { name: 'Open dialog' }))
+    await waitFor(() => expect(screen.getByLabelText('Issue Prompt')).toBeInTheDocument())
+  }
+
+  it.each(['cancel-button', 'close-button', 'escape'] as const)(
+    'dismiss by %s while Generating preview aborts the signal, ignores the stale result, and reopens to the prompt',
+    async (dismiss) => {
+      const user = userEvent.setup()
+      const requests = deferPreview()
+      const { onOpenChange } = renderControlledDialog()
+      await openToPrompt(user)
+      await user.click(screen.getByRole('button', { name: /continue/i }))
+      expect(screen.getByText('Generating preview...')).toBeInTheDocument()
+
+      await dismissals[dismiss](user)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+      expect(screen.queryByText('Generating preview...')).not.toBeInTheDocument()
+      expect(requests[0].signal?.aborted).toBe(true)
+
+      // The stale preview settles after the dismissal: it must not resurrect the dialog.
+      await act(async () => {
+        requests[0].settle.resolve({ title: 'Stale', body: 'Stale body', similar_issues: [] })
+      })
+      expect(screen.queryByLabelText('Title')).not.toBeInTheDocument()
+
+      await openToPrompt(user)
+    },
+  )
+
+  it.each(['cancel-button', 'close-button', 'escape'] as const)(
+    'dismiss by %s while Loading issue prompt aborts the signal, ignores the stale prompt, and reopens cleanly',
+    async (dismiss) => {
+      const user = userEvent.setup()
+      const requests: Array<{ settle: ReturnType<typeof deferred<{ issue_prompt?: string }>>; signal?: AbortSignal }> = []
+      get.mockImplementation(async (path: string, opts?: { signal?: AbortSignal }) => {
+        if (path === '/api/user/tokens') return mockUserTokens()
+        if (path.startsWith('/api/ai-models')) return catalog
+        if (path.endsWith('/issue-prompt')) {
+          const settle = deferred<{ issue_prompt?: string }>()
+          requests.push({ settle, signal: opts?.signal })
+          return settle.promise
+        }
+        return {}
+      })
+      const { onOpenChange } = renderControlledDialog()
+      await user.click(screen.getByRole('button', { name: 'Open dialog' }))
+      expect(await screen.findByText('Loading issue prompt...')).toBeInTheDocument()
+
+      await dismissals[dismiss](user)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+      expect(screen.queryByText('Loading issue prompt...')).not.toBeInTheDocument()
+      expect(requests[0].signal?.aborted).toBe(true)
+
+      // The stale prompt lands after the dismissal: it must never mount the prompt step.
+      await act(async () => {
+        requests[0].settle.resolve({ issue_prompt: 'Stale prompt' })
+      })
+      expect(screen.queryByLabelText('Issue Prompt')).not.toBeInTheDocument()
+
+      await user.click(screen.getByRole('button', { name: 'Open dialog' }))
+      await waitFor(() => expect(requests).toHaveLength(2))
+      await act(async () => {
+        requests[1].settle.resolve({ issue_prompt: 'Fresh prompt' })
+      })
+      expect(await screen.findByLabelText('Issue Prompt')).toHaveValue('Fresh prompt')
+    },
+  )
+
+  it.each(['resolve', 'reject'] as const)(
+    'ignores a late %s from cancelled preview #1 while preview #2 renders cleanly',
+    async (settlement) => {
+      const user = userEvent.setup()
+      const requests = deferPreview()
+      renderControlledDialog()
+
+      // Preview #1 is cancelled, the dialog reopens immediately, preview #2 starts.
+      await openToPrompt(user)
+      await user.click(screen.getByRole('button', { name: /continue/i }))
+      expect(screen.getByText('Generating preview...')).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Cancel' }))
+      expect(requests[0].signal?.aborted).toBe(true)
+
+      await openToPrompt(user)
+      await user.click(screen.getByRole('button', { name: /continue/i }))
+      expect(requests).toHaveLength(2)
+      await act(async () => {
+        requests[1].settle.resolve({ title: 'Preview two', body: 'Body two', similar_issues: [] })
+      })
+      expect(screen.getByLabelText('Title')).toHaveValue('Preview two')
+
+      // Stale preview #1 settles late: preview #2 must stay untouched.
+      await act(async () => {
+        if (settlement === 'resolve') {
+          requests[0].settle.resolve({ title: 'Preview one', body: 'Body one', similar_issues: [] })
+        } else {
+          requests[0].settle.reject(new ApiError(500, 'Server Error', { detail: 'stale preview failed' }))
+        }
+      })
+      expect(screen.getByLabelText('Title')).toHaveValue('Preview two')
+      expect(screen.getByLabelText('Body')).toHaveValue('Body two')
+    },
+  )
+
+  it('offers no way out while Creating github issue is in flight', async () => {
+    const user = userEvent.setup()
+    post.mockImplementation(async (path: string) => {
+      if (path === previewPathFor('github')) return { title: 'Issue title', body: 'Issue body', similar_issues: [] }
+      // The create POST never settles inside this test: the dialog stays in flight.
+      if (path === createPathFor('github')) return deferred().promise
+      return {}
+    })
+    const { onOpenChange } = renderControlledDialog()
+    await openToPrompt(user)
+    await user.click(screen.getByRole('button', { name: /continue/i }))
+    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: /create github issue/i }))
+
+    expect(await screen.findByText('Creating github issue...')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Close' })).not.toBeInTheDocument()
+
+    await user.keyboard('{Escape}')
+    expect(onOpenChange).not.toHaveBeenCalled()
+    expect(screen.getByText('Creating github issue...')).toBeInTheDocument()
   })
 })
