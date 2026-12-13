@@ -2926,3 +2926,169 @@ class TestRootCozClientDbBackup:
         assert len(leftover) == 1
         assert leftover[0].is_dir()
         assert list(leftover[0].iterdir()) == []
+
+    @staticmethod
+    def _backup_handler(
+        payload: bytes,
+        *,
+        stream: httpx.SyncByteStream | None = None,
+    ) -> Any:
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/admin/db-backup"
+            headers = {
+                "Content-Type": "application/gzip",
+                "X-Backup-SHA256": digest,
+            }
+            if stream is not None:
+                return httpx.Response(200, stream=stream, headers=headers)
+            return httpx.Response(200, content=payload, headers=headers)
+
+        return handler
+
+    @pytest.mark.parametrize(
+        ("use_dir_fd", "dir_fsync_errno", "expect_error"),
+        [
+            (True, None, False),
+            (False, None, False),
+            (True, errno.EINVAL, False),
+            (True, errno.EIO, True),
+        ],
+    )
+    def test_download_fsync_staged_file_and_parent_dir(
+        self,
+        tmp_path,
+        monkeypatch,
+        use_dir_fd: bool,
+        dir_fsync_errno: int | None,
+        expect_error: bool,
+    ):
+        if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+            pytest.skip("POSIX directory fsync unavailable")
+        if use_dir_fd and not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+        if not use_dir_fd:
+            monkeypatch.setattr(client_mod, "_supports_dir_fd_staging", lambda: False)
+
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, 0o700)
+        payload = b"\x1f\x8b\x08\x00" + b"fsync-durability-payload" * 16
+        target = parent / "backup.db.gz"
+
+        real_fsync = os.fsync
+        fsynced: list[tuple[str, tuple[int, int]]] = []
+
+        def _spy_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            kind = "dir" if stat.S_ISDIR(st.st_mode) else "file"
+            fsynced.append((kind, (st.st_dev, st.st_ino)))
+            if kind == "dir" and dir_fsync_errno is not None:
+                raise OSError(dir_fsync_errno, "parent dir fsync failure")
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", _spy_fsync)
+        client = _make_client(self._backup_handler(payload))
+
+        if expect_error:
+            with pytest.raises(RootCozError) as exc_info:
+                client.admin_download_db_backup(str(target))
+            assert exc_info.value.status_code == 0
+            assert isinstance(exc_info.value.__cause__, OSError)
+            assert exc_info.value.__cause__.errno == dir_fsync_errno
+        else:
+            written = client.admin_download_db_backup(str(target))
+            assert written == len(payload)
+            assert target.read_bytes() == payload
+
+        assert [kind for kind, _ in fsynced] == ["file", "dir"]
+        target_st = os.stat(target)
+        parent_st = os.stat(parent)
+        assert fsynced[0][1] == (target_st.st_dev, target_st.st_ino)
+        assert fsynced[1][1] == (parent_st.st_dev, parent_st.st_ino)
+        assert list(parent.glob(".rootcoz-dl-*")) == []
+
+    @pytest.mark.parametrize("use_dir_fd", [True, False])
+    def test_download_staged_file_fsync_failure_preserves_existing_backup(
+        self, tmp_path, monkeypatch, use_dir_fd: bool
+    ):
+        if use_dir_fd and not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+        if not use_dir_fd:
+            monkeypatch.setattr(client_mod, "_supports_dir_fd_staging", lambda: False)
+
+        parent = tmp_path / "dest"
+        parent.mkdir()
+        os.chmod(parent, 0o700)
+        sentinel = b"existing-good-backup-sentinel"
+        target = parent / "backup.db.gz"
+        target.write_bytes(sentinel)
+
+        payload = b"\x1f\x8b\x08\x00" + b"new-backup-payload" * 16
+        real_fsync = os.fsync
+        file_fsync_calls = 0
+
+        def _fail_file_fsync(fd: int) -> None:
+            nonlocal file_fsync_calls
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                file_fsync_calls += 1
+                raise OSError(errno.EIO, "disk failure")
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", _fail_file_fsync)
+
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(self._backup_handler(payload)).admin_download_db_backup(
+                str(target)
+            )
+
+        assert exc_info.value.status_code == 0
+        assert isinstance(exc_info.value.__cause__, OSError)
+        assert exc_info.value.__cause__.errno == errno.EIO
+        assert file_fsync_calls == 1
+        assert target.read_bytes() == sentinel
+        assert list(parent.glob(".rootcoz-dl-*")) == []
+
+    def test_download_rejects_retargeted_parent_symlink_mid_transfer(self, tmp_path):
+        if not client_mod._supports_dir_fd_staging():
+            pytest.skip("POSIX dir_fd staging operations unavailable")
+
+        dir_a = tmp_path / "dir_a"
+        dir_b = tmp_path / "dir_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        os.chmod(dir_a, 0o700)
+        os.chmod(dir_b, 0o700)
+
+        dest_link = tmp_path / "dest_link"
+        dest_link.symlink_to(dir_a)
+
+        chunk1 = b"\x1f\x8b\x08\x00" + b"first-half-" * 16
+        chunk2 = b"second-half-" * 16
+        payload = chunk1 + chunk2
+        retargeted = False
+
+        class _RetargetingStream(httpx.SyncByteStream):
+            def __iter__(self):
+                nonlocal retargeted
+                yield chunk1
+                tmp_link = tmp_path / ".dest_link.new"
+                tmp_link.symlink_to(dir_b)
+                os.replace(tmp_link, dest_link)
+                retargeted = True
+                yield chunk2
+
+        with pytest.raises(RootCozError) as exc_info:
+            _make_client(
+                self._backup_handler(payload, stream=_RetargetingStream())
+            ).admin_download_db_backup(str(dest_link / "backup.db.gz"))
+
+        assert retargeted is True
+        assert exc_info.value.status_code == 0
+        assert isinstance(exc_info.value.__cause__, OSError)
+        assert exc_info.value.__cause__.errno == getattr(errno, "ESTALE", errno.ENOENT)
+        assert not (dir_a / "backup.db.gz").exists()
+        assert not (dir_b / "backup.db.gz").exists()
+        assert list(dir_a.glob(".rootcoz-dl-*")) == []
+        assert list(dir_b.glob(".rootcoz-dl-*")) == []

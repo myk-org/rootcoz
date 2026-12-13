@@ -49,6 +49,15 @@ _SYMLINK_ERRNOS = frozenset(
     )
     if code >= 0
 )
+_UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        getattr(errno, "ENOTSUP", -1),
+        getattr(errno, "EOPNOTSUPP", -1),
+    )
+    if code >= 0
+)
 
 
 def sanitize_terminal_text(value: object) -> str:
@@ -189,16 +198,71 @@ def _copy_stream(
 
 
 def _copy_stream_to_fd(
-    response: httpx.Response, fd: int, *, hasher: Any | None = None
+    response: httpx.Response,
+    fd: int,
+    *,
+    hasher: Any | None = None,
+    expected_sha256: str = "",
 ) -> int:
-    """Take ownership of *fd*, stream *response* into it, and close it."""
+    """Take ownership of *fd*, stream *response*, verify checksum, fsync, and close."""
     try:
         handle = os.fdopen(fd, "wb")
     except BaseException:
         os.close(fd)
         raise
     with handle:
-        return _copy_stream(response, handle, hasher=hasher)
+        written = _copy_stream(response, handle, hasher=hasher)
+        _verify_stream_sha256(hasher, expected_sha256)
+        os.fsync(handle.fileno())
+        return written
+
+
+def _open_parent_dir_fd(parent_dir: str) -> int:
+    """Open *parent_dir* with minimal directory-pinning flags."""
+    # Use O_PATH (Linux) / O_SEARCH (when available) so search-only drop-off
+    # directories work without read permission, while omitting O_NOFOLLOW so
+    # symlinked parent dirs (e.g. /tmp -> /private/tmp) work.
+    return os.open(
+        parent_dir,
+        getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
+
+
+def _fsync_parent_dir(parent_dir: str, *, dir_fd: int | None = None) -> None:
+    """Flush *parent_dir* metadata so a preceding rename is durable across crashes.
+
+    When *dir_fd* is provided, reopen '.' relative to that pinned fd instead of
+    re-resolving *parent_dir* by path so a swapped destination cannot be synced
+    instead.
+    """
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        sync_fd = (
+            os.open(".", flags, dir_fd=dir_fd)
+            if dir_fd is not None
+            else os.open(parent_dir, flags)
+        )
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            logger.warning(
+                "Skipped fsync on unreadable destination directory %s (%s); "
+                "rename may not be crash-durable",
+                sanitize_terminal_text(parent_dir),
+                sanitize_terminal_text(exc.strerror or str(exc.errno)),
+            )
+            return
+        raise
+    try:
+        os.fsync(sync_fd)
+    except OSError as exc:
+        if exc.errno not in _UNSUPPORTED_DIR_FSYNC_ERRNOS:
+            raise
+    finally:
+        os.close(sync_fd)
 
 
 def _validate_dest_in_parent(parent_fd: int, dest_name: str, path: str) -> None:
@@ -249,15 +313,7 @@ def _write_stream_atomic_dir_fd(
     payload_created = False
     published = False
     try:
-        # Use O_PATH (Linux) / O_SEARCH (when available) so search-only drop-off
-        # directories work without read permission, while omitting O_NOFOLLOW so
-        # symlinked parent dirs (e.g. /tmp -> /private/tmp) work.
-        parent_fd = os.open(
-            parent_dir,
-            getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-        )
+        parent_fd = _open_parent_dir_fd(parent_dir)
         _validate_dest_in_parent(parent_fd, dest_name, path)
         euid = os.geteuid()
         parent_st = os.fstat(parent_fd)
@@ -314,9 +370,27 @@ def _write_stream_atomic_dir_fd(
             dir_fd=stage_fd,
         )
         payload_created = True
-        written = _copy_stream_to_fd(response, fd, hasher=hasher)
-        _verify_stream_sha256(hasher, expected_sha256)
+        written = _copy_stream_to_fd(
+            response,
+            fd,
+            hasher=hasher,
+            expected_sha256=expected_sha256,
+        )
         _validate_dest_in_parent(parent_fd, dest_name, path)
+        verify_fd = _open_parent_dir_fd(parent_dir)
+        try:
+            verify_st = os.fstat(verify_fd)
+        finally:
+            os.close(verify_fd)
+        if (verify_st.st_dev, verify_st.st_ino) != (
+            parent_st.st_dev,
+            parent_st.st_ino,
+        ):
+            raise OSError(
+                getattr(errno, "ESTALE", errno.ENOENT),
+                "Destination parent directory changed during download",
+                parent_dir,
+            )
         os.replace(
             "payload.part",
             dest_name,
@@ -324,6 +398,7 @@ def _write_stream_atomic_dir_fd(
             dst_dir_fd=parent_fd,
         )
         published = True
+        _fsync_parent_dir(parent_dir, dir_fd=parent_fd)
         return written
     finally:
         if stage_fd is not None and payload_created and not published:
@@ -1069,12 +1144,15 @@ class RootCozClient:
                                     dir=parent_dir,
                                 )
                                 written = _copy_stream_to_fd(
-                                    response, fd, hasher=hasher
+                                    response,
+                                    fd,
+                                    hasher=hasher,
+                                    expected_sha256=expected_sha256,
                                 )
-                                _verify_stream_sha256(hasher, expected_sha256)
                                 _validate_dest_path()
                                 os.replace(partial, path)
                                 partial = None
+                                _fsync_parent_dir(parent_dir)
                             finally:
                                 if partial is not None:
                                     with contextlib.suppress(OSError):
