@@ -2011,9 +2011,11 @@ it.each([
       </Routes>
     </MemoryRouter>,
   )
-  expect(
-    await screen.findByRole('heading', { name: `Chat: ${displayName} #${buildNumber}` }),
-  ).toBeInTheDocument()
+  const heading = await screen.findByRole('heading', { name: `Chat: ${displayName} #${buildNumber}` })
+  expect(heading).toBeInTheDocument()
+  const buildLabel = within(heading).getByText(`#${buildNumber}`)
+  expect(buildLabel).toBeInTheDocument()
+  expect(within(heading).getByText(`Chat: ${displayName}`)).not.toBe(buildLabel)
   expect(screen.getByText(summary)).toBeInTheDocument()
   expect(screen.getByRole('link', { name: 'Results' })).toBeInTheDocument()
   expect(screen.getByRole('combobox', { name: 'AI Provider' })).toBeInTheDocument()

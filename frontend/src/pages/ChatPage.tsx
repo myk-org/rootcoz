@@ -76,9 +76,9 @@ export function ChatPage() {
         </Link>
       </Button>
       <div className="min-w-0">
-        <h1 className="truncate text-sm font-display font-medium text-text-primary">
-          Chat: {resolveJobDisplayName(jobInfo, jobId)}
-          {buildDisplayId ? ` #${buildDisplayId}` : ''}
+        <h1 className="flex min-w-0 items-baseline gap-1 text-sm font-display font-medium text-text-primary">
+          <span className="truncate">Chat: {resolveJobDisplayName(jobInfo, jobId)}</span>
+          {buildDisplayId ? <>{' '}<span className="shrink-0">#{buildDisplayId}</span></> : null}
         </h1>
         <p className="truncate text-xs text-text-tertiary max-w-lg">{jobInfo?.summary}</p>
       </div>
