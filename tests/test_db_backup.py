@@ -3536,10 +3536,9 @@ class TestAdminDbBackupEndpoint:
         path: str,
         body: dict[str, Any] | None,
     ) -> None:
-        from rootcoz import main
-
-        auth_header = asyncio.run(main._create_ai_auth_header("admin", is_admin=True))
-        assert auth_header.startswith("Bearer ")
+        auth_header = self._mint_tool_session_header(
+            "admin", is_admin=True, is_ai_session=False
+        )
 
         resp = api_client.request(
             method,
@@ -3551,15 +3550,211 @@ class TestAdminDbBackupEndpoint:
         if path == "/api/admin/users/create":
             assert asyncio.run(storage.get_user_by_username("rogue-admin")) is None
 
+        self._assert_tool_session_denied_audit(actor="admin", method=method, path=path)
+
+    def _mint_tool_session_header(
+        self, username: str, *, is_admin: bool, is_ai_session: bool
+    ) -> str:
+        from rootcoz import main
+
+        auth_header = asyncio.run(
+            main._create_ai_auth_header(
+                username, is_admin=is_admin, is_ai_session=is_ai_session
+            )
+        )
+        assert auth_header.startswith("Bearer ")
+        return auth_header
+
+    @staticmethod
+    def _assert_tool_session_denied_audit(
+        *, actor: str, method: str, path: str
+    ) -> None:
         events = asyncio.run(
             storage.list_audit_events(action="auth.tool_session_denied")
         )["events"]
         assert len(events) == 1
         assert events[0]["action"] == "auth.tool_session_denied"
+        assert events[0]["actor"] == actor
         assert events[0]["outcome"] == "denied"
         assert events[0]["target_id"] == path
         assert events[0]["details"]["reason"] == "tool_session_forbidden"
         assert events[0]["details"]["method"] == method
+
+    @pytest.mark.parametrize(
+        "is_ai_session",
+        [False, True],
+        ids=["tool-session", "ai-session"],
+    )
+    @pytest.mark.parametrize(
+        ("method", "path", "params", "body"),
+        [
+            ("GET", "/api/admin/settings", {"reveal_key": "admin_key"}, None),
+            ("GET", "/api/admin/settings", {"reveal_key": "__all__"}, None),
+            (
+                "GET",
+                "/api/admin/settings/export",
+                {"include_sensitive": "true"},
+                None,
+            ),
+            (
+                "PUT",
+                "/api/admin/settings",
+                None,
+                {"settings": {"log_level": "DEBUG"}},
+            ),
+            ("PUT", "/api/admin/free-models", None, {"models": []}),
+            (
+                "POST",
+                "/api/admin/support-chat/proposals/test-prop/apply",
+                None,
+                None,
+            ),
+        ],
+        ids=[
+            "reveal-admin-key",
+            "reveal-all",
+            "export-sensitive",
+            "put-settings",
+            "put-free-models",
+            "apply-support-proposal",
+        ],
+    )
+    def test_tool_and_ai_sessions_blocked_from_admin_settings_routes(
+        self,
+        api_client,
+        is_ai_session: bool,
+        method: str,
+        path: str,
+        params: dict[str, str] | None,
+        body: dict[str, Any] | None,
+    ) -> None:
+        human_resp = api_client.get(
+            "/api/admin/settings",
+            params={"reveal_key": "admin_key"},
+            headers={"Authorization": f"Bearer {_ADMIN_KEY}"},
+        )
+        assert human_resp.status_code == 200
+        assert _ADMIN_KEY in human_resp.text
+
+        auth_header = self._mint_tool_session_header(
+            "admin", is_admin=True, is_ai_session=is_ai_session
+        )
+        session = asyncio.run(
+            storage.get_session(auth_header.removeprefix("Bearer ").strip())
+        )
+        assert session is not None
+        assert session["is_tool_session"] is True
+        assert session["is_ai_session"] is is_ai_session
+
+        resp = api_client.request(
+            method,
+            path,
+            params=params,
+            json=body,
+            headers={"Authorization": auth_header},
+        )
+        assert resp.status_code == 403
+        assert _ADMIN_KEY not in resp.text
+        if method == "PUT" and path == "/api/admin/settings":
+            assert asyncio.run(storage.get_server_setting("log_level")) is None
+
+        self._assert_tool_session_denied_audit(actor="admin", method=method, path=path)
+
+    @pytest.mark.parametrize(
+        "is_ai_session",
+        [False, True],
+        ids=["tool-session", "ai-session"],
+    )
+    @pytest.mark.parametrize(
+        ("integration", "probe_attr", "role", "is_admin"),
+        [
+            ("github", "_test_github_connection", "reviewer", False),
+            ("jira", "_test_jira_connection", "admin", True),
+        ],
+        ids=["github-reviewer", "jira-admin"],
+    )
+    def test_tool_and_ai_sessions_blocked_from_user_token_connection_tests(
+        self,
+        api_client,
+        monkeypatch: pytest.MonkeyPatch,
+        is_ai_session: bool,
+        integration: str,
+        probe_attr: str,
+        role: str,
+        is_admin: bool,
+    ) -> None:
+        from rootcoz import main
+
+        username = f"token-{role}"
+        asyncio.run(storage.create_user(username, role=role))
+        asyncio.run(
+            storage.save_user_tokens(
+                username,
+                github_token="ghp-test-token",  # pragma: allowlist secret
+                jira_email=f"{username}@example.com",
+                jira_token="jira-test-token",  # pragma: allowlist secret
+            )
+        )
+
+        async def _fail_if_called(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            pytest.fail(f"{probe_attr} must not be invoked for tool/AI sessions")
+
+        monkeypatch.setattr(main, probe_attr, _fail_if_called)
+
+        auth_header = self._mint_tool_session_header(
+            username, is_admin=is_admin, is_ai_session=is_ai_session
+        )
+
+        path = f"/api/user/tokens/test/{integration}"
+        resp = api_client.post(path, headers={"Authorization": auth_header})
+        assert resp.status_code == 403
+        self._assert_tool_session_denied_audit(actor=username, method="POST", path=path)
+
+    @pytest.mark.parametrize(
+        "is_ai_session",
+        [False, True],
+        ids=["tool-session", "ai-session"],
+    )
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/api/user/identities"),
+            ("DELETE", "/api/user/identities/google"),
+        ],
+        ids=["list-identities", "unlink-google"],
+    )
+    def test_tool_and_ai_sessions_blocked_from_self_service_identities(
+        self,
+        api_client,
+        is_ai_session: bool,
+        method: str,
+        path: str,
+    ) -> None:
+        from rootcoz.auth.approval import default_eligibility_check
+
+        asyncio.run(storage.create_user("alice", role="reviewer"))
+        assert asyncio.run(storage.user_has_api_key("alice")) is True
+        asyncio.run(
+            storage.add_user_identity(
+                "alice",
+                "google",
+                "sub-alice-1",
+                email="alice@example.com",
+                eligibility_check=default_eligibility_check,
+            )
+        )
+
+        auth_header = self._mint_tool_session_header(
+            "alice", is_admin=False, is_ai_session=is_ai_session
+        )
+
+        resp = api_client.request(method, path, headers={"Authorization": auth_header})
+        assert resp.status_code == 403
+        assert [
+            (row["provider"], row["subject"])
+            for row in asyncio.run(storage.list_user_identities("alice"))
+        ] == [("google", "sub-alice-1")]
+        self._assert_tool_session_denied_audit(actor="alice", method=method, path=path)
 
     @pytest.mark.parametrize(
         ("is_ai_session", "is_tool_session", "allowed"),

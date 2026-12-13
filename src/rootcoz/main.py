@@ -4100,15 +4100,23 @@ def _is_tool_session_blocked_path(app_path_key: str) -> bool:
     return app_path_key in {
         "/api/auth/rotate-key",
         "/api/admin/users",
+        "/api/admin/settings",
         "/api/admin/server-providers",
+        "/api/admin/free-models",
+        "/api/admin/support-chat",
         "/api/user/tokens",
         "/api/user/ai-credentials",
+        "/api/user/identities",
     } or app_path_key.startswith(
         (
             "/api/auth/sso/",
             "/api/admin/users/",
+            "/api/admin/settings/",
             "/api/admin/server-providers/",
+            "/api/admin/support-chat/",
+            "/api/user/tokens/",
             "/api/user/ai-credentials/",
+            "/api/user/identities/",
         )
     )
 
@@ -4308,7 +4316,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         content={
                             "detail": (
                                 "Internal AI tool sessions cannot manage users, "
-                                "server providers, or credentials."
+                                "server providers, settings, free models, support "
+                                "chat, identities, or credentials."
                             )
                         },
                     )

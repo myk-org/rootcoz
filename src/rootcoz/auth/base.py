@@ -273,7 +273,8 @@ class AuthIdentity:
             ``source='ai'`` (#618).
         is_tool_session: Whether the session behind this identity was minted
             for an internal AI or chat tool call (blocked from database export,
-            user/SSO/credential, and server-provider management endpoints).
+            user/SSO/identity, credential, server-settings, free-model,
+            support-chat, and server-provider management endpoints).
         session_token: The raw session token the caller presented, or ``""``
             for a key or proxy identity. Long-lived admin streams revalidate
             it (#605).

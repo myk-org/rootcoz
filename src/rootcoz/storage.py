@@ -11549,8 +11549,9 @@ async def _insert_session_in_tx(
         is_ai_session: Whether the session is minted for server-initiated AI
             work, which is what lets a caller claim ``source='ai'`` (#618).
         is_tool_session: Whether the session is minted for an internal AI or
-            chat tool call (blocked from database export, user/SSO/credential,
-            and server-provider management endpoints).
+            chat tool call (blocked from database export, user/SSO/identity,
+            credential, server-settings, free-model, support-chat, and
+            server-provider management endpoints).
 
     Returns:
         The raw session token; only its hash is stored.
@@ -11598,8 +11599,9 @@ async def create_session(
             (``google`` / ``github`` / ...). ``None`` means a username and API
             key login; a provider name lets logout end the IdP session too.
         is_tool_session: Whether the session is minted for an internal AI or
-            chat tool call (blocked from database export, user/SSO/credential,
-            and server-provider management endpoints).
+            chat tool call (blocked from database export, user/SSO/identity,
+            credential, server-settings, free-model, support-chat, and
+            server-provider management endpoints).
     """
     if ttl_hours is None:
         ttl_hours = current_session_ttl_hours()
