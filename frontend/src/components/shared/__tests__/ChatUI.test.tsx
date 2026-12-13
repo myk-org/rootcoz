@@ -1980,15 +1980,21 @@ it('AdminChatPage renders naive UTC timestamps in local time with no attachment 
   expect(screen.queryByText(/cannot attach files/i)).not.toBeInTheDocument()
 })
 
-it('ChatPage renders display_name and build number in header', async () => {
-  post.mockResolvedValue({})
+it.each([
+  { displayName: 'cli-suite-8.3.3-ga-direct', buildNumber: 310, summary: '1 failure' },
+  {
+    displayName: 'openshift-virtualization-mtv-4.20-ocp-4.20-tier2-vsphere-cold-migration-storage-offload-e2e-regression-suite',
+    buildNumber: 12345,
+    summary: '12 failed tests across vsphere cold-migration and storage-offload suites with several flaky reboots',
+  },
+])('ChatPage renders header and pre-start toolbar, then starts a session for $displayName #$buildNumber', async ({ displayName, buildNumber, summary }) => {
   get.mockImplementation(async (path: string) => path === '/results/job-759'
     ? {
       result: {
         job_name: 'cli-suite',
-        display_name: 'cli-suite-8.3.3-ga-direct',
-        build_number: 310,
-        summary: '1 failure',
+        display_name: displayName,
+        build_number: buildNumber,
+        summary,
         ai_provider: 'openai',
         ai_model: 'gpt',
       },
@@ -1996,6 +2002,8 @@ it('ChatPage renders display_name and build number in header', async () => {
     : path.startsWith('/api/ai-models')
       ? { providers: { openai: [{ id: 'gpt', provider: 'openai', name: 'GPT', credential_sources: ['user'] }] } }
       : { messages: [], total: 0 })
+  post.mockResolvedValue({ ready: true, session_id: 'session' })
+  const user = userEvent.setup()
   render(
     <MemoryRouter initialEntries={['/chat/job-759']}>
       <Routes>
@@ -2004,6 +2012,19 @@ it('ChatPage renders display_name and build number in header', async () => {
     </MemoryRouter>,
   )
   expect(
-    await screen.findByRole('heading', { name: 'Chat: cli-suite-8.3.3-ga-direct #310' }),
+    await screen.findByRole('heading', { name: `Chat: ${displayName} #${buildNumber}` }),
   ).toBeInTheDocument()
+  expect(screen.getByText(summary)).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: 'Results' })).toBeInTheDocument()
+  expect(screen.getByRole('combobox', { name: 'AI Provider' })).toBeInTheDocument()
+  expect(screen.getByRole('combobox', { name: 'AI Model' })).toBeInTheDocument()
+  expect(screen.getByRole('combobox', { name: 'Select Chat thinking level' })).toBeInTheDocument()
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Start Chat' })).toBeEnabled())
+  expect(screen.getByRole('button', { name: 'Copy all messages' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'New Session' })).toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Start Chat' }))
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job-759/init', { ai_provider: 'openai', ai_model: 'gpt', thinking_level: 'off' }))
+  expect(await screen.findByText('OpenAI / gpt · User')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Copy all messages' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'New Session' })).toBeInTheDocument()
 })

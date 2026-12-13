@@ -68,27 +68,27 @@ export function ChatPage() {
   const buildDisplayId = resolveBuildDisplayId(jobInfo ?? undefined)
 
   const header = (
-    <div className="flex items-center gap-3">
-      <Button asChild variant="ghost" size="sm">
+    <div className="flex min-w-0 items-center gap-3">
+      <Button asChild variant="ghost" size="sm" className="shrink-0">
         <Link to={`/results/${jobId}`}>
           <ArrowLeft className="h-4 w-4 mr-1" />
           Results
         </Link>
       </Button>
-      <div>
-        <h1 className="text-sm font-display font-medium text-text-primary">
+      <div className="min-w-0">
+        <h1 className="truncate text-sm font-display font-medium text-text-primary">
           Chat: {resolveJobDisplayName(jobInfo, jobId)}
           {buildDisplayId ? ` #${buildDisplayId}` : ''}
         </h1>
-        <p className="text-xs text-text-tertiary truncate max-w-lg">{jobInfo?.summary}</p>
+        <p className="truncate text-xs text-text-tertiary max-w-lg">{jobInfo?.summary}</p>
       </div>
     </div>
   )
 
   if (!jobLoaded) {
     return (
-      <div className="flex flex-col h-[calc(100vh-6rem)]">
-        <div className="flex items-center justify-between border-b border-border-muted px-6 py-3 shrink-0">
+      <div className="flex flex-col h-[calc(100vh-6rem)] min-w-0">
+        <div className="flex items-center justify-between border-b border-border-muted px-6 py-3 shrink-0 min-w-0">
           {header}
         </div>
         <div className="flex items-center justify-center flex-1 text-text-tertiary gap-2">

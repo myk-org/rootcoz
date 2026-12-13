@@ -1237,20 +1237,20 @@ export function ChatUI({
 
   return (
     <TooltipProvider delayDuration={200}>
-      <div className={isDrawer ? 'flex flex-col h-full min-h-0' : 'flex flex-col h-[calc(100vh-6rem)]'}>
+      <div className={isDrawer ? 'flex flex-col h-full min-h-0 min-w-0' : 'flex flex-col h-[calc(100vh-6rem)] min-w-0'}>
         {/* Header */}
-        <div className={`flex items-center justify-between border-b border-border-muted shrink-0 ${isDrawer ? 'px-4 py-2' : 'px-6 py-3'}`}>
-          {header ?? <div />}
-          <div className="flex items-center gap-2">
+        <div className={`flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border-muted shrink-0 ${isDrawer ? 'px-4 py-2' : 'px-6 py-3'}`}>
+          {header ? <div className="min-w-0 grow basis-[240px] max-w-full">{header}</div> : <div />}
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             {!serverManagedModel && (sessionStarted ? (
-              <span className="text-xs text-text-secondary">{sessionChoice
+              <span className="min-w-0 break-words text-xs text-text-secondary">{sessionChoice
                 ? `${formatProviderModelLabel(sessionChoice.provider, sessionChoice.model, originalIds, ' / ', providerLabels)}${sessionChoice.credentialSource === 'server' ? ' · Server' : ' · User'}${sessionChoice.thinkingLevel && sessionChoice.thinkingLevel !== 'off' ? ` · Thinking: ${sessionChoice.thinkingLevel}` : ''}`
                 : 'Existing session · selection pinned by server'}</span>
-            ) : <div className="flex flex-col items-end gap-1">
-              <div className="flex items-start gap-3">
-                <div className="w-[160px]"><AnalysisProviderSelect value={aiProvider} onChange={(v) => setAiPair(v, '')} forceServer={false} /></div>
-                <div className="w-[240px]"><AnalysisModelSelect provider={aiProvider} value={aiModel} onChange={(model) => setAiPair(aiProvider, model, { commit: false })} onCommit={(model) => setAiPair(aiProvider, model)} forceServer={false} hideNotice /></div>
-                <div className="w-[140px]">
+            ) : <div className="flex flex-col items-start gap-1 min-w-0 max-w-full">
+              <div className="flex flex-wrap items-start gap-2 max-w-full">
+                <div className="w-[160px] max-w-full"><AnalysisProviderSelect value={aiProvider} onChange={(v) => setAiPair(v, '')} forceServer={false} /></div>
+                <div className="w-[220px] max-w-full"><AnalysisModelSelect provider={aiProvider} value={aiModel} onChange={(model) => setAiPair(aiProvider, model, { commit: false })} onCommit={(model) => setAiPair(aiProvider, model)} forceServer={false} hideNotice /></div>
+                <div className="w-[140px] max-w-full">
                   <ThinkingLevelPicker
                     value={thinkingLevel}
                     onChange={setThinkingLevel}
@@ -1262,6 +1262,7 @@ export function ChatUI({
                 </div>
                 <Button
                   size="sm"
+                  className="shrink-0"
                   onClick={handleStart}
                   disabled={!validPair || starting || clearing || loadingHistory || historyFailed}
                   aria-label="Start Chat"
@@ -1272,30 +1273,32 @@ export function ChatUI({
               {/* Below the whole provider+model row, so it cannot distort the controls. */}
               <AnalysisModelNotice provider={aiProvider} forceServer={false} />
             </div>)}
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2"
-                  onClick={copyAllMessages}
-                  disabled={messages.length === 0}
-                  aria-label="Copy all messages"
-                >
-                  {copiedAll ? <Check className="h-3.5 w-3.5 text-signal-green" /> : <Copy className="h-3.5 w-3.5" />}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{copiedAll ? 'Copied!' : 'Copy all messages'}</TooltipContent>
-            </Tooltip>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 px-3 text-xs"
-              onClick={handleNewSession}
-              disabled={sendBusy || clearing || loadingHistory}
-            >
-              New Session
-            </Button>
+            <div className="flex items-center gap-2 shrink-0">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2"
+                    onClick={copyAllMessages}
+                    disabled={messages.length === 0}
+                    aria-label="Copy all messages"
+                  >
+                    {copiedAll ? <Check className="h-3.5 w-3.5 text-signal-green" /> : <Copy className="h-3.5 w-3.5" />}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{copiedAll ? 'Copied!' : 'Copy all messages'}</TooltipContent>
+              </Tooltip>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-3 text-xs"
+                onClick={handleNewSession}
+                disabled={sendBusy || clearing || loadingHistory}
+              >
+                New Session
+              </Button>
+            </div>
           </div>
         </div>
 

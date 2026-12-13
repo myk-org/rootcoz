@@ -31,11 +31,11 @@ export function AdminChatPage() {
   }, [])
 
   const header = (
-    <div className="flex items-center gap-3">
-      <Bot className="h-5 w-5 text-accent-blue" />
-      <div>
-        <h1 className="text-sm font-display font-medium text-text-primary">Server Chat</h1>
-        <p className="text-xs text-text-tertiary">Cross-job analytics, failure trends, user activity</p>
+    <div className="flex min-w-0 items-center gap-3">
+      <Bot className="h-5 w-5 shrink-0 text-accent-blue" />
+      <div className="min-w-0">
+        <h1 className="truncate text-sm font-display font-medium text-text-primary">Server Chat</h1>
+        <p className="truncate text-xs text-text-tertiary">Cross-job analytics, failure trends, user activity</p>
       </div>
     </div>
   )
