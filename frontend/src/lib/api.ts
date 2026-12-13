@@ -40,14 +40,28 @@ class ApiError extends Error {
   }
 }
 
-/** Headers every API call sends, merged over any call-specific ones. */
+function mergeHeaders(headers?: HeadersInit): Record<string, string> {
+  const entries =
+    headers instanceof Headers
+      ? Array.from(headers.entries())
+      : Array.isArray(headers)
+        ? headers
+        : Object.entries(headers ?? {})
+  const merged: Record<string, string> = {}
+  if (!entries.some(([key]) => key.toLowerCase() === 'content-type')) {
+    merged['Content-Type'] = 'application/json'
+  }
+  for (const [key, value] of entries) {
+    merged[key] = value
+  }
+  return merged
+}
+
+/** Headers every API call sends, merged with any call-specific ones. */
 function requestInit(options?: RequestInit): RequestInit {
   return {
     ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...options?.headers,
-    },
+    headers: mergeHeaders(options?.headers),
   }
 }
 
@@ -137,8 +151,8 @@ export const api = {
     return raw
   },
 
-  post: <T>(path: string, body?: unknown) =>
-    requestWithJsonBody<T>('POST', path, body),
+  post: <T>(path: string, body?: unknown, options?: RequestInit) =>
+    requestWithJsonBody<T>('POST', path, body, options),
 
   put: <T>(path: string, body?: unknown) =>
     requestWithJsonBody<T>('PUT', path, body),

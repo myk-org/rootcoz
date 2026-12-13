@@ -4504,6 +4504,80 @@ app.add_middleware(CacheControlMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
+_DISCONNECT_EVENT_SCOPE_KEY = "rootcoz.disconnect_event"
+
+
+class DisconnectTrackerMiddleware:
+    """Outermost pure-ASGI middleware that tracks real client disconnects.
+
+    Starlette's ``BaseHTTPMiddleware`` replaces ``receive`` with a synthetic
+    stream whose ``Request.is_disconnected()`` misses real ``http.disconnect``
+    events after the request body has been read. Watching raw ``receive`` here
+    with a strict single-reader invariant exposes an ``asyncio.Event`` in
+    ``scope`` so handlers can cancel in-flight work promptly on disconnect.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        disconnect_event = asyncio.Event()
+        scope[_DISCONNECT_EVENT_SCOPE_KEY] = disconnect_event
+        body_done = False
+        disconnect_watcher: asyncio.Task[None] | None = None
+
+        async def _watch_raw_disconnect() -> None:
+            try:
+                while True:
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        disconnect_event.set()
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - background receive watcher must never leak task exceptions
+                disconnect_event.set()
+                return
+
+        async def tracked_receive() -> dict[str, Any]:
+            nonlocal body_done, disconnect_watcher
+            if body_done:
+                await disconnect_event.wait()
+                return {"type": "http.disconnect"}
+            msg = await receive()
+            msg_type = msg.get("type")
+            if msg_type == "http.disconnect":
+                disconnect_event.set()
+                body_done = True
+            elif msg_type == "http.request" and not msg.get("more_body", False):
+                body_done = True
+                disconnect_watcher = asyncio.create_task(_watch_raw_disconnect())
+            return msg
+
+        try:
+            await self.app(scope, tracked_receive, send)
+        finally:
+            if disconnect_watcher is not None:
+                if not disconnect_watcher.done():
+                    disconnect_watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await disconnect_watcher
+
+
+# Registered LAST so it is outermost — outside GZipMiddleware and every
+# BaseHTTPMiddleware layer — and sees raw ASGI http.disconnect messages.
+app.add_middleware(DisconnectTrackerMiddleware)
+
+
 def _mask_pydantic_error(error: dict[str, Any]) -> dict[str, Any]:
     """Mask sensitive input values in a Pydantic validation error dict."""
     result = dict(error)
@@ -11243,6 +11317,60 @@ async def _read_user_tokens_for_preview(username: str, job_id: str) -> dict[str,
         return {}
 
 
+def _get_disconnect_event(request: Request) -> asyncio.Event | None:
+    """Return the per-request disconnect event set by DisconnectTrackerMiddleware."""
+    scope = getattr(request, "scope", None)
+    if not isinstance(scope, Mapping):
+        return None
+    event = scope.get(_DISCONNECT_EVENT_SCOPE_KEY)
+    return event if isinstance(event, asyncio.Event) else None
+
+
+def _raise_if_disconnected(request: Request) -> None:
+    """Raise HTTP 499 if the client has already disconnected."""
+    disconnect_event = _get_disconnect_event(request)
+    if disconnect_event is not None and disconnect_event.is_set():
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+
+async def _run_until_disconnect[T](
+    request: Request,
+    coro: Coroutine[Any, Any, T],
+) -> T:
+    """Run *coro* until completion or client disconnect, cancelling work on disconnect."""
+    disconnect_event = _get_disconnect_event(request)
+    if disconnect_event is None:
+        return await coro
+    if disconnect_event.is_set():
+        coro.close()
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    work_task = asyncio.create_task(coro)
+    disconnect_task = asyncio.create_task(disconnect_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {work_task, disconnect_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if work_task in done:
+            return work_task.result()
+        work_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await work_task
+        raise HTTPException(status_code=499, detail="Client disconnected")
+    except BaseException:
+        if not work_task.done():
+            work_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await work_task
+        raise
+    finally:
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await disconnect_task
+
+
 # NOTE: Preview/create bug endpoints intentionally bypass _merge_settings().
 # These are server-level operations (GITHUB_TOKEN, TESTS_REPO_URL, Jira config)
 # that act on behalf of the server, not per-request analysis overrides. The
@@ -11283,50 +11411,55 @@ async def preview_github_issue(
     )
 
     issue_prompt = (body.issue_prompt or "").strip()
-    token = ai_username.set(auth_principal.get_principal(request).username)
-    try:
-        content = await generate_github_issue_content(
-            failure=failure,
-            report_url=report_url,
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-            jenkins_url=jenkins_url,
-            include_links=effective_include_links,
-            job_id=job_id,
-            issue_prompt=issue_prompt,
-        )
-    finally:
-        ai_username.reset(token)
+    username = auth_principal.get_principal(request).username
 
-    # Duplicate detection (best-effort: failures must not break preview)
-    # Uses the caller's stored token — no body token, no server token.
-    # If no stored token, skip duplicate detection (preview still works).
-    tests_repo_url = _resolve_github_repo_url(settings)
-    user_tokens = await _read_user_tokens_for_preview(
-        auth_principal.get_principal(request).username, job_id
-    )
-    github_token = (user_tokens.get("github_token", "") or "").strip()
-    _debug_credential_source("github", bool(github_token))
-    similar: list[dict[str, Any]] = []
-    if tests_repo_url and github_token:
+    async def _generate_and_search() -> dict[str, Any]:
+        token = ai_username.set(username)
         try:
-            similar = await search_github_duplicates(
-                title=content["title"],
-                repo_url=tests_repo_url,
-                github_token=github_token,
+            content = await generate_github_issue_content(
+                failure=failure,
+                report_url=report_url,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                jenkins_url=jenkins_url,
+                include_links=effective_include_links,
+                job_id=job_id,
+                issue_prompt=issue_prompt,
             )
-        except Exception:
-            logger.warning(
-                "GitHub duplicate search failed for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
+        finally:
+            ai_username.reset(token)
 
-    return {
-        "title": content["title"],
-        "body": content["body"],
-        "similar_issues": similar,
-    }
+        _raise_if_disconnected(request)
+
+        # Duplicate detection (best-effort: failures must not break preview)
+        # Uses the caller's stored token — no body token, no server token.
+        # If no stored token, skip duplicate detection (preview still works).
+        tests_repo_url = _resolve_github_repo_url(settings)
+        user_tokens = await _read_user_tokens_for_preview(username, job_id)
+        github_token = (user_tokens.get("github_token", "") or "").strip()
+        _debug_credential_source("github", bool(github_token))
+        similar: list[dict[str, Any]] = []
+        if tests_repo_url and github_token:
+            try:
+                similar = await search_github_duplicates(
+                    title=content["title"],
+                    repo_url=tests_repo_url,
+                    github_token=github_token,
+                )
+            except Exception:
+                logger.warning(
+                    "GitHub duplicate search failed for job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
+
+        return {
+            "title": content["title"],
+            "body": content["body"],
+            "similar_issues": similar,
+        }
+
+    return await _run_until_disconnect(request, _generate_and_search())
 
 
 @app.post("/results/{job_id}/preview-jira-bug", operation_id="previewJiraBug")
@@ -11345,9 +11478,8 @@ async def preview_jira_bug(
         raise _tracker_refusal("jira", "server_disabled")
     # A legacy (non-ATOA) service-account secret must be rejected, not
     # silently dropped (which would fall back to the server credentials).
-    user_tokens = await _read_user_tokens_for_preview(
-        auth_principal.get_principal(request).username, job_id
-    )
+    username = auth_principal.get_principal(request).username
+    user_tokens = await _read_user_tokens_for_preview(username, job_id)
     user_jira_token = (user_tokens.get("jira_token", "") or "").strip()
     user_jira_sa_token = (user_tokens.get("jira_sa_token", "") or "").strip()
     _debug_credential_source("jira", bool(user_jira_token or user_jira_sa_token))
@@ -11366,9 +11498,7 @@ async def preview_jira_bug(
         settings,
         effective_jira_settings,
         caller_has_credential=bool(user_jira_token or user_jira_sa_token),
-        has_profile=await _account_has_profile(
-            auth_principal.get_principal(request).username
-        ),
+        has_profile=await _account_has_profile(username),
     )
     # The deployment's answer precedes any verdict on this caller's credential:
     # the legacy service-account sentence points at Profile Settings, which
@@ -11394,42 +11524,52 @@ async def preview_jira_bug(
     )
 
     issue_prompt = (body.issue_prompt or "").strip()
-    token = ai_username.set(auth_principal.get_principal(request).username)
-    try:
-        content = await generate_jira_bug_content(
-            failure=failure,
-            report_url=report_url,
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-            jenkins_url=jenkins_url,
-            include_links=effective_include_links,
-            job_id=job_id,
-            issue_prompt=issue_prompt,
-        )
-    finally:
-        ai_username.reset(token)
 
-    # Duplicate detection (best-effort: failures must not break preview)
-    # Uses the caller's stored credential — no body token, no server token.
-    # If no stored credential, skip duplicate detection (preview still works).
-    similar: list[dict[str, Any]] = []
-    if (
-        (user_jira_token or user_jira_sa_token)
-        and jira_availability(effective_jira_settings)[0]
-        and jira_method_url(effective_jira_settings)
-        and effective_jira_settings.jira_project_key
-    ):
+    async def _generate_and_search() -> dict[str, Any]:
+        token = ai_username.set(username)
         try:
-            candidates = await search_jira_duplicates(
-                title=content["title"],
-                settings=effective_jira_settings,
+            content = await generate_jira_bug_content(
+                failure=failure,
+                report_url=report_url,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                jenkins_url=jenkins_url,
+                include_links=effective_include_links,
+                job_id=job_id,
+                issue_prompt=issue_prompt,
             )
+        finally:
+            ai_username.reset(token)
+
+        _raise_if_disconnected(request)
+
+        # Duplicate detection (best-effort: failures must not break preview)
+        # Uses the caller's stored credential — no body token, no server token.
+        # If no stored credential, skip duplicate detection (preview still works).
+        similar: list[dict[str, Any]] = []
+        if (
+            (user_jira_token or user_jira_sa_token)
+            and jira_availability(effective_jira_settings)[0]
+            and jira_method_url(effective_jira_settings)
+            and effective_jira_settings.jira_project_key
+        ):
+            candidates: list[dict[str, Any]] = []
+            try:
+                candidates = await search_jira_duplicates(
+                    title=content["title"],
+                    settings=effective_jira_settings,
+                )
+            except Exception:
+                logger.warning(
+                    "Jira duplicate search failed for job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
+            _raise_if_disconnected(request)
             # AI relevance filtering — reuse the exact AI pair resolved for the draft above
             if candidates and ai_provider and ai_model:
                 try:
-                    token = ai_username.set(
-                        auth_principal.get_principal(request).username
-                    )
+                    token = ai_username.set(username)
                     try:
                         matches = await filter_matches_with_ai(
                             bug_title=content["title"],
@@ -11470,18 +11610,14 @@ async def preview_jira_bug(
                     similar = candidates
             else:
                 similar = candidates
-        except Exception:
-            logger.warning(
-                "Jira duplicate search failed for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
 
-    return {
-        "title": content["title"],
-        "body": content["body"],
-        "similar_issues": similar,
-    }
+        return {
+            "title": content["title"],
+            "body": content["body"],
+            "similar_issues": similar,
+        }
+
+    return await _run_until_disconnect(request, _generate_and_search())
 
 
 def _require_jira_available(

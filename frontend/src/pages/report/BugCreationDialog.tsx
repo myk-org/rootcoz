@@ -1,4 +1,4 @@
-import { Children, cloneElement, isValidElement, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { Children, cloneElement, isValidElement, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { api, extractApiDetail } from '@/lib/api'
 import { buildRepoOptions, type RepoEntry } from '@/lib/repoOptions'
 import { createIssueFailureMessage, createOutcomeUnknown } from '@/lib/issueCreateError'
@@ -160,15 +160,25 @@ export function BugCreationDialog({
     target === 'github' ? 'report_github' : 'report_jira',
   )
   const uncertainAttachmentLock = createMaybeFiled && attachments.length > 0
+  const previewAbortRef = useRef<AbortController | null>(null)
+  const previewRequestIdRef = useRef(0)
+
+  const abortPreview = useCallback(() => {
+    previewRequestIdRef.current += 1
+    previewAbortRef.current?.abort()
+    previewAbortRef.current = null
+  }, [])
 
   useEffect(() => {
     if (!open) return
     return () => {
+      abortPreview()
+      setPhase((prev) => (prev === 'loading' ? 'idle' : prev))
       setAttachments((prev) => (prev.length > 0 ? [] : prev))
       setAttachmentSummary(null)
       resetAiPair()
     }
-  }, [open, resetAiPair])
+  }, [open, abortPreview, resetAiPair])
 
   function getTrackerChoices() {
     return {
@@ -212,8 +222,9 @@ export function BugCreationDialog({
   useEffect(() => {
     if (!open || phase !== 'idle') return
     let ignore = false
+    const controller = new AbortController()
     api
-      .get<{ prompt?: string; issue_prompt?: string }>(`/results/${jobId}/issue-prompt`)
+      .get<{ prompt?: string; issue_prompt?: string }>(`/results/${jobId}/issue-prompt`, { signal: controller.signal })
       .then((res) => {
         if (ignore) return
         setPromptState({ key: promptKey, prompt: res.issue_prompt ?? res.prompt ?? '' })
@@ -226,10 +237,15 @@ export function BugCreationDialog({
       })
     return () => {
       ignore = true
+      controller.abort()
     }
   }, [open, jobId, phase, promptKey])
 
   function handleContinueFromPrompt() {
+    abortPreview()
+    const requestId = previewRequestIdRef.current
+    const controller = new AbortController()
+    previewAbortRef.current = controller
     setPhase('loading')
     api
       .post<PreviewIssueResponse>(`/results/${jobId}/${previewPath}`, {
@@ -241,14 +257,18 @@ export function BugCreationDialog({
         child_build_number: childBuildNumber ?? 0,
         issue_prompt: issuePrompt,
         ...getTrackerChoices(),
-      })
+      }, { signal: controller.signal })
       .then((res) => {
+        if (previewRequestIdRef.current !== requestId) return
+        previewAbortRef.current = null
         setTitle(res.title)
         setBody(res.body)
         setSimilar(res.similar_issues ?? [])
         setPhase('preview')
       })
       .catch((err) => {
+        if (previewRequestIdRef.current !== requestId || controller.signal.aborted) return
+        previewAbortRef.current = null
         setErrorMsg(extractApiDetail(err) ?? (err instanceof Error ? err.message : 'Preview failed'))
         setPhase('error')
       })
@@ -351,45 +371,42 @@ export function BugCreationDialog({
     return scoped.filter((link) => link.tracked_in_type === target && link.tracked_in_by === username)
   }
 
-  const isBusy = promptPhase === 'loading-prompt' || promptPhase === 'loading' || promptPhase === 'prompt' || promptPhase === 'preview' || promptPhase === 'creating'
+  const isBusy = promptPhase === 'prompt' || promptPhase === 'preview' || promptPhase === 'creating'
 
   function resetState() {
-    setTimeout(() => {
-      setPhase('idle')
-      setPromptState(null)
-      setTitle('')
-      setBody('')
-      setSimilar([])
-      setCreatedUrl('')
-      setAttachments([])
-      setAttachmentSummary(null)
-      setErrorMsg('')
-      setCreateError('')
-      setCreateMaybeFiled(false)
-      setSelectedRepoKey('')
-      setJiraProjectKey(defaultProjectKey || '')
-      setConfirmedProjectKey(defaultProjectKey || '')
-      setProjectSearch(null)
-      setJiraSecurityLevel('')
-      setSecurityLevelResult(null)
-      setShowProjectDropdown(false)
-      setShowSecurityDropdown(false)
-      setJiraIssueType('Bug')
-      setCustomIssueType('')
-      resetAiPair()
-    }, 200)
+    setPhase('idle')
+    setPromptState(null)
+    setTitle('')
+    setBody('')
+    setSimilar([])
+    setCreatedUrl('')
+    setAttachments([])
+    setAttachmentSummary(null)
+    setErrorMsg('')
+    setCreateError('')
+    setCreateMaybeFiled(false)
+    setSelectedRepoKey('')
+    setJiraProjectKey(defaultProjectKey || '')
+    setConfirmedProjectKey(defaultProjectKey || '')
+    setProjectSearch(null)
+    setJiraSecurityLevel('')
+    setSecurityLevelResult(null)
+    setShowProjectDropdown(false)
+    setShowSecurityDropdown(false)
+    setJiraIssueType('Bug')
+    setCustomIssueType('')
+    resetAiPair()
   }
 
   function handleCancel() {
+    abortPreview()
     onOpenChange(false)
     resetState()
   }
 
   function handleClose(nextOpen: boolean) {
-    if (!nextOpen && isBusy) return
-    if (nextOpen) return
-    onOpenChange(false)
-    resetState()
+    if (nextOpen || isBusy) return
+    handleCancel()
   }
 
   return (
@@ -687,6 +704,9 @@ export function BugCreationDialog({
         )}
 
         <DialogFooter className="flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">
+          {(promptPhase === 'loading-prompt' || promptPhase === 'loading') && (
+            <Button variant="outline" onClick={() => handleCancel()} className="sm:ml-auto">Cancel</Button>
+          )}
           {promptPhase === 'preview' && (
             <div className="flex gap-2 sm:ml-auto">
               <Button variant="outline" onClick={() => handleCancel()}>Cancel</Button>

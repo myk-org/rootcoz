@@ -10,7 +10,11 @@ from typing import Any
 import httpx
 
 from rootcoz import get_child_logger
-from rootcoz.ai_client import DEFAULT_THINKING_LEVEL, call_ai_once
+from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
+    call_ai_once,
+    make_once_usage_recorder,
+)
 from rootcoz.attribution import AiProvenance, apply_ai_attribution, build_ai_attribution
 from rootcoz.config import Settings
 from rootcoz.error_messages import jira_api_base_unresolved_message
@@ -259,6 +263,18 @@ async def _generate_issue_content_via_ai(
 
     Returns parsed dict with footer appended if AI succeeds, None if AI fails.
     """
+    record_usage = (
+        make_once_usage_recorder(
+            job_id=job_id,
+            call_type=call_type,
+            prompt_chars=len(prompt),
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+        )
+        if job_id
+        else None
+    )
+
     try:
         logger.info(
             "AI call: provider=%s, model=%s, call_type=%s",
@@ -274,6 +290,7 @@ async def _generate_issue_content_via_ai(
             tools=[],
             thinking_level=DEFAULT_THINKING_LEVEL,
             accept_turn=lambda text: _parse_ai_issue_response(text) is not None,
+            record_usage=record_usage,
         )
     except (
         httpx.HTTPError,
@@ -286,15 +303,9 @@ async def _generate_issue_content_via_ai(
         logger.error("AI call raised %s for %s issue", type(exc).__name__, issue_type)
         return None
 
-    if job_id:
+    if record_usage is not None:
         try:
-            await result.record_usage(
-                request_id=job_id,
-                call_type=call_type,
-                prompt_chars=len(prompt),
-                ai_provider=ai_provider,
-                ai_model=ai_model,
-            )
+            await record_usage(result)
         except Exception:
             logger.debug(
                 "Failed to record AI usage for %s issue", issue_type, exc_info=True
