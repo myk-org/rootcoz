@@ -791,6 +791,9 @@ class TestBuildExportContext:
 
             meta_mock = AsyncMock(side_effect=_lookup)
 
+        async def _effective_lookup(_job_id, job_name=None):
+            return await meta_mock(job_name)
+
         with (
             patch(
                 "rootcoz.main._extract_base_url",
@@ -817,6 +820,10 @@ class TestBuildExportContext:
                 return_value=reviews or {},
             ),
             patch("rootcoz.main.storage.get_job_metadata", new=meta_mock),
+            patch(
+                "rootcoz.main.storage.get_effective_result_metadata",
+                new=AsyncMock(side_effect=_effective_lookup),
+            ),
         ):
             ctx = asyncio.run(
                 _build_export_context(
@@ -929,6 +936,72 @@ class TestBuildExportContext:
             metadata_error=RuntimeError("db down"),
         )
         assert ctx.job_metadata == {}
+
+    def test_per_analysis_metadata_wins_over_job_metadata_in_export_context(
+        self, temp_db_path
+    ):
+        """Two runs sharing job_name push their own per-analysis version/team to Datadog (#801)."""
+        from rootcoz import storage
+        from rootcoz.exporters.datadog import _metadata_tags
+        from rootcoz.main import _build_export_context
+
+        async def _run():
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.init_db()
+                await storage.set_job_metadata(
+                    "mta-ops-cli-tests",
+                    team="mta",
+                    tier="t1",
+                    version="8.0.0",
+                    labels=["legacy"],
+                )
+                await storage.set_result_metadata(
+                    "run-113", version="8.2.4", labels=["mta-8.2.4", "repo-stage"]
+                )
+                await storage.set_result_metadata(
+                    "run-115", version="8.3.4", labels=["mta-8.3.4", "repo-ga"]
+                )
+                settings = MagicMock()
+                settings.metadata_rules = []
+                ctx_113 = await _build_export_context(
+                    job_id="run-113",
+                    result_data={"job_name": "mta-ops-cli-tests", "failures": []},
+                    settings=settings,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                )
+                ctx_115 = await _build_export_context(
+                    job_id="run-115",
+                    result_data={"job_name": "mta-ops-cli-tests", "failures": []},
+                    settings=settings,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                )
+                ctx_legacy = await _build_export_context(
+                    job_id="run-100-legacy",
+                    result_data={"job_name": "mta-ops-cli-tests", "failures": []},
+                    settings=settings,
+                    fetch_history=False,
+                    fetch_tracked_in_links=False,
+                )
+                return ctx_113, ctx_115, ctx_legacy
+
+        ctx_113, ctx_115, ctx_legacy = asyncio.run(_run())
+        assert _metadata_tags(ctx_113.job_metadata) == [
+            "team:mta",
+            "tier:t1",
+            "version:8.2.4",
+        ]
+        assert _metadata_tags(ctx_115.job_metadata) == [
+            "team:mta",
+            "tier:t1",
+            "version:8.3.4",
+        ]
+        assert _metadata_tags(ctx_legacy.job_metadata) == [
+            "team:mta",
+            "tier:t1",
+            "version:8.0.0",
+        ]
 
 
 class TestChildReportAnchor:

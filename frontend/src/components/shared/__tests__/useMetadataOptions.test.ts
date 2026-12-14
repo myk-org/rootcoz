@@ -1,7 +1,6 @@
 import { renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useMetadataOptions } from '@/components/shared/useMetadataOptions'
-import type { JobMetadata } from '@/types'
 
 const apiGet = vi.fn()
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -9,36 +8,28 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return { ...actual, api: { get: (...args: unknown[]) => apiGet(...args) } }
 })
 
-const row = (over: Partial<JobMetadata>): JobMetadata => ({
-  job_name: 'job',
-  team: null,
-  tier: null,
-  version: null,
-  labels: [],
-  ...over,
-})
-
 describe('useMetadataOptions', () => {
   afterEach(() => {
     apiGet.mockReset()
   })
 
-  it('folds one metadata fetch into deduped, sorted options', async () => {
-    apiGet.mockResolvedValue([
-      row({ team: 'storage', tier: '10', version: 'v2', labels: ['b', 'a'] }),
-      row({ team: 'compute', tier: '9', version: 'v1', labels: ['a'] }),
-      row({ team: 'storage', tier: null, version: null }),
-    ])
+  it('folds one metadata-options fetch into deduped, sorted options', async () => {
+    apiGet.mockResolvedValue({
+      teams: ['storage', 'compute', 'storage'],
+      tiers: ['10', '9'],
+      versions: ['8.3.4', '8.2.4'],
+      labels: ['repo-ga', 'repo-stage', 'repo-ga'],
+    })
 
     const { result } = renderHook(() => useMetadataOptions())
 
     await waitFor(() => expect(result.current.options.teams).toEqual(['compute', 'storage']))
     expect(apiGet).toHaveBeenCalledTimes(1)
-    expect(apiGet).toHaveBeenCalledWith('/api/jobs/metadata')
+    expect(apiGet).toHaveBeenCalledWith('/api/filters/metadata-options')
     // Tiers sort numerically, so "9" precedes "10" — the filter bar's order.
     expect(result.current.options.tiers).toEqual(['9', '10'])
-    expect(result.current.options.versions).toEqual(['v1', 'v2'])
-    expect(result.current.options.allLabels).toEqual(['a', 'b'])
+    expect(result.current.options.versions).toEqual(['8.2.4', '8.3.4'])
+    expect(result.current.options.allLabels).toEqual(['repo-ga', 'repo-stage'])
     expect(result.current.loadError).toBe(false)
   })
 

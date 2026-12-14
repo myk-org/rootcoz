@@ -8314,6 +8314,11 @@ class TestResumeWaitingJobs:
                 new_callable=AsyncMock,
                 return_value={"status": "waiting"},
             ),
+            patch(
+                "rootcoz.main.storage.get_result_metadata",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
         ):
             await _resume_waiting_jobs(waiting_jobs)
             # asyncio.create_task wraps the coroutine; give it a tick to start
@@ -20461,6 +20466,10 @@ class TestGetResultChildMetadata:
                     wraps=storage.get_job_metadata_bulk,
                 ) as spy_bulk,
                 patch(
+                    "rootcoz.main.storage.get_effective_result_metadata",
+                    wraps=storage.get_effective_result_metadata,
+                ) as spy_effective,
+                patch(
                     "rootcoz.main.storage.get_job_metadata",
                     wraps=storage.get_job_metadata,
                 ) as spy_single,
@@ -20476,8 +20485,9 @@ class TestGetResultChildMetadata:
                     "child-invisible",
                 ]
             )
-            # Single-row lookup is only used for the parent job, never N+1 for children.
-            spy_single.assert_awaited_once_with("parent-pipeline")
+            # Effective per-analysis lookup is only used for the parent job, never N+1 for children.
+            spy_effective.assert_awaited_once_with("job-child-meta", "parent-pipeline")
+            spy_single.assert_not_awaited()
 
             body = resp.json()
             assert body["metadata"]["version"] == "4.20"

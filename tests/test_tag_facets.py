@@ -553,3 +553,47 @@ class TestTagFacetsAPI:
             assert resp_persist.status_code == 422
             assert "aws" in resp_persist.json()["detail"]
             assert _put_facets(facet_client, valid_env).status_code == 422
+
+    def test_per_analysis_labels_counted_and_accepted_as_live_facet_tags(
+        self, facet_client: TestClient
+    ) -> None:
+        """Tag facets count per-analysis labels without leaking job_metadata labels (#801)."""
+
+        async def _seed() -> None:
+            await storage.set_job_metadata("mta-cli", labels=["legacy-repo"])
+            for jid, bnum in (
+                ("r-stage", 1),
+                ("r-ga", 2),
+                ("r-empty", 3),
+                ("r-leg", 4),
+            ):
+                await storage.save_result(
+                    jid,
+                    f"https://ci.example.com/job/mta-cli/{bnum}",
+                    "completed",
+                    {"job_name": "mta-cli", "build_number": bnum, "failures": []},
+                )
+            await storage.set_result_metadata("r-stage", labels=["repo-stage"])
+            await storage.set_result_metadata("r-ga", labels=["repo-ga"])
+            await storage.set_result_metadata("r-empty", labels=[])
+
+        asyncio.run(_seed())
+        facets_json = json.dumps(
+            [
+                _facet(
+                    "repo",
+                    "Repository",
+                    ("Stage", ["repo-stage"]),
+                    ("GA", ["repo-ga"]),
+                    ("Legacy", ["legacy-repo"]),
+                )
+            ]
+        )
+        assert _put_facets(facet_client, facets_json).status_code == 200
+        resp = facet_client.get("/api/filters/facets")
+        assert resp.status_code == 200
+        opts = {o["label"]: o for o in resp.json()["facets"][0]["options"]}
+        assert opts["Stage"]["count"] == 1 and opts["Stage"]["missing_tags"] == []
+        assert opts["GA"]["count"] == 1 and opts["GA"]["missing_tags"] == []
+        # Only r-leg falls back to legacy-repo; r-stage, r-ga, and r-empty do not.
+        assert opts["Legacy"]["count"] == 1 and opts["Legacy"]["missing_tags"] == []

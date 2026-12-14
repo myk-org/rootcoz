@@ -33,7 +33,9 @@ const reportRequests: URLSearchParams[] = []
 function mockApi() {
   reportRequests.length = 0
   apiGet.mockImplementation((path: string) => {
-    if (path === '/api/jobs/metadata') return Promise.resolve([])
+    if (path === '/api/filters/metadata-options') {
+      return Promise.resolve({ teams: [], tiers: [], versions: [], labels: [] })
+    }
     if (path === '/api/dashboard/submitters') {
       return Promise.resolve({ submitters: ['alice', 'yuval'] })
     }

@@ -402,19 +402,41 @@ class TestSQLPredicateCompilation:
             flt, tag_facets=facets, ungrouped_label_mode="or"
         )
         assert len(dash.conditions) == 4 and len(rep.conditions) == 3
-        assert (
-            dash.params
-            == rep.params
-            == ["aws", "bare-metal", "ocs-rbd", "scheduled", "nightly"]
-        )
+        assert dash.params == [
+            "aws",
+            "bare-metal",
+            "aws",
+            "bare-metal",
+            "ocs-rbd",
+            "ocs-rbd",
+            "scheduled",
+            "scheduled",
+            "nightly",
+            "nightly",
+        ]
+        assert rep.params == [
+            "aws",
+            "bare-metal",
+            "aws",
+            "bare-metal",
+            "ocs-rbd",
+            "ocs-rbd",
+            "scheduled",
+            "nightly",
+            "scheduled",
+            "nightly",
+        ]
 
         exc = job_filters.compile_job_filter_sql(
             job_filters.JobFilters.from_values(exclude_labels=["nightly", "flaky"]),
             job_name_col="r.job_name",
         )
-        assert "r.job_name IS NULL OR r.job_name NOT IN" in exc.conditions[
-            0
-        ] and exc.params == ["nightly", "flaky"]
+        assert (
+            exc.conditions[0].startswith("NOT COALESCE((")
+            and "result_metadata_labels" in exc.conditions[0]
+            and "job_metadata_labels" in exc.conditions[0]
+            and exc.params == ["nightly", "flaky", "nightly", "flaky"]
+        )
 
         st = job_filters.compile_job_filter_sql(
             job_filters.JobFilters.from_values(status=["completed", "timeout"]),
@@ -452,8 +474,55 @@ class TestSQLPredicateCompilation:
         )
         assert (
             iss_team.results_join.strip().startswith("JOIN results r")
-            and "JOIN job_metadata jm ON jm.job_name = r.job_name" in iss_team.meta_join
+            and iss_team.meta_join == ""
+            and "result_metadata rm_f" in iss_team.conditions[0]
+            and "job_metadata jm_f" in iss_team.conditions[0]
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("flt", "expected_indexes"),
+        [
+            (
+                job_filters.JobFilters.from_values(team=["rare-team"]),
+                (
+                    "MULTI-INDEX OR",
+                    "idx_rm_team",
+                    "idx_jm_team",
+                    "idx_results_job_name",
+                ),
+            ),
+            (
+                job_filters.JobFilters.from_values(labels=["rare-label"]),
+                (
+                    "MULTI-INDEX OR",
+                    "idx_rml_label",
+                    "idx_jml_label",
+                    "idx_results_job_name",
+                ),
+            ),
+        ],
+    )
+    async def test_selective_metadata_and_label_filters_use_indexes(
+        self,
+        temp_db_path: Path,
+        flt: job_filters.JobFilters,
+        expected_indexes: tuple[str, ...],
+    ) -> None:
+        """Selective scalar and label filters drive from metadata indexes without scanning results."""
+        with patch.object(storage, "DB_PATH", temp_db_path):
+            await storage.init_db()
+            compiled = job_filters.compile_job_filter_sql(flt)
+            where = " WHERE " + " AND ".join(compiled.conditions)
+            async with storage._connect_db() as db:
+                cur = await db.execute(
+                    f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM results r{compiled.meta_join}{where}",
+                    compiled.params,
+                )
+                plan = "\n".join(row["detail"] for row in await cur.fetchall())
+        for needle in expected_indexes:
+            assert needle in plan, plan
+        assert "SCAN r" not in plan, plan
 
     def test_like_escape_in_test_name_and_submitter_predicates(self) -> None:
         clause, params = job_filters.build_failed_test_name_predicate(

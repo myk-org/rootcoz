@@ -1976,3 +1976,177 @@ class TestReportsAPI:
                 ).status_code
                 == 403
             )
+
+
+class TestPerAnalysisMetadataReports:
+    """Reports totals, classification overrides, and issues filter by per-analysis metadata (#801)."""
+
+    @pytest.mark.parametrize(
+        ("params", "expected_job_ids"),
+        [
+            ({"version": "8.2.4"}, {"run-113"}),
+            ({"version": "8.3.4"}, {"run-115"}),
+            ({"version": "8.0.0"}, {"run-legacy"}),
+            ({"tags": "repo-stage"}, {"run-113"}),
+            ({"tags": "repo-ga"}, {"run-115"}),
+            ({"tags": "legacy-lbl"}, {"run-legacy"}),
+            ({"exclude_tags": "legacy-lbl"}, {"run-113", "run-115"}),
+            ({"team": "mta"}, {"run-113", "run-115", "run-legacy"}),
+        ],
+    )
+    def test_reports_endpoints_respect_per_analysis_metadata_and_legacy_fallback(
+        self,
+        reports_api_client: TestClient,
+        temp_db_path: Path,
+        params: dict[str, str],
+        expected_job_ids: set[str],
+    ) -> None:
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.set_job_metadata(
+                    "mta-ops-cli-tests",
+                    team="mta",
+                    tier="t1",
+                    version="8.0.0",
+                    labels=["legacy-lbl"],
+                )
+                for jid, bnum, test_name in (
+                    ("run-113", 113, "test_cli_113"),
+                    ("run-115", 115, "test_cli_115"),
+                    ("run-legacy", 100, "test_cli_100"),
+                ):
+                    result_payload = {
+                        "job_name": "mta-ops-cli-tests",
+                        "build_number": bnum,
+                        "failures": [
+                            {
+                                "test_name": test_name,
+                                "error": "boom",
+                                "error_signature": f"sig-{bnum}",
+                                "analysis": {"classification": "CODE ISSUE"},
+                            }
+                        ],
+                    }
+                    await storage.save_result(
+                        jid,
+                        f"https://jenkins.example.com/job/mta-ops-cli-tests/{bnum}",
+                        "completed",
+                        result_payload,
+                    )
+                    await storage.populate_failure_history(jid, result_payload)
+                    await storage.set_reviewed(jid, test_name, True, username="alice")
+                    async with storage._connect_db() as conn:
+                        await conn.execute(
+                            "INSERT INTO test_classifications "
+                            "(test_name, job_name, parent_job_name, classification, "
+                            "original_classification, created_by, job_id, visible) "
+                            "VALUES (?, '', 'mta-ops-cli-tests', 'PRODUCT BUG', "
+                            "'CODE ISSUE', 'alice', ?, 1)",
+                            (test_name, jid),
+                        )
+                        await conn.commit()
+                    await storage.add_comment(
+                        jid,
+                        test_name,
+                        f"Created GitHub Issue: [Bug {bnum}](https://github.com/org/repo/issues/{bnum})",
+                        username="alice",
+                    )
+                await storage.set_result_metadata(
+                    "run-113", version="8.2.4", labels=["mta-8.2.4", "repo-stage"]
+                )
+                await storage.set_result_metadata(
+                    "run-115", version="8.3.4", labels=["mta-8.3.4", "repo-ga"]
+                )
+
+        asyncio.run(_seed())
+
+        totals = reports_api_client.get("/api/reports/totals", params=params)
+        assert totals.status_code == 200
+        assert {j["job_id"] for j in totals.json()["jobs"]} == expected_job_ids
+        assert totals.json()["total_jobs"] == len(expected_job_ids)
+
+        overrides = reports_api_client.get(
+            "/api/reports/classification-overrides", params=params
+        )
+        assert overrides.status_code == 200
+        assert {d["job_id"] for d in overrides.json()["details"]} == expected_job_ids
+        assert overrides.json()["total_reviewed"] == len(expected_job_ids)
+        assert overrides.json()["human_reviewed"] == len(expected_job_ids)
+
+        issues = reports_api_client.get("/api/reports/issues-created", params=params)
+        assert issues.status_code == 200
+        assert {i["job_id"] for i in issues.json()["issues"]} == expected_job_ids
+        assert issues.json()["github_total"] == len(expected_job_ids)
+
+    def test_legacy_child_override_keeps_child_job_metadata_filter(
+        self, reports_api_client: TestClient, temp_db_path: Path
+    ) -> None:
+        """Legacy child-job overrides still filter by child job_metadata when parent differs."""
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.set_job_metadata(
+                    "parent-pipe", team="parent-team", labels=["parent-lbl"]
+                )
+                await storage.set_job_metadata(
+                    "child-storage", team="child-team", labels=["child-lbl"]
+                )
+                payload = {
+                    "job_name": "parent-pipe",
+                    "build_number": 50,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-storage",
+                            "build_number": 7,
+                            "failures": [
+                                {
+                                    "test_name": "test_child_disk",
+                                    "error": "disk full",
+                                    "error_signature": "sig-child-1",
+                                    "analysis": {"classification": "CODE ISSUE"},
+                                }
+                            ],
+                        }
+                    ],
+                }
+                await storage.save_result(
+                    "legacy-child-run",
+                    "https://jenkins.example.com/job/parent-pipe/50",
+                    "completed",
+                    payload,
+                )
+                await storage.populate_failure_history("legacy-child-run", payload)
+                await storage.set_reviewed(
+                    "legacy-child-run",
+                    "test_child_disk",
+                    True,
+                    child_job_name="child-storage",
+                    child_build_number=7,
+                    username="alice",
+                )
+                async with storage._connect_db() as conn:
+                    await conn.execute(
+                        "INSERT INTO test_classifications "
+                        "(test_name, job_name, parent_job_name, classification, "
+                        "original_classification, created_by, job_id, child_build_number, visible) "
+                        "VALUES ('test_child_disk', 'child-storage', 'parent-pipe', "
+                        "'PRODUCT BUG', 'CODE ISSUE', 'alice', 'legacy-child-run', 7, 1)"
+                    )
+                    await conn.commit()
+
+        asyncio.run(_seed())
+        by_child_team = reports_api_client.get(
+            "/api/reports/classification-overrides", params={"team": "child-team"}
+        )
+        assert by_child_team.status_code == 200
+        assert [d["job_id"] for d in by_child_team.json()["details"]] == [
+            "legacy-child-run"
+        ]
+        by_child_lbl = reports_api_client.get(
+            "/api/reports/classification-overrides", params={"tags": "child-lbl"}
+        )
+        assert by_child_lbl.status_code == 200
+        assert [d["job_id"] for d in by_child_lbl.json()["details"]] == [
+            "legacy-child-run"
+        ]

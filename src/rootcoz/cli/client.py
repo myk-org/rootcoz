@@ -1167,7 +1167,7 @@ class RootCozClient:
             body["name"] = name
         if tags:
             body["tags"] = tags
-        if labels:
+        if labels is not None:
             body["labels"] = labels
         if team:
             body["team"] = team
@@ -2526,6 +2526,10 @@ class RootCozClient:
         return self._request(
             "POST", "/api/jobs/metadata/rules/preview", json={"job_name": job_name}
         )
+
+    def get_filter_metadata_options(self) -> dict[str, list[str]]:
+        """List distinct filter metadata options across analyses and jobs. GET /api/filters/metadata-options"""
+        return self._request("GET", "/api/filters/metadata-options")
 
     # -- Failures ------------------------------------------------------------
 

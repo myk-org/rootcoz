@@ -71,6 +71,9 @@ const submitted = (index: number) => (index % 2 === 1 ? 'yuval' : 'alice')
 function mockApi(total: number, submitters = ['alice', 'yuval']) {
   requests.length = 0
   apiGet.mockImplementation((path: string) => {
+    if (path === '/api/filters/metadata-options') {
+      return Promise.resolve({ teams: [], tiers: [], versions: [], labels: [] })
+    }
     if (path === '/api/dashboard/submitters') {
       return Promise.resolve({ submitters })
     }
@@ -367,8 +370,8 @@ describe('DashboardPage search URL contract', () => {
     mockApi(5)
     const fallback = apiGet.getMockImplementation()!
     apiGet.mockImplementation((path: string) =>
-      path === '/api/jobs/metadata'
-        ? Promise.resolve([{ job_id: 'job-1', labels: ['nightly'], team: 'storage' }])
+      path === '/api/filters/metadata-options'
+        ? Promise.resolve({ teams: ['storage'], tiers: [], versions: [], labels: ['nightly'] })
         : fallback(path),
     )
 
@@ -1025,5 +1028,61 @@ describe('DashboardPage URL state persistence (page, per_page, view)', () => {
     await userEvent.click(groupBtn)
     expect(await screen.findByRole('link', { name: 'Open cli-suite-8.3.3-ga-direct #310' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Open cli-suite-8.3.4-stage-indirect #311' })).toBeInTheDocument()
+  })
+
+  it('renders distinct per-analysis version and label badges for runs sharing a job_name (#801)', async () => {
+    const runs = [
+      job({
+        job_id: 'run-113',
+        job_name: 'mta-ops-cli-tests',
+        build_number: 113,
+        metadata: {
+          job_name: 'mta-ops-cli-tests',
+          team: 'mta',
+          tier: 't1',
+          version: '8.2.4',
+          labels: ['mta-8.2.4', 'repo-stage'],
+        },
+      }),
+      job({
+        job_id: 'run-115',
+        job_name: 'mta-ops-cli-tests',
+        build_number: 115,
+        metadata: {
+          job_name: 'mta-ops-cli-tests',
+          team: 'mta',
+          tier: 't1',
+          version: '8.3.4',
+          labels: ['mta-8.3.4', 'repo-ga'],
+        },
+      }),
+    ]
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/api/filters/metadata-options') {
+        return Promise.resolve({
+          teams: ['mta'],
+          tiers: ['t1'],
+          versions: ['8.2.4', '8.3.4'],
+          labels: ['mta-8.2.4', 'mta-8.3.4', 'repo-ga', 'repo-stage'],
+        })
+      }
+      if (path === '/api/dashboard/submitters') return Promise.resolve({ submitters: [] })
+      if (path.startsWith('/api/dashboard/filtered')) return Promise.resolve({ jobs: runs, total: 2 })
+      return Promise.resolve([])
+    })
+
+    renderPage('/', ['/?view=flat'])
+    const row113 = (await screen.findByRole('link', { name: 'Open mta-ops-cli-tests #113' })).closest('tr')!
+    const row115 = screen.getByRole('link', { name: 'Open mta-ops-cli-tests #115' }).closest('tr')!
+
+    expect(within(row113).getByText('8.2.4')).toBeInTheDocument()
+    expect(within(row113).getByText('repo-stage')).toBeInTheDocument()
+    expect(within(row113).queryByText('8.3.4')).not.toBeInTheDocument()
+    expect(within(row113).queryByText('repo-ga')).not.toBeInTheDocument()
+
+    expect(within(row115).getByText('8.3.4')).toBeInTheDocument()
+    expect(within(row115).getByText('repo-ga')).toBeInTheDocument()
+    expect(within(row115).queryByText('8.2.4')).not.toBeInTheDocument()
+    expect(within(row115).queryByText('repo-stage')).not.toBeInTheDocument()
   })
 })

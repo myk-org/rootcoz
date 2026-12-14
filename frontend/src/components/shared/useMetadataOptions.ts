@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
-import type { JobMetadata } from '@/types'
+import type { FilterMetadataOptionsResponse } from '@/types'
 
 export interface MetadataOptions {
   teams: string[]
@@ -11,7 +11,7 @@ export interface MetadataOptions {
 
 const EMPTY_OPTIONS: MetadataOptions = { teams: [], tiers: [], versions: [], allLabels: [] }
 
-/** Fetches distinct metadata values from the API. */
+/** Fetches distinct metadata filter options across analyses and jobs from the API. */
 export function useMetadataOptions(): { options: MetadataOptions; loadError: boolean; loaded: boolean } {
   const [options, setOptions] = useState<MetadataOptions>(EMPTY_OPTIONS)
   const [loadError, setLoadError] = useState(false)
@@ -19,19 +19,13 @@ export function useMetadataOptions(): { options: MetadataOptions; loadError: boo
 
   useEffect(() => {
     let cancelled = false
-    api.get<JobMetadata[]>('/api/jobs/metadata').then((data) => {
+    api.get<FilterMetadataOptionsResponse>('/api/filters/metadata-options').then((data) => {
       if (cancelled) return
       setLoadError(false)
-      const teams = new Set<string>()
-      const tiers = new Set<string>()
-      const versions = new Set<string>()
-      const allLabels = new Set<string>()
-      for (const m of data) {
-        if (m.team) teams.add(m.team)
-        if (m.tier != null) tiers.add(String(m.tier))
-        if (m.version) versions.add(m.version)
-        for (const l of m.labels) allLabels.add(l)
-      }
+      const teams = new Set<string>(data?.teams ?? [])
+      const tiers = new Set<string>((data?.tiers ?? []).map(String))
+      const versions = new Set<string>(data?.versions ?? [])
+      const allLabels = new Set<string>(data?.labels ?? [])
       setOptions({
         teams: [...teams].sort(),
         tiers: [...tiers].sort((a, b) => {

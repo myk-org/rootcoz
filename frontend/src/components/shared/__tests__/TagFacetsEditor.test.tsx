@@ -15,9 +15,12 @@ const mockGet = vi.mocked(api.get)
 describe('TagFacetsEditor (#658)', () => {
   beforeEach(() => {
     mockGet.mockReset()
-    mockGet.mockResolvedValue([
-      { job_name: 'job-1', team: null, tier: null, version: null, labels: ['aws', 'bare-metal', 'io2-csi'] },
-    ] as never)
+    mockGet.mockResolvedValue({
+      teams: [],
+      tiers: [],
+      versions: [],
+      labels: ['aws', 'bare-metal', 'io2-csi'],
+    } as never)
   })
 
   it('adds a facet, auto-slugifies ID, and picks tags strictly from live metadata labels', async () => {
