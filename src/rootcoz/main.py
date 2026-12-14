@@ -5122,6 +5122,7 @@ async def _match_and_auto_review_failures(
     failures: list[dict[str, Any]],
     child_job_name: str = "",
     child_build_number: int = 0,
+    result_cache: dict[str, storage.HistoricalFailureIndex | None] | None = None,
 ) -> tuple[int, int]:
     """Check failures against previous analyses and auto-review matches.
 
@@ -5135,13 +5136,16 @@ async def _match_and_auto_review_failures(
         failures: List of failure dicts to check.
         child_job_name: Child job name (empty for top-level failures).
         child_build_number: Child build number (0 for top-level failures).
+        result_cache: Optional per-pipeline cache of pre-indexed historical
+            failure buckets shared across root and child scopes.
 
     Returns:
         Tuple of (auto_reviewed_count, total_failure_count).
     """
     reviewed = 0
     total = 0
-    result_cache: dict[str, storage.HistoricalFailureIndex | None] = {}
+    if result_cache is None:
+        result_cache = {}
 
     for failure in failures:
         total += 1
@@ -5220,10 +5224,14 @@ async def _auto_review_matching_failures(
         return
     auto_reviewed_count = 0
     total_failures = 0
+    result_cache: dict[str, storage.HistoricalFailureIndex | None] = {}
 
     # Process top-level failures
     reviewed, total = await _match_and_auto_review_failures(
-        job_id, job_name, result_data.get("failures", [])
+        job_id,
+        job_name,
+        result_data.get("failures", []),
+        result_cache=result_cache,
     )
     auto_reviewed_count += reviewed
     total_failures += total
@@ -5231,7 +5239,7 @@ async def _auto_review_matching_failures(
     # Process child job failures (recursive)
     for child in result_data.get("child_job_analyses", []):
         child_reviewed, child_total = await _auto_review_child_failures(
-            job_id, job_name, child
+            job_id, job_name, child, result_cache=result_cache
         )
         auto_reviewed_count += child_reviewed
         total_failures += child_total
@@ -5459,6 +5467,7 @@ async def _auto_review_child_failures(
     job_id: str,
     job_name: str,
     child: dict[str, Any],
+    result_cache: dict[str, storage.HistoricalFailureIndex | None] | None = None,
 ) -> tuple[int, int]:
     """Auto-review failures within a child job analysis.
 
@@ -5474,12 +5483,13 @@ async def _auto_review_child_failures(
         child.get("failures", []),
         child_job_name=child_job_name,
         child_build_number=child_build_number,
+        result_cache=result_cache,
     )
 
     # Recurse into nested failed_children
     for nested_child in child.get("failed_children", []):
         nested_reviewed, nested_total = await _auto_review_child_failures(
-            job_id, job_name, nested_child
+            job_id, job_name, nested_child, result_cache=result_cache
         )
         reviewed += nested_reviewed
         total += nested_total

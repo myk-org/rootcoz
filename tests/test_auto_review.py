@@ -2149,6 +2149,113 @@ class TestAutoReviewMatchingFailures:
             ).fetchall()
         assert tc_rows == []
 
+    async def test_wide_pipeline_auto_review_shares_historical_cache_across_children(
+        self, db: Path
+    ):
+        prev_children = []
+        curr_children = []
+        for idx in range(1, 5):
+            child_name = f"child-{idx}"
+            prev_f = _ft(
+                f"Timed out in {child_name}",
+                f"STEP: Wait @ 12/14/26 05:11:0{idx}.7\n  at spec.go:{idx}",
+                f"test_child_{idx}",
+            )
+            curr_f = _ft(
+                f"Timed out in {child_name}",
+                f"STEP: Wait @ 12/15/26 09:22:1{idx}.4\n  at spec.go:{idx}",
+                f"test_child_{idx}",
+            )
+            prev_v2 = compute_pre_slash_signature(
+                prev_f.error_message, prev_f.stack_trace
+            )
+            prev_anchor = get_legacy_signature(prev_f)
+            await _seed_history(
+                db,
+                "prev-wide",
+                prev_f.test_name,
+                error_message=prev_f.error_message,
+                error_signature=prev_anchor,
+                error_signature_v2=prev_v2,
+                child_job_name=child_name,
+                child_build_number=idx,
+            )
+            prev_children.append(
+                {
+                    "job_name": child_name,
+                    "build_number": idx,
+                    "failures": [
+                        {
+                            "test_name": prev_f.test_name,
+                            "error": prev_f.error_message,
+                            "stack_trace": prev_f.stack_trace,
+                            "error_signature": prev_anchor,
+                            "error_signature_v2": prev_v2,
+                        }
+                    ],
+                }
+            )
+            curr_children.append(
+                {
+                    "job_name": child_name,
+                    "build_number": idx + 10,
+                    "failures": [
+                        _dual_row(curr_f)
+                        | {
+                            "test_name": curr_f.test_name,
+                            "error": curr_f.error_message,
+                            "stack_trace": curr_f.stack_trace,
+                            "analysis": {
+                                "classification": "INFRASTRUCTURE",
+                                "pattern": "NEW",
+                            },
+                        }
+                    ],
+                }
+            )
+
+        async with aiosqlite.connect(db) as conn:
+            await conn.execute(
+                "INSERT INTO results (job_id, status, result_json) "
+                "VALUES ('prev-wide', 'completed', ?)",
+                (
+                    json.dumps(
+                        {
+                            "job_name": "my-job",
+                            "build_number": 100,
+                            "failures": [],
+                            "child_job_analyses": prev_children,
+                        }
+                    ),
+                ),
+            )
+            await conn.commit()
+
+        with patch(
+            "rootcoz.storage._decode_and_index_historical_failures",
+            wraps=storage._decode_and_index_historical_failures,
+        ) as spy_decode:
+            await main_mod._auto_review_matching_failures(
+                "curr-wide",
+                "my-job",
+                101,
+                {
+                    "job_name": "my-job",
+                    "build_number": 101,
+                    "failures": [],
+                    "child_job_analyses": curr_children,
+                },
+                _settings(),
+            )
+            assert spy_decode.call_count == 1
+
+        reviews = await storage.get_reviews_for_job("curr-wide")
+        assert len(reviews) == 4
+        assert all(
+            r["reviewed"] is True and r["username"] == AI_SYSTEM_USERNAME
+            for r in reviews.values()
+        )
+
     @patch("rootcoz.main.logger")
     async def test_auto_push_reportportal_when_all_reviewed_logs_system_user(
         self, mock_logger, db: Path
