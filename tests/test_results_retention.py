@@ -119,6 +119,14 @@ def _seed_children(db_path: Path, job_id: str) -> None:
                 (job_id, "child-job"),
             ),
             (
+                "INSERT INTO result_metadata (job_id, team, tier, version, labels) VALUES (?, ?, ?, ?, ?)",
+                (job_id, "cnv", "t1", "8.3.4", '["repo-ga"]'),
+            ),
+            (
+                "INSERT INTO result_metadata_labels (job_id, label) VALUES (?, ?)",
+                (job_id, "repo-ga"),
+            ),
+            (
                 "INSERT INTO tracked_in_links (job_id, test_name, url) VALUES (?, ?, ?)",
                 (job_id, "t1", "https://tracker.example.com/1"),
             ),

@@ -6717,6 +6717,22 @@ def metadata_preview(
             typer.echo(f"No rules matched '{job_name}'.")
 
 
+@metadata_app.command("options")
+def metadata_options(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """List distinct metadata filter options across analyses and jobs."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_filter_metadata_options(),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        for key in ("teams", "tiers", "versions", "labels"):
+            values = data.get(key) or []
+            typer.echo(f"{key}: {', '.join(values) if values else '(none)'}")
+
+
 # -- Chat ---------------------------------------------------------------------
 
 

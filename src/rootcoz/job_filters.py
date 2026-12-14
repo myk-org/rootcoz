@@ -444,29 +444,49 @@ def build_metadata_join(
     job_name_col: str,
     conditions: list[str],
     params: list[Any],
+    *,
+    job_id_col: str | None = None,
 ) -> str:
-    """Return a JOIN clause for ``job_metadata`` filtering and append predicates.
+    """Return a JOIN clause for metadata filtering and append predicates.
 
-    Returns an empty string when no metadata filters are active.
+    When *job_id_col* is provided, filters against per-analysis
+    ``result_metadata`` first via ``COALESCE(rm.<col>, jm.<col>)``, falling
+    back to ``job_metadata`` on ``job_name`` only when the per-analysis column
+    is NULL (omitted or legacy row). Returns an empty string when no scalar
+    metadata filters are active.
     """
     team_list = parse_filter_list(team, split_csv=False)
     tier_list = parse_filter_list(tier, split_csv=False)
     version_list = parse_filter_list(version, split_csv=False)
     if not (team_list or tier_list or version_list):
         return ""
-    join_sql = f" JOIN job_metadata jm ON jm.job_name = {job_name_col}"
-    if team_list:
-        placeholders = ", ".join("?" for _ in team_list)
-        conditions.append(f"jm.team IN ({placeholders})")
-        params.extend(team_list)
-    if tier_list:
-        placeholders = ", ".join("?" for _ in tier_list)
-        conditions.append(f"jm.tier IN ({placeholders})")
-        params.extend(tier_list)
-    if version_list:
-        placeholders = ", ".join("?" for _ in version_list)
-        conditions.append(f"jm.version IN ({placeholders})")
-        params.extend(version_list)
+    jname = _validate_sql_identifier(job_name_col, allow_qualified=True)
+    if job_id_col is not None:
+        jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+        join_sql = (
+            f" LEFT JOIN result_metadata rm ON rm.job_id = {jid}"
+            f" LEFT JOIN job_metadata jm ON jm.job_name = {jname}"
+        )
+        for col, vals in (
+            ("team", team_list),
+            ("tier", tier_list),
+            ("version", version_list),
+        ):
+            if vals:
+                placeholders = ", ".join("?" for _ in vals)
+                conditions.append(f"COALESCE(rm.{col}, jm.{col}) IN ({placeholders})")
+                params.extend(vals)
+        return join_sql
+    join_sql = f" JOIN job_metadata jm ON jm.job_name = {jname}"
+    for col, vals in (
+        ("team", team_list),
+        ("tier", tier_list),
+        ("version", version_list),
+    ):
+        if vals:
+            placeholders = ", ".join("?" for _ in vals)
+            conditions.append(f"jm.{col} IN ({placeholders})")
+            params.extend(vals)
     return join_sql
 
 
@@ -479,12 +499,38 @@ def build_labels_subquery(labels: Sequence[str]) -> str:
     )
 
 
+def _build_effective_labels_predicate(
+    labels: Sequence[str], job_id_col: str, job_name_col: str
+) -> tuple[str, list[Any]]:
+    """SQL predicate true when an analysis's effective labels match any of *labels*.
+
+    Checks per-analysis ``result_metadata_labels`` first. Falls back to
+    ``job_metadata_labels`` only when the analysis has no ``result_metadata``
+    row or ``result_metadata.labels IS NULL`` (omitted/legacy). An explicit
+    empty ``result_metadata.labels = '[]'`` suppresses fallback.
+    """
+    jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
+    jname = _validate_sql_identifier(job_name_col, allow_qualified=True)
+    placeholders = ", ".join("?" for _ in labels)
+    clause = (
+        f"(EXISTS (SELECT 1 FROM result_metadata_labels rml "
+        f"WHERE rml.job_id = {jid} AND rml.label IN ({placeholders})) "
+        f"OR (NOT EXISTS (SELECT 1 FROM result_metadata rm_l "
+        f"WHERE rm_l.job_id = {jid} AND rm_l.labels IS NOT NULL) "
+        f"AND {jname} IS NOT NULL "
+        f"AND EXISTS (SELECT 1 FROM job_metadata_labels jml "
+        f"WHERE jml.job_name = {jname} AND jml.label IN ({placeholders}))))"
+    )
+    return clause, [*labels, *labels]
+
+
 def build_labels_filter(
     labels: Sequence[str] | None,
     job_name_col: str,
     conditions: list[str],
     params: list[Any],
     *,
+    job_id_col: str | None = None,
     tag_facets: Sequence[TagFacet] = (),
     ungrouped_mode: Literal["and", "or"] = "and",
 ) -> None:
@@ -499,8 +545,15 @@ def build_labels_filter(
     for group in partition_labels_by_facets(
         labels, tag_facets, ungrouped_mode=ungrouped_mode
     ):
-        conditions.append(f"{job_name_col} IN ({build_labels_subquery(group)})")
-        params.extend(group)
+        if job_id_col is not None:
+            clause, group_params = _build_effective_labels_predicate(
+                group, job_id_col, job_name_col
+            )
+            conditions.append(clause)
+            params.extend(group_params)
+        else:
+            conditions.append(f"{job_name_col} IN ({build_labels_subquery(group)})")
+            params.extend(group)
 
 
 def build_exclude_labels_filter(
@@ -508,13 +561,22 @@ def build_exclude_labels_filter(
     job_name_col: str,
     conditions: list[str],
     params: list[Any],
+    *,
+    job_id_col: str | None = None,
 ) -> None:
     """Append label-exclusion conditions in-place (OR semantics across excluded labels).
 
-    Rows with NULL or empty *job_name_col* pass through — they have no label
-    associations and must never be dropped by an exclusion filter.
+    Rows with NULL or empty *job_name_col* pass through when they have no
+    per-analysis label associations — they must never be dropped by exclusion.
     """
     if not exclude_labels:
+        return
+    if job_id_col is not None:
+        clause, excl_params = _build_effective_labels_predicate(
+            exclude_labels, job_id_col, job_name_col
+        )
+        conditions.append(f"NOT {clause}")
+        params.extend(excl_params)
         return
     conditions.append(
         f"({job_name_col} IS NULL OR {job_name_col} NOT IN ({build_labels_subquery(exclude_labels)}))"
@@ -1093,12 +1155,14 @@ def compile_job_filter_sql(
         job_name_col,
         conditions,
         params,
+        job_id_col=job_id_col,
     )
     build_labels_filter(
         filters.labels,
         job_name_col,
         conditions,
         params,
+        job_id_col=job_id_col,
         tag_facets=tag_facets,
         ungrouped_mode=ungrouped_label_mode,
     )
@@ -1107,6 +1171,7 @@ def compile_job_filter_sql(
         job_name_col,
         conditions,
         params,
+        job_id_col=job_id_col,
     )
 
     review_clause = build_review_status_predicate(

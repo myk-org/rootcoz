@@ -575,7 +575,7 @@ export interface ResultResponse {
   queue?: AnalysisQueue
   /** Per-test tracked-in links (composite key → list of links). */
   tracked_in?: Record<string, TrackedInEntry[]>
-  /** Job-level metadata (team, tier, version, labels) keyed by job_name. */
+  /** Effective metadata (per-analysis first, job_metadata fallback). */
   metadata?: JobMetadata | null
   /** Child job metadata keyed by child job_name. */
   child_metadata?: Record<string, JobMetadata>
@@ -794,6 +794,13 @@ export interface JobMetadata {
   team: string | null
   tier: string | null
   version: string | null
+  labels: string[]
+}
+
+export interface FilterMetadataOptionsResponse {
+  teams: string[]
+  tiers: string[]
+  versions: string[]
   labels: string[]
 }
 

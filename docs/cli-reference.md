@@ -115,10 +115,10 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--max-concurrent` | Cap concurrent AI calls. `0` keeps the config or server default. |
 | `--failures`, `--passed-tests`, `--skipped-tests` | JSON arrays of raw test entries. Accepted only with `--source raw`; any other source rejects them with a validation error. `--source raw` requires at least one of the three. |
 | `--tag` | Categorization tag. Repeatable. User-provided tags are also sanitized and forwarded to Datadog events (`KEY=VALUE` becomes `key:value`; reserved taxonomy keys such as `job_name`, `build_number`, `team`, `tier`, `version`, `tfa.*`, and `rootcoz.*` are skipped). Use `--team`, `--tier`, and `--version` for structured metadata dimensions exported on both events and `rootcoz.jobs.by_metadata`. |
-| `--label`, `-l` | Job metadata label merged on analyze. Repeatable, and distinct from `--tag`. RootCoz-only filtering field, not forwarded to external exporters such as Datadog. |
-| `--team` | Owning team for `job_metadata.team` (≤ 64 chars). Precedence: request → `metadata-rules.yaml` → empty; never overwrites an existing non-NULL stored value. |
-| `--tier` | Service tier for `job_metadata.tier` (≤ 32 chars). Same precedence as `--team`. |
-| `--version` | Version label for `job_metadata.version` (≤ 64 chars). Same precedence as `--team`. |
+| `--label`, `-l` | Per-analysis metadata label stored on this run (merged with rule labels for this run only; never accumulated across runs into shared `job_metadata`). Repeatable, and distinct from `--tag`. RootCoz-only filtering field, not forwarded to external exporters such as Datadog. |
+| `--team` | Per-analysis owning team stored on this run (≤ 64 chars; empty treated as omitted). Effective precedence: per-analysis value → `job_metadata` default → `metadata-rules.yaml` → empty; never overwrites shared `job_metadata`. |
+| `--tier` | Per-analysis service tier stored on this run (≤ 32 chars). Same precedence as `--team`. |
+| `--version` | Per-analysis version label stored on this run (≤ 64 chars). Same precedence as `--team`. |
 | `--waiver-subject-type`, `--waiver-subject-identifier`, `--waiver-product-version`, `--waiver-testcase` | WaiverDB gating metadata persisted with the job for Greenwave waiver pushes. All 4 flags are required together — omitting one while passing another is a validation error — and `--waiver-testcase` is repeatable with at most 50 entries. Maps to the `waiver` object on `POST /analyze` / `POST /submit` (e.g. `--waiver-subject-type product-build --waiver-subject-identifier my-package-1.0.0-1 --waiver-product-version product-1.0 --waiver-testcase ci.tier-1.smoke`). |
 
 Related lifecycle commands:
@@ -199,6 +199,7 @@ Sparse field paths include `result.summary`, `result.failed_count`, `result.fail
 | `import FILE` | — | Bulk load a JSON or YAML array of `{job_name, team, tier, version, labels}`. |
 | `rules` | — | Auto-assignment rules and their source file. |
 | `preview JOB_NAME` | — | What the rules would assign to a job name. |
+| `options` | `--json` | Distinct `teams`, `tiers`, `versions`, and `labels` across per-analysis and job-level metadata (`GET /api/filters/metadata-options`). |
 
 11. **Create follow-up issues.**
 

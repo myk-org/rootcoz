@@ -402,19 +402,42 @@ class TestSQLPredicateCompilation:
             flt, tag_facets=facets, ungrouped_label_mode="or"
         )
         assert len(dash.conditions) == 4 and len(rep.conditions) == 3
-        assert (
-            dash.params
-            == rep.params
-            == ["aws", "bare-metal", "ocs-rbd", "scheduled", "nightly"]
-        )
+        assert dash.params == [
+            "aws",
+            "bare-metal",
+            "aws",
+            "bare-metal",
+            "ocs-rbd",
+            "ocs-rbd",
+            "scheduled",
+            "scheduled",
+            "nightly",
+            "nightly",
+        ]
+        assert rep.params == [
+            "aws",
+            "bare-metal",
+            "aws",
+            "bare-metal",
+            "ocs-rbd",
+            "ocs-rbd",
+            "scheduled",
+            "nightly",
+            "scheduled",
+            "nightly",
+        ]
 
         exc = job_filters.compile_job_filter_sql(
             job_filters.JobFilters.from_values(exclude_labels=["nightly", "flaky"]),
             job_name_col="r.job_name",
         )
-        assert "r.job_name IS NULL OR r.job_name NOT IN" in exc.conditions[
-            0
-        ] and exc.params == ["nightly", "flaky"]
+        assert (
+            exc.conditions[0].startswith(
+                "NOT (EXISTS (SELECT 1 FROM result_metadata_labels"
+            )
+            and "r.job_name IS NOT NULL" in exc.conditions[0]
+            and exc.params == ["nightly", "flaky", "nightly", "flaky"]
+        )
 
         st = job_filters.compile_job_filter_sql(
             job_filters.JobFilters.from_values(status=["completed", "timeout"]),

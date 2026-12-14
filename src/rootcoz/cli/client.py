@@ -2527,6 +2527,10 @@ class RootCozClient:
             "POST", "/api/jobs/metadata/rules/preview", json={"job_name": job_name}
         )
 
+    def get_filter_metadata_options(self) -> dict[str, list[str]]:
+        """List distinct filter metadata options across analyses and jobs. GET /api/filters/metadata-options"""
+        return self._request("GET", "/api/filters/metadata-options")
+
     # -- Failures ------------------------------------------------------------
 
     def get_failure(self, failure_uuid: str) -> dict[str, Any]:

@@ -783,7 +783,8 @@ class TestAnalyzeAndSubmitMetadataAPI:
                 },
             )
 
-            # Second submit preserves existing non-NULL values and emits no extra audit row
+            # Second submit for the same job_name stores its OWN per-analysis
+            # metadata without overwriting run 1 or mutating shared job_metadata (#801).
             r2 = client.post(
                 "/submit",
                 json={
@@ -793,26 +794,49 @@ class TestAnalyzeAndSubmitMetadataAPI:
                     "team": "other-team",
                     "tier": "9",
                     "version": "9.9",
+                    "labels": ["repo-ga"],
                 },
             )
+            assert r2.status_code == 202
+            job_id_2 = r2.json()["job_id"]
+            assert self._wait_for_completion(client, job_id_2)["status"] == "completed"
+
+            # Shared job_metadata was never mutated by ingest.
             assert (
-                r2.status_code == 202
-                and self._wait_for_completion(client, r2.json()["job_id"])["status"]
-                == "completed"
+                asyncio.run(storage.get_job_metadata("ci-unmatched-storage-job"))
+                is None
             )
-            stored = asyncio.run(storage.get_job_metadata("ci-unmatched-storage-job"))
-            assert stored is not None and (
-                stored["team"],
-                stored["tier"],
-                stored["version"],
-            ) == ("storage-platform", "2", "5.1")
+            rm1 = asyncio.run(storage.get_result_metadata(job_id))
+            rm2 = asyncio.run(storage.get_result_metadata(job_id_2))
+            assert rm1 is not None and (
+                rm1["team"],
+                rm1["tier"],
+                rm1["version"],
+                rm1["labels"],
+            ) == ("storage-platform", "2", "5.1", ["gating"])
+            assert rm2 is not None and (
+                rm2["team"],
+                rm2["tier"],
+                rm2["version"],
+                rm2["labels"],
+            ) == ("other-team", "9", "9.9", ["repo-ga"])
+
+            # Dashboard filters match each run independently with zero label accumulation.
+            v51 = client.get(
+                "/api/dashboard/filtered", params={"version": "5.1"}
+            ).json()
+            v99 = client.get(
+                "/api/dashboard/filtered", params={"version": "9.9"}
+            ).json()
+            assert [j["job_id"] for j in v51["jobs"]] == [job_id]
+            assert [j["job_id"] for j in v99["jobs"]] == [job_id_2]
             assert (
                 len(
                     asyncio.run(storage.list_audit_events(action="job.metadata_set"))[
                         "events"
                     ]
                 )
-                == 1
+                == 2
             )
 
     def test_submit_rules_only_regression_and_mixed_precedence_audit(
@@ -845,11 +869,16 @@ class TestAnalyzeAndSubmitMetadataAPI:
                 },
             )
             assert r1.status_code == r2.status_code == 202
-            self._wait_for_completion(client, r1.json()["job_id"])
-            self._wait_for_completion(client, r2.json()["job_id"])
+            jid1, jid2 = r1.json()["job_id"], r2.json()["job_id"]
+            self._wait_for_completion(client, jid1)
+            self._wait_for_completion(client, jid2)
 
-            m1 = asyncio.run(storage.get_job_metadata("test-cnv-rules-only"))
-            m2 = asyncio.run(storage.get_job_metadata("test-cnv-mixed"))
+            m1 = asyncio.run(
+                storage.get_effective_result_metadata(jid1, "test-cnv-rules-only")
+            )
+            m2 = asyncio.run(
+                storage.get_effective_result_metadata(jid2, "test-cnv-mixed")
+            )
             assert m1 is not None and (m1["team"], m1["tier"], m1["version"]) == (
                 "rule-team",
                 "t1",
@@ -860,6 +889,9 @@ class TestAnalyzeAndSubmitMetadataAPI:
                 "t1",
                 "5.0",
             )
+            # Ingest does not populate shared job_metadata
+            assert asyncio.run(storage.get_job_metadata("test-cnv-rules-only")) is None
+            assert asyncio.run(storage.get_job_metadata("test-cnv-mixed")) is None
 
             by_job = {
                 e["target_id"]: e
@@ -914,7 +946,7 @@ class TestAnalyzeAndSubmitMetadataAPI:
             patch.object(storage, "DB_PATH", setup_test_db),
             patch.object(
                 storage,
-                "auto_assign_job_metadata",
+                "assign_result_metadata",
                 AsyncMock(side_effect=RuntimeError("db locked")),
             ),
         ):
@@ -1001,3 +1033,122 @@ class TestAnalyzeAndSubmitMetadataAPI:
             "5.1",
             ["gating"],
         )
+        assert "labels" in body.model_fields_set
+
+        # Omitted labels stays absent from model_fields_set; explicit [] stays set.
+        omitted, _ = rootcoz_main._reconstruct_from_params(
+            {
+                "job_name": "my-job",
+                "build_number": 7,
+                "request_params": {
+                    "analysis_type": "jenkins",
+                    "job_name": "my-job",
+                    "build_number": 7,
+                },
+            }
+        )
+        assert omitted.labels == [] and "labels" not in omitted.model_fields_set
+
+        cleared, _ = rootcoz_main._reconstruct_from_params(
+            {
+                "job_name": "my-job",
+                "build_number": 7,
+                "request_params": {
+                    "analysis_type": "jenkins",
+                    "job_name": "my-job",
+                    "build_number": 7,
+                    "labels": [],
+                },
+            }
+        )
+        assert cleared.labels == [] and "labels" in cleared.model_fields_set
+
+    def test_reanalyze_and_submit_to_analyze_preserve_and_override_metadata(
+        self, temp_db_path: Path
+    ) -> None:
+        """Per-analysis metadata survives submit -> in-place analyze and re-analyze (#801)."""
+        with self._api_client(temp_db_path) as client:
+            xml = (
+                '<testsuite name="mta-ops-cli-tests">'
+                '<testcase name="test_pass"/>'
+                "</testsuite>"
+            )
+            r_sub = client.post(
+                "/submit",
+                json={
+                    "type": "file",
+                    "job_name": "mta-ops-cli-tests",
+                    "build_number": 113,
+                    "raw_xml": xml,
+                    "team": "mta",
+                    "tier": "t1",
+                    "version": "8.2.4",
+                    "labels": ["mta-8.2.4", "repo-stage"],
+                },
+            )
+            assert r_sub.status_code == 202
+            sub_id = r_sub.json()["job_id"]
+            assert self._wait_for_completion(client, sub_id)["status"] == "completed"
+
+            # In-place analyze preserves per-analysis metadata.
+            r_in_place = client.post(
+                f"/results/{sub_id}/analyze",
+                json={"ai_provider": "gemini", "ai_model": "gemini-2.5-flash"},
+            )
+            assert r_in_place.status_code == 202
+            in_place_res = self._wait_for_completion(client, sub_id)
+            assert in_place_res["status"] == "completed"
+            assert in_place_res["metadata"] == {
+                "job_name": "mta-ops-cli-tests",
+                "team": "mta",
+                "tier": "t1",
+                "version": "8.2.4",
+                "labels": ["mta-8.2.4", "repo-stage"],
+            }
+
+            # Re-analyze with no metadata overrides carries metadata forward to new job_id.
+            r_re1 = client.post(
+                f"/re-analyze/{sub_id}",
+                json={"ai_provider": "gemini", "ai_model": "gemini-2.5-flash"},
+            )
+            assert r_re1.status_code == 202
+            re1_id = r_re1.json()["job_id"]
+            re1_res = self._wait_for_completion(client, re1_id)
+            assert re1_res["metadata"] == {
+                "job_name": "mta-ops-cli-tests",
+                "team": "mta",
+                "tier": "t1",
+                "version": "8.2.4",
+                "labels": ["mta-8.2.4", "repo-stage"],
+            }
+
+            # Re-analyze overriding version and clearing labels=[] isolates new run
+            # without mutating original run or job_metadata.
+            r_re2 = client.post(
+                f"/re-analyze/{sub_id}",
+                json={
+                    "ai_provider": "gemini",
+                    "ai_model": "gemini-2.5-flash",
+                    "version": "8.3.4",
+                    "labels": [],
+                },
+            )
+            assert r_re2.status_code == 202
+            re2_id = r_re2.json()["job_id"]
+            re2_res = self._wait_for_completion(client, re2_id)
+            assert re2_res["metadata"] == {
+                "job_name": "mta-ops-cli-tests",
+                "team": "mta",
+                "tier": "t1",
+                "version": "8.3.4",
+                "labels": [],
+            }
+            # Original job still untouched!
+            assert (
+                client.get(f"/results/{sub_id}").json()["metadata"]["version"]
+                == "8.2.4"
+            )
+            assert client.get(f"/results/{sub_id}").json()["metadata"]["labels"] == [
+                "mta-8.2.4",
+                "repo-stage",
+            ]

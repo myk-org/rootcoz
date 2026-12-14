@@ -2245,8 +2245,11 @@ def _reconstruct_from_params(
         "team": params.get("team") or None,
         "tier": params.get("tier") or None,
         "version": params.get("version") or None,
-        "labels": params.get("labels", params.get("metadata_labels", [])),
     }
+    if "labels" in params and params["labels"] is not None:
+        unified_fields["labels"] = params["labels"]
+    elif "metadata_labels" in params and params["metadata_labels"] is not None:
+        unified_fields["labels"] = params["metadata_labels"]
     for jenkins_field in (
         "jenkins_url",
         "jenkins_user",
@@ -5766,21 +5769,24 @@ async def _auto_assign_metadata(
     extra_labels: list[str] | None = None,
     *,
     explicit: dict[str, str] | None = None,
+    labels_explicit: bool = False,
     actor: str = "",
     job_id: str = "",
 ) -> None:
-    """Best-effort metadata auto-assignment, label merge, and ingest audit."""
+    """Best-effort per-analysis metadata assignment and ingest audit."""
     rules = metadata_rules or []
     extras = extra_labels or []
     explicit_clean = {k: v for k, v in (explicit or {}).items() if v}
-    if not rules and not extras and not explicit_clean:
+    if not rules and not extras and not explicit_clean and not labels_explicit:
         return
     try:
-        assigned = await storage.auto_assign_job_metadata(
+        assigned = await storage.assign_result_metadata(
+            job_id,
             display_name,
             rules,
             extra_labels=extras or None,
             explicit=explicit_clean or None,
+            labels_explicit=labels_explicit,
         )
     except Exception:
         logger.warning(
@@ -6110,13 +6116,15 @@ def _apply_base_analysis_overrides(
     # Always persist peer_analysis_max_rounds so non-default values survive
     # re-analyze round-trips.
     params["peer_analysis_max_rounds"] = merged.peer_analysis_max_rounds
-    # Persist job metadata overrides & labels for resume/re-analyze round-trips
+    # Persist per-analysis metadata overrides & labels for resume/re-analyze
+    # round-trips (including explicit empty ``labels=[]`` so it stays distinct
+    # from omitted labels).
     for meta_key in ("team", "tier", "version"):
         meta_val = getattr(body, meta_key, None)
         if meta_val:
             params[meta_key] = meta_val
-    if body.labels:
-        params["labels"] = body.labels
+    if "labels" in body.model_fields_set or body.labels:
+        params["labels"] = list(body.labels)
 
 
 def _stamp_reanalysis_metadata(
@@ -6344,6 +6352,7 @@ async def _finish_ci_ingest(
     ingest_only: bool,
     source: CISource | None,
     explicit_metadata: dict[str, str] | None = None,
+    labels_explicit: bool = False,
     actor: str = "",
 ) -> None:
     """Persist fetched CI results and stop before AI when ingest_only."""
@@ -6401,6 +6410,7 @@ async def _finish_ci_ingest(
         metadata_rules,
         extra_labels=extra_labels,
         explicit=explicit_metadata,
+        labels_explicit=labels_explicit,
         actor=actor,
         job_id=job_id,
     )
@@ -6601,6 +6611,19 @@ async def _enqueue_ci_source_analysis(
     await save_result(
         job_id, initial_build_url, initial_status, initial_result, waiver=waiver_dict
     )
+    if not should_suffix:
+        # Persist per-analysis metadata immediately when the real job_name is
+        # already known so pending/running/waiting/failed runs display and
+        # filter on their own metadata. Completion is idempotent.
+        await _auto_assign_metadata(
+            _resolve_submitted_job_name(body, display_name),
+            persist_merged.metadata_rules,
+            extra_labels=body.labels or None,
+            explicit=_extract_explicit_metadata(body),
+            labels_explicit="labels" in body.model_fields_set,
+            actor=username,
+            job_id=job_id,
+        )
     notify_active_count_changed()
     notify_dashboard_changed()
 
@@ -6902,6 +6925,7 @@ async def _analyze_failures_or_exit(
     child_test_scopes: list[tuple[str, int, list[dict[str, Any]]]] | None = None,
     extra_labels: list[str] | None = None,
     explicit_metadata: dict[str, str] | None = None,
+    labels_explicit: bool = False,
     actor: str = "",
 ) -> tuple[list[Any], list[Any], int, list[CrossFailurePattern]] | None:
     """Resolve console-only / no-failure / junit analysis paths.
@@ -7007,6 +7031,7 @@ async def _analyze_failures_or_exit(
             merged.metadata_rules,
             extra_labels=extra_labels,
             explicit=explicit_metadata,
+            labels_explicit=labels_explicit,
             actor=actor,
             job_id=job_id,
         )
@@ -7274,6 +7299,7 @@ async def _process_ci_source_analysis(
         body.job_name or body.prow_job_name or display_name
     )  # updated from source_result.identity after fetch
     extra_labels = body.labels or None
+    labels_explicit = "labels" in body.model_fields_set
     explicit_metadata = _extract_explicit_metadata(body)
 
     try:
@@ -7348,6 +7374,7 @@ async def _process_ci_source_analysis(
                 ingest_only=ingest_only,
                 source=source,
                 explicit_metadata=explicit_metadata,
+                labels_explicit=labels_explicit,
                 actor=username,
             )
             return
@@ -7707,6 +7734,7 @@ async def _process_ci_source_analysis(
                     merged.metadata_rules,
                     extra_labels=extra_labels,
                     explicit=explicit_metadata,
+                    labels_explicit=labels_explicit,
                     actor=username,
                     job_id=job_id,
                 )
@@ -7748,6 +7776,7 @@ async def _process_ci_source_analysis(
             child_test_scopes=child_test_scopes,
             extra_labels=extra_labels,
             explicit_metadata=explicit_metadata,
+            labels_explicit=labels_explicit,
             actor=username,
         )
         if analysis_result_tuple is None:
@@ -7927,13 +7956,14 @@ async def _process_ci_source_analysis(
                 exc_info=True,
             )
 
-        # Auto-assign job metadata from request fields / rules / labels before
-        # flipping status to completed so dashboard filters see it immediately.
+        # Auto-assign per-analysis metadata from request fields / rules / labels
+        # before flipping status to completed so dashboard filters see it immediately.
         await _auto_assign_metadata(
             metadata_job_name,
             merged.metadata_rules,
             extra_labels=extra_labels,
             explicit=explicit_metadata,
+            labels_explicit=labels_explicit,
             actor=username,
             job_id=job_id,
         )
@@ -8352,6 +8382,7 @@ async def analyze_submitted_job(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    await _restore_stored_result_metadata(job_id, unified_fields)
     if stored.get("waiver") is not None:
         unified_fields["waiver"] = stored["waiver"]
     if body is not None:
@@ -8435,6 +8466,20 @@ async def analyze_submitted_job(
     return queued
 
 
+async def _restore_stored_result_metadata(
+    job_id: str, unified_fields: dict[str, Any]
+) -> None:
+    """Carry forward per-analysis ``result_metadata`` absent from stored params."""
+    stored_rm = await storage.get_result_metadata(job_id)
+    if not stored_rm:
+        return
+    for meta_key in ("team", "tier", "version"):
+        if meta_key not in unified_fields and stored_rm.get(meta_key):
+            unified_fields[meta_key] = stored_rm[meta_key]
+    if "labels" not in unified_fields and stored_rm.get("labels") is not None:
+        unified_fields["labels"] = list(stored_rm["labels"])
+
+
 def _unified_fields_from_stored_params(
     decrypted_params: dict[str, Any], analysis_type: str
 ) -> dict[str, Any]:
@@ -8515,6 +8560,7 @@ async def re_analyze(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    await _restore_stored_result_metadata(job_id, unified_fields)
     if stored.get("waiver") is not None:
         unified_fields["waiver"] = stored["waiver"]
     source_cls = CI_SOURCE_REGISTRY.get(analysis_type)
@@ -8879,16 +8925,14 @@ async def get_job_result(
         )
     # Attach tracked-in data per failure
     result["tracked_in"] = await storage.get_tracked_in_for_job(job_id)
-    # Attach job-level metadata (team, tier, version, labels) matching dashboard rows
+    # Attach effective metadata (per-analysis first, job_metadata fallback)
     job_name = (
         result["result"].get("job_name")
         if isinstance(result.get("result"), dict)
         else None
     )
-    result["metadata"] = (
-        await storage.get_job_metadata(job_name)
-        if isinstance(job_name, str) and job_name
-        else None
+    result["metadata"] = await storage.get_effective_result_metadata(
+        job_id, job_name if isinstance(job_name, str) and job_name else None
     )
     settings = get_settings()
     child_metadata: dict[str, dict[str, Any]] = {}
@@ -10360,17 +10404,40 @@ async def _fetch_declared_job_metadata(job_name: str) -> dict[str, Any] | None:
     return row if _has_declared_metadata_dimensions(row) else None
 
 
+async def _fetch_declared_result_metadata(
+    job_id: str | None, job_name: str | None
+) -> dict[str, Any] | None:
+    """Fetch an analysis's effective metadata if it declares any dimension, else None."""
+    try:
+        row = (
+            await storage.get_effective_result_metadata(job_id, job_name)
+            if job_id
+            else (await storage.get_job_metadata(job_name) if job_name else None)
+        )
+    except Exception:
+        logger.debug(
+            "Failed to fetch effective metadata for job_id='%s' job='%s'",
+            job_id,
+            job_name,
+            exc_info=True,
+        )
+        return None
+    return row if _has_declared_metadata_dimensions(row) else None
+
+
 async def _resolve_effective_job_metadata(
     child_job_name: str | None,
     parent_job_name: str | None,
     *,
+    job_id: str | None = None,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     """Return effective declared metadata, 1:1 with ``GET /results/{job_id}``.
 
     Child candidates check their DB ``job_metadata`` row first and fall back to
-    ``metadata-rules.yaml``; ``parent_job_name`` checks DB ``job_metadata``
-    only (matching ``result["metadata"]`` and dashboard rows).
+    ``metadata-rules.yaml``; the parent analysis resolves per-analysis
+    ``result_metadata`` first with ``job_metadata`` fallback (matching
+    ``result["metadata"]`` and dashboard rows).
     """
     child = (
         child_job_name if isinstance(child_job_name, str) and child_job_name else None
@@ -10388,8 +10455,8 @@ async def _resolve_effective_job_metadata(
         matched = _resolve_declared_metadata_for_job(child, None, rules)
         if matched is not None:
             return matched
-    if parent:
-        row = await _fetch_declared_job_metadata(parent)
+    if job_id or parent:
+        row = await _fetch_declared_result_metadata(job_id, parent)
         if row is not None:
             return row
     return {}
@@ -15990,7 +16057,7 @@ async def _build_export_context(
     # it must not shadow the parent's team, so the fallback keys on the
     # dimensions themselves.
     job_metadata = await _resolve_effective_job_metadata(
-        child_job_name, parent_job_name, settings=settings
+        child_job_name, parent_job_name, job_id=job_id, settings=settings
     )
 
     # Build history classifications, tracked-in links, and reviewer data
@@ -24538,6 +24605,15 @@ async def get_filter_facets() -> dict[str, Any]:
     return {"facets": facets}
 
 
+@app.get(
+    "/api/filters/metadata-options",
+    operation_id="getFilterMetadataOptions",
+)
+async def get_filter_metadata_options() -> dict[str, list[str]]:
+    """Return distinct filter options across per-analysis and job-level metadata."""
+    return await storage.get_filter_metadata_options()
+
+
 @app.get("/api/jobs/metadata", operation_id="listJobsMetadata")
 async def list_jobs_metadata(
     team: Annotated[list[str] | None, Query()] = None,
@@ -24924,12 +25000,11 @@ async def api_dashboard_filtered(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     jobs = result["jobs"]
 
-    metadata_by_name = await storage.get_job_metadata_bulk(
-        [job.get("job_name", "") for job in jobs]
+    metadata_by_id = await storage.get_effective_result_metadata_bulk(
+        [(job.get("job_id", ""), job.get("job_name", "")) for job in jobs]
     )
     for job in jobs:
-        jn = job.get("job_name", "")
-        job["metadata"] = metadata_by_name.get(jn, None)
+        job["metadata"] = metadata_by_id.get(job.get("job_id", ""), None)
 
     return {"jobs": jobs, "total": result["total"]}
 
