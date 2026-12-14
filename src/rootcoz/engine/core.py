@@ -1468,6 +1468,19 @@ _LEGACY_NORMALIZE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+# Slash-format timestamps: Ginkgo ("12/14/26 05:11:06.7", "12/14/26 05:46:59.942"),
+# MM/DD/YYYY HH:MM:SS(.frac), and Go log.LstdFlags ("2026/12/14 05:11:06(.frac)").
+# Uses calendar/clock ranges, same-line whitespace, and non-path/non-word
+# boundaries so file paths and numeric ratios are left untouched.
+_SLASH_TIMESTAMP_PATTERN = re.compile(
+    r"(?<![/\w])"
+    r"(?:(?:0[1-9]|1[0-2])/(?:0[1-9]|[12]\d|3[01])/(?:\d{4}|\d{2})"
+    r"|\d{4}/(?:0[1-9]|1[0-2])/(?:0[1-9]|[12]\d|3[01]))"
+    r"[ \t]+(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?"
+    r"(?![/\w]|\.\d)"
+)
+
+
 # Pre-compiled patterns for signature normalization.
 # Strips run-specific data so the same underlying failure produces identical hashes.
 _NORMALIZE_PATTERNS: list[
@@ -1498,8 +1511,9 @@ _NORMALIZE_PATTERNS: list[
         ),
         "<TIMESTAMP>",
     ),
-    # Date-time with spaces: 2026-05-31 06:50:48 or May 31 2026 / 31 May 2026
+    # Date-time with spaces: 2026-05-31 06:50:48 or slash-format timestamps
     (re.compile(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?"), "<TIMESTAMP>"),
+    (_SLASH_TIMESTAMP_PATTERN, "<TIMESTAMP>"),
     (
         re.compile(
             r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{4}"
