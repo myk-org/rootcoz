@@ -8314,6 +8314,11 @@ class TestResumeWaitingJobs:
                 new_callable=AsyncMock,
                 return_value={"status": "waiting"},
             ),
+            patch(
+                "rootcoz.main.storage.get_result_metadata",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
         ):
             await _resume_waiting_jobs(waiting_jobs)
             # asyncio.create_task wraps the coroutine; give it a tick to start

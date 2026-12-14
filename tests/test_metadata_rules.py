@@ -1271,10 +1271,65 @@ class TestAnalyzeAndSubmitMetadataAPI:
             )
             assert r_clr_run.status_code == 202
             self._wait_for_completion(client, clr_id)
-            assert asyncio.run(storage.get_result_metadata(clr_id)) is None
+            clr_rm = asyncio.run(storage.get_result_metadata(clr_id))
+            assert clr_rm is not None and (
+                clr_rm["team"],
+                clr_rm["tier"],
+                clr_rm["version"],
+                clr_rm["labels"],
+            ) == (None, None, None, None)
             assert (
                 client.get(f"/results/{clr_id}").json()["metadata"]["version"] == "1.0"
             )
+
+            # 3b. Clearing a rule-supplied version on in-place analyze must STAY cleared
+            #     on a subsequent re-analyze (never re-applying metadata-rules.yaml).
+            rules_file.write_text(
+                "metadata_rules:\n  - pattern: 'rule-ver-*'\n    version: '9.1.0'\n",
+                encoding="utf-8",
+            )
+            if hasattr(settings, "_metadata_rules_cache"):
+                delattr(settings, "_metadata_rules_cache")
+
+            r_rv = client.post(
+                "/submit",
+                json={
+                    "type": "raw",
+                    "name": "rule-ver-clear",
+                    "failures": [{"test_name": "t1", "error_message": "e"}],
+                },
+            )
+            assert r_rv.status_code == 202
+            rv_id = r_rv.json()["job_id"]
+            assert self._wait_for_completion(client, rv_id)["status"] == "completed"
+            assert (
+                client.get(f"/results/{rv_id}").json()["metadata"]["version"] == "9.1.0"
+            )
+
+            r_rv_clr = client.post(
+                f"/results/{rv_id}/analyze",
+                json={
+                    "ai_provider": "gemini",
+                    "ai_model": "gemini-2.5-flash",
+                    "version": None,
+                },
+            )
+            assert r_rv_clr.status_code == 202
+            self._wait_for_completion(client, rv_id)
+            assert client.get(f"/results/{rv_id}").json()["metadata"] is None
+
+            r_rv_rerun = client.post(
+                f"/re-analyze/{rv_id}",
+                json={"ai_provider": "gemini", "ai_model": "gemini-2.5-flash"},
+            )
+            assert r_rv_rerun.status_code == 202
+            rv_rerun_id = r_rv_rerun.json()["job_id"]
+            self._wait_for_completion(client, rv_rerun_id)
+            assert client.get(f"/results/{rv_rerun_id}").json()["metadata"] is None
+            dash_v91 = client.get(
+                "/api/dashboard/filtered", params={"version": "9.1.0"}
+            ).json()
+            assert rv_rerun_id not in {j["job_id"] for j in dash_v91["jobs"]}
 
             # 4. Deleted run guard: assign_result_metadata on a deleted job_id is a no-op.
             assert client.delete(f"/results/{rules_id}").status_code == 200

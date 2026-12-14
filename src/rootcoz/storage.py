@@ -14141,7 +14141,11 @@ def _merge_result_and_job_metadata(
       suppresses ``jm["labels"]``), else falls back to ``jm["labels"]``.
     - Returns ``None`` when neither row exists.
     """
-    if rm is None and jm is None:
+    rm_has_value = rm is not None and (
+        any(rm.get(f) is not None for f in _METADATA_SCALAR_FIELDS)
+        or rm.get("labels") is not None
+    )
+    if not rm_has_value and jm is None:
         return None
     resolved_job_name = job_name or (jm.get("job_name", "") if jm is not None else "")
     scalars: dict[str, str | None] = {}
@@ -14226,13 +14230,17 @@ async def _write_result_metadata_if_live(
     scalars: dict[str, str | None],
     resolved_labels: list[str] | None,
     candidate_sources: dict[str, str],
+    *,
+    delete_when_empty: bool = True,
 ) -> dict[str, Any] | None:
     """Atomically upsert or delete ``result_metadata`` when ``results[job_id]`` exists.
 
     Refuses to write when ``results[job_id]`` was already deleted (preventing
-    stale filter options from outliving deleted runs). Deletes any existing
-    ``result_metadata`` row when all four fields resolve to ``None`` (so
-    clearing overrides or shedding provisional rule values takes effect).
+    stale filter options from outliving deleted runs). When *delete_when_empty*
+    is True (ingest), deletes any existing ``result_metadata`` row when all four
+    fields resolve to ``None``; when False (replay snapshot), persists an
+    all-NULL snapshot row so subsequent reruns remember the deliberate clear
+    instead of re-applying ``metadata-rules.yaml``.
     """
     has_any_value = (
         any(scalars[f] is not None for f in _METADATA_SCALAR_FIELDS)
@@ -14258,7 +14266,7 @@ async def _write_result_metadata_if_live(
                 _result_metadata_row_to_dict(rm_row) if rm_row is not None else None
             )
 
-            if not has_any_value:
+            if delete_when_empty and not has_any_value:
                 if existing_rm is None:
                     await db.rollback()
                     return None
@@ -14448,7 +14456,12 @@ async def apply_result_metadata_snapshot(
         if key in (*_METADATA_SCALAR_FIELDS, "labels")
     }
     return await _write_result_metadata_if_live(
-        job_id, job_name, scalars, resolved_labels, candidate_sources
+        job_id,
+        job_name,
+        scalars,
+        resolved_labels,
+        candidate_sources,
+        delete_when_empty=False,
     )
 
 
