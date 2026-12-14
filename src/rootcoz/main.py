@@ -5141,7 +5141,7 @@ async def _match_and_auto_review_failures(
     """
     reviewed = 0
     total = 0
-    result_cache: dict[str, dict[str, Any] | None] = {}
+    result_cache: dict[str, storage.HistoricalFailureIndex | None] = {}
 
     for failure in failures:
         total += 1

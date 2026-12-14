@@ -1500,11 +1500,13 @@ def _normalize_slash_timestamp(match: re.Match[str]) -> str:
     return "<TIMESTAMP>"
 
 
-# Pre-compiled patterns for signature normalization.
-# Strips run-specific data so the same underlying failure produces identical hashes.
-_NORMALIZE_PATTERNS: list[
-    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
-] = [
+# Frozen pre-#799 v2 normalization rules, split at the slash-timestamp slot so
+# no regex is duplicated. Never edit either tuple -- future rules belong in
+# _NORMALIZE_PATTERNS only, keeping console_sha256 anchors and pre-#799
+# historical v2 verification permanently frozen.
+_PRE_SLASH_RULES_HEAD: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
     # HTTP response header lines: "Date: Sun, 31 May 2026 06:50:48 GMT",
     # "Content-Length: 812", "X-Request-Id: 9c1f...". Must run before the date
     # rules below, otherwise the date part is replaced and the time-of-day
@@ -1530,9 +1532,13 @@ _NORMALIZE_PATTERNS: list[
         ),
         "<TIMESTAMP>",
     ),
-    # Date-time with spaces: 2026-05-31 06:50:48 or slash-format timestamps
+    # Date-time with spaces: 2026-05-31 06:50:48
     (re.compile(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?"), "<TIMESTAMP>"),
-    (_SLASH_TIMESTAMP_PATTERN, _normalize_slash_timestamp),
+)
+
+_PRE_SLASH_RULES_TAIL: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
     (
         re.compile(
             r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{4}"
@@ -1563,13 +1569,22 @@ _NORMALIZE_PATTERNS: list[
     (re.compile(r"\b0[xX][0-9a-fA-F]{6,}\b"), "<PTR>"),
     # Bare long hex tokens: heap/object addresses, 7f3c8a1b2c40, commit SHAs.
     (re.compile(r"\b[0-9a-fA-F]{12,}\b"), "<HEX>"),
-]
+)
 
-# Pre-#799 v2 rules (identical to _NORMALIZE_PATTERNS without the slash-timestamp
-# rule). Used by on-demand historical v2 resolution and console-only anchors.
-_PRE_SLASH_NORMALIZE_PATTERNS: list[
+_PRE_SLASH_NORMALIZE_PATTERNS: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = _PRE_SLASH_RULES_HEAD + _PRE_SLASH_RULES_TAIL
+
+
+# Pre-compiled patterns for signature normalization.
+# Strips run-specific data so the same underlying failure produces identical hashes.
+_NORMALIZE_PATTERNS: list[
     tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
-] = [entry for entry in _NORMALIZE_PATTERNS if entry[0] is not _SLASH_TIMESTAMP_PATTERN]
+] = [
+    *_PRE_SLASH_RULES_HEAD,
+    (_SLASH_TIMESTAMP_PATTERN, _normalize_slash_timestamp),
+    *_PRE_SLASH_RULES_TAIL,
+]
 
 
 def normalize_for_signature(text: str) -> str:
@@ -1605,7 +1620,7 @@ def normalize_pre_slash_for_signature(text: str) -> str:
 
 
 def _hash_normalized(
-    error_message: str, stack_trace: str, patterns: list[tuple[Any, Any]]
+    error_message: str, stack_trace: str, patterns: Sequence[tuple[Any, Any]]
 ) -> str:
     """Apply *patterns* to both texts and hash the joined result."""
     texts = []

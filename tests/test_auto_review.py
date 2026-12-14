@@ -1090,6 +1090,146 @@ class TestSignatureV2StorageAndDualWrite:
             _dual_row(rerun_legacy) | {"error": rerun_legacy.error_message},
         )
 
+        # 4. Malformed historical payload (non-list failures) degrades cleanly
+        #    without aborting lookups, and pre-indexed result_cache stores O(1)
+        #    (test_name, child_job_name) buckets.
+        async with aiosqlite.connect(db) as conn:
+            await conn.execute(
+                "INSERT INTO results (job_id, status, result_json) "
+                "VALUES ('job-bad-shape', 'completed', ?)",
+                (json.dumps({"failures": 1, "child_job_analyses": 2}),),
+            )
+            await conn.commit()
+        cache: dict[str, storage.HistoricalFailureIndex | None] = {}
+        assert (
+            await storage.resolve_historical_v2_signatures(
+                "job-bad-shape",
+                ginkgo_prev_a.test_name,
+                stored_sigs=({"error_signature_v2": old_v2_a},),
+                result_cache=cache,
+            )
+            == []
+        )
+        assert await storage.resolve_historical_v2_signatures(
+            "job-pre799",
+            ginkgo_prev_a.test_name,
+            stored_sigs=(
+                {"error_signature": anchor_a, "error_signature_v2": old_v2_a},
+            ),
+            result_cache=cache,
+        ) == [get_failure_signature(ginkgo_prev_a)]
+        assert (ginkgo_prev_a.test_name, "") in (cache["job-pre799"] or {})
+
+        # 5. Unsigned legacy wildcard child override spanning two child builds
+        #    that shared old_v2 (#12/14/26 + hex1 vs #13/14/26 + hex2) must
+        #    fail closed so the unchanged sibling vetoes partial carry-forward.
+        wc_valid = _ft(
+            "Failed #12/14/26 05:11:06 111111111111", "at w.go:1", "test_wc_ambig"
+        )
+        wc_invalid = _ft(
+            "Failed #13/14/26 05:11:06 222222222222", "at w.go:1", "test_wc_ambig"
+        )
+        wc_old_v2 = compute_pre_slash_signature(
+            wc_valid.error_message, wc_valid.stack_trace
+        )
+        assert wc_old_v2 == compute_pre_slash_signature(
+            wc_invalid.error_message, wc_invalid.stack_trace
+        )
+        wc_anchor_valid = get_legacy_signature(wc_valid)
+        wc_anchor_invalid = get_legacy_signature(wc_invalid)
+        assert wc_anchor_valid != wc_anchor_invalid
+
+        wc_payload = {
+            "job_name": "my-job",
+            "build_number": 200,
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "wc-child",
+                    "build_number": 1,
+                    "failures": [
+                        {
+                            "test_name": "test_wc_ambig",
+                            "error": wc_valid.error_message,
+                            "stack_trace": wc_valid.stack_trace,
+                            "error_signature": wc_anchor_valid,
+                            "error_signature_v2": wc_old_v2,
+                        }
+                    ],
+                },
+                {
+                    "job_name": "wc-child",
+                    "build_number": 2,
+                    "failures": [
+                        {
+                            "test_name": "test_wc_ambig",
+                            "error": wc_invalid.error_message,
+                            "stack_trace": wc_invalid.stack_trace,
+                            "error_signature": wc_anchor_invalid,
+                            "error_signature_v2": wc_old_v2,
+                        }
+                    ],
+                },
+            ],
+        }
+        async with aiosqlite.connect(db) as conn:
+            await conn.execute(
+                "INSERT INTO results (job_id, status, result_json) "
+                "VALUES ('job-wc-old', 'completed', ?)",
+                (json.dumps(wc_payload),),
+            )
+            await conn.execute(
+                "INSERT INTO test_classifications "
+                "(job_id, test_name, job_name, parent_job_name, child_build_number, "
+                "classification, created_by, error_signature, error_signature_v2) "
+                "VALUES ('job-wc-old', 'test_wc_ambig', 'wc-child', 'my-job', 0, "
+                "'PRODUCT BUG', 'alice', '', NULL)"
+            )
+            await conn.commit()
+        for f, anc, cb in (
+            (wc_valid, wc_anchor_valid, 1),
+            (wc_invalid, wc_anchor_invalid, 2),
+        ):
+            await _seed_history(
+                db,
+                "job-wc-old",
+                "test_wc_ambig",
+                error_message=f.error_message,
+                error_signature=anc,
+                error_signature_v2=wc_old_v2,
+                child_job_name="wc-child",
+                child_build_number=cb,
+                review_username=None,
+            )
+        wc_rerun = _ft(
+            "Failed #12/15/26 09:00:00 333333333333", "at w.go:1", "test_wc_ambig"
+        )
+        assert (
+            await storage.carry_forward_user_overrides(
+                "job-wc-new",
+                {
+                    "job_name": "my-job",
+                    "build_number": 201,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "wc-child",
+                            "build_number": 3,
+                            "failures": [
+                                _dual_row(wc_rerun)
+                                | {
+                                    "test_name": "test_wc_ambig",
+                                    "error": wc_rerun.error_message,
+                                    "stack_trace": wc_rerun.stack_trace,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            == 0
+        )
+
     @pytest.mark.parametrize(
         "console_text",
         [
