@@ -31,6 +31,7 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, get_args
@@ -6106,14 +6107,21 @@ def _iter_all_failures(
     depth-first through ``failed_children``. Items are yielded as stored —
     callers type-check. The scope is what a review override resolves against.
     """
-    for failure in result_data.get("failures") or []:
-        yield failure, "", 0
+    if not isinstance(result_data, dict):
+        return
+
+    top_failures = result_data.get("failures")
+    if isinstance(top_failures, list):
+        for failure in top_failures:
+            yield failure, "", 0
 
     for child in _iter_child_analyses(result_data):
         child_job = str(child.get("job_name") or "")
         child_build = child.get("build_number") or 0
-        for failure in child.get("failures") or []:
-            yield failure, child_job, child_build
+        child_failures = child.get("failures")
+        if isinstance(child_failures, list):
+            for failure in child_failures:
+                yield failure, child_job, child_build
 
 
 def count_all_failures(result_data: dict[str, Any]) -> int:
@@ -6474,6 +6482,291 @@ def previous_analysis_matches(previous: Any, failure: Any) -> bool:
     return bool(left_message) and left_message == _message_signature(failure)
 
 
+def _record_bucket_entry[K](
+    mapping: dict[K, tuple[set[str], bool]],
+    key: K,
+    eff_v2: str,
+    changed: bool,
+) -> None:
+    existing = mapping.get(key)
+    if existing is None:
+        mapping[key] = ({eff_v2}, changed)
+    else:
+        existing[0].add(eff_v2)
+        if changed and not existing[1]:
+            mapping[key] = (existing[0], True)
+
+
+@dataclass(slots=True)
+class _HistoricalBucket:
+    """Pre-indexed effective v2 hashes for one ``(test_name, child_job_name)`` bucket."""
+
+    by_build_v2_anchor: dict[tuple[int, str, str], tuple[set[str], bool]] = (
+        dataclass_field(default_factory=dict)
+    )
+    by_build_v2: dict[tuple[int, str], tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    by_v2_anchor: dict[tuple[str, str], tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    by_v2: dict[str, tuple[set[str], bool]] = dataclass_field(default_factory=dict)
+    by_build_all: dict[int, tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    all_effective: set[str] = dataclass_field(default_factory=set)
+    any_changed: bool = False
+
+    def add(
+        self, build: int, stored_v2: str, anchor: str, eff_v2: str, changed: bool
+    ) -> None:
+        self.all_effective.add(eff_v2)
+        if changed:
+            self.any_changed = True
+        _record_bucket_entry(
+            self.by_build_v2_anchor, (build, stored_v2, anchor), eff_v2, changed
+        )
+        _record_bucket_entry(self.by_build_v2, (build, stored_v2), eff_v2, changed)
+        _record_bucket_entry(self.by_v2_anchor, (stored_v2, anchor), eff_v2, changed)
+        _record_bucket_entry(self.by_v2, stored_v2, eff_v2, changed)
+        _record_bucket_entry(self.by_build_all, build, eff_v2, changed)
+
+
+HistoricalFailureIndex = dict[tuple[str, str], _HistoricalBucket]
+# Cap per-pass historical index caches (auto-review and carry-forward) so a
+# wide rerun mismatching many distinct prior builds keeps O(1) memory even
+# under max_concurrent_analyses while still reusing hot shared pipeline jobs.
+_HISTORICAL_CACHE_MAX_JOBS = 16
+
+
+def _row_child_build_number(row: Any) -> int:
+    """Read ``child_build_number`` from a dict, sqlite3/aiosqlite Row, or model."""
+    if isinstance(row, dict):
+        value = row.get("child_build_number", 0)
+    elif hasattr(row, "keys"):
+        try:
+            value = row["child_build_number"]
+        except IndexError, KeyError:
+            value = 0
+    else:
+        value = getattr(row, "child_build_number", 0)
+    return _coerce_sqlite_build_number(value)
+
+
+def _decode_and_index_historical_failures(
+    raw_result_json: bytes | bytearray | str | None,
+    job_id: str,
+) -> HistoricalFailureIndex | None:
+    """Decode *raw_result_json*, compute each entry's effective v2 hash once, and index by scope.
+
+    Runs off the event loop via ``asyncio.to_thread`` so decoding, regex
+    normalization, and SHA-256 hashing happen at most once per stored payload
+    entry and never block concurrent requests.
+    """
+    result_data = parse_result_json_lenient(raw_result_json, job_id=job_id)
+    if not result_data:
+        return None
+
+    from rootcoz.engine.core import compute_pre_slash_signature, compute_signature
+
+    indexed: HistoricalFailureIndex = {}
+    for failure, f_child_job, f_child_build in _iter_all_failures(result_data):
+        if not isinstance(failure, dict):
+            continue
+        tname = failure.get("test_name")
+        if not isinstance(tname, str) or not tname:
+            continue
+        f_v2 = _signature_field(failure, "error_signature_v2")
+        if not f_v2:
+            continue
+        f_anchor = _signature_field(failure, "error_signature")
+        f_build = _coerce_sqlite_build_number(f_child_build)
+
+        err = failure.get("error")
+        trace = failure.get("stack_trace")
+        err_str = err if isinstance(err, str) else ""
+        trace_str = trace if isinstance(trace, str) else ""
+        eff_v2 = f_v2
+        changed = False
+        # No rule before _SLASH_TIMESTAMP_PATTERN introduces '/', so skipping
+        # slash-free inputs is sound even across rule interactions.
+        if "/" in err_str or "/" in trace_str:
+            new_v2 = compute_signature(err_str, trace_str)
+            if new_v2 != f_v2 and f_v2 == compute_pre_slash_signature(
+                err_str, trace_str
+            ):
+                eff_v2 = new_v2
+                changed = True
+
+        bucket = indexed.get((tname, f_child_job))
+        if bucket is None:
+            bucket = _HistoricalBucket()
+            indexed[(tname, f_child_job)] = bucket
+        bucket.add(f_build, f_v2, f_anchor, eff_v2, changed)
+    return indexed
+
+
+async def resolve_historical_v2_signatures(
+    job_id: str,
+    test_name: str,
+    *,
+    child_job_name: str = "",
+    child_build_number: int = 0,
+    stored_sigs: Sequence[Any] = (),
+    db: aiosqlite.Connection | None = None,
+    result_cache: dict[str, HistoricalFailureIndex | None] | None = None,
+) -> list[str]:
+    """Recompute the current-rules v2 hash on demand for a pre-#799 v2 candidate.
+
+    Reads, hashes, and indexes the candidate job's stored ``results.result_json``
+    once off the event loop (cached per ``job_id`` for O(1) lookups) without
+    rewriting any stored rows.
+
+    Returns ``[new_v2]`` only when:
+    - Every supplied candidate signature source resolves to the same single
+      effective current v2 hash for its exact build and anchor (missing builds,
+      anchorless entries when an anchor is expected, or unchanged siblings veto
+      partial wildcard matches so ambiguous overrides fail closed), and
+    - At least one matched entry genuinely changed from its pre-#799 v2 hash
+      under the slash-timestamp rule.
+    """
+    if not job_id or not test_name:
+        return []
+    sigs = list(stored_sigs)
+    if sigs and not all(_signature_field(s, "error_signature_v2") for s in sigs):
+        return []
+
+    if result_cache is not None and job_id in result_cache:
+        indexed = result_cache.pop(job_id)
+        result_cache[job_id] = indexed
+    else:
+        if db is not None:
+            cursor = await db.execute(
+                "SELECT result_json FROM results WHERE job_id = ?", (job_id,)
+            )
+            row = await cursor.fetchone()
+        else:
+            async with _connect_db() as conn:
+                cursor = await conn.execute(
+                    "SELECT result_json FROM results WHERE job_id = ?", (job_id,)
+                )
+                row = await cursor.fetchone()
+        raw_json = row["result_json"] if row else None
+        indexed = (
+            await asyncio.to_thread(
+                _decode_and_index_historical_failures, raw_json, job_id
+            )
+            if raw_json is not None
+            else None
+        )
+        if result_cache is not None:
+            while len(result_cache) >= _HISTORICAL_CACHE_MAX_JOBS:
+                result_cache.pop(next(iter(result_cache)))
+            result_cache[job_id] = indexed
+
+    if not indexed:
+        return []
+
+    bucket = indexed.get((test_name, child_job_name))
+    if bucket is None:
+        return []
+
+    effective_v2s: set[str] = set()
+    any_changed = False
+
+    if sigs:
+        seen_sources: set[tuple[int, str, str]] = set()
+        for src in sigs:
+            src_v2 = _signature_field(src, "error_signature_v2")
+            src_anchor = _signature_field(src, "error_signature")
+            if not child_job_name:
+                req_build = 0
+                exact_build = True
+            else:
+                src_build = _row_child_build_number(src)
+                req_build = src_build if src_build > 0 else child_build_number
+                exact_build = req_build > 0
+            source_key = (req_build if exact_build else -1, src_v2, src_anchor)
+            if source_key in seen_sources:
+                continue
+            seen_sources.add(source_key)
+
+            if exact_build and src_anchor:
+                hit = bucket.by_build_v2_anchor.get((req_build, src_v2, src_anchor))
+            elif exact_build:
+                hit = bucket.by_build_v2.get((req_build, src_v2))
+            elif src_anchor:
+                hit = bucket.by_v2_anchor.get((src_v2, src_anchor))
+            else:
+                hit = bucket.by_v2.get(src_v2)
+
+            if hit is None:
+                # Preserve the stored v2 so a missing build or anchor mismatch
+                # vetoes a partial wildcard match instead of being ignored.
+                effective_v2s.add(src_v2)
+            else:
+                effective_v2s.update(hit[0])
+                any_changed = any_changed or hit[1]
+    elif not child_job_name:
+        hit = bucket.by_build_all.get(0)
+        if hit is not None:
+            effective_v2s.update(hit[0])
+            any_changed = hit[1]
+    elif child_build_number > 0:
+        hit = bucket.by_build_all.get(child_build_number)
+        if hit is not None:
+            effective_v2s.update(hit[0])
+            any_changed = hit[1]
+    else:
+        effective_v2s.update(bucket.all_effective)
+        any_changed = bucket.any_changed
+
+    if len(effective_v2s) != 1 or not any_changed:
+        return []
+    return [next(iter(effective_v2s))]
+
+
+async def previous_analysis_matches_async(
+    previous: Any,
+    failure: Any,
+    *,
+    test_name: str,
+    child_job_name: str = "",
+    result_cache: dict[str, HistoricalFailureIndex | None] | None = None,
+) -> bool:
+    """Async counterpart to :func:`previous_analysis_matches` with on-demand v2 refresh.
+
+    Fast-paths through :func:`previous_analysis_matches` (zero extra DB reads
+    whenever stored hashes match or a pre-v2 row matches via message fallback).
+    Only when *previous* carries a v2 hash that disagreed with *failure* does it
+    check *previous*'s own stored payload for a pre-#799 slash-timestamp hash.
+    """
+    if previous_analysis_matches(previous, failure):
+        return True
+    if not _signature_field(previous, "error_signature_v2"):
+        return False
+    if not _signature_field(failure, "error_signature_v2"):
+        return False
+    prev_job_id = _signature_field(previous, "job_id")
+    prev_child_job = _signature_field(previous, "child_job_name") or child_job_name
+    raw_build = (
+        previous.get("child_build_number", 0)
+        if isinstance(previous, dict)
+        else getattr(previous, "child_build_number", 0)
+    )
+    recomputed = await resolve_historical_v2_signatures(
+        prev_job_id,
+        test_name,
+        child_job_name=prev_child_job,
+        child_build_number=_coerce_sqlite_build_number(raw_build),
+        stored_sigs=(previous,),
+        result_cache=result_cache,
+    )
+    return any(
+        signatures_match({"error_signature_v2": sig}, failure) for sig in recomputed
+    )
+
+
 async def find_matching_previous_analysis(
     job_name: str,
     test_name: str,
@@ -6524,7 +6817,8 @@ async def find_matching_previous_analysis(
         cursor = await db.execute(
             "SELECT fh.job_id, fh.build_number, fh.build_id, fh.error_signature, "
             "fh.error_signature_v2, fh.error_message, "
-            "fh.classification, fh.pattern, fh.analyzed_at "
+            "fh.classification, fh.pattern, fh.analyzed_at, "
+            "fh.child_job_name, fh.child_build_number "
             "FROM failure_history fh "
             "WHERE fh.job_name = ? AND fh.test_name = ? AND fh.job_id != ? "
             "AND fh.child_job_name = ? "
@@ -7109,6 +7403,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
         pending_inserts: list[
             tuple[str, str, str, str, str, str, str, int, str, str | None]
         ] = []
+        result_cache: dict[str, HistoricalFailureIndex | None] = {}
 
         for (
             failure_group,
@@ -7152,7 +7447,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                         candidate["child_build_number"] or 0,
                     )
                     fh_cursor = await db.execute(
-                        "SELECT error_signature, error_signature_v2 "
+                        "SELECT error_signature, error_signature_v2, child_build_number "
                         "FROM failure_history "
                         f"WHERE job_id = ? AND test_name = ?{cand_child_sql} "
                         "ORDER BY analyzed_at DESC, id DESC",
@@ -7175,6 +7470,28 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                     ),
                     None,
                 )
+                if matched_failure is None and any(
+                    _signature_field(f, "error_signature_v2") for f in failure_group
+                ):
+                    recomputed_v2s = await resolve_historical_v2_signatures(
+                        candidate["job_id"],
+                        test_name,
+                        child_job_name=candidate["job_name"] or "",
+                        child_build_number=candidate["child_build_number"] or 0,
+                        stored_sigs=candidate_sig_sources,
+                        db=db,
+                        result_cache=result_cache,
+                    )
+                    if len(recomputed_v2s) == 1:
+                        refreshed = {"error_signature_v2": recomputed_v2s[0]}
+                        matched_failure = next(
+                            (
+                                f
+                                for f in failure_group
+                                if signatures_match(refreshed, f)
+                            ),
+                            None,
+                        )
                 if matched_failure is not None:
                     matched_row = candidate
                     break
