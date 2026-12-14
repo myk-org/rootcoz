@@ -2256,6 +2256,20 @@ class TestAutoReviewMatchingFailures:
             for r in reviews.values()
         )
 
+        # Historical cache evicts LRU entries once it reaches its cap.
+        bounded_cache: dict[str, storage.HistoricalFailureIndex | None] = {}
+        total_jobs = storage._HISTORICAL_CACHE_MAX_JOBS + 4
+        for idx in range(total_jobs):
+            await storage.resolve_historical_v2_signatures(
+                f"missing-job-{idx}",
+                "test_any",
+                stored_sigs=({"error_signature_v2": "v2-hash"},),
+                result_cache=bounded_cache,
+            )
+        assert len(bounded_cache) == storage._HISTORICAL_CACHE_MAX_JOBS
+        assert "missing-job-0" not in bounded_cache
+        assert f"missing-job-{total_jobs - 1}" in bounded_cache
+
     @patch("rootcoz.main.logger")
     async def test_auto_push_reportportal_when_all_reviewed_logs_system_user(
         self, mock_logger, db: Path

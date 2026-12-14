@@ -6533,6 +6533,10 @@ class _HistoricalBucket:
 
 
 HistoricalFailureIndex = dict[tuple[str, str], _HistoricalBucket]
+# Cap per-pass historical index caches (auto-review and carry-forward) so a
+# wide rerun mismatching many distinct prior builds keeps O(1) memory even
+# under max_concurrent_analyses while still reusing hot shared pipeline jobs.
+_HISTORICAL_CACHE_MAX_JOBS = 16
 
 
 def _row_child_build_number(row: Any) -> int:
@@ -6633,7 +6637,8 @@ async def resolve_historical_v2_signatures(
         return []
 
     if result_cache is not None and job_id in result_cache:
-        indexed = result_cache[job_id]
+        indexed = result_cache.pop(job_id)
+        result_cache[job_id] = indexed
     else:
         if db is not None:
             cursor = await db.execute(
@@ -6655,6 +6660,8 @@ async def resolve_historical_v2_signatures(
             else None
         )
         if result_cache is not None:
+            while len(result_cache) >= _HISTORICAL_CACHE_MAX_JOBS:
+                result_cache.pop(next(iter(result_cache)))
             result_cache[job_id] = indexed
 
     if not indexed:
