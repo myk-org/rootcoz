@@ -31,6 +31,7 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, get_args
@@ -6481,17 +6482,89 @@ def previous_analysis_matches(previous: Any, failure: Any) -> bool:
     return bool(left_message) and left_message == _message_signature(failure)
 
 
-HistoricalFailureIndex = dict[tuple[str, str], list[tuple[int, dict[str, Any]]]]
+def _record_bucket_entry[K](
+    mapping: dict[K, tuple[set[str], bool]],
+    key: K,
+    eff_v2: str,
+    changed: bool,
+) -> None:
+    existing = mapping.get(key)
+    if existing is None:
+        mapping[key] = ({eff_v2}, changed)
+    else:
+        existing[0].add(eff_v2)
+        if changed and not existing[1]:
+            mapping[key] = (existing[0], True)
+
+
+@dataclass(slots=True)
+class _HistoricalBucket:
+    """Pre-indexed effective v2 hashes for one ``(test_name, child_job_name)`` bucket."""
+
+    by_build_v2_anchor: dict[tuple[int, str, str], tuple[set[str], bool]] = (
+        dataclass_field(default_factory=dict)
+    )
+    by_build_v2: dict[tuple[int, str], tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    by_v2_anchor: dict[tuple[str, str], tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    by_v2: dict[str, tuple[set[str], bool]] = dataclass_field(default_factory=dict)
+    by_build_all: dict[int, tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    all_effective: set[str] = dataclass_field(default_factory=set)
+    any_changed: bool = False
+
+    def add(
+        self, build: int, stored_v2: str, anchor: str, eff_v2: str, changed: bool
+    ) -> None:
+        self.all_effective.add(eff_v2)
+        if changed:
+            self.any_changed = True
+        _record_bucket_entry(
+            self.by_build_v2_anchor, (build, stored_v2, anchor), eff_v2, changed
+        )
+        _record_bucket_entry(self.by_build_v2, (build, stored_v2), eff_v2, changed)
+        _record_bucket_entry(self.by_v2_anchor, (stored_v2, anchor), eff_v2, changed)
+        _record_bucket_entry(self.by_v2, stored_v2, eff_v2, changed)
+        _record_bucket_entry(self.by_build_all, build, eff_v2, changed)
+
+
+HistoricalFailureIndex = dict[tuple[str, str], _HistoricalBucket]
+
+
+def _row_child_build_number(row: Any) -> int:
+    """Read ``child_build_number`` from a dict, sqlite3/aiosqlite Row, or model."""
+    if isinstance(row, dict):
+        value = row.get("child_build_number", 0)
+    elif hasattr(row, "keys"):
+        try:
+            value = row["child_build_number"]
+        except IndexError, KeyError:
+            value = 0
+    else:
+        value = getattr(row, "child_build_number", 0)
+    return _coerce_sqlite_build_number(value)
 
 
 def _decode_and_index_historical_failures(
     raw_result_json: bytes | bytearray | str | None,
     job_id: str,
 ) -> HistoricalFailureIndex | None:
-    """Decode *raw_result_json* off the event loop and index failures by ``(test_name, child_job_name)``."""
+    """Decode *raw_result_json*, compute each entry's effective v2 hash once, and index by scope.
+
+    Runs off the event loop via ``asyncio.to_thread`` so decoding, regex
+    normalization, and SHA-256 hashing happen at most once per stored payload
+    entry and never block concurrent requests.
+    """
     result_data = parse_result_json_lenient(raw_result_json, job_id=job_id)
     if not result_data:
         return None
+
+    from rootcoz.engine.core import compute_pre_slash_signature, compute_signature
+
     indexed: HistoricalFailureIndex = {}
     for failure, f_child_job, f_child_build in _iter_all_failures(result_data):
         if not isinstance(failure, dict):
@@ -6499,9 +6572,33 @@ def _decode_and_index_historical_failures(
         tname = failure.get("test_name")
         if not isinstance(tname, str) or not tname:
             continue
-        indexed.setdefault((tname, f_child_job), []).append(
-            (_coerce_sqlite_build_number(f_child_build), failure)
-        )
+        f_v2 = _signature_field(failure, "error_signature_v2")
+        if not f_v2:
+            continue
+        f_anchor = _signature_field(failure, "error_signature")
+        f_build = _coerce_sqlite_build_number(f_child_build)
+
+        err = failure.get("error")
+        trace = failure.get("stack_trace")
+        err_str = err if isinstance(err, str) else ""
+        trace_str = trace if isinstance(trace, str) else ""
+        eff_v2 = f_v2
+        changed = False
+        # No rule before _SLASH_TIMESTAMP_PATTERN introduces '/', so skipping
+        # slash-free inputs is sound even across rule interactions.
+        if "/" in err_str or "/" in trace_str:
+            new_v2 = compute_signature(err_str, trace_str)
+            if new_v2 != f_v2 and f_v2 == compute_pre_slash_signature(
+                err_str, trace_str
+            ):
+                eff_v2 = new_v2
+                changed = True
+
+        bucket = indexed.get((tname, f_child_job))
+        if bucket is None:
+            bucket = _HistoricalBucket()
+            indexed[(tname, f_child_job)] = bucket
+        bucket.add(f_build, f_v2, f_anchor, eff_v2, changed)
     return indexed
 
 
@@ -6517,14 +6614,15 @@ async def resolve_historical_v2_signatures(
 ) -> list[str]:
     """Recompute the current-rules v2 hash on demand for a pre-#799 v2 candidate.
 
-    Reads and indexes the candidate job's stored ``results.result_json`` off the
-    event loop (cached per ``job_id`` for O(1) lookup by ``(test_name,
-    child_job_name)``) without rewriting any stored rows.
+    Reads, hashes, and indexes the candidate job's stored ``results.result_json``
+    once off the event loop (cached per ``job_id`` for O(1) lookups) without
+    rewriting any stored rows.
 
     Returns ``[new_v2]`` only when:
     - Every supplied candidate signature source resolves to the same single
-      effective current v2 hash (unchanged or unresolvable siblings veto partial
-      wildcard matches so ambiguous overrides fail closed), and
+      effective current v2 hash for its exact build and anchor (missing builds,
+      anchorless entries when an anchor is expected, or unchanged siblings veto
+      partial wildcard matches so ambiguous overrides fail closed), and
     - At least one matched entry genuinely changed from its pre-#799 v2 hash
       under the slash-timestamp rule.
     """
@@ -6562,59 +6660,61 @@ async def resolve_historical_v2_signatures(
     if not indexed:
         return []
 
-    scoped_entries = indexed.get((test_name, child_job_name), ())
-    if child_job_name and child_build_number > 0:
-        scoped_entries = [e for e in scoped_entries if e[0] == child_build_number]
-    elif not child_job_name:
-        scoped_entries = [e for e in scoped_entries if e[0] == 0]
-
-    from rootcoz.engine.core import compute_pre_slash_signature, compute_signature
+    bucket = indexed.get((test_name, child_job_name))
+    if bucket is None:
+        return []
 
     effective_v2s: set[str] = set()
-    changed_v2s: list[str] = []
-
-    def _eval_failure(failure: dict[str, Any], f_v2: str) -> None:
-        err = failure.get("error")
-        trace = failure.get("stack_trace")
-        err_str = err if isinstance(err, str) else ""
-        trace_str = trace if isinstance(trace, str) else ""
-        # No rule before _SLASH_TIMESTAMP_PATTERN introduces '/', so skipping
-        # slash-free inputs is sound even across rule interactions.
-        if "/" in err_str or "/" in trace_str:
-            new_v2 = compute_signature(err_str, trace_str)
-            if new_v2 != f_v2 and f_v2 == compute_pre_slash_signature(
-                err_str, trace_str
-            ):
-                effective_v2s.add(new_v2)
-                changed_v2s.append(new_v2)
-                return
-        effective_v2s.add(f_v2)
+    any_changed = False
 
     if sigs:
+        seen_sources: set[tuple[int, str, str]] = set()
         for src in sigs:
             src_v2 = _signature_field(src, "error_signature_v2")
             src_anchor = _signature_field(src, "error_signature")
-            matched_any = False
-            for _f_build, failure in scoped_entries:
-                f_v2 = _signature_field(failure, "error_signature_v2")
-                if not f_v2 or f_v2 != src_v2:
-                    continue
-                f_anchor = _signature_field(failure, "error_signature")
-                if src_anchor and f_anchor and f_anchor != src_anchor:
-                    continue
-                matched_any = True
-                _eval_failure(failure, f_v2)
-            if not matched_any:
-                # Preserve the stored v2 so an unresolvable sibling vetoes a
-                # partial wildcard match instead of being silently ignored.
-                effective_v2s.add(src_v2)
-    else:
-        for _f_build, failure in scoped_entries:
-            f_v2 = _signature_field(failure, "error_signature_v2")
-            if f_v2:
-                _eval_failure(failure, f_v2)
+            if not child_job_name:
+                req_build = 0
+                exact_build = True
+            else:
+                src_build = _row_child_build_number(src)
+                req_build = src_build if src_build > 0 else child_build_number
+                exact_build = req_build > 0
+            source_key = (req_build if exact_build else -1, src_v2, src_anchor)
+            if source_key in seen_sources:
+                continue
+            seen_sources.add(source_key)
 
-    if len(effective_v2s) != 1 or not changed_v2s:
+            if exact_build and src_anchor:
+                hit = bucket.by_build_v2_anchor.get((req_build, src_v2, src_anchor))
+            elif exact_build:
+                hit = bucket.by_build_v2.get((req_build, src_v2))
+            elif src_anchor:
+                hit = bucket.by_v2_anchor.get((src_v2, src_anchor))
+            else:
+                hit = bucket.by_v2.get(src_v2)
+
+            if hit is None:
+                # Preserve the stored v2 so a missing build or anchor mismatch
+                # vetoes a partial wildcard match instead of being ignored.
+                effective_v2s.add(src_v2)
+            else:
+                effective_v2s.update(hit[0])
+                any_changed = any_changed or hit[1]
+    elif not child_job_name:
+        hit = bucket.by_build_all.get(0)
+        if hit is not None:
+            effective_v2s.update(hit[0])
+            any_changed = hit[1]
+    elif child_build_number > 0:
+        hit = bucket.by_build_all.get(child_build_number)
+        if hit is not None:
+            effective_v2s.update(hit[0])
+            any_changed = hit[1]
+    else:
+        effective_v2s.update(bucket.all_effective)
+        any_changed = bucket.any_changed
+
+    if len(effective_v2s) != 1 or not any_changed:
         return []
     return [next(iter(effective_v2s))]
 
@@ -7340,7 +7440,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                         candidate["child_build_number"] or 0,
                     )
                     fh_cursor = await db.execute(
-                        "SELECT error_signature, error_signature_v2 "
+                        "SELECT error_signature, error_signature_v2, child_build_number "
                         "FROM failure_history "
                         f"WHERE job_id = ? AND test_name = ?{cand_child_sql} "
                         "ORDER BY analyzed_at DESC, id DESC",

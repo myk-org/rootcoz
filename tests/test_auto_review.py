@@ -1230,6 +1230,167 @@ class TestSignatureV2StorageAndDualWrite:
             == 0
         )
 
+        # 6. Wildcard override across builds sharing (old_v2, anchor) where one
+        #    build is missing from the stored payload (or payload lacks anchor)
+        #    must fail closed; and a multi-build wildcard hashes each payload
+        #    entry at most once (zero recomputations on a warm cache hit).
+        shared_valid = _ft(
+            "Failed #12/14/26 05:11:06", "at shared.go:1", "test_wc_shared"
+        )
+        shared_old_v2 = compute_pre_slash_signature(
+            shared_valid.error_message, shared_valid.stack_trace
+        )
+        shared_anchor = get_legacy_signature(shared_valid)
+        missing_build_payload = {
+            "job_name": "my-job",
+            "build_number": 210,
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "wc-miss",
+                    "build_number": 1,
+                    "failures": [
+                        {
+                            "test_name": "test_wc_shared",
+                            "error": shared_valid.error_message,
+                            "stack_trace": shared_valid.stack_trace,
+                            "error_signature": shared_anchor,
+                            "error_signature_v2": shared_old_v2,
+                        }
+                    ],
+                },
+                # Build #2 has non-list failures (skipped) -> missing from index!
+                {
+                    "job_name": "wc-miss",
+                    "build_number": 2,
+                    "failures": 1,
+                },
+                # Build #3 has empty anchor -> must NOT satisfy an anchored source!
+                {
+                    "job_name": "wc-no-anchor",
+                    "build_number": 3,
+                    "failures": [
+                        {
+                            "test_name": "test_wc_shared",
+                            "error": shared_valid.error_message,
+                            "stack_trace": shared_valid.stack_trace,
+                            "error_signature": "",
+                            "error_signature_v2": shared_old_v2,
+                        }
+                    ],
+                },
+            ],
+        }
+        multi_build_payload = {
+            "job_name": "my-job",
+            "build_number": 211,
+            "failures": [],
+            "child_job_analyses": [
+                {
+                    "job_name": "wc-multi",
+                    "build_number": b,
+                    "failures": [
+                        {
+                            "test_name": "test_wc_shared",
+                            "error": shared_valid.error_message,
+                            "stack_trace": shared_valid.stack_trace,
+                            "error_signature": shared_anchor,
+                            "error_signature_v2": shared_old_v2,
+                        }
+                    ],
+                }
+                for b in range(1, 6)
+            ],
+        }
+        async with aiosqlite.connect(db) as conn:
+            await conn.execute(
+                "INSERT INTO results (job_id, status, result_json) "
+                "VALUES ('job-wc-miss', 'completed', ?)",
+                (json.dumps(missing_build_payload),),
+            )
+            await conn.execute(
+                "INSERT INTO results (job_id, status, result_json) "
+                "VALUES ('job-wc-multi', 'completed', ?)",
+                (json.dumps(multi_build_payload),),
+            )
+            await conn.commit()
+
+        # Build #2 missing -> vetoed even though Build #1 shares (old_v2, anchor).
+        assert (
+            await storage.resolve_historical_v2_signatures(
+                "job-wc-miss",
+                "test_wc_shared",
+                child_job_name="wc-miss",
+                child_build_number=0,
+                stored_sigs=(
+                    {
+                        "error_signature": shared_anchor,
+                        "error_signature_v2": shared_old_v2,
+                        "child_build_number": 1,
+                    },
+                    {
+                        "error_signature": shared_anchor,
+                        "error_signature_v2": shared_old_v2,
+                        "child_build_number": 2,
+                    },
+                ),
+            )
+            == []
+        )
+        # Anchorless payload entry must not satisfy a source carrying an anchor.
+        assert (
+            await storage.resolve_historical_v2_signatures(
+                "job-wc-miss",
+                "test_wc_shared",
+                child_job_name="wc-no-anchor",
+                child_build_number=3,
+                stored_sigs=(
+                    {
+                        "error_signature": shared_anchor,
+                        "error_signature_v2": shared_old_v2,
+                        "child_build_number": 3,
+                    },
+                ),
+            )
+            == []
+        )
+
+        # 5 wildcard builds with repeated signatures compute hashes once per
+        # payload entry (5 total, never N^2=25) and 0 times on a warm cache hit.
+        multi_cache: dict[str, storage.HistoricalFailureIndex | None] = {}
+        multi_sources = tuple(
+            {
+                "error_signature": shared_anchor,
+                "error_signature_v2": shared_old_v2,
+                "child_build_number": b,
+            }
+            for b in range(1, 6)
+        )
+        with patch(
+            "rootcoz.engine.core.compute_signature", wraps=compute_signature
+        ) as spy_sig:
+            expected_shared_v2 = get_failure_signature(shared_valid)
+            spy_sig.reset_mock()
+            assert await storage.resolve_historical_v2_signatures(
+                "job-wc-multi",
+                "test_wc_shared",
+                child_job_name="wc-multi",
+                child_build_number=0,
+                stored_sigs=multi_sources,
+                result_cache=multi_cache,
+            ) == [expected_shared_v2]
+            assert spy_sig.call_count == 5
+            # Warm cache hit performs zero additional signature computations.
+            assert await storage.resolve_historical_v2_signatures(
+                "job-wc-multi",
+                "test_wc_shared",
+                child_job_name="wc-multi",
+                child_build_number=0,
+                stored_sigs=multi_sources,
+                result_cache=multi_cache,
+            ) == [expected_shared_v2]
+            assert spy_sig.call_count == 5
+
     @pytest.mark.parametrize(
         "console_text",
         [
