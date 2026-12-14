@@ -805,6 +805,22 @@ class TestJobMetadataCLI:
         )
         assert client.get_filter_metadata_options()["versions"] == ["8.2.4", "8.3.4"]
 
+    def test_client_preserves_explicit_empty_labels_and_omits_none(self) -> None:
+        """Programmatic labels=[] is sent verbatim to suppress fallback; labels=None is omitted."""
+        captured: list[dict] = []
+
+        def _capture(request: httpx.Request) -> httpx.Response:
+            captured.append(json_mod.loads(request.content))
+            return httpx.Response(202, json={"job_id": "j-1", "status": "queued"})
+
+        client = make_test_client(_capture)
+        client.analyze("mta-job", 1, labels=[])
+        client.analyze("mta-job", 2, labels=None)
+        client.submit_file("<testsuite/>", job_name="mta-job", labels=[])
+        assert captured[0]["labels"] == []
+        assert "labels" not in captured[1]
+        assert captured[2]["labels"] == []
+
     @pytest.mark.parametrize(
         ("args", "method_name", "return_value", "expected_sub", "expected_kwargs"),
         [

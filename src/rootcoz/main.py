@@ -27,6 +27,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Iterable,
     Iterator,
@@ -2663,6 +2664,9 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
             or body.job_name
             or ""
         )
+        # Preserve any already-resolved per-analysis metadata snapshot so
+        # restarting while waiting does not recompute changed rule values.
+        resumed_rm = await storage.get_result_metadata(job["job_id"])
 
         task = _spawn_background(
             _process_ci_source_analysis(
@@ -2681,6 +2685,7 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
                 username=resumed_username,
                 user_id=resumed_user_id,
                 ingest_only=ingest_only,
+                skip_metadata_assignment=resumed_rm is not None,
             )
         )
         _register_job_task(job["job_id"], task)
@@ -5770,24 +5775,34 @@ async def _auto_assign_metadata(
     *,
     explicit: dict[str, str] | None = None,
     labels_explicit: bool = False,
+    metadata_snapshot: dict[str, Any] | None = None,
+    overridden_keys: Collection[str] = (),
     actor: str = "",
     job_id: str = "",
 ) -> None:
     """Best-effort per-analysis metadata assignment and ingest audit."""
+    if not job_id:
+        return
     rules = metadata_rules or []
     extras = extra_labels or []
     explicit_clean = {k: v for k, v in (explicit or {}).items() if v}
-    if not rules and not extras and not explicit_clean and not labels_explicit:
-        return
     try:
-        assigned = await storage.assign_result_metadata(
-            job_id,
-            display_name,
-            rules,
-            extra_labels=extras or None,
-            explicit=explicit_clean or None,
-            labels_explicit=labels_explicit,
-        )
+        if metadata_snapshot is not None:
+            assigned = await storage.apply_result_metadata_snapshot(
+                job_id,
+                display_name,
+                metadata_snapshot,
+                overridden_keys=overridden_keys,
+            )
+        else:
+            assigned = await storage.assign_result_metadata(
+                job_id,
+                display_name,
+                rules,
+                extra_labels=extras or None,
+                explicit=explicit_clean or None,
+                labels_explicit=labels_explicit,
+            )
     except Exception:
         logger.warning(
             "Failed to auto-assign metadata for job '%s'",
@@ -6353,6 +6368,7 @@ async def _finish_ci_ingest(
     source: CISource | None,
     explicit_metadata: dict[str, str] | None = None,
     labels_explicit: bool = False,
+    skip_metadata_assignment: bool = False,
     actor: str = "",
 ) -> None:
     """Persist fetched CI results and stop before AI when ingest_only."""
@@ -6405,15 +6421,16 @@ async def _finish_ci_ingest(
         result_data.get("passed_count", passed_count),
         result_data.get("skipped_count", skipped_count),
     )
-    await _auto_assign_metadata(
-        metadata_job_name,
-        metadata_rules,
-        extra_labels=extra_labels,
-        explicit=explicit_metadata,
-        labels_explicit=labels_explicit,
-        actor=actor,
-        job_id=job_id,
-    )
+    if not skip_metadata_assignment:
+        await _auto_assign_metadata(
+            metadata_job_name,
+            metadata_rules,
+            extra_labels=extra_labels,
+            explicit=explicit_metadata,
+            labels_explicit=labels_explicit,
+            actor=actor,
+            job_id=job_id,
+        )
     await update_status(job_id, "completed", result_data)
     notify_active_count_changed()
     notify_dashboard_changed()
@@ -6455,6 +6472,8 @@ async def _enqueue_ci_source_analysis(
     ingest_only: bool = False,
     existing_job_id: str = "",
     is_generic_fallback: bool | None = None,
+    metadata_snapshot: dict[str, Any] | None = None,
+    metadata_overridden_keys: Collection[str] = (),
 ) -> dict[str, Any]:
     """Build params, persist initial state, spawn task, and return response.
 
@@ -6611,13 +6630,27 @@ async def _enqueue_ci_source_analysis(
     await save_result(
         job_id, initial_build_url, initial_status, initial_result, waiver=waiver_dict
     )
-    if not should_suffix:
-        # Persist per-analysis metadata immediately when the real job_name is
-        # already known so pending/running/waiting/failed runs display and
-        # filter on their own metadata. Completion is idempotent.
+    # Persist per-analysis metadata immediately so pending/running/waiting/failed
+    # runs (including unnamed file/raw uploads) display and filter on their own
+    # metadata. Use the source's pre-persisted job_name (e.g. prow_job_name for
+    # Prow) and skip rule matching for generated fallback names until fetch.
+    enqueue_job_name = str(
+        initial_result.get("job_name")
+        or _resolve_submitted_job_name(body, display_name)
+    )
+    if metadata_snapshot is not None:
         await _auto_assign_metadata(
-            _resolve_submitted_job_name(body, display_name),
-            persist_merged.metadata_rules,
+            enqueue_job_name,
+            [],
+            metadata_snapshot=metadata_snapshot,
+            overridden_keys=metadata_overridden_keys,
+            actor=username,
+            job_id=job_id,
+        )
+    else:
+        await _auto_assign_metadata(
+            enqueue_job_name,
+            [] if should_suffix else persist_merged.metadata_rules,
             extra_labels=body.labels or None,
             explicit=_extract_explicit_metadata(body),
             labels_explicit="labels" in body.model_fields_set,
@@ -6646,6 +6679,7 @@ async def _enqueue_ci_source_analysis(
             user_id=resolved_enqueue_user_id,
             is_admin=is_admin,
             ingest_only=ingest_only,
+            skip_metadata_assignment=metadata_snapshot is not None,
         )
     )
     _register_job_task(job_id, task)
@@ -6926,6 +6960,7 @@ async def _analyze_failures_or_exit(
     extra_labels: list[str] | None = None,
     explicit_metadata: dict[str, str] | None = None,
     labels_explicit: bool = False,
+    skip_metadata_assignment: bool = False,
     actor: str = "",
 ) -> tuple[list[Any], list[Any], int, list[CrossFailurePattern]] | None:
     """Resolve console-only / no-failure / junit analysis paths.
@@ -7026,15 +7061,16 @@ async def _analyze_failures_or_exit(
         await _persist_test_entries_and_cache_counts(
             job_id, source_result, child_test_scopes, result_data
         )
-        await _auto_assign_metadata(
-            metadata_job_name,
-            merged.metadata_rules,
-            extra_labels=extra_labels,
-            explicit=explicit_metadata,
-            labels_explicit=labels_explicit,
-            actor=actor,
-            job_id=job_id,
-        )
+        if not skip_metadata_assignment:
+            await _auto_assign_metadata(
+                metadata_job_name,
+                merged.metadata_rules,
+                extra_labels=extra_labels,
+                explicit=explicit_metadata,
+                labels_explicit=labels_explicit,
+                actor=actor,
+                job_id=job_id,
+            )
         await update_status(job_id, "completed", result_data)
         notify_active_count_changed()
         notify_dashboard_changed()
@@ -7284,6 +7320,7 @@ async def _process_ci_source_analysis(
     user_id: int | None = None,
     is_admin: bool = False,
     ingest_only: bool = False,
+    skip_metadata_assignment: bool = False,
 ) -> None:
     """Background task for CISource plugin analysis (file/raw/prow/jenkins)."""
     job_id_var.set(job_id)
@@ -7296,7 +7333,9 @@ async def _process_ci_source_analysis(
     source: CISource | None = None  # set after source creation; used by cleanup
     source_result = None  # set after source.fetch(); used by _stamp_source_warnings
     metadata_job_name = (
-        body.job_name or body.prow_job_name or display_name
+        (body.prow_job_name if body.type == "prow" else body.job_name)
+        or body.prow_job_name
+        or display_name
     )  # updated from source_result.identity after fetch
     extra_labels = body.labels or None
     labels_explicit = "labels" in body.model_fields_set
@@ -7375,6 +7414,7 @@ async def _process_ci_source_analysis(
                 source=source,
                 explicit_metadata=explicit_metadata,
                 labels_explicit=labels_explicit,
+                skip_metadata_assignment=skip_metadata_assignment,
                 actor=username,
             )
             return
@@ -7729,15 +7769,16 @@ async def _process_ci_source_analysis(
                         job_id,
                         exc_info=True,
                     )
-                await _auto_assign_metadata(
-                    metadata_job_name,
-                    merged.metadata_rules,
-                    extra_labels=extra_labels,
-                    explicit=explicit_metadata,
-                    labels_explicit=labels_explicit,
-                    actor=username,
-                    job_id=job_id,
-                )
+                if not skip_metadata_assignment:
+                    await _auto_assign_metadata(
+                        metadata_job_name,
+                        merged.metadata_rules,
+                        extra_labels=extra_labels,
+                        explicit=explicit_metadata,
+                        labels_explicit=labels_explicit,
+                        actor=username,
+                        job_id=job_id,
+                    )
                 if fh_synced:
                     await update_status(job_id, "completed", result_data)
                 else:
@@ -7777,6 +7818,7 @@ async def _process_ci_source_analysis(
             extra_labels=extra_labels,
             explicit_metadata=explicit_metadata,
             labels_explicit=labels_explicit,
+            skip_metadata_assignment=skip_metadata_assignment,
             actor=username,
         )
         if analysis_result_tuple is None:
@@ -7958,15 +8000,16 @@ async def _process_ci_source_analysis(
 
         # Auto-assign per-analysis metadata from request fields / rules / labels
         # before flipping status to completed so dashboard filters see it immediately.
-        await _auto_assign_metadata(
-            metadata_job_name,
-            merged.metadata_rules,
-            extra_labels=extra_labels,
-            explicit=explicit_metadata,
-            labels_explicit=labels_explicit,
-            actor=username,
-            job_id=job_id,
-        )
+        if not skip_metadata_assignment:
+            await _auto_assign_metadata(
+                metadata_job_name,
+                merged.metadata_rules,
+                extra_labels=extra_labels,
+                explicit=explicit_metadata,
+                labels_explicit=labels_explicit,
+                actor=username,
+                job_id=job_id,
+            )
 
         if fh_synced:
             await update_status(job_id, analysis_status, result_data)
@@ -8382,12 +8425,15 @@ async def analyze_submitted_job(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
-    await _restore_stored_result_metadata(job_id, unified_fields)
+    stored_rm = await storage.get_result_metadata(job_id)
     if stored.get("waiver") is not None:
         unified_fields["waiver"] = stored["waiver"]
     if body is not None:
         for field_name in body.model_fields_set:
             unified_fields[field_name] = getattr(body, field_name)
+    metadata_snapshot, metadata_overridden_keys = _merge_replay_metadata_snapshot(
+        stored_rm, body
+    )
     if "get_job_artifacts" not in unified_fields:
         unified_fields["get_job_artifacts"] = True
     try:
@@ -8451,6 +8497,8 @@ async def analyze_submitted_job(
             is_admin=bool(auth_principal.get_principal(request).is_admin),
             existing_job_id=job_id,
             is_generic_fallback=is_generic_fallback,
+            metadata_snapshot=metadata_snapshot,
+            metadata_overridden_keys=metadata_overridden_keys,
         )
     except Exception:
         await release_submitted_job_analyze_claim(
@@ -8466,18 +8514,44 @@ async def analyze_submitted_job(
     return queued
 
 
-async def _restore_stored_result_metadata(
-    job_id: str, unified_fields: dict[str, Any]
-) -> None:
-    """Carry forward per-analysis ``result_metadata`` absent from stored params."""
-    stored_rm = await storage.get_result_metadata(job_id)
-    if not stored_rm:
-        return
-    for meta_key in ("team", "tier", "version"):
-        if meta_key not in unified_fields and stored_rm.get(meta_key):
-            unified_fields[meta_key] = stored_rm[meta_key]
-    if "labels" not in unified_fields and stored_rm.get("labels") is not None:
-        unified_fields["labels"] = list(stored_rm["labels"])
+_REPLAY_METADATA_FIELDS: frozenset[str] = frozenset(
+    {"team", "tier", "version", "labels"}
+)
+
+
+def _merge_replay_metadata_snapshot(
+    stored_rm: dict[str, Any] | None, body: ReAnalyzeRequest | None
+) -> tuple[dict[str, Any] | None, set[str]]:
+    """Build a preserved replay metadata snapshot and the set of overridden keys.
+
+    When the origin job already has a ``result_metadata`` snapshot, untouched
+    fields are carried forward verbatim (preserving rule-derived values even if
+    ``metadata-rules.yaml`` changed and avoiding false ``"request"`` audits),
+    while fields present in ``body.model_fields_set`` override (or clear) them.
+    Returns ``(None, set())`` when the origin has no ``result_metadata`` row so
+    legacy replays fall through to normal ingest resolution.
+    """
+    overridden = (
+        set(body.model_fields_set) & _REPLAY_METADATA_FIELDS
+        if body is not None
+        else set()
+    )
+    if stored_rm is None:
+        return None, overridden
+    snapshot: dict[str, Any] = {}
+    for key in ("team", "tier", "version"):
+        snapshot[key] = (
+            getattr(body, key)
+            if (body is not None and key in overridden)
+            else stored_rm.get(key)
+        )
+    if body is not None and "labels" in overridden:
+        snapshot["labels"] = list(body.labels)
+    else:
+        snapshot["labels"] = (
+            list(stored_rm["labels"]) if stored_rm.get("labels") is not None else None
+        )
+    return snapshot, overridden
 
 
 def _unified_fields_from_stored_params(
@@ -8560,7 +8634,7 @@ async def re_analyze(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
-    await _restore_stored_result_metadata(job_id, unified_fields)
+    stored_rm = await storage.get_result_metadata(job_id)
     if stored.get("waiver") is not None:
         unified_fields["waiver"] = stored["waiver"]
     source_cls = CI_SOURCE_REGISTRY.get(analysis_type)
@@ -8573,6 +8647,9 @@ async def re_analyze(
     # Apply overrides from request body
     for field_name in body.model_fields_set:
         unified_fields[field_name] = getattr(body, field_name)
+    metadata_snapshot, metadata_overridden_keys = _merge_replay_metadata_snapshot(
+        stored_rm, body
+    )
 
     try:
         unified_body = UnifiedAnalyzeRequest.model_validate(
@@ -8634,6 +8711,8 @@ async def re_analyze(
             reanalyzed_from_job_name=origin_job_display_name,
             is_admin=bool(auth_principal.get_principal(request).is_admin),
             is_generic_fallback=is_generic_fallback,
+            metadata_snapshot=metadata_snapshot,
+            metadata_overridden_keys=metadata_overridden_keys,
         )
     except Exception:
         await _audit_analysis_rerun(**rerun, outcome="failure")
@@ -10394,20 +10473,10 @@ def _resolve_declared_metadata_for_job(
     return {"job_name": job_name, **matched}
 
 
-async def _fetch_declared_job_metadata(job_name: str) -> dict[str, Any] | None:
-    """Fetch a job's metadata row if it declares at least one dimension, else None."""
-    try:
-        row = await storage.get_job_metadata(job_name)
-    except Exception:
-        logger.debug("Failed to fetch job metadata for '%s'", job_name, exc_info=True)
-        return None
-    return row if _has_declared_metadata_dimensions(row) else None
-
-
-async def _fetch_declared_result_metadata(
-    job_id: str | None, job_name: str | None
+async def _fetch_declared_metadata(
+    job_name: str | None, *, job_id: str | None = None
 ) -> dict[str, Any] | None:
-    """Fetch an analysis's effective metadata if it declares any dimension, else None."""
+    """Fetch declared metadata (per-analysis when *job_id* is set, else job-level)."""
     try:
         row = (
             await storage.get_effective_result_metadata(job_id, job_name)
@@ -10416,7 +10485,7 @@ async def _fetch_declared_result_metadata(
         )
     except Exception:
         logger.debug(
-            "Failed to fetch effective metadata for job_id='%s' job='%s'",
+            "Failed to fetch declared metadata for job_id='%s' job='%s'",
             job_id,
             job_name,
             exc_info=True,
@@ -10448,7 +10517,7 @@ async def _resolve_effective_job_metadata(
         else None
     )
     if child and child != parent:
-        row = await _fetch_declared_job_metadata(child)
+        row = await _fetch_declared_metadata(child)
         if row is not None:
             return row
         rules = _load_configured_metadata_rules(settings)
@@ -10456,7 +10525,7 @@ async def _resolve_effective_job_metadata(
         if matched is not None:
             return matched
     if job_id or parent:
-        row = await _fetch_declared_result_metadata(job_id, parent)
+        row = await _fetch_declared_metadata(parent, job_id=job_id)
         if row is not None:
             return row
     return {}

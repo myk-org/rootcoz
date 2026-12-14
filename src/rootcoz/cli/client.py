@@ -1167,7 +1167,7 @@ class RootCozClient:
             body["name"] = name
         if tags:
             body["tags"] = tags
-        if labels:
+        if labels is not None:
             body["labels"] = labels
         if team:
             body["team"] = team

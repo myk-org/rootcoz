@@ -2077,3 +2077,76 @@ class TestPerAnalysisMetadataReports:
         assert issues.status_code == 200
         assert {i["job_id"] for i in issues.json()["issues"]} == expected_job_ids
         assert issues.json()["github_total"] == len(expected_job_ids)
+
+    def test_legacy_child_override_keeps_child_job_metadata_filter(
+        self, reports_api_client: TestClient, temp_db_path: Path
+    ) -> None:
+        """Legacy child-job overrides still filter by child job_metadata when parent differs."""
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.set_job_metadata(
+                    "parent-pipe", team="parent-team", labels=["parent-lbl"]
+                )
+                await storage.set_job_metadata(
+                    "child-storage", team="child-team", labels=["child-lbl"]
+                )
+                payload = {
+                    "job_name": "parent-pipe",
+                    "build_number": 50,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-storage",
+                            "build_number": 7,
+                            "failures": [
+                                {
+                                    "test_name": "test_child_disk",
+                                    "error": "disk full",
+                                    "error_signature": "sig-child-1",
+                                    "analysis": {"classification": "CODE ISSUE"},
+                                }
+                            ],
+                        }
+                    ],
+                }
+                await storage.save_result(
+                    "legacy-child-run",
+                    "https://jenkins.example.com/job/parent-pipe/50",
+                    "completed",
+                    payload,
+                )
+                await storage.populate_failure_history("legacy-child-run", payload)
+                await storage.set_reviewed(
+                    "legacy-child-run",
+                    "test_child_disk",
+                    True,
+                    child_job_name="child-storage",
+                    child_build_number=7,
+                    username="alice",
+                )
+                async with storage._connect_db() as conn:
+                    await conn.execute(
+                        "INSERT INTO test_classifications "
+                        "(test_name, job_name, parent_job_name, classification, "
+                        "original_classification, created_by, job_id, child_build_number, visible) "
+                        "VALUES ('test_child_disk', 'child-storage', 'parent-pipe', "
+                        "'PRODUCT BUG', 'CODE ISSUE', 'alice', 'legacy-child-run', 7, 1)"
+                    )
+                    await conn.commit()
+
+        asyncio.run(_seed())
+        by_child_team = reports_api_client.get(
+            "/api/reports/classification-overrides", params={"team": "child-team"}
+        )
+        assert by_child_team.status_code == 200
+        assert [d["job_id"] for d in by_child_team.json()["details"]] == [
+            "legacy-child-run"
+        ]
+        by_child_lbl = reports_api_client.get(
+            "/api/reports/classification-overrides", params={"tags": "child-lbl"}
+        )
+        assert by_child_lbl.status_code == 200
+        assert [d["job_id"] for d in by_child_lbl.json()["details"]] == [
+            "legacy-child-run"
+        ]

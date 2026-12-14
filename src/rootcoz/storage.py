@@ -13674,13 +13674,14 @@ async def list_jobs_with_metadata(
 
 
 async def get_live_job_labels() -> set[str]:
-    """Return every distinct label across per-analysis and job-level metadata."""
+    """Return every distinct label across live per-analysis and job-level metadata."""
     async with _connect_db() as db:
         cursor = await db.execute(
             "SELECT DISTINCT label FROM ("
             "  SELECT label FROM job_metadata_labels "
             "  UNION "
-            "  SELECT label FROM result_metadata_labels"
+            "  SELECT rml.label FROM result_metadata_labels rml "
+            "  JOIN results r ON r.job_id = rml.job_id"
             ")"
         )
         rows = await cursor.fetchall()
@@ -13688,19 +13689,20 @@ async def get_live_job_labels() -> set[str]:
 
 
 async def get_filter_metadata_options() -> dict[str, list[str]]:
-    """Return distinct non-empty filter options across per-analysis and job metadata.
+    """Return distinct non-empty filter options across live analyses and job metadata.
 
-    Combines ``result_metadata`` / ``result_metadata_labels`` with
-    ``job_metadata`` / ``job_metadata_labels`` via indexed UNION queries so
-    Dashboard, Reports, and Tag Facet pickers include per-analysis values
-    without reading ``result_json``.
+    Combines ``result_metadata`` / ``result_metadata_labels`` (restricted to
+    existing ``results`` rows so deleted runs never linger in pickers) with
+    ``job_metadata`` / ``job_metadata_labels`` via indexed UNION queries.
     """
     async with _connect_db() as db:
         out: dict[str, list[str]] = {}
         for key, col in (("teams", "team"), ("tiers", "tier"), ("versions", "version")):
             cursor = await db.execute(
                 f"SELECT DISTINCT {col} FROM ("
-                f"  SELECT {col} FROM result_metadata WHERE {col} IS NOT NULL AND {col} != '' "
+                f"  SELECT rm.{col} FROM result_metadata rm "
+                f"  JOIN results r ON r.job_id = rm.job_id "
+                f"  WHERE rm.{col} IS NOT NULL AND rm.{col} != '' "
                 f"  UNION "
                 f"  SELECT {col} FROM job_metadata WHERE {col} IS NOT NULL AND {col} != ''"
                 f") ORDER BY {col}"
@@ -13708,7 +13710,9 @@ async def get_filter_metadata_options() -> dict[str, list[str]]:
             out[key] = [str(row[0]) for row in await cursor.fetchall() if row[0]]
         cursor = await db.execute(
             "SELECT DISTINCT label FROM ("
-            "  SELECT label FROM result_metadata_labels WHERE label IS NOT NULL AND label != '' "
+            "  SELECT rml.label FROM result_metadata_labels rml "
+            "  JOIN results r ON r.job_id = rml.job_id "
+            "  WHERE rml.label IS NOT NULL AND rml.label != '' "
             "  UNION "
             "  SELECT label FROM job_metadata_labels WHERE label IS NOT NULL AND label != ''"
             ") ORDER BY label"
@@ -13752,7 +13756,8 @@ async def get_filter_facets_with_counts(
             "SELECT DISTINCT label FROM ("
             "  SELECT label FROM job_metadata_labels "
             "  UNION "
-            "  SELECT label FROM result_metadata_labels"
+            "  SELECT rml.label FROM result_metadata_labels rml "
+            "  JOIN results r ON r.job_id = rml.job_id"
             ")"
         )
         live_labels = {row[0] for row in await cursor.fetchall() if row[0]}
@@ -14215,54 +14220,34 @@ async def get_effective_result_metadata_bulk(
     return resolved
 
 
-async def assign_result_metadata(
+async def _write_result_metadata_if_live(
     job_id: str,
     job_name: str,
-    rules: list[dict[str, Any]],
-    extra_labels: list[str] | None = None,
-    explicit: Mapping[str, str | None] | None = None,
-    *,
-    labels_explicit: bool = False,
+    scalars: dict[str, str | None],
+    resolved_labels: list[str] | None,
+    candidate_sources: dict[str, str],
 ) -> dict[str, Any] | None:
-    """Assign per-analysis metadata to ``result_metadata`` without mutating ``job_metadata``.
+    """Atomically upsert or delete ``result_metadata`` when ``results[job_id]`` exists.
 
-    Per-field scalar precedence (``team``, ``tier``, ``version``):
-    1. Explicit non-empty request value (``"request"``) — stored on this analysis
-       even when ``job_metadata`` already holds a different value.
-    2. Manual ``job_metadata`` value — left ``NULL`` on ``result_metadata`` so
-       ``COALESCE(rm.<col>, jm.<col>)`` inherits the manual job-level default.
-    3. ``metadata-rules.yaml`` match (``"rules"``) — snapshotted on this analysis.
-    4. ``NULL`` (unset).
-
-    Labels semantics:
-    - Explicit non-empty request labels: ``merge_labels(rule_labels, extras)``
-      stored on this analysis only (never accumulated into ``job_metadata``).
-    - Explicit empty ``labels=[]`` (``labels_explicit=True`` and empty): stored
-      as ``'[]'`` on this analysis, suppressing both rule labels and
-      ``job_metadata_labels`` fallback.
-    - Omitted labels (``labels_explicit=False`` and empty): if manual
-      ``job_metadata`` defines labels, left ``NULL`` to inherit them; else if
-      rules match labels, snapshotted on this analysis; else ``NULL``.
-
-    Idempotent: returns ``None`` when nothing changed compared to the existing
-    ``result_metadata`` row (avoiding duplicate audit rows across enqueue and
-    completion).
+    Refuses to write when ``results[job_id]`` was already deleted (preventing
+    stale filter options from outliving deleted runs). Deletes any existing
+    ``result_metadata`` row when all four fields resolve to ``None`` (so
+    clearing overrides or shedding provisional rule values takes effect).
     """
-    if not job_id:
-        return None
-
-    extras = merge_labels(extra_labels)
-    rules = rules or []
-    explicit_clean = _clean_explicit_metadata(explicit)
-    matched = match_job_metadata(job_name, rules) if (job_name and rules) else None
-    rule_labels = list(matched.get("labels", [])) if matched is not None else []
-
-    if not explicit_clean and not extras and not labels_explicit and matched is None:
-        return None
-
+    has_any_value = (
+        any(scalars[f] is not None for f in _METADATA_SCALAR_FIELDS)
+        or resolved_labels is not None
+    )
     async with _connect_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
+            exists_cur = await db.execute(
+                "SELECT 1 FROM results WHERE job_id = ?", (job_id,)
+            )
+            if await exists_cur.fetchone() is None:
+                await db.rollback()
+                return None
+
             cur_rm = await db.execute(
                 "SELECT job_id, team, tier, version, labels "
                 "FROM result_metadata WHERE job_id = ?",
@@ -14273,67 +14258,38 @@ async def assign_result_metadata(
                 _result_metadata_row_to_dict(rm_row) if rm_row is not None else None
             )
 
-            existing_jm: dict[str, Any] = {}
-            if job_name:
-                cur_jm = await db.execute(
-                    "SELECT job_name, team, tier, version, labels "
-                    "FROM job_metadata WHERE job_name = ?",
-                    (job_name,),
+            if not has_any_value:
+                if existing_rm is None:
+                    await db.rollback()
+                    return None
+                sources: dict[str, str] = {}
+                for field in _METADATA_SCALAR_FIELDS:
+                    if (
+                        existing_rm.get(field) is not None
+                        and field in candidate_sources
+                    ):
+                        sources[field] = candidate_sources[field]
+                if (
+                    existing_rm.get("labels") is not None
+                    and "labels" in candidate_sources
+                ):
+                    sources["labels"] = candidate_sources["labels"]
+                await db.execute(
+                    "DELETE FROM result_metadata_labels WHERE job_id = ?", (job_id,)
                 )
-                jm_row = await cur_jm.fetchone()
-                if jm_row is not None:
-                    existing_jm = _job_metadata_row_to_dict(jm_row)
-            existing_jm_labels = list(existing_jm.get("labels") or [])
-
-            scalars: dict[str, str | None] = {}
-            candidate_sources: dict[str, str] = {}
-            for field in _METADATA_SCALAR_FIELDS:
-                if field in explicit_clean:
-                    scalars[field] = explicit_clean[field]
-                    candidate_sources[field] = "request"
-                elif existing_jm.get(field) is not None:
-                    scalars[field] = None
-                elif matched is not None and matched.get(field):
-                    scalars[field] = matched[field]
-                    candidate_sources[field] = "rules"
-                else:
-                    scalars[field] = None
-
-            resolved_labels: list[str] | None
-            if labels_explicit and not extras:
-                resolved_labels = []
-                candidate_sources["labels"] = "request"
-            elif extras:
-                resolved_labels = merge_labels(rule_labels, extras)
-                extras_set = set(extras)
-                from_rules = any(lbl not in extras_set for lbl in rule_labels)
-                candidate_sources["labels"] = (
-                    "request+rules" if from_rules else "request"
+                await db.execute(
+                    "DELETE FROM result_metadata WHERE job_id = ?", (job_id,)
                 )
-            elif existing_jm_labels:
-                resolved_labels = None
-            elif rule_labels:
-                resolved_labels = rule_labels
-                candidate_sources["labels"] = "rules"
-            else:
-                resolved_labels = None
-
-            has_any_value = (
-                any(scalars[f] is not None for f in _METADATA_SCALAR_FIELDS)
-                or resolved_labels is not None
-            )
-            if not has_any_value and existing_rm is None:
-                await db.rollback()
-                return None
-
-            sources: dict[str, str] = {}
-            for field in _METADATA_SCALAR_FIELDS:
-                prev_val = existing_rm.get(field) if existing_rm is not None else None
-                if scalars[field] != prev_val and field in candidate_sources:
-                    sources[field] = candidate_sources[field]
-            prev_labels = existing_rm.get("labels") if existing_rm is not None else None
-            if resolved_labels != prev_labels and "labels" in candidate_sources:
-                sources["labels"] = candidate_sources["labels"]
+                await db.commit()
+                return {
+                    "job_id": job_id,
+                    "job_name": job_name,
+                    "team": None,
+                    "tier": None,
+                    "version": None,
+                    "labels": None,
+                    "sources": sources,
+                }
 
             unchanged = (
                 existing_rm is not None
@@ -14345,6 +14301,15 @@ async def assign_result_metadata(
             if unchanged:
                 await db.rollback()
                 return None
+
+            sources = {}
+            for field in _METADATA_SCALAR_FIELDS:
+                prev_val = existing_rm.get(field) if existing_rm is not None else None
+                if scalars[field] != prev_val and field in candidate_sources:
+                    sources[field] = candidate_sources[field]
+            prev_labels = existing_rm.get("labels") if existing_rm is not None else None
+            if resolved_labels != prev_labels and "labels" in candidate_sources:
+                sources["labels"] = candidate_sources["labels"]
 
             await _upsert_result_metadata_row(
                 db,
@@ -14380,6 +14345,111 @@ async def assign_result_metadata(
         sources,
     )
     return result
+
+
+async def assign_result_metadata(
+    job_id: str,
+    job_name: str,
+    rules: list[dict[str, Any]],
+    extra_labels: list[str] | None = None,
+    explicit: Mapping[str, str | None] | None = None,
+    *,
+    labels_explicit: bool = False,
+) -> dict[str, Any] | None:
+    """Assign per-analysis metadata to ``result_metadata`` without mutating ``job_metadata``.
+
+    Per-field scalar precedence (``team``, ``tier``, ``version``):
+    1. Explicit non-empty request value (``"request"``) — stored on this analysis.
+    2. Current ``metadata-rules.yaml`` match (``"rules"``) — snapshotted on this
+       analysis so stale startup-backfilled ``job_metadata`` never hides current rules.
+    3. ``NULL`` — falls back to ``job_metadata`` at read/filter/export time.
+
+    Labels semantics:
+    - Explicit non-empty request labels: ``merge_labels(rule_labels, extras)``
+      stored on this analysis only (never accumulated into ``job_metadata``).
+    - Explicit empty ``labels=[]`` (``labels_explicit=True`` and empty): stored
+      as ``'[]'`` on this analysis, suppressing both rule labels and
+      ``job_metadata_labels`` fallback.
+    - Omitted labels (``labels_explicit=False`` and empty): if rules match
+      labels, snapshotted on this analysis; else ``NULL`` (falls back to
+      ``job_metadata_labels``).
+
+    Deletes any stale provisional ``result_metadata`` row if all fields resolve
+    to ``None``, skips writes when ``results[job_id]`` has been deleted, and
+    returns ``None`` when nothing changed (idempotent across enqueue/completion).
+    """
+    if not job_id:
+        return None
+
+    extras = merge_labels(extra_labels)
+    rules = rules or []
+    explicit_clean = _clean_explicit_metadata(explicit)
+    matched = match_job_metadata(job_name, rules) if (job_name and rules) else None
+    rule_labels = list(matched.get("labels", [])) if matched is not None else []
+
+    scalars: dict[str, str | None] = {}
+    candidate_sources: dict[str, str] = {}
+    for field in _METADATA_SCALAR_FIELDS:
+        if field in explicit_clean:
+            scalars[field] = explicit_clean[field]
+            candidate_sources[field] = "request"
+        elif matched is not None and matched.get(field):
+            scalars[field] = matched[field]
+            candidate_sources[field] = "rules"
+        else:
+            scalars[field] = None
+
+    resolved_labels: list[str] | None
+    if labels_explicit and not extras:
+        resolved_labels = []
+        candidate_sources["labels"] = "request"
+    elif extras:
+        resolved_labels = merge_labels(rule_labels, extras)
+        extras_set = set(extras)
+        from_rules = any(lbl not in extras_set for lbl in rule_labels)
+        candidate_sources["labels"] = "request+rules" if from_rules else "request"
+    elif rule_labels:
+        resolved_labels = rule_labels
+        candidate_sources["labels"] = "rules"
+    else:
+        resolved_labels = None
+
+    return await _write_result_metadata_if_live(
+        job_id, job_name, scalars, resolved_labels, candidate_sources
+    )
+
+
+async def apply_result_metadata_snapshot(
+    job_id: str,
+    job_name: str,
+    snapshot: Mapping[str, Any],
+    *,
+    overridden_keys: Collection[str] = (),
+) -> dict[str, Any] | None:
+    """Persist a preserved replay snapshot onto *job_id*, auditing only *overridden_keys*.
+
+    Used by in-place analyze, re-analyze, and waiting-job resume so previously
+    snapshotted rule metadata is preserved verbatim without re-evaluating
+    changed rules or mis-attributing rule fields as request input.
+    """
+    if not job_id:
+        return None
+    scalars: dict[str, str | None] = {
+        field: (
+            val.strip() or None if isinstance(val := snapshot.get(field), str) else None
+        )
+        for field in _METADATA_SCALAR_FIELDS
+    }
+    raw_labels = snapshot.get("labels")
+    resolved_labels = merge_labels(raw_labels) if raw_labels is not None else None
+    candidate_sources = {
+        key: "request"
+        for key in overridden_keys
+        if key in (*_METADATA_SCALAR_FIELDS, "labels")
+    }
+    return await _write_result_metadata_if_live(
+        job_id, job_name, scalars, resolved_labels, candidate_sources
+    )
 
 
 VALID_CREDENTIAL_SOURCES: frozenset[str] = frozenset({"server", "user", "unknown"})
@@ -17215,7 +17285,8 @@ async def get_report_classification_overrides(
     )
     compiled = compile_job_filter_sql(
         effective,
-        job_name_col="r_filter.job_name",
+        job_name_col="tc.job_name",
+        fallback_job_name_col="r_filter.job_name",
         job_id_col="tc.job_id",
         date_col="tc.created_at",
         results_alias="r_filter",

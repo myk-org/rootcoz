@@ -984,6 +984,7 @@ class TestAnalyzeAndSubmitMetadataAPI:
                 ("j2", "job-ad", "del_admin"),
                 ("j3", "job-sys", ""),
             ):
+                await storage.save_result(jid, "", "completed", {"job_name": job})
                 await rootcoz_main._auto_assign_metadata(
                     job, [], explicit={"team": "t"}, actor=actor, job_id=jid
                 )
@@ -1152,3 +1153,166 @@ class TestAnalyzeAndSubmitMetadataAPI:
                 "mta-8.2.4",
                 "repo-stage",
             ]
+
+    def test_inplace_clear_deleted_guard_unnamed_enqueue_and_rule_snapshot_stability(
+        self, temp_db_path: Path, tmp_path: Path
+    ) -> None:
+        """Covers clear-on-inplace, deleted-run guard, unnamed enqueue, and rule replay stability (#801)."""
+        rules_file = tmp_path / "metadata-rules.yaml"
+        rules_file.write_text(
+            "metadata_rules:\n"
+            "  - pattern: 'mta-*'\n"
+            "    team: rule-v1\n"
+            "    version: '8.2.4'\n"
+            "    labels: [rule-lbl-v1]\n",
+            encoding="utf-8",
+        )
+        with self._api_client(
+            temp_db_path, metadata_rules_file=str(rules_file)
+        ) as client:
+            # 1. Seed stale startup-backfilled job_metadata; current rules must still win at ingest.
+            asyncio.run(
+                storage.set_job_metadata(
+                    "mta-cli",
+                    team="old-shared",
+                    tier="t1",
+                    version="8.0.0",
+                    labels=["old-shared-lbl"],
+                )
+            )
+            xml = '<testsuite name="mta-cli"><testcase name="test_ok"/></testsuite>'
+            r_rules = client.post(
+                "/submit",
+                json={"type": "file", "job_name": "mta-cli", "raw_xml": xml},
+            )
+            assert r_rules.status_code == 202
+            rules_id = r_rules.json()["job_id"]
+            assert self._wait_for_completion(client, rules_id)["status"] == "completed"
+            meta_rules = client.get(f"/results/{rules_id}").json()["metadata"]
+            assert (
+                meta_rules["team"],
+                meta_rules["tier"],
+                meta_rules["version"],
+                meta_rules["labels"],
+            ) == ("rule-v1", "t1", "8.2.4", ["rule-lbl-v1"])
+
+            # 2. Mutate metadata-rules.yaml; re-analyze must preserve original rule snapshot
+            #    verbatim and not audit untouched rule fields as "request".
+            rules_file.write_text(
+                "metadata_rules:\n"
+                "  - pattern: 'mta-*'\n"
+                "    team: rule-v2\n"
+                "    version: '9.0.0'\n"
+                "    labels: [rule-lbl-v2]\n",
+                encoding="utf-8",
+            )
+            from rootcoz import main as rootcoz_main
+
+            settings = rootcoz_main.get_settings()
+            if hasattr(settings, "_metadata_rules_cache"):
+                delattr(settings, "_metadata_rules_cache")
+
+            audit_before = len(
+                asyncio.run(storage.list_audit_events(action="job.metadata_set"))[
+                    "events"
+                ]
+            )
+            r_re = client.post(
+                f"/re-analyze/{rules_id}",
+                json={"ai_provider": "gemini", "ai_model": "gemini-2.5-flash"},
+            )
+            assert r_re.status_code == 202
+            re_id = r_re.json()["job_id"]
+            assert self._wait_for_completion(client, re_id)["status"] == "completed"
+            re_meta = client.get(f"/results/{re_id}").json()["metadata"]
+            assert (
+                re_meta["team"],
+                re_meta["version"],
+                re_meta["labels"],
+            ) == ("rule-v1", "8.2.4", ["rule-lbl-v1"])
+            assert (
+                len(
+                    asyncio.run(storage.list_audit_events(action="job.metadata_set"))[
+                        "events"
+                    ]
+                )
+                == audit_before
+            )
+
+            # 3. Submit with only version, then clear via in-place analyze (version="") -> restores fallback.
+            asyncio.run(
+                storage.set_job_metadata(
+                    "unmatched-clear", team="fallback-team", version="1.0"
+                )
+            )
+            r_clr = client.post(
+                "/submit",
+                json={
+                    "type": "raw",
+                    "name": "unmatched-clear",
+                    "version": "2.0",
+                    "failures": [{"test_name": "t1", "error_message": "e"}],
+                },
+            )
+            assert r_clr.status_code == 202
+            clr_id = r_clr.json()["job_id"]
+            assert self._wait_for_completion(client, clr_id)["status"] == "completed"
+            assert (
+                client.get(f"/results/{clr_id}").json()["metadata"]["version"] == "2.0"
+            )
+
+            r_clr_run = client.post(
+                f"/results/{clr_id}/analyze",
+                json={
+                    "ai_provider": "gemini",
+                    "ai_model": "gemini-2.5-flash",
+                    "version": "",
+                },
+            )
+            assert r_clr_run.status_code == 202
+            self._wait_for_completion(client, clr_id)
+            assert asyncio.run(storage.get_result_metadata(clr_id)) is None
+            assert (
+                client.get(f"/results/{clr_id}").json()["metadata"]["version"] == "1.0"
+            )
+
+            # 4. Deleted run guard: assign_result_metadata on a deleted job_id is a no-op.
+            assert client.delete(f"/results/{rules_id}").status_code == 200
+            assert (
+                asyncio.run(
+                    storage.assign_result_metadata(
+                        rules_id,
+                        "mta-cli",
+                        [],
+                        explicit={"version": "ghost-version"},
+                        extra_labels=["ghost-label"],
+                    )
+                )
+                is None
+            )
+            opts = client.get("/api/filters/metadata-options").json()
+            assert "ghost-version" not in opts["versions"]
+            assert "ghost-label" not in opts["labels"]
+
+            # 5. Unnamed raw upload persists explicit metadata at enqueue even if background fails.
+            with patch(
+                "rootcoz.main._process_ci_source_analysis", new_callable=AsyncMock
+            ):
+                r_unnamed = client.post(
+                    "/submit",
+                    json={
+                        "type": "raw",
+                        "team": "unnamed-team",
+                        "version": "7.7.7",
+                        "labels": ["unnamed-lbl"],
+                        "failures": [{"test_name": "t1", "error_message": "e"}],
+                    },
+                )
+            assert r_unnamed.status_code == 202
+            unnamed_id = r_unnamed.json()["job_id"]
+            unnamed_meta = client.get(f"/results/{unnamed_id}").json()["metadata"]
+            assert unnamed_meta is not None and (
+                unnamed_meta["team"],
+                unnamed_meta["version"],
+                unnamed_meta["labels"],
+            ) == ("unnamed-team", "7.7.7", ["unnamed-lbl"])

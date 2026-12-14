@@ -437,6 +437,17 @@ def build_date_filter(
             params.append(f"{date_to} 23:59:59")
 
 
+def _effective_job_name_expr(
+    job_name_col: str, fallback_job_name_col: str | None = None
+) -> str:
+    """Return validated SQL expression for job-level metadata fallback matching."""
+    jname = _validate_sql_identifier(job_name_col, allow_qualified=True)
+    if fallback_job_name_col is None:
+        return jname
+    fb = _validate_sql_identifier(fallback_job_name_col, allow_qualified=True)
+    return f"COALESCE(NULLIF({jname}, ''), {fb})"
+
+
 def build_metadata_join(
     team: str | Sequence[str] | None,
     tier: str | Sequence[str] | None,
@@ -446,27 +457,25 @@ def build_metadata_join(
     params: list[Any],
     *,
     job_id_col: str | None = None,
+    fallback_job_name_col: str | None = None,
 ) -> str:
     """Return a JOIN clause for metadata filtering and append predicates.
 
-    When *job_id_col* is provided, filters against per-analysis
-    ``result_metadata`` first via ``COALESCE(rm.<col>, jm.<col>)``, falling
-    back to ``job_metadata`` on ``job_name`` only when the per-analysis column
-    is NULL (omitted or legacy row). Returns an empty string when no scalar
-    metadata filters are active.
+    When *job_id_col* is provided, compiles index-drivable ``MULTI-INDEX OR``
+    predicates matching per-analysis ``result_metadata`` via
+    ``idx_rm_{team,tier,version}`` first and falling back to ``job_metadata``
+    via ``idx_jm_{team,tier,version}`` only when the per-analysis column is
+    NULL (omitted or legacy row). Returns ``""`` when *job_id_col* is used
+    (no outer join needed) or when no scalar metadata filters are active.
     """
     team_list = parse_filter_list(team, split_csv=False)
     tier_list = parse_filter_list(tier, split_csv=False)
     version_list = parse_filter_list(version, split_csv=False)
     if not (team_list or tier_list or version_list):
         return ""
-    jname = _validate_sql_identifier(job_name_col, allow_qualified=True)
     if job_id_col is not None:
         jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
-        join_sql = (
-            f" LEFT JOIN result_metadata rm ON rm.job_id = {jid}"
-            f" LEFT JOIN job_metadata jm ON jm.job_name = {jname}"
-        )
+        jname_expr = _effective_job_name_expr(job_name_col, fallback_job_name_col)
         for col, vals in (
             ("team", team_list),
             ("tier", tier_list),
@@ -474,9 +483,18 @@ def build_metadata_join(
         ):
             if vals:
                 placeholders = ", ".join("?" for _ in vals)
-                conditions.append(f"COALESCE(rm.{col}, jm.{col}) IN ({placeholders})")
+                conditions.append(
+                    f"({jid} IN (SELECT rm_f.job_id FROM result_metadata rm_f "
+                    f"WHERE rm_f.{col} IN ({placeholders})) "
+                    f"OR ({jname_expr} IN (SELECT jm_f.job_name FROM job_metadata jm_f "
+                    f"WHERE jm_f.{col} IN ({placeholders})) "
+                    f"AND NOT EXISTS (SELECT 1 FROM result_metadata rm_n "
+                    f"WHERE rm_n.job_id = {jid} AND rm_n.{col} IS NOT NULL)))"
+                )
                 params.extend(vals)
-        return join_sql
+                params.extend(vals)
+        return ""
+    jname = _validate_sql_identifier(job_name_col, allow_qualified=True)
     join_sql = f" JOIN job_metadata jm ON jm.job_name = {jname}"
     for col, vals in (
         ("team", team_list),
@@ -500,26 +518,30 @@ def build_labels_subquery(labels: Sequence[str]) -> str:
 
 
 def _build_effective_labels_predicate(
-    labels: Sequence[str], job_id_col: str, job_name_col: str
+    labels: Sequence[str],
+    job_id_col: str,
+    job_name_col: str,
+    *,
+    fallback_job_name_col: str | None = None,
 ) -> tuple[str, list[Any]]:
-    """SQL predicate true when an analysis's effective labels match any of *labels*.
+    """Index-drivable SQL predicate matching analyses whose effective labels include *labels*.
 
-    Checks per-analysis ``result_metadata_labels`` first. Falls back to
-    ``job_metadata_labels`` only when the analysis has no ``result_metadata``
-    row or ``result_metadata.labels IS NULL`` (omitted/legacy). An explicit
+    Drives branch 1 from ``idx_rml_label`` and branch 2 from ``idx_jml_label``
+    so selective label filters use ``MULTI-INDEX OR`` instead of scanning all
+    results. Falls back to ``job_metadata_labels`` only when the analysis has
+    no ``result_metadata`` row or ``result_metadata.labels IS NULL``. Explicit
     empty ``result_metadata.labels = '[]'`` suppresses fallback.
     """
     jid = _validate_sql_identifier(job_id_col, allow_qualified=True)
-    jname = _validate_sql_identifier(job_name_col, allow_qualified=True)
+    jname_expr = _effective_job_name_expr(job_name_col, fallback_job_name_col)
     placeholders = ", ".join("?" for _ in labels)
     clause = (
-        f"(EXISTS (SELECT 1 FROM result_metadata_labels rml "
-        f"WHERE rml.job_id = {jid} AND rml.label IN ({placeholders})) "
-        f"OR (NOT EXISTS (SELECT 1 FROM result_metadata rm_l "
-        f"WHERE rm_l.job_id = {jid} AND rm_l.labels IS NOT NULL) "
-        f"AND {jname} IS NOT NULL "
-        f"AND EXISTS (SELECT 1 FROM job_metadata_labels jml "
-        f"WHERE jml.job_name = {jname} AND jml.label IN ({placeholders}))))"
+        f"({jid} IN (SELECT rml.job_id FROM result_metadata_labels rml "
+        f"WHERE rml.label IN ({placeholders})) "
+        f"OR ({jname_expr} IN (SELECT jml.job_name FROM job_metadata_labels jml "
+        f"WHERE jml.label IN ({placeholders})) "
+        f"AND NOT EXISTS (SELECT 1 FROM result_metadata rm_l "
+        f"WHERE rm_l.job_id = {jid} AND rm_l.labels IS NOT NULL)))"
     )
     return clause, [*labels, *labels]
 
@@ -531,6 +553,7 @@ def build_labels_filter(
     params: list[Any],
     *,
     job_id_col: str | None = None,
+    fallback_job_name_col: str | None = None,
     tag_facets: Sequence[TagFacet] = (),
     ungrouped_mode: Literal["and", "or"] = "and",
 ) -> None:
@@ -547,7 +570,10 @@ def build_labels_filter(
     ):
         if job_id_col is not None:
             clause, group_params = _build_effective_labels_predicate(
-                group, job_id_col, job_name_col
+                group,
+                job_id_col,
+                job_name_col,
+                fallback_job_name_col=fallback_job_name_col,
             )
             conditions.append(clause)
             params.extend(group_params)
@@ -563,6 +589,7 @@ def build_exclude_labels_filter(
     params: list[Any],
     *,
     job_id_col: str | None = None,
+    fallback_job_name_col: str | None = None,
 ) -> None:
     """Append label-exclusion conditions in-place (OR semantics across excluded labels).
 
@@ -573,9 +600,14 @@ def build_exclude_labels_filter(
         return
     if job_id_col is not None:
         clause, excl_params = _build_effective_labels_predicate(
-            exclude_labels, job_id_col, job_name_col
+            exclude_labels,
+            job_id_col,
+            job_name_col,
+            fallback_job_name_col=fallback_job_name_col,
         )
-        conditions.append(f"NOT {clause}")
+        # COALESCE(..., 0) turns SQL NULL (e.g. NULL job_name_col) into FALSE
+        # so rows without a job_name pass through exclusion instead of dropping.
+        conditions.append(f"NOT COALESCE({clause}, 0)")
         params.extend(excl_params)
         return
     conditions.append(
@@ -1054,6 +1086,7 @@ def compile_job_filter_sql(
     filters: JobFilters,
     *,
     job_name_col: str = "r.job_name",
+    fallback_job_name_col: str | None = None,
     job_id_col: str = "r.job_id",
     date_col: str = "r.created_at",
     results_alias: str = "r",
@@ -1080,7 +1113,10 @@ def compile_job_filter_sql(
     normalized_test_result = normalize_test_result(filters.test_result)
 
     # Determine whether any predicate requires reading columns from `results`.
-    job_name_uses_results = job_name_col.startswith(f"{results_alias}.")
+    job_name_uses_results = job_name_col.startswith(f"{results_alias}.") or (
+        fallback_job_name_col is not None
+        and fallback_job_name_col.startswith(f"{results_alias}.")
+    )
     has_job_name_filters = bool(
         filters.team
         or filters.tier
@@ -1156,6 +1192,7 @@ def compile_job_filter_sql(
         conditions,
         params,
         job_id_col=job_id_col,
+        fallback_job_name_col=fallback_job_name_col,
     )
     build_labels_filter(
         filters.labels,
@@ -1163,6 +1200,7 @@ def compile_job_filter_sql(
         conditions,
         params,
         job_id_col=job_id_col,
+        fallback_job_name_col=fallback_job_name_col,
         tag_facets=tag_facets,
         ungrouped_mode=ungrouped_label_mode,
     )
@@ -1172,6 +1210,7 @@ def compile_job_filter_sql(
         conditions,
         params,
         job_id_col=job_id_col,
+        fallback_job_name_col=fallback_job_name_col,
     )
 
     review_clause = build_review_status_predicate(
