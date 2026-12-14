@@ -3457,7 +3457,6 @@ async def init_db() -> None:
     await _migrate_restore_ai_classifications()
     await _migrate_backfill_pattern_axis()
     await _migrate_backfill_tc_signatures_and_provenance()
-    await _migrate_recompute_slash_timestamp_v2_signatures()
 
 
 async def _migrate_jira_oauth_secret_rename() -> None:
@@ -3931,61 +3930,31 @@ async def _migrate_recompute_normalized_signatures() -> None:
         await db.commit()
 
 
-async def _migrate_recompute_slash_timestamp_v2_signatures() -> None:
-    """One-time migration: refresh ``error_signature_v2`` for slash-timestamp failures.
+_SLASH_TIMESTAMP_V2_BACKFILL_KEY = "recompute_slash_timestamp_v2_signatures_v1"
 
-    Adding slash-format timestamp normalization to ``_NORMALIZE_PATTERNS`` (#799)
-    changes ``error_signature_v2`` only for failures whose stored ``error`` or
-    ``stack_trace`` contains a slash-format timestamp. Without refreshing those
-    pre-fix v2 rows, a human-reviewed failure stored before the deploy would fail
-    to match a post-deploy rerun with a different slash timestamp because
-    ``previous_analysis_matches`` deliberately refuses message-only fallback once
-    ``error_signature_v2`` is populated.
 
-    Preserves all historical invariants:
-    - ``error_signature`` (the frozen pre-v2 anchor) is never modified.
-    - Pre-v2 rows (empty/NULL ``error_signature_v2``) are left untouched.
-    - Failures without slash-format timestamps are skipped with zero writes.
-    - Unreadable ``result_json`` blobs defer completion without aborting startup
-      or rewriting already-migrated jobs.
+def _extract_slash_timestamp_v2_updates(
+    rows: list[Any],
+) -> tuple[dict[str, str], list[tuple[str, UnreadableResultJson]]]:
+    """Compute ``old_v2 -> new_v2`` updates for one page of ``results`` rows.
+
+    Runs off the event loop via ``asyncio.to_thread`` so JSON/zstd decoding and
+    hashing never stall ``/health`` on large databases.
     """
-    migration_key = "recompute_slash_timestamp_v2_signatures_v1"
-    async with _connect_db() as db:
-        if await _migration_applied(db, migration_key):
-            return
-        cursor = await db.execute(
-            "SELECT job_id FROM results WHERE result_json IS NOT NULL"
-        )
-        job_ids = [row["job_id"] for row in await cursor.fetchall()]
-        if not job_ids:
-            await _mark_migration_applied(db, migration_key)
-            await db.commit()
-            return
+    from rootcoz.engine.core import compute_pre_slash_signature, compute_signature
 
-    from rootcoz.engine.core import _SLASH_TIMESTAMP_PATTERN, compute_signature
+    v2_map: dict[str, str] = {}
+    unreadable: list[tuple[str, UnreadableResultJson]] = []
 
-    migrated_jobs = 0
-    deferred: list[str] = []
-
-    for job_id in job_ids:
-        async with _connect_db() as db:
-            cursor = await db.execute(
-                "SELECT result_json FROM results WHERE job_id = ?",
-                (job_id,),
-            )
-            row = await cursor.fetchone()
-        if row is None or row["result_json"] is None:
-            continue
+    for row in rows:
+        job_id = row["job_id"]
         try:
             result_data = parse_result_json(row["result_json"], job_id=job_id)
         except UnreadableResultJson as exc:
-            _note_unreadable_result(job_id, exc)
-            deferred.append(job_id)
+            unreadable.append((job_id, exc))
             continue
         if not result_data:
             continue
-
-        job_v2_map: dict[str, str] = {}
         for failure, _child_job, _child_build in _iter_all_failures(result_data):
             if not isinstance(failure, dict):
                 continue
@@ -3996,70 +3965,144 @@ async def _migrate_recompute_slash_timestamp_v2_signatures() -> None:
             trace_text = failure.get("stack_trace")
             err = error_text if isinstance(error_text, str) else ""
             trace = trace_text if isinstance(trace_text, str) else ""
-            if not (
-                _SLASH_TIMESTAMP_PATTERN.search(err)
-                or _SLASH_TIMESTAMP_PATTERN.search(trace)
-            ):
+            # No rule before _SLASH_TIMESTAMP_PATTERN introduces '/', so
+            # skipping slash-free inputs is sound even across rule interactions.
+            if "/" not in err and "/" not in trace:
                 continue
             new_v2 = compute_signature(err, trace)
             if new_v2 == old_v2:
                 continue
-            failure["error_signature_v2"] = new_v2
-            job_v2_map[old_v2] = new_v2
+            if compute_pre_slash_signature(err, trace) == new_v2:
+                continue
+            v2_map[old_v2] = new_v2
 
-        if not job_v2_map:
-            continue
+    return v2_map, unreadable
 
-        encoded_result = _encode_result_text(json.dumps(result_data))
-        async with _connect_db() as db:
-            await db.execute(
-                "UPDATE results SET result_json = ? WHERE job_id = ?",
-                (encoded_result, job_id),
+
+async def backfill_slash_timestamp_v2_signatures(batch_size: int = 200) -> int:
+    """One-time background sweep: refresh ``error_signature_v2`` for slash-timestamp failures.
+
+    Adding slash-format timestamp normalization to ``_NORMALIZE_PATTERNS`` (#799)
+    changes ``error_signature_v2`` only for failures affected by that rule.
+    Runs in the background (never inside ``init_db()``) using keyset pagination
+    and ``asyncio.to_thread`` decoding so large retained databases never stall
+    startup probes.
+
+    Preserves all historical invariants:
+    - ``error_signature`` (the frozen pre-v2 anchor) is never modified.
+    - ``results.result_json`` and ``ai_token_usage`` are left untouched so old
+      reports preserve their original analysis groups and per-failure token
+      usage attribution (preventing distinct pre-fix groups from colliding into
+      an ambiguous primary-usage scope).
+    - Only cross-job matching tables (``failure_history``, ``comments``,
+      ``test_classifications``) are updated for affected v2-era rows.
+    - Pre-v2 rows (empty/NULL ``error_signature_v2``) and unaffected failures
+      are skipped with zero writes.
+    - Unreadable ``result_json`` blobs defer completion without aborting the
+      sweep or rewriting already-updated rows.
+
+    Args:
+        batch_size: Number of ``results`` rows per keyset page.
+
+    Returns:
+        Total rows updated across ``failure_history``, ``comments``, and
+        ``test_classifications``.
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be > 0")
+
+    db_path = current_db_path()
+    async with _open_sweep_db(
+        db_path, "slash-timestamp v2 signature backfill"
+    ) as sweep:
+        if sweep is None:
+            return 0
+        db = sweep.db
+        if await _migration_applied(db, _SLASH_TIMESTAMP_V2_BACKFILL_KEY):
+            return 0
+
+        updated_rows = 0
+        deferred: list[str] = []
+        rowid = 0
+
+        while True:
+            cursor = await db.execute(
+                "SELECT rowid AS rid, job_id, result_json FROM results "
+                "WHERE rowid > ? AND result_json IS NOT NULL "
+                "ORDER BY rowid LIMIT ?",
+                (rowid, batch_size),
             )
-            for old_v2, new_v2 in job_v2_map.items():
-                await db.execute(
+            rows = await cursor.fetchall()
+            if not rows:
+                break
+            rowid = rows[-1]["rid"]
+
+            v2_map, unreadable = await asyncio.to_thread(
+                _extract_slash_timestamp_v2_updates, rows
+            )
+            for job_id, exc in unreadable:
+                _note_unreadable_result(job_id, exc)
+                deferred.append(job_id)
+
+            if not v2_map:
+                continue
+
+            await db.execute("BEGIN IMMEDIATE")
+            page_updated = 0
+            for old_v2, new_v2 in v2_map.items():
+                c_fh = await db.execute(
                     "UPDATE failure_history SET error_signature_v2 = ? "
                     "WHERE error_signature_v2 = ?",
                     (new_v2, old_v2),
                 )
-                await db.execute(
+                c_cm = await db.execute(
                     "UPDATE comments SET error_signature_v2 = ? "
                     "WHERE error_signature_v2 = ?",
                     (new_v2, old_v2),
                 )
-                await db.execute(
+                c_tc = await db.execute(
                     "UPDATE test_classifications SET error_signature_v2 = ? "
                     "WHERE error_signature_v2 = ?",
                     (new_v2, old_v2),
                 )
-                await db.execute(
-                    "UPDATE ai_token_usage SET error_signature_v2 = ? "
-                    "WHERE job_id = ? AND error_signature_v2 = ?",
-                    (new_v2, job_id, old_v2),
-                )
+                page_updated += c_fh.rowcount + c_cm.rowcount + c_tc.rowcount
+
+            if not _sweep_path_still_pinned(sweep):
+                await db.rollback()
+                sweep.moved = True
+                break
             await db.commit()
-        migrated_jobs += 1
+            updated_rows += page_updated
 
-    if deferred:
-        logger.warning(
-            "Migration: %d job(s) skipped (%s) during slash-timestamp v2 signature "
-            "refresh -- result_json uses an encoding this build cannot decode. "
-            "Migration left unapplied so a build with the codec can finish it; "
-            "updated %d readable job(s).",
-            len(deferred),
-            _sample_job_ids(deferred),
-            migrated_jobs,
-        )
-        return
+        if sweep.moved:
+            return updated_rows
 
-    async with _connect_db() as db:
-        await _mark_migration_applied(db, migration_key)
+        if deferred:
+            logger.warning(
+                "Migration: %d job(s) skipped (%s) during slash-timestamp v2 signature "
+                "refresh -- result_json uses an encoding this build cannot decode. "
+                "Migration left unapplied so a build with the codec can finish it; "
+                "updated %d row(s).",
+                len(deferred),
+                _sample_job_ids(deferred),
+                updated_rows,
+            )
+            return updated_rows
+
+        await db.execute("BEGIN IMMEDIATE")
+        await _mark_migration_applied(db, _SLASH_TIMESTAMP_V2_BACKFILL_KEY)
+        if not _sweep_path_still_pinned(sweep):
+            await db.rollback()
+            sweep.moved = True
+            return updated_rows
         await db.commit()
-    if migrated_jobs:
-        logger.info(
-            "Migration: refreshed slash-timestamp error_signature_v2 for %d job(s)",
-            migrated_jobs,
-        )
+
+        if updated_rows:
+            logger.info(
+                "Migration: refreshed slash-timestamp error_signature_v2 across %d row(s)",
+                updated_rows,
+            )
+        return updated_rows
 
 
 def _validate_child_identifier_pairing(

@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1470,15 +1471,33 @@ _LEGACY_NORMALIZE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 # Slash-format timestamps: Ginkgo ("12/14/26 05:11:06.7", "12/14/26 05:46:59.942"),
 # MM/DD/YYYY HH:MM:SS(.frac), and Go log.LstdFlags ("2026/12/14 05:11:06(.frac)").
-# Uses calendar/clock ranges, same-line whitespace, and non-path/non-word
-# boundaries so file paths and numeric ratios are left untouched.
+# Uses calendar/clock bounds, same-line whitespace, and non-path/non-word
+# boundaries so file paths, log filenames, and numeric ratios stay untouched.
 _SLASH_TIMESTAMP_PATTERN = re.compile(
     r"(?<![/\w])"
-    r"(?:(?:0[1-9]|1[0-2])/(?:0[1-9]|[12]\d|3[01])/(?:\d{4}|\d{2})"
-    r"|\d{4}/(?:0[1-9]|1[0-2])/(?:0[1-9]|[12]\d|3[01]))"
+    r"(?:(?P<m1>0[1-9]|1[0-2])/(?P<d1>0[1-9]|[12]\d|3[01])/(?P<y1>\d{4}|\d{2})"
+    r"|(?P<y2>\d{4})/(?P<m2>0[1-9]|1[0-2])/(?P<d2>0[1-9]|[12]\d|3[01]))"
     r"[ \t]+(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?"
-    r"(?![/\w]|\.\d)"
+    r"(?![/\w]|\.\w)"
 )
+
+
+def _normalize_slash_timestamp(match: re.Match[str]) -> str:
+    """Replace a slash-format timestamp only when its calendar date is valid."""
+    if match.group("m1") is not None:
+        month = int(match.group("m1"))
+        day = int(match.group("d1"))
+        raw_year = match.group("y1")
+        year = 2000 + int(raw_year) if len(raw_year) == 2 else int(raw_year)
+    else:
+        year = int(match.group("y2"))
+        month = int(match.group("m2"))
+        day = int(match.group("d2"))
+    try:
+        date(year, month, day)
+    except ValueError:
+        return match.group(0)
+    return "<TIMESTAMP>"
 
 
 # Pre-compiled patterns for signature normalization.
@@ -1513,7 +1532,7 @@ _NORMALIZE_PATTERNS: list[
     ),
     # Date-time with spaces: 2026-05-31 06:50:48 or slash-format timestamps
     (re.compile(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?"), "<TIMESTAMP>"),
-    (_SLASH_TIMESTAMP_PATTERN, "<TIMESTAMP>"),
+    (_SLASH_TIMESTAMP_PATTERN, _normalize_slash_timestamp),
     (
         re.compile(
             r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{4}"
@@ -1546,6 +1565,13 @@ _NORMALIZE_PATTERNS: list[
     (re.compile(r"\b[0-9a-fA-F]{12,}\b"), "<HEX>"),
 ]
 
+# Pre-#799 v2 rules (identical to _NORMALIZE_PATTERNS without the slash-timestamp
+# rule). Used by the one-time background sweep to detect failures whose v2 hash
+# changed due to slash-timestamp normalization, including rule-interaction cases.
+_PRE_SLASH_NORMALIZE_PATTERNS: list[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
+] = [entry for entry in _NORMALIZE_PATTERNS if entry[0] is not _SLASH_TIMESTAMP_PATTERN]
+
 
 def normalize_for_signature(text: str) -> str:
     """Strip run-specific data from text before signature hashing.
@@ -1561,6 +1587,18 @@ def normalize_for_signature(text: str) -> str:
         Normalized text with run-specific data replaced by placeholders.
     """
     for pattern, replacement in _NORMALIZE_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def normalize_legacy_for_signature(text: str) -> str:
+    """Strip run-specific data using the frozen pre-v2 anchor rules.
+
+    Used by console-only synthetic failures so the embedded ``console_sha256``
+    digest and its frozen anchor ``error_signature`` never drift when v2
+    normalization rules evolve.
+    """
+    for pattern, replacement in _LEGACY_NORMALIZE_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
 
@@ -1592,6 +1630,11 @@ def compute_signature(error_message: str, stack_trace: str) -> str:
         SHA-256 hash string representing the failure signature.
     """
     return _hash_normalized(error_message, stack_trace, _NORMALIZE_PATTERNS)
+
+
+def compute_pre_slash_signature(error_message: str, stack_trace: str) -> str:
+    """Hash with the v2 rules in force just before slash-timestamp normalization."""
+    return _hash_normalized(error_message, stack_trace, _PRE_SLASH_NORMALIZE_PATTERNS)
 
 
 def compute_legacy_signature(error_message: str, stack_trace: str) -> str:

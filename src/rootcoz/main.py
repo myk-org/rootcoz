@@ -406,6 +406,7 @@ from rootcoz.storage import (
     UnsupportedResultEncoding,
     backfill_result_json_compression,
     backfill_results_denorm,
+    backfill_slash_timestamp_v2_signatures,
     claim_submitted_job_for_analyze,
     copy_stable_analysis_ids,
     fail_job_without_result_write,
@@ -2733,6 +2734,10 @@ async def _compress_stored_results() -> None:
     except Exception:
         logger.exception("Failed to derive denormalized result columns")
         return
+    try:
+        await backfill_slash_timestamp_v2_signatures()
+    except Exception:
+        logger.exception("Failed to refresh slash-timestamp v2 signatures")
     try:
         await backfill_result_json_compression()
     except Exception:

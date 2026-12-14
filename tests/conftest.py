@@ -539,6 +539,7 @@ _SWEEP_NAMES = frozenset(
         "_compress_stored_results",
         "backfill_results_denorm",
         "_derive_denorm_pages",
+        "backfill_slash_timestamp_v2_signatures",
         "backfill_result_json_compression",
     }
 )
