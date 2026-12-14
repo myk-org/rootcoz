@@ -9,6 +9,7 @@ Covers:
 - rootcoz* username reservation on public registration and admin creation
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ from rootcoz.engine.core import (
     get_failure_signature,
     get_legacy_signature,
     normalize_for_signature,
-    normalize_legacy_for_signature,
+    normalize_pre_slash_for_signature,
 )
 from rootcoz.main import _push_scopes
 from rootcoz.models import AnalysisDetail, FailedTest
@@ -597,10 +598,12 @@ class TestSignatureNormalization:
         ) != compute_legacy_signature(
             "Timed out", "12/14/26 05:46:59.942 at spec.go:42"
         )
-        # Console-only legacy normalization must not strip slash timestamps so
-        # console_sha256 anchor overrides remain stable across v2 rule changes.
-        console = "STEP: Waiting @ 12/14/26 05:11:06.7 failed"
-        assert "12/14/26 05:11:06.7" in normalize_legacy_for_signature(console)
+        # Console-only pre-slash normalization keeps slash timestamps intact
+        # while still scrubbing pre-#799 v2 tokens (e.g. commit SHAs).
+        console = "STEP: Waiting @ 12/14/26 05:11:06.7 commit 7f3c8a1b2c40deadbeef"
+        pre_slash_console = normalize_pre_slash_for_signature(console)
+        assert "12/14/26 05:11:06.7" in pre_slash_console
+        assert "<HEX>" in pre_slash_console
         assert "12/14/26 05:11:06.7" not in normalize_for_signature(console)
 
 
@@ -779,7 +782,7 @@ class TestSignatureV2StorageAndDualWrite:
                     ("anchor-only", None)
                 ]
 
-    async def test_slash_timestamp_migration_refreshes_only_affected_v2_rows(
+    async def test_slash_timestamp_historical_matching_without_rewriting_rows(
         self, db: Path
     ):
         ginkgo_prev_a = _ft(
@@ -788,7 +791,7 @@ class TestSignatureV2StorageAndDualWrite:
             "test_ginkgo_vm_a",
         )
         # Second failure in the same job & scope differing only by slash timestamp:
-        # had its own pre-fix group and primary usage row that must stay intact.
+        # must keep its own archived group, usage, and override isolation.
         ginkgo_prev_b = _ft(
             "Timed out after 300.000s",
             "STEP: Waiting for VM @ 12/14/26 05:46:59.942\n  at spec.go:42",
@@ -800,19 +803,30 @@ class TestSignatureV2StorageAndDualWrite:
             "at concat.go:1",
             "test_ginkgo_concat",
         )
+        # Collision case: #13/14/26 (invalid month) and #12/14/26 shared the
+        # exact same pre-#799 v2 hash (#<BUILD>/14/26 05:11:06). Only the valid
+        # timestamp row may match a post-fix valid-timestamp rerun.
+        invalid_build_date = _ft(
+            "Failed #13/14/26 05:11:06",
+            "at build.go:1",
+            "test_build_date_invalid",
+        )
+        valid_build_date = _ft(
+            "Failed #12/14/26 05:11:06",
+            "at build.go:1",
+            "test_build_date_valid",
+        )
         ginkgo_child = _ft(
             "Child failure",
             "12/14/26 05:12:00 at child.go:9",
             "test_child_ginkgo",
         )
-        unaffected = _failure_a()
         pre_v2_failure = _ft(
             "Pre-v2 failure 12/14/26 05:10:00.1",
             "12/14/26 05:10:00.1 at legacy.go:1",
             "test_legacy_ginkgo",
         )
 
-        # Realistic pre-fix v2 hashes computed without the slash-timestamp rule.
         old_v2_a = compute_pre_slash_signature(
             ginkgo_prev_a.error_message, ginkgo_prev_a.stack_trace
         )
@@ -822,22 +836,24 @@ class TestSignatureV2StorageAndDualWrite:
         old_v2_concat = compute_pre_slash_signature(
             ginkgo_concat.error_message, ginkgo_concat.stack_trace
         )
+        old_v2_invalid = compute_pre_slash_signature(
+            invalid_build_date.error_message, invalid_build_date.stack_trace
+        )
+        old_v2_valid = compute_pre_slash_signature(
+            valid_build_date.error_message, valid_build_date.stack_trace
+        )
         old_v2_child = compute_pre_slash_signature(
             ginkgo_child.error_message, ginkgo_child.stack_trace
         )
         assert old_v2_a != old_v2_b
+        assert old_v2_invalid == old_v2_valid
 
         anchor_a = get_legacy_signature(ginkgo_prev_a)
         anchor_b = get_legacy_signature(ginkgo_prev_b)
         anchor_concat = get_legacy_signature(ginkgo_concat)
+        anchor_invalid = get_legacy_signature(invalid_build_date)
+        anchor_valid = get_legacy_signature(valid_build_date)
         anchor_child = get_legacy_signature(ginkgo_child)
-        expected_v2_parent = get_failure_signature(ginkgo_prev_a)
-        assert expected_v2_parent == get_failure_signature(ginkgo_prev_b)
-        expected_v2_concat = get_failure_signature(ginkgo_concat)
-        assert expected_v2_concat != old_v2_concat
-        expected_v2_child = get_failure_signature(ginkgo_child)
-        unaffected_anchor = get_legacy_signature(unaffected)
-        unaffected_v2 = get_failure_signature(unaffected)
         pre_v2_anchor = get_legacy_signature(pre_v2_failure)
 
         payload_affected = {
@@ -868,6 +884,22 @@ class TestSignatureV2StorageAndDualWrite:
                     "error_signature_v2": old_v2_concat,
                     "analysis": {"classification": "CODE ISSUE", "pattern": "NEW"},
                 },
+                {
+                    "test_name": invalid_build_date.test_name,
+                    "error": invalid_build_date.error_message,
+                    "stack_trace": invalid_build_date.stack_trace,
+                    "error_signature": anchor_invalid,
+                    "error_signature_v2": old_v2_invalid,
+                    "analysis": {"classification": "CODE ISSUE", "pattern": "NEW"},
+                },
+                {
+                    "test_name": valid_build_date.test_name,
+                    "error": valid_build_date.error_message,
+                    "stack_trace": valid_build_date.stack_trace,
+                    "error_signature": anchor_valid,
+                    "error_signature_v2": old_v2_valid,
+                    "analysis": {"classification": "CODE ISSUE", "pattern": "NEW"},
+                },
             ],
             "child_job_analyses": [
                 {
@@ -886,110 +918,52 @@ class TestSignatureV2StorageAndDualWrite:
                 }
             ],
         }
-        payload_other = {
-            "job_name": "my-job",
-            "build_number": 99,
-            "failures": [
-                {
-                    "test_name": unaffected.test_name,
-                    "error": unaffected.error_message,
-                    "stack_trace": unaffected.stack_trace,
-                    "error_signature": unaffected_anchor,
-                    "error_signature_v2": unaffected_v2,
-                    "analysis": {"classification": "INFRASTRUCTURE"},
-                },
-                {
-                    "test_name": pre_v2_failure.test_name,
-                    "error": pre_v2_failure.error_message,
-                    "stack_trace": pre_v2_failure.stack_trace,
-                    "error_signature": pre_v2_anchor,
-                    "error_signature_v2": "",
-                    "analysis": {"classification": "CODE ISSUE"},
-                },
-            ],
-        }
 
         async with aiosqlite.connect(db) as conn:
             await conn.execute(
                 "INSERT INTO results (job_id, status, result_json) VALUES (?, 'completed', ?)",
                 ("job-pre799", json.dumps(payload_affected)),
             )
-            await conn.execute(
-                "INSERT INTO results (job_id, status, result_json) VALUES (?, 'completed', ?)",
-                ("job-other", json.dumps(payload_other)),
-            )
-            await conn.execute(
-                "INSERT INTO results (job_id, status, result_json) VALUES (?, 'completed', ?)",
-                ("job-unreadable", b"\x28\xb5\x2f\xfdcorrupt-zstd-frame"),
-            )
+            for tname, anc, ov2 in (
+                (ginkgo_prev_a.test_name, anchor_a, old_v2_a),
+                (ginkgo_concat.test_name, anchor_concat, old_v2_concat),
+                (invalid_build_date.test_name, anchor_invalid, old_v2_invalid),
+            ):
+                await conn.execute(
+                    "INSERT INTO test_classifications "
+                    "(job_id, test_name, job_name, parent_job_name, child_build_number, "
+                    "classification, created_by, error_signature, error_signature_v2) "
+                    "VALUES ('job-pre799', ?, '', 'my-job', 0, 'PRODUCT BUG', 'alice', ?, ?)",
+                    (tname, anc, ov2),
+                )
             await conn.execute(
                 "INSERT INTO test_classifications "
                 "(job_id, test_name, job_name, parent_job_name, child_build_number, "
                 "classification, created_by, error_signature, error_signature_v2) "
-                "VALUES ('job-pre799', ?, '', 'my-job', 0, 'PRODUCT BUG', 'alice', ?, ?)",
-                (ginkgo_prev_a.test_name, anchor_a, old_v2_a),
+                "VALUES ('job-pre799', ?, 'child-job', 'my-job', 7, 'PRODUCT BUG', 'alice', ?, ?)",
+                (ginkgo_child.test_name, anchor_child, old_v2_child),
             )
             await conn.commit()
 
-        await _seed_history(
-            db,
-            "job-pre799",
-            ginkgo_prev_a.test_name,
-            error_message=ginkgo_prev_a.error_message,
-            error_signature=anchor_a,
-            error_signature_v2=old_v2_a,
-        )
-        await _seed_history(
-            db,
-            "job-pre799",
-            ginkgo_prev_b.test_name,
-            error_message=ginkgo_prev_b.error_message,
-            error_signature=anchor_b,
-            error_signature_v2=old_v2_b,
-        )
-        await _seed_history(
-            db,
-            "job-pre799",
-            ginkgo_concat.test_name,
-            error_message=ginkgo_concat.error_message,
-            error_signature=anchor_concat,
-            error_signature_v2=old_v2_concat,
-        )
-        await _seed_history(
-            db,
-            "job-pre799",
-            ginkgo_child.test_name,
-            error_message=ginkgo_child.error_message,
-            error_signature=anchor_child,
-            error_signature_v2=old_v2_child,
-            child_job_name="child-job",
-            child_build_number=7,
-        )
-        await _seed_history(
-            db,
-            "job-other",
-            unaffected.test_name,
-            error_message=unaffected.error_message,
-            error_signature=unaffected_anchor,
-            error_signature_v2=unaffected_v2,
-            review_username=None,
-        )
-        await _seed_history(
-            db,
-            "job-other",
-            pre_v2_failure.test_name,
-            error_message=pre_v2_failure.error_message,
-            error_signature=pre_v2_anchor,
-            error_signature_v2=None,
-            review_username=None,
-        )
-        await storage.add_comment(
-            "job-pre799",
-            ginkgo_prev_a.test_name,
-            comment="pre-fix note",
-            error_signature=anchor_a,
-            error_signature_v2=old_v2_a,
-        )
+        for f, anc, ov2, cj, cb in (
+            (ginkgo_prev_a, anchor_a, old_v2_a, "", 0),
+            (ginkgo_prev_b, anchor_b, old_v2_b, "", 0),
+            (ginkgo_concat, anchor_concat, old_v2_concat, "", 0),
+            (invalid_build_date, anchor_invalid, old_v2_invalid, "", 0),
+            (valid_build_date, anchor_valid, old_v2_valid, "", 0),
+            (ginkgo_child, anchor_child, old_v2_child, "child-job", 7),
+        ):
+            await _seed_history(
+                db,
+                "job-pre799",
+                f.test_name,
+                error_message=f.error_message,
+                error_signature=anc,
+                error_signature_v2=ov2,
+                child_job_name=cj,
+                child_build_number=cb,
+            )
+
         await storage.record_token_usage(
             "job-pre799",
             ai_provider="claude",
@@ -1011,87 +985,8 @@ class TestSignatureV2StorageAndDualWrite:
             error_signature_v2=old_v2_b,
         )
 
-        # init_db() must NOT scan results on startup.
-        await storage.init_db()
-        async with aiosqlite.connect(db) as conn:
-            fh_before = await (
-                await conn.execute(
-                    "SELECT error_signature_v2 FROM failure_history "
-                    "WHERE test_name = ?",
-                    (ginkgo_prev_a.test_name,),
-                )
-            ).fetchone()
-            assert fh_before[0] == old_v2_a
-
-        # Background sweep refreshes cross-job matching tables in batches,
-        # defers marking applied while an unreadable row exists, and leaves
-        # results.result_json + ai_token_usage untouched.
-        updated = await storage.backfill_slash_timestamp_v2_signatures(batch_size=1)
-        assert updated >= 6
-
-        async with aiosqlite.connect(db) as conn:
-            conn.row_factory = aiosqlite.Row
-            applied = await (
-                await conn.execute(
-                    "SELECT 1 FROM _migrations_applied "
-                    "WHERE key = 'recompute_slash_timestamp_v2_signatures_v1'"
-                )
-            ).fetchone()
-            assert applied is None
-
-            fh_rows = {
-                r["test_name"]: (r["error_signature"], r["error_signature_v2"])
-                for r in await (
-                    await conn.execute(
-                        "SELECT test_name, error_signature, error_signature_v2 "
-                        "FROM failure_history"
-                    )
-                ).fetchall()
-            }
-            assert fh_rows[ginkgo_prev_a.test_name] == (anchor_a, expected_v2_parent)
-            assert fh_rows[ginkgo_prev_b.test_name] == (anchor_b, expected_v2_parent)
-            assert fh_rows[ginkgo_concat.test_name] == (
-                anchor_concat,
-                expected_v2_concat,
-            )
-            assert fh_rows[ginkgo_child.test_name] == (anchor_child, expected_v2_child)
-            assert fh_rows[unaffected.test_name] == (unaffected_anchor, unaffected_v2)
-            assert fh_rows[pre_v2_failure.test_name] == (pre_v2_anchor, None)
-
-            tc_row = await (
-                await conn.execute(
-                    "SELECT error_signature, error_signature_v2 "
-                    "FROM test_classifications WHERE job_id = 'job-pre799'"
-                )
-            ).fetchone()
-            assert tuple(tc_row) == (anchor_a, expected_v2_parent)
-
-            cm_row = await (
-                await conn.execute(
-                    "SELECT error_signature, error_signature_v2 "
-                    "FROM comments WHERE job_id = 'job-pre799'"
-                )
-            ).fetchone()
-            assert tuple(cm_row) == (anchor_a, expected_v2_parent)
-
-            # ai_token_usage keeps original pre-fix group keys so old reports
-            # do not collide two distinct primary calls into an ambiguous scope.
-            usage_rows = {
-                r["error_signature"]: r["error_signature_v2"]
-                for r in await (
-                    await conn.execute(
-                        "SELECT error_signature, error_signature_v2 "
-                        "FROM ai_token_usage WHERE job_id = 'job-pre799'"
-                    )
-                ).fetchall()
-            }
-            assert usage_rows == {anchor_a: old_v2_a, anchor_b: old_v2_b}
-
-            # Removing the corrupt row lets the next sweep mark itself applied.
-            await conn.execute("DELETE FROM results WHERE job_id = 'job-unreadable'")
-            await conn.commit()
-
-        # Old report still attaches distinct per-failure token usage to both cards.
+        # 1. Archived report preserves distinct per-failure token usage AND
+        #    overriding one card does NOT spill onto the sibling card.
         loaded = await storage.get_result("job-pre799")
         assert loaded is not None
         by_test = {f["test_name"]: f for f in loaded["result"]["failures"]}
@@ -1101,23 +996,36 @@ class TestSignatureV2StorageAndDualWrite:
         assert (
             by_test[ginkgo_prev_b.test_name]["token_usage"]["total_input_tokens"] == 20
         )
+        affected = await storage.override_classification(
+            job_id="job-pre799",
+            test_name=ginkgo_prev_a.test_name,
+            classification="INFRASTRUCTURE",
+            username="bob",
+        )
+        assert affected == [ginkgo_prev_a.test_name]
 
-        assert await storage.backfill_slash_timestamp_v2_signatures(batch_size=2) == 0
-        async with aiosqlite.connect(db) as conn:
-            applied = await (
-                await conn.execute(
-                    "SELECT 1 FROM _migrations_applied "
-                    "WHERE key = 'recompute_slash_timestamp_v2_signatures_v1'"
-                )
-            ).fetchone()
-            assert applied is not None
-
-        # Post-fix rerun with a different slash timestamp matches migrated
-        # human overrides via signatures_match as well as auto-review.
+        # 2. Immediate carry-forward across the deploy boundary (zero migration):
+        #    works for parent, concatenated ISO+slash, and child-job failures,
+        #    while refusing to match the #13/14/26 invalid-date collision row.
         ginkgo_post = _ft(
             "Timed out after 300.000s",
             "STEP: Waiting for VM @ 12/14/26 06:01:02.333\n  at spec.go:42",
             ginkgo_prev_a.test_name,
+        )
+        concat_post = _ft(
+            "2026-12-15T08:00:00Z12/15/26 09:00:00.5 concatenated error",
+            "at concat.go:1",
+            ginkgo_concat.test_name,
+        )
+        child_post = _ft(
+            "Child failure",
+            "12/15/26 09:30:00 at child.go:9",
+            ginkgo_child.test_name,
+        )
+        valid_rerun_for_invalid_test = _ft(
+            "Failed #12/15/26 09:00:00",
+            "at build.go:1",
+            invalid_build_date.test_name,
         )
         carried = await storage.carry_forward_user_overrides(
             "job-post799",
@@ -1125,18 +1033,49 @@ class TestSignatureV2StorageAndDualWrite:
                 "job_name": "my-job",
                 "build_number": 101,
                 "failures": [
-                    _dual_row(ginkgo_post)
+                    _dual_row(f)
                     | {
-                        "test_name": ginkgo_post.test_name,
-                        "error": ginkgo_post.error_message,
-                        "stack_trace": ginkgo_post.stack_trace,
+                        "test_name": f.test_name,
+                        "error": f.error_message,
+                        "stack_trace": f.stack_trace,
+                    }
+                    for f in (ginkgo_post, concat_post, valid_rerun_for_invalid_test)
+                ],
+                "child_job_analyses": [
+                    {
+                        "job_name": "child-job",
+                        "build_number": 8,
+                        "failures": [
+                            _dual_row(child_post)
+                            | {
+                                "test_name": child_post.test_name,
+                                "error": child_post.error_message,
+                                "stack_trace": child_post.stack_trace,
+                            }
+                        ],
                     }
                 ],
             },
         )
-        assert carried == 1
+        # ginkgo_post + concat_post + child_post carry forward; invalid_build_date does NOT.
+        assert carried == 3
+        async with aiosqlite.connect(db) as conn:
+            carried_tests = {
+                r[0]
+                for r in await (
+                    await conn.execute(
+                        "SELECT test_name FROM test_classifications "
+                        "WHERE job_id = 'job-post799' AND is_carried_forward = 1"
+                    )
+                ).fetchall()
+            }
+        assert carried_tests == {
+            ginkgo_prev_a.test_name,
+            ginkgo_concat.test_name,
+            ginkgo_child.test_name,
+        }
 
-        # Pre-v2 row still matches via previous_analysis_matches message fallback.
+        # 3. Pre-v2 row still matches via previous_analysis_matches message fallback.
         rerun_legacy = _ft(
             "Pre-v2 failure 12/14/26 05:59:59.9",
             "12/14/26 05:59:59.9 at legacy.go:1",
@@ -1151,12 +1090,19 @@ class TestSignatureV2StorageAndDualWrite:
             _dual_row(rerun_legacy) | {"error": rerun_legacy.error_message},
         )
 
+    @pytest.mark.parametrize(
+        "console_text",
+        [
+            "12/14/26 05:11:06.7 FATAL: cluster unreachable",
+            "FATAL: build at commit 7f3c8a1b2c40deadbeef0123456789abcdef0123 failed",
+        ],
+        ids=["slash_timestamp_console", "commit_sha_console"],
+    )
     async def test_console_only_anchor_override_survives_slash_timestamp_rule(
-        self, db: Path, monkeypatch: pytest.MonkeyPatch
+        self, db: Path, monkeypatch: pytest.MonkeyPatch, console_text: str
     ):
         from rootcoz.sources.base import run_console_only_analysis
 
-        console_text = "12/14/26 05:11:06.7 FATAL: cluster unreachable"
         captured: list[FailedTest] = []
 
         async def _fake_group(failures, **_kwargs):
@@ -1183,14 +1129,12 @@ class TestSignatureV2StorageAndDualWrite:
             auth_header="",
         )
         assert success is True and len(rows) == 1
-        # Anchor must match a pre-v2 console override built from frozen rules.
-        import hashlib
-
-        legacy_digest = hashlib.sha256(
-            normalize_legacy_for_signature(console_text).encode()
+        # Anchor must stay byte-for-byte identical to pre-#799 console digests.
+        pre_slash_digest = hashlib.sha256(
+            normalize_pre_slash_for_signature(console_text).encode()
         ).hexdigest()
         expected_anchor = compute_legacy_signature(
-            captured[0].error_message, f"console_sha256:{legacy_digest}"
+            captured[0].error_message, f"console_sha256:{pre_slash_digest}"
         )
         assert rows[0].error_signature == expected_anchor
 
@@ -1803,11 +1747,18 @@ class TestAutoReviewMatchingFailures:
                 False,
                 False,
             ),
+            (
+                "Failed #13/14/26 05:11:06\n  at spec.go:42",
+                "Failed #12/14/26 05:46:59\n  at spec.go:42",
+                True,
+                False,
+            ),
         ],
         ids=[
             "post_fix_different_slash_timestamps",
-            "pre_fix_stored_upgraded_to_post_fix",
+            "pre_fix_stored_immediate_on_demand_match",
             "same_message_different_stack_trace_not_reviewed",
+            "pre_fix_invalid_date_collision_not_reviewed",
         ],
     )
     async def test_ginkgo_slash_timestamp_auto_review_preserves_new_pattern(
@@ -1860,7 +1811,6 @@ class TestAutoReviewMatchingFailures:
                     (json.dumps(prev_payload),),
                 )
                 await conn.commit()
-            await storage.backfill_slash_timestamp_v2_signatures()
 
         result_data = {
             "job_name": "my-job",

@@ -406,7 +406,6 @@ from rootcoz.storage import (
     UnsupportedResultEncoding,
     backfill_result_json_compression,
     backfill_results_denorm,
-    backfill_slash_timestamp_v2_signatures,
     claim_submitted_job_for_analyze,
     copy_stable_analysis_ids,
     fail_job_without_result_write,
@@ -2734,10 +2733,6 @@ async def _compress_stored_results() -> None:
     except Exception:
         logger.exception("Failed to derive denormalized result columns")
         return
-    try:
-        await backfill_slash_timestamp_v2_signatures()
-    except Exception:
-        logger.exception("Failed to refresh slash-timestamp v2 signatures")
     try:
         await backfill_result_json_compression()
     except Exception:
@@ -5146,6 +5141,7 @@ async def _match_and_auto_review_failures(
     """
     reviewed = 0
     total = 0
+    result_cache: dict[str, dict[str, Any] | None] = {}
 
     for failure in failures:
         total += 1
@@ -5166,8 +5162,16 @@ async def _match_and_auto_review_failures(
         # Comparing a single column is what would silently stop auto-review from
         # chaining across a deploy. That helper, not signatures_match, carries
         # the wider "same normalized message" last resort -- a human confirms the
-        # chain on the report, so only the history lookup may lean on it.
-        if not storage.previous_analysis_matches(previous, failure):
+        # chain on the report, so only the history lookup may lean on it. For
+        # pre-#799 v2 rows, the async helper checks the previous row's own stored
+        # payload on demand without rewriting any historical tables.
+        if not await storage.previous_analysis_matches_async(
+            previous,
+            failure,
+            test_name=test_name,
+            child_job_name=child_job_name,
+            result_cache=result_cache,
+        ):
             continue
 
         prev_job_id = previous["job_id"]

@@ -904,7 +904,7 @@ async def run_console_only_analysis(
         _failed_group_analyses,
         analyze_failure_group,
         get_failure_signature,
-        normalize_legacy_for_signature,
+        normalize_pre_slash_for_signature,
     )
     from rootcoz.models import FailedTest
 
@@ -914,7 +914,7 @@ async def run_console_only_analysis(
             "Console-only analysis — read the mandatory console-output section "
             "in the analysis prompt before analyzing."
         ),
-        stack_trace=f"console_sha256:{hashlib.sha256(normalize_legacy_for_signature(console_context).encode()).hexdigest()}",
+        stack_trace=f"console_sha256:{hashlib.sha256(normalize_pre_slash_for_signature(console_context).encode()).hexdigest()}",
     )
 
     try:

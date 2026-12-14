@@ -3930,181 +3930,6 @@ async def _migrate_recompute_normalized_signatures() -> None:
         await db.commit()
 
 
-_SLASH_TIMESTAMP_V2_BACKFILL_KEY = "recompute_slash_timestamp_v2_signatures_v1"
-
-
-def _extract_slash_timestamp_v2_updates(
-    rows: list[Any],
-) -> tuple[dict[str, str], list[tuple[str, UnreadableResultJson]]]:
-    """Compute ``old_v2 -> new_v2`` updates for one page of ``results`` rows.
-
-    Runs off the event loop via ``asyncio.to_thread`` so JSON/zstd decoding and
-    hashing never stall ``/health`` on large databases.
-    """
-    from rootcoz.engine.core import compute_pre_slash_signature, compute_signature
-
-    v2_map: dict[str, str] = {}
-    unreadable: list[tuple[str, UnreadableResultJson]] = []
-
-    for row in rows:
-        job_id = row["job_id"]
-        try:
-            result_data = parse_result_json(row["result_json"], job_id=job_id)
-        except UnreadableResultJson as exc:
-            unreadable.append((job_id, exc))
-            continue
-        if not result_data:
-            continue
-        for failure, _child_job, _child_build in _iter_all_failures(result_data):
-            if not isinstance(failure, dict):
-                continue
-            old_v2 = failure.get("error_signature_v2")
-            if not isinstance(old_v2, str) or not old_v2:
-                continue
-            error_text = failure.get("error")
-            trace_text = failure.get("stack_trace")
-            err = error_text if isinstance(error_text, str) else ""
-            trace = trace_text if isinstance(trace_text, str) else ""
-            # No rule before _SLASH_TIMESTAMP_PATTERN introduces '/', so
-            # skipping slash-free inputs is sound even across rule interactions.
-            if "/" not in err and "/" not in trace:
-                continue
-            new_v2 = compute_signature(err, trace)
-            if new_v2 == old_v2:
-                continue
-            if compute_pre_slash_signature(err, trace) == new_v2:
-                continue
-            v2_map[old_v2] = new_v2
-
-    return v2_map, unreadable
-
-
-async def backfill_slash_timestamp_v2_signatures(batch_size: int = 200) -> int:
-    """One-time background sweep: refresh ``error_signature_v2`` for slash-timestamp failures.
-
-    Adding slash-format timestamp normalization to ``_NORMALIZE_PATTERNS`` (#799)
-    changes ``error_signature_v2`` only for failures affected by that rule.
-    Runs in the background (never inside ``init_db()``) using keyset pagination
-    and ``asyncio.to_thread`` decoding so large retained databases never stall
-    startup probes.
-
-    Preserves all historical invariants:
-    - ``error_signature`` (the frozen pre-v2 anchor) is never modified.
-    - ``results.result_json`` and ``ai_token_usage`` are left untouched so old
-      reports preserve their original analysis groups and per-failure token
-      usage attribution (preventing distinct pre-fix groups from colliding into
-      an ambiguous primary-usage scope).
-    - Only cross-job matching tables (``failure_history``, ``comments``,
-      ``test_classifications``) are updated for affected v2-era rows.
-    - Pre-v2 rows (empty/NULL ``error_signature_v2``) and unaffected failures
-      are skipped with zero writes.
-    - Unreadable ``result_json`` blobs defer completion without aborting the
-      sweep or rewriting already-updated rows.
-
-    Args:
-        batch_size: Number of ``results`` rows per keyset page.
-
-    Returns:
-        Total rows updated across ``failure_history``, ``comments``, and
-        ``test_classifications``.
-    """
-    if batch_size <= 0:
-        raise ValueError("batch_size must be > 0")
-
-    db_path = current_db_path()
-    async with _open_sweep_db(
-        db_path, "slash-timestamp v2 signature backfill"
-    ) as sweep:
-        if sweep is None:
-            return 0
-        db = sweep.db
-        if await _migration_applied(db, _SLASH_TIMESTAMP_V2_BACKFILL_KEY):
-            return 0
-
-        updated_rows = 0
-        deferred: list[str] = []
-        rowid = 0
-
-        while True:
-            cursor = await db.execute(
-                "SELECT rowid AS rid, job_id, result_json FROM results "
-                "WHERE rowid > ? AND result_json IS NOT NULL "
-                "ORDER BY rowid LIMIT ?",
-                (rowid, batch_size),
-            )
-            rows = await cursor.fetchall()
-            if not rows:
-                break
-            rowid = rows[-1]["rid"]
-
-            v2_map, unreadable = await asyncio.to_thread(
-                _extract_slash_timestamp_v2_updates, rows
-            )
-            for job_id, exc in unreadable:
-                _note_unreadable_result(job_id, exc)
-                deferred.append(job_id)
-
-            if not v2_map:
-                continue
-
-            await db.execute("BEGIN IMMEDIATE")
-            page_updated = 0
-            for old_v2, new_v2 in v2_map.items():
-                c_fh = await db.execute(
-                    "UPDATE failure_history SET error_signature_v2 = ? "
-                    "WHERE error_signature_v2 = ?",
-                    (new_v2, old_v2),
-                )
-                c_cm = await db.execute(
-                    "UPDATE comments SET error_signature_v2 = ? "
-                    "WHERE error_signature_v2 = ?",
-                    (new_v2, old_v2),
-                )
-                c_tc = await db.execute(
-                    "UPDATE test_classifications SET error_signature_v2 = ? "
-                    "WHERE error_signature_v2 = ?",
-                    (new_v2, old_v2),
-                )
-                page_updated += c_fh.rowcount + c_cm.rowcount + c_tc.rowcount
-
-            if not _sweep_path_still_pinned(sweep):
-                await db.rollback()
-                sweep.moved = True
-                break
-            await db.commit()
-            updated_rows += page_updated
-
-        if sweep.moved:
-            return updated_rows
-
-        if deferred:
-            logger.warning(
-                "Migration: %d job(s) skipped (%s) during slash-timestamp v2 signature "
-                "refresh -- result_json uses an encoding this build cannot decode. "
-                "Migration left unapplied so a build with the codec can finish it; "
-                "updated %d row(s).",
-                len(deferred),
-                _sample_job_ids(deferred),
-                updated_rows,
-            )
-            return updated_rows
-
-        await db.execute("BEGIN IMMEDIATE")
-        await _mark_migration_applied(db, _SLASH_TIMESTAMP_V2_BACKFILL_KEY)
-        if not _sweep_path_still_pinned(sweep):
-            await db.rollback()
-            sweep.moved = True
-            return updated_rows
-        await db.commit()
-
-        if updated_rows:
-            logger.info(
-                "Migration: refreshed slash-timestamp error_signature_v2 across %d row(s)",
-                updated_rows,
-            )
-        return updated_rows
-
-
 def _validate_child_identifier_pairing(
     child_job_name: str, child_build_number: int
 ) -> None:
@@ -6649,6 +6474,149 @@ def previous_analysis_matches(previous: Any, failure: Any) -> bool:
     return bool(left_message) and left_message == _message_signature(failure)
 
 
+async def resolve_historical_v2_signatures(
+    job_id: str,
+    test_name: str,
+    *,
+    child_job_name: str = "",
+    child_build_number: int = 0,
+    stored_sig: Any = None,
+    db: aiosqlite.Connection | None = None,
+    result_cache: dict[str, dict[str, Any] | None] | None = None,
+) -> list[str]:
+    """Recompute current-rules v2 hash(es) on demand for a pre-#799 v2 candidate.
+
+    Reads the candidate's own stored ``error`` and ``stack_trace`` from
+    ``results.result_json`` without rewriting any stored rows, avoiding startup
+    stalls, rollout windows, archived-card override spills, token-usage
+    collisions, and global hash-mapping collisions across distinct failures.
+
+    Only returns recomputed hashes where the failure's stored
+    ``error_signature_v2`` equals the pre-#799 v2 hash and differs from the
+    current v2 hash (i.e. slash-timestamp normalization genuinely changed it).
+    """
+    if not job_id or not test_name:
+        return []
+    stored_v2 = _signature_field(stored_sig, "error_signature_v2") if stored_sig else ""
+    if stored_sig is not None and not stored_v2:
+        return []
+    stored_anchor = (
+        _signature_field(stored_sig, "error_signature") if stored_sig else ""
+    )
+
+    if result_cache is not None and job_id in result_cache:
+        result_data = result_cache[job_id]
+    else:
+        if db is not None:
+            cursor = await db.execute(
+                "SELECT result_json FROM results WHERE job_id = ?", (job_id,)
+            )
+            row = await cursor.fetchone()
+        else:
+            async with _connect_db() as conn:
+                cursor = await conn.execute(
+                    "SELECT result_json FROM results WHERE job_id = ?", (job_id,)
+                )
+                row = await cursor.fetchone()
+        result_data = (
+            parse_result_json_lenient(row["result_json"], job_id=job_id)
+            if row and row["result_json"] is not None
+            else None
+        )
+        if result_cache is not None:
+            result_cache[job_id] = result_data
+
+    if not result_data:
+        return []
+
+    from rootcoz.engine.core import compute_pre_slash_signature, compute_signature
+
+    effective_v2s: set[str] = set()
+    changed_v2s: list[str] = []
+    for failure, f_child_job, f_child_build in _iter_all_failures(result_data):
+        if not isinstance(failure, dict) or failure.get("test_name") != test_name:
+            continue
+        if f_child_job != child_job_name:
+            continue
+        f_build = _coerce_sqlite_build_number(f_child_build)
+        if child_job_name:
+            if child_build_number > 0 and f_build != child_build_number:
+                continue
+        elif f_build != 0:
+            continue
+
+        f_v2 = _signature_field(failure, "error_signature_v2")
+        if not f_v2:
+            continue
+        if stored_v2 and f_v2 != stored_v2:
+            continue
+        f_anchor = _signature_field(failure, "error_signature")
+        if stored_anchor and f_anchor and f_anchor != stored_anchor:
+            continue
+
+        err = failure.get("error")
+        trace = failure.get("stack_trace")
+        err_str = err if isinstance(err, str) else ""
+        trace_str = trace if isinstance(trace, str) else ""
+        # No rule before _SLASH_TIMESTAMP_PATTERN introduces '/', so skipping
+        # slash-free inputs is sound even across rule interactions.
+        if "/" in err_str or "/" in trace_str:
+            new_v2 = compute_signature(err_str, trace_str)
+            if new_v2 != f_v2 and f_v2 == compute_pre_slash_signature(
+                err_str, trace_str
+            ):
+                effective_v2s.add(new_v2)
+                changed_v2s.append(new_v2)
+                continue
+        effective_v2s.add(f_v2)
+
+    # Fail closed if matched entries in scope disagree on their current v2 hash.
+    if len(effective_v2s) != 1:
+        return []
+    return list(dict.fromkeys(changed_v2s))
+
+
+async def previous_analysis_matches_async(
+    previous: Any,
+    failure: Any,
+    *,
+    test_name: str,
+    child_job_name: str = "",
+    result_cache: dict[str, dict[str, Any] | None] | None = None,
+) -> bool:
+    """Async counterpart to :func:`previous_analysis_matches` with on-demand v2 refresh.
+
+    Fast-paths through :func:`previous_analysis_matches` (zero extra DB reads
+    whenever stored hashes match or a pre-v2 row matches via message fallback).
+    Only when *previous* carries a v2 hash that disagreed with *failure* does it
+    check *previous*'s own stored payload for a pre-#799 slash-timestamp hash.
+    """
+    if previous_analysis_matches(previous, failure):
+        return True
+    if not _signature_field(previous, "error_signature_v2"):
+        return False
+    if not _signature_field(failure, "error_signature_v2"):
+        return False
+    prev_job_id = _signature_field(previous, "job_id")
+    prev_child_job = _signature_field(previous, "child_job_name") or child_job_name
+    raw_build = (
+        previous.get("child_build_number", 0)
+        if isinstance(previous, dict)
+        else getattr(previous, "child_build_number", 0)
+    )
+    recomputed = await resolve_historical_v2_signatures(
+        prev_job_id,
+        test_name,
+        child_job_name=prev_child_job,
+        child_build_number=_coerce_sqlite_build_number(raw_build),
+        stored_sig=previous,
+        result_cache=result_cache,
+    )
+    return any(
+        signatures_match({"error_signature_v2": sig}, failure) for sig in recomputed
+    )
+
+
 async def find_matching_previous_analysis(
     job_name: str,
     test_name: str,
@@ -6699,7 +6667,8 @@ async def find_matching_previous_analysis(
         cursor = await db.execute(
             "SELECT fh.job_id, fh.build_number, fh.build_id, fh.error_signature, "
             "fh.error_signature_v2, fh.error_message, "
-            "fh.classification, fh.pattern, fh.analyzed_at "
+            "fh.classification, fh.pattern, fh.analyzed_at, "
+            "fh.child_job_name, fh.child_build_number "
             "FROM failure_history fh "
             "WHERE fh.job_name = ? AND fh.test_name = ? AND fh.job_id != ? "
             "AND fh.child_job_name = ? "
@@ -7284,6 +7253,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
         pending_inserts: list[
             tuple[str, str, str, str, str, str, str, int, str, str | None]
         ] = []
+        result_cache: dict[str, dict[str, Any] | None] = {}
 
         for (
             failure_group,
@@ -7350,6 +7320,36 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                     ),
                     None,
                 )
+                if matched_failure is None and any(
+                    _signature_field(f, "error_signature_v2") for f in failure_group
+                ):
+                    recomputed_v2s: list[str] = []
+                    for src in candidate_sig_sources:
+                        if not _signature_field(src, "error_signature_v2"):
+                            continue
+                        recomputed_v2s.extend(
+                            await resolve_historical_v2_signatures(
+                                candidate["job_id"],
+                                test_name,
+                                child_job_name=candidate["job_name"] or "",
+                                child_build_number=candidate["child_build_number"] or 0,
+                                stored_sig=src,
+                                db=db,
+                                result_cache=result_cache,
+                            )
+                        )
+                    unique_recomputed = list(dict.fromkeys(recomputed_v2s))
+                    # Fail closed if wildcard child scope spans conflicting hashes.
+                    if len(unique_recomputed) == 1:
+                        refreshed = {"error_signature_v2": unique_recomputed[0]}
+                        matched_failure = next(
+                            (
+                                f
+                                for f in failure_group
+                                if signatures_match(refreshed, f)
+                            ),
+                            None,
+                        )
                 if matched_failure is not None:
                     matched_row = candidate
                     break

@@ -1566,8 +1566,7 @@ _NORMALIZE_PATTERNS: list[
 ]
 
 # Pre-#799 v2 rules (identical to _NORMALIZE_PATTERNS without the slash-timestamp
-# rule). Used by the one-time background sweep to detect failures whose v2 hash
-# changed due to slash-timestamp normalization, including rule-interaction cases.
+# rule). Used by on-demand historical v2 resolution and console-only anchors.
 _PRE_SLASH_NORMALIZE_PATTERNS: list[
     tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
 ] = [entry for entry in _NORMALIZE_PATTERNS if entry[0] is not _SLASH_TIMESTAMP_PATTERN]
@@ -1591,14 +1590,16 @@ def normalize_for_signature(text: str) -> str:
     return text
 
 
-def normalize_legacy_for_signature(text: str) -> str:
-    """Strip run-specific data using the frozen pre-v2 anchor rules.
+def normalize_pre_slash_for_signature(text: str) -> str:
+    """Strip run-specific data using the v2 rules in force before #799.
 
     Used by console-only synthetic failures so the embedded ``console_sha256``
-    digest and its frozen anchor ``error_signature`` never drift when v2
-    normalization rules evolve.
+    digest and its frozen anchor ``error_signature`` stay byte-for-byte
+    compatible with pre-#799 console overrides (both commit-SHA and
+    slash-timestamp logs) while v2 console signatures continue to collapse the
+    64-char hex digest via the ``<HEX>`` rule.
     """
-    for pattern, replacement in _LEGACY_NORMALIZE_PATTERNS:
+    for pattern, replacement in _PRE_SLASH_NORMALIZE_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
 
