@@ -13356,6 +13356,11 @@ async def _renew_ai_session_claim(session_id: str, token: str) -> None:
             await db.commit()
 
 
+_CLAIMABLE_REVOKED_AI_SESSION_SQL = (
+    "(claim_token IS NULL OR claim_expires_at < unixepoch())"
+)
+
+
 async def _delete_revoked_ai_session_claimed(
     session_id: str, delete: Callable[[str], Awaitable[None]]
 ) -> bool:
@@ -13365,7 +13370,7 @@ async def _delete_revoked_ai_session_claimed(
             "UPDATE ai_session_sources SET credential_source = 'deleting', "
             "claim_token = ?, claim_expires_at = unixepoch() + 60 "
             "WHERE session_id = ? AND credential_source IN ('revoked', 'deleting') "
-            "AND (claim_token IS NULL OR claim_expires_at < unixepoch())",
+            f"AND {_CLAIMABLE_REVOKED_AI_SESSION_SQL}",
             (token, session_id),
         )
         await db.commit()
@@ -15873,18 +15878,29 @@ async def _revoke_chat_session_sources(
     )
 
 
-async def list_revoked_ai_sessions(limit: int | None = None) -> list[str]:
+async def list_revoked_ai_sessions(
+    *,
+    limit: int | None = None,
+    after_session_id: str | None = None,
+    claimable_only: bool = False,
+) -> list[str]:
     """Find tombstones awaiting sidecar deletion, including earlier failed attempts."""
     sql = (
         "SELECT session_id FROM ai_session_sources "
         "WHERE credential_source IN ('revoked', 'deleting')"
     )
-    params: tuple[int, ...] = ()
+    params: list[int | str] = []
+    if claimable_only:
+        sql += f" AND {_CLAIMABLE_REVOKED_AI_SESSION_SQL}"
+    if after_session_id is not None:
+        sql += " AND session_id > ?"
+        params.append(after_session_id)
+    sql += " ORDER BY session_id ASC"
     if limit is not None:
         sql += " LIMIT ?"
-        params = (limit,)
+        params.append(limit)
     async with _connect_db() as db:
-        rows = await (await db.execute(sql, params)).fetchall()
+        rows = await (await db.execute(sql, tuple(params))).fetchall()
     return [row[0] for row in rows]
 
 

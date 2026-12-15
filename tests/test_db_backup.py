@@ -6864,3 +6864,188 @@ class TestBackupLifespanShutdown:
 
         assert exited == []
         assert not main._background_tasks
+
+    @pytest.mark.asyncio
+    async def test_cleanup_revoked_ai_sessions_drains_past_failing_first_batch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import pi_sidecar_client
+
+        from rootcoz import main
+        from rootcoz.engine import chat_runtime
+
+        main._chat_runtime._revoked_cleanup_cursor = None
+        db_path = tmp_path / "revoked-batch-drain.db"
+        monkeypatch.setattr(storage, "DB_PATH", db_path)
+        await storage.init_db()
+
+        batch_size = chat_runtime._REVOKED_SESSION_CLEANUP_BATCH_SIZE
+        assert batch_size == 50
+        failing_sids = [f"sid-{i:03d}" for i in range(batch_size)]
+        succeeding_sids = [f"sid-{i:03d}" for i in range(batch_size, batch_size + 5)]
+        claimed_sid = "sid-000-claimed"
+        future_expiry = int(time.time()) + 3600
+
+        async with storage._connect_db() as db:
+            await db.executemany(
+                "INSERT INTO ai_session_sources"
+                " (session_id, username, provider, credential_source)"
+                " VALUES (?, ?, ?, ?)",
+                [
+                    (sid, "alice", "claude", "revoked")
+                    for sid in (*failing_sids, *succeeding_sids)
+                ],
+            )
+            await db.execute(
+                "INSERT INTO ai_session_sources"
+                " (session_id, username, provider, credential_source,"
+                "  claim_token, claim_expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    claimed_sid,
+                    "alice",
+                    "claude",
+                    "deleting",
+                    "active-claim",
+                    future_expiry,
+                ),
+            )
+            await db.commit()
+
+        delete_calls: list[str] = []
+        failing_set = set(failing_sids)
+
+        async def _fake_delete_session(sid: str) -> None:
+            delete_calls.append(sid)
+            if sid in failing_set:
+                raise RuntimeError("sidecar busy")
+
+        monkeypatch.setattr(
+            pi_sidecar_client,
+            "get_sidecar_client",
+            lambda: SimpleNamespace(delete_session=_fake_delete_session),
+        )
+
+        await main._cleanup_revoked_ai_sessions()
+
+        assert claimed_sid not in delete_calls
+        assert delete_calls == [*failing_sids, *succeeding_sids]
+        with sqlite3.connect(str(db_path)) as conn:
+            deleted_rows = dict(
+                conn.execute(
+                    "SELECT session_id, credential_source FROM ai_session_sources"
+                    f" WHERE session_id IN ({','.join('?' for _ in succeeding_sids)})",
+                    succeeding_sids,
+                ).fetchall()
+            )
+            claimed_row = conn.execute(
+                "SELECT credential_source, claim_token, claim_expires_at"
+                " FROM ai_session_sources WHERE session_id = ?",
+                (claimed_sid,),
+            ).fetchone()
+        assert deleted_rows == dict.fromkeys(succeeding_sids, "deleted")
+        assert claimed_row == ("deleting", "active-claim", future_expiry)
+        assert (
+            await storage.list_revoked_ai_sessions(claimable_only=True) == failing_sids
+        )
+
+        # Second sweep: a newly revoked tombstone beyond the repeatedly failing first batch still drains.
+        extra_sid = "sid-055"
+        async with storage._connect_db() as db:
+            await db.execute(
+                "INSERT INTO ai_session_sources"
+                " (session_id, username, provider, credential_source)"
+                " VALUES (?, ?, ?, ?)",
+                (extra_sid, "alice", "claude", "revoked"),
+            )
+            await db.commit()
+
+        delete_calls.clear()
+        await main._cleanup_revoked_ai_sessions()
+
+        assert claimed_sid not in delete_calls
+        assert delete_calls == [*failing_sids, extra_sid]
+        with sqlite3.connect(str(db_path)) as conn:
+            extra_row = conn.execute(
+                "SELECT credential_source FROM ai_session_sources WHERE session_id = ?",
+                (extra_sid,),
+            ).fetchone()
+        assert extra_row == ("deleted",)
+        assert (
+            await storage.list_revoked_ai_sessions(claimable_only=True) == failing_sids
+        )
+
+    @pytest.mark.asyncio
+    async def test_cleanup_revoked_ai_sessions_resumes_and_wraps_on_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import pi_sidecar_client
+
+        from rootcoz import main
+        from rootcoz.engine import chat_runtime
+
+        main._chat_runtime._revoked_cleanup_cursor = None
+        try:
+            db_path = tmp_path / "revoked-deadline-wrap.db"
+            monkeypatch.setattr(storage, "DB_PATH", db_path)
+            await storage.init_db()
+
+            failing_sids = [f"sid-{i:03d}" for i in range(5)]
+            async with storage._connect_db() as db:
+                await db.executemany(
+                    "INSERT INTO ai_session_sources"
+                    " (session_id, username, provider, credential_source)"
+                    " VALUES (?, ?, ?, ?)",
+                    [(sid, "alice", "claude", "revoked") for sid in failing_sids],
+                )
+                await db.commit()
+
+            monkeypatch.setattr(chat_runtime, "_REVOKED_SESSION_CLEANUP_BATCH_SIZE", 3)
+            monkeypatch.setattr(
+                chat_runtime, "_REVOKED_SESSION_CLEANUP_MAX_SECONDS", 10.0
+            )
+            clock = [0.0]
+            monkeypatch.setattr(chat_runtime._time, "monotonic", lambda: clock[0])
+
+            sweep1_calls: list[str] = []
+
+            async def _sweep1_delete(sid: str) -> None:
+                sweep1_calls.append(sid)
+                clock[0] += 6.0
+                raise RuntimeError("busy")
+
+            monkeypatch.setattr(
+                pi_sidecar_client,
+                "get_sidecar_client",
+                lambda: SimpleNamespace(delete_session=_sweep1_delete),
+            )
+
+            await main._cleanup_revoked_ai_sessions()
+
+            assert sweep1_calls == ["sid-000", "sid-001"]
+            assert main._chat_runtime._revoked_cleanup_cursor == "sid-001"
+
+            sweep2_calls: list[str] = []
+
+            async def _sweep2_delete(sid: str) -> None:
+                sweep2_calls.append(sid)
+                raise RuntimeError("busy")
+
+            monkeypatch.setattr(
+                pi_sidecar_client,
+                "get_sidecar_client",
+                lambda: SimpleNamespace(delete_session=_sweep2_delete),
+            )
+
+            await main._cleanup_revoked_ai_sessions()
+
+            assert sweep2_calls == [
+                "sid-002",
+                "sid-003",
+                "sid-004",
+                "sid-000",
+                "sid-001",
+            ]
+            assert main._chat_runtime._revoked_cleanup_cursor is None
+        finally:
+            main._chat_runtime._revoked_cleanup_cursor = None
