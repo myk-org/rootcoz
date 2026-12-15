@@ -15873,14 +15873,18 @@ async def _revoke_chat_session_sources(
     )
 
 
-async def list_revoked_ai_sessions() -> list[str]:
+async def list_revoked_ai_sessions(limit: int | None = None) -> list[str]:
     """Find tombstones awaiting sidecar deletion, including earlier failed attempts."""
+    sql = (
+        "SELECT session_id FROM ai_session_sources "
+        "WHERE credential_source IN ('revoked', 'deleting')"
+    )
+    params: tuple[int, ...] = ()
+    if limit is not None:
+        sql += " LIMIT ?"
+        params = (limit,)
     async with _connect_db() as db:
-        rows = await (
-            await db.execute(
-                "SELECT session_id FROM ai_session_sources WHERE credential_source IN ('revoked', 'deleting')"
-            )
-        ).fetchall()
+        rows = await (await db.execute(sql, params)).fetchall()
     return [row[0] for row in rows]
 
 

@@ -2745,6 +2745,14 @@ async def _safe_preload_sidecar_models() -> None:
     await capture_deployment_provider_listings()
 
 
+async def _safe_cleanup_revoked_ai_sessions() -> None:
+    """Retry tombstoned AI session deletions in background. Best-effort."""
+    try:
+        await _cleanup_revoked_ai_sessions()
+    except Exception:
+        logger.warning("Startup cleanup of revoked AI sessions failed", exc_info=True)
+
+
 async def _backfill_job_metadata(rules: list[dict[str, Any]]) -> None:
     """Retroactively assign metadata to existing jobs missing metadata. Best-effort."""
     try:
@@ -3652,7 +3660,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await init_db()
     await _migrate_legacy_admin_artifacts()
     await storage.cleanup_expired_sessions()
-    await _cleanup_revoked_ai_sessions()
 
     # Before load_db_settings, so a stale server-only override cannot be
     # cached (and applied) even once.
@@ -3689,6 +3696,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     try:
         cleanup_task = _spawn_background(_periodic_session_cleanup())
+        # Retry sidecar deletions in background so a slow/stalled sidecar cannot block /api/health readiness.
+        _spawn_background(_safe_cleanup_revoked_ai_sessions())
         # Created before any job is resumed: an abandoned workspace from the
         # previous process is reaped while nothing can be building it. Ownership
         # there is mtime versus process start, which holds only for one process
@@ -4954,7 +4963,7 @@ async def _run_db_backup_stream_audit(
             )
 
 
-def _request_app_path(scope: dict[str, Any]) -> str:
+def _request_app_path(scope: Mapping[str, Any]) -> str:
     """Return the ASGI request path with any configured ``root_path`` stripped.
 
     Mirrors ``starlette._utils.get_route_path`` (preserving any trailing slash
@@ -4973,15 +4982,19 @@ def _request_app_path(scope: dict[str, Any]) -> str:
     return path
 
 
+def _is_db_backup_request(scope: Mapping[str, Any]) -> bool:
+    return (
+        scope.get("type") == "http"
+        and scope.get("method") == "GET"
+        and _request_app_path(scope) == "/api/admin/db-backup"
+    )
+
+
 class _GZipMiddleware(GZipMiddleware):
     """Skip gzip and track outer-ASGI delivery on pre-compressed backup streams."""
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if (
-            scope.get("type") == "http"
-            and scope.get("method") == "GET"
-            and _request_app_path(scope) == "/api/admin/db-backup"
-        ):
+        if _is_db_backup_request(scope):
             tracker = _TrackedASGITransport(
                 receive,
                 send,
@@ -5026,7 +5039,8 @@ class DisconnectTrackerMiddleware:
         receive: Callable[[], Awaitable[dict[str, Any]]],
         send: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
-        if scope.get("type") != "http":
+        # _GZipMiddleware's _TrackedASGITransport directly watches raw receive for GET /api/admin/db-backup; avoid an outer watcher turning transport errors into http.disconnect or adding a hop.
+        if scope.get("type") != "http" or _is_db_backup_request(scope):
             await self.app(scope, receive, send)
             return
 

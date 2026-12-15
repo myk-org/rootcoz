@@ -103,6 +103,93 @@ def _db_backup_audit_events() -> list[dict[str, Any]]:
     return asyncio.run(storage.list_audit_events(action="admin.db_backup"))["events"]
 
 
+def _seed_legacy_pre_tool_session_db(
+    db_path: Path,
+    *,
+    sessions: list[tuple[str, str, int, int, str]],
+    chat_messages: list[tuple[str, str, str, str, str, str, str]],
+    ai_session_sources: list[tuple[str, str, str, str]],
+    users: list[tuple[str, str]] | None = None,
+) -> None:
+    """Seed a pre-``is_tool_session`` SQLite schema for upgrade-migration tests."""
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                api_key_hash TEXT UNIQUE,
+                role TEXT NOT NULL DEFAULT 'reviewer',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        if users:
+            conn.executemany(
+                "INSERT INTO users (username, role) VALUES (?, ?)",
+                users,
+            )
+        conn.execute(
+            """
+            CREATE TABLE sessions (
+                token TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                is_ai_session INTEGER NOT NULL DEFAULT 0,
+                role TEXT NOT NULL DEFAULT 'reviewer',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP NOT NULL
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO sessions (token, username, is_admin, is_ai_session, role, expires_at)"
+            " VALUES (?, ?, ?, ?, ?, datetime('now', '+1 hour'))",
+            sessions,
+        )
+        conn.execute(
+            """
+            CREATE TABLE ai_session_sources (
+                session_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                credential_source TEXT NOT NULL,
+                credential_generation INTEGER
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO ai_session_sources"
+            " (session_id, username, provider, credential_source)"
+            " VALUES (?, ?, ?, ?)",
+            ai_session_sources,
+        )
+        conn.execute(
+            """
+            CREATE TABLE chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                ai_provider TEXT NOT NULL DEFAULT '',
+                ai_model TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'completed',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO chat_messages"
+            " (job_id, role, content, username, ai_provider, session_id, status)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            chat_messages,
+        )
+        conn.commit()
+
+
 def _make_db_backup_asgi_scope(
     headers: list[tuple[bytes, bytes]],
     *,
@@ -3991,81 +4078,13 @@ class TestAdminDbBackupEndpoint:
             ("legacy-job-sid", "bob", "claude", "user"),
             ("legacy-admin-chat-sid", "admin", "claude", "server"),
         ]
-        with sqlite3.connect(str(legacy_db)) as conn:
-            conn.execute(
-                """
-                CREATE TABLE users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    api_key_hash TEXT UNIQUE,
-                    role TEXT NOT NULL DEFAULT 'reviewer',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-            conn.execute(
-                "INSERT INTO users (username, role) VALUES (?, ?)",
-                ("alice-admin", "admin"),
-            )
-            conn.execute(
-                """
-                CREATE TABLE sessions (
-                    token TEXT PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    is_admin INTEGER NOT NULL DEFAULT 0,
-                    is_ai_session INTEGER NOT NULL DEFAULT 0,
-                    role TEXT NOT NULL DEFAULT 'reviewer',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    expires_at TIMESTAMP NOT NULL
-                )
-                """
-            )
-            conn.executemany(
-                "INSERT INTO sessions (token, username, is_admin, is_ai_session, role, expires_at)"
-                " VALUES (?, ?, ?, ?, ?, datetime('now', '+1 hour'))",
-                seeded_sessions,
-            )
-            conn.execute(
-                """
-                CREATE TABLE ai_session_sources (
-                    session_id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    credential_source TEXT NOT NULL,
-                    credential_generation INTEGER
-                )
-                """
-            )
-            conn.executemany(
-                "INSERT INTO ai_session_sources"
-                " (session_id, username, provider, credential_source)"
-                " VALUES (?, ?, ?, ?)",
-                seeded_sources,
-            )
-            conn.execute(
-                """
-                CREATE TABLE chat_messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    username TEXT NOT NULL DEFAULT '',
-                    ai_provider TEXT NOT NULL DEFAULT '',
-                    ai_model TEXT NOT NULL DEFAULT '',
-                    session_id TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'completed',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-            conn.executemany(
-                "INSERT INTO chat_messages"
-                " (job_id, role, content, username, ai_provider, session_id, status)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                seeded_chat_messages,
-            )
-            conn.commit()
+        _seed_legacy_pre_tool_session_db(
+            legacy_db,
+            users=[("alice-admin", "admin")],
+            sessions=seeded_sessions,
+            chat_messages=seeded_chat_messages,
+            ai_session_sources=seeded_sources,
+        )
 
         monkeypatch.setattr(storage, "DB_PATH", legacy_db)
         await storage.init_db()
@@ -6715,3 +6734,133 @@ class TestBackupLifespanShutdown:
         assert len(tracked_calls) == 1
         assert observed_active_in_worker == [True]
         assert main._backup_threads_idle() is True
+
+    @pytest.mark.asyncio
+    async def test_upgrade_startup_does_not_block_on_stalled_sidecar_session_delete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import pi_sidecar_client
+
+        from rootcoz import main
+        from rootcoz.engine import chat_runtime
+
+        legacy_db = tmp_path / "legacy-upgrade.db"
+        _seed_legacy_pre_tool_session_db(
+            legacy_db,
+            sessions=[
+                (
+                    storage._hash_session_token("legacy-admin-token"),
+                    "admin",
+                    1,
+                    0,
+                    "admin",
+                )
+            ],
+            chat_messages=[
+                (
+                    "job-1",
+                    "assistant",
+                    "job reply",
+                    "bob",
+                    "claude",
+                    "legacy-job-sid",
+                    "completed",
+                )
+            ],
+            ai_session_sources=[("legacy-job-sid", "bob", "claude", "user")],
+        )
+
+        stall_event = asyncio.Event()
+        delete_cancelled = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+        delete_calls: list[str] = []
+        exited: list[int] = []
+
+        async def _stalled_delete_session(sid: str) -> None:
+            delete_calls.append(sid)
+            try:
+                await stall_event.wait()
+            except asyncio.CancelledError:
+                delete_cancelled.set()
+                raise
+
+        real_cleanup = main._cleanup_revoked_ai_sessions
+
+        async def _tracked_cleanup() -> None:
+            try:
+                await real_cleanup()
+            finally:
+                cleanup_finished.set()
+
+        async def _nothing(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        monkeypatch.setattr(
+            pi_sidecar_client,
+            "get_sidecar_client",
+            lambda: SimpleNamespace(delete_session=_stalled_delete_session),
+        )
+        monkeypatch.setattr(
+            chat_runtime, "_REVOKED_SESSION_DELETE_TIMEOUT_SECONDS", 1.0
+        )
+        monkeypatch.setattr(main, "_cleanup_revoked_ai_sessions", _tracked_cleanup)
+        monkeypatch.setattr(main, "SHUTDOWN_DRAIN_SECONDS", 5.0)
+        monkeypatch.setattr(main.os, "_exit", exited.append)
+
+        env = build_test_env(DB_PATH=str(legacy_db))
+        cm = main.lifespan(main.app)
+        entered = False
+        try:
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(storage, "DB_PATH", legacy_db),
+                patch.object(main, "_compress_stored_results", _nothing),
+                patch.object(main, "_reclaim_abandoned_workspaces", _nothing),
+                patch.object(main, "_safe_preload_sidecar_models", _nothing),
+                patch.object(main, "_apply_transcript_recording_setting", _nothing),
+            ):
+                clear_db_settings_cache()
+                await asyncio.wait_for(cm.__aenter__(), timeout=15.0)
+                entered = True
+
+                # Lifespan yielded before the stalled sidecar DELETE timed out.
+                assert not cleanup_finished.is_set()
+                assert not delete_cancelled.is_set()
+
+                # Old auth session and historical chat session are immediately revoked.
+                assert await storage.get_session("legacy-admin-token") is None
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    assert conn.execute(
+                        "SELECT session_revoked FROM chat_messages WHERE session_id = ?",
+                        ("legacy-job-sid",),
+                    ).fetchone() == (1,)
+
+                # Bounded per-DELETE timeout ends the background attempt and keeps tombstone retryable.
+                await asyncio.wait_for(cleanup_finished.wait(), timeout=10.0)
+                assert delete_calls == ["legacy-job-sid"]
+                assert delete_cancelled.is_set()
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    tombstone = conn.execute(
+                        "SELECT credential_source, claim_token, claim_expires_at"
+                        " FROM ai_session_sources WHERE session_id = ?",
+                        ("legacy-job-sid",),
+                    ).fetchone()
+                assert tombstone == ("deleting", None, None)
+                assert await storage.list_revoked_ai_sessions() == ["legacy-job-sid"]
+
+                await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=10.0)
+                entered = False
+        finally:
+            if entered:
+                await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=10.0)
+            stall_event.set()
+            for task in list(main._background_tasks):
+                task.cancel()
+            if main._background_tasks:
+                await asyncio.gather(*main._background_tasks, return_exceptions=True)
+            main._background_tasks.clear()
+            main._job_tasks.clear()
+            clear_db_settings_cache()
+
+        assert exited == []
+        assert not main._background_tasks

@@ -1113,6 +1113,61 @@ def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
     assert deep_leaf.exists()
 
 
+@pytest.mark.parametrize(
+    "lseek_errno",
+    [
+        pytest.param(None, id="lseek-succeeds"),
+        pytest.param(errno.EINVAL, id="lseek-einval"),
+    ],
+)
+def test_clear_dir_fd_rewinds_previously_scanned_fd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lseek_errno: int | None,
+) -> None:
+    """``clear_dir_fd`` rewinds a previously scanned ``dir_fd`` before rescanning."""
+    from rootcoz.temp_paths import DIR_OPEN_FLAGS, clear_dir_fd
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / ".keep").write_bytes(b"marker")
+
+    dir_fd = os.open(work_dir, DIR_OPEN_FLAGS)
+    events: list[tuple[object, ...]] = []
+    real_lseek = os.lseek
+    real_scandir = os.scandir
+
+    def spy_lseek(fd: int, offset: int, whence: int) -> int:
+        events.append(("lseek", fd, offset, whence))
+        if lseek_errno is not None:
+            raise OSError(lseek_errno, "Invalid argument")
+        return real_lseek(fd, offset, whence)
+
+    def spy_scandir(path=None):
+        events.append(("scandir", path))
+        return real_scandir(path)
+
+    try:
+        with os.scandir(dir_fd) as it:
+            list(it)
+        (work_dir / "archive.db.gz").write_bytes(b"payload")
+
+        monkeypatch.setattr(os, "lseek", spy_lseek)
+        monkeypatch.setattr(os, "scandir", spy_scandir)
+        result = clear_dir_fd(dir_fd, work_dir, skip_names=(".keep",))
+    finally:
+        os.close(dir_fd)
+
+    assert events == [
+        ("lseek", dir_fd, 0, os.SEEK_SET),
+        ("scandir", dir_fd),
+    ]
+    assert result.failed == 0
+    assert result.entries == 1
+    assert not (work_dir / "archive.db.gz").exists()
+    assert (work_dir / ".keep").exists()
+
+
 def _fake_stat(mode: int, uid: int) -> os.stat_result:
     return os.stat_result((mode, 0, 0, 0, uid, 0, 0, 0, 0, 0))
 

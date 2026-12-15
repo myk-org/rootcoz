@@ -464,6 +464,10 @@ def _walk_clear_dir_fd(
     *max_depth* cap.
     """
     try:
+        # Rewind caller-supplied dir_fd: on Linux overlayfs, reusing a previously
+        # scanned directory fd without lseek(0) serves a stale readdir cache.
+        with contextlib.suppress(OSError):
+            os.lseek(dir_fd, 0, os.SEEK_SET)
         with os.scandir(dir_fd) as it:
             top_children = [entry.name for entry in it if entry.name not in skip_names]
     except OSError as exc:

@@ -13,7 +13,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote
 
 import httpx
@@ -231,6 +231,18 @@ def _open_parent_dir_fd(parent_dir: str) -> int:
     )
 
 
+class _ParentDirSyncError(OSError):
+    pass
+
+
+def _raise_parent_dir_sync_error(exc: OSError) -> NoReturn:
+    raise (
+        _ParentDirSyncError(exc.errno, exc.strerror, exc.filename)
+        if exc.errno is not None or exc.strerror is not None
+        else _ParentDirSyncError(*exc.args)
+    ) from exc
+
+
 def _fsync_parent_dir(parent_dir: str, *, dir_fd: int | None = None) -> None:
     """Flush *parent_dir* metadata so a preceding rename is durable across crashes.
 
@@ -256,12 +268,12 @@ def _fsync_parent_dir(parent_dir: str, *, dir_fd: int | None = None) -> None:
                 sanitize_terminal_text(exc.strerror or str(exc.errno)),
             )
             return
-        raise
+        _raise_parent_dir_sync_error(exc)
     try:
         os.fsync(sync_fd)
     except OSError as exc:
         if exc.errno not in _UNSUPPORTED_DIR_FSYNC_ERRNOS:
-            raise
+            _raise_parent_dir_sync_error(exc)
     finally:
         os.close(sync_fd)
 
@@ -1166,6 +1178,14 @@ class RootCozClient:
                                 if partial is not None:
                                     with contextlib.suppress(OSError):
                                         os.unlink(partial)
+                    except _ParentDirSyncError as exc:
+                        raise RootCozError(
+                            status_code=0,
+                            detail=(
+                                f"Replaced {sanitize_terminal_text(path)}, but parent directory sync "
+                                f"failed and crash durability could not be confirmed: {exc}"
+                            ),
+                        ) from exc
                     except OSError as exc:
                         raise RootCozError(
                             status_code=0,

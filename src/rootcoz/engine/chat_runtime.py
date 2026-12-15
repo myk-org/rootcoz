@@ -70,6 +70,8 @@ logger = get_child_logger(__name__)
 ADMIN_CHAT_JOB_ID = "__admin_chat__"
 SUPPORT_CHAT_JOB_ID = storage.SUPPORT_CHAT_JOB_ID
 CHAT_INDEX_DEADLINE_SECONDS = 180
+_REVOKED_SESSION_DELETE_TIMEOUT_SECONDS = 10.0
+_REVOKED_SESSION_CLEANUP_BATCH_SIZE = 50
 
 # Payload-carrying SSE broadcast queue cap (shared with log/audit streams).
 _SSE_QUEUE_MAXSIZE = 1000
@@ -2191,11 +2193,18 @@ class ChatRuntime:
         """Delete revoked sessions without racing a replacement using the same ID."""
         from pi_sidecar_client import get_sidecar_client
 
+        async def _delete_with_timeout(sid: str) -> None:
+            # shortcut: timeout assumes delete_session honors CancelledError; upgrade to detached task if a shielding client is ever introduced
+            await asyncio.wait_for(
+                get_sidecar_client().delete_session(sid),
+                timeout=_REVOKED_SESSION_DELETE_TIMEOUT_SECONDS,
+            )
+
         for session_id in sessions:
             try:
                 await storage.delete_revoked_ai_session(
                     session_id,
-                    get_sidecar_client().delete_session,
+                    _delete_with_timeout,
                 )
             except Exception:
                 logger.exception("Failed to delete revoked AI session", exc_info=False)
@@ -2204,7 +2213,11 @@ class ChatRuntime:
 
     async def cleanup_revoked_ai_sessions(self) -> None:
         """Retry tombstones left by a failed sidecar deletion on the next cleanup."""
-        await self._call_revoke_ai_sessions(await storage.list_revoked_ai_sessions())
+        await self._call_revoke_ai_sessions(
+            await storage.list_revoked_ai_sessions(
+                limit=_REVOKED_SESSION_CLEANUP_BATCH_SIZE
+            )
+        )
 
     # -- Shared credential scoping and session persistence for init & turns --
 

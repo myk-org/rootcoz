@@ -3062,6 +3062,7 @@ class TestRootCozClientDbBackup:
             (False, None, False),
             (True, errno.EINVAL, False),
             (True, errno.EIO, True),
+            (False, errno.EIO, True),
         ],
     )
     def test_download_fsync_staged_file_and_parent_dir(
@@ -3084,6 +3085,7 @@ class TestRootCozClientDbBackup:
         os.chmod(parent, 0o700)
         payload = b"\x1f\x8b\x08\x00" + b"fsync-durability-payload" * 16
         target = parent / "backup.db.gz"
+        target.write_bytes(b"previous-backup")
 
         real_fsync = os.fsync
         fsynced: list[tuple[str, tuple[int, int]]] = []
@@ -3093,7 +3095,7 @@ class TestRootCozClientDbBackup:
             kind = "dir" if stat.S_ISDIR(st.st_mode) else "file"
             fsynced.append((kind, (st.st_dev, st.st_ino)))
             if kind == "dir" and dir_fsync_errno is not None:
-                raise OSError(dir_fsync_errno, "parent dir fsync failure")
+                raise OSError(dir_fsync_errno, "Input/output error")
             real_fsync(fd)
 
         monkeypatch.setattr(os, "fsync", _spy_fsync)
@@ -3105,11 +3107,15 @@ class TestRootCozClientDbBackup:
             assert exc_info.value.status_code == 0
             assert isinstance(exc_info.value.__cause__, OSError)
             assert exc_info.value.__cause__.errno == dir_fsync_errno
+            assert "Replaced" in exc_info.value.detail
+            assert "crash durability" in exc_info.value.detail
+            assert "Cannot write" not in exc_info.value.detail
+            assert "Input/output error" in exc_info.value.detail
         else:
             written = client.admin_download_db_backup(str(target))
             assert written == len(payload)
-            assert target.read_bytes() == payload
 
+        assert target.read_bytes() == payload
         assert [kind for kind, _ in fsynced] == ["file", "dir"]
         target_st = os.stat(target)
         parent_st = os.stat(parent)
