@@ -26,74 +26,74 @@ This asks the job's assistant for a cross-failure answer and leaves the evidence
 
 ## Step-by-Step
 
-1. Open the result and start the chat.
+### 1. Open the result and start the chat
 
-   From the report header, click `Chat`. The button is hidden for viewers, and the chat page opens at `/chat/{job_id}` for the job you came from. The header preselects the provider and model you last used in chat on this account (falling back to the job's analysis pair if none is remembered or available) — check they are the ones you want, or pick another pair — then click `Start Chat`. Chat picks stay scoped to chat and never carry over to new analyses, feedback, or issue creation. There is no reset to the analysed pair here: both fields are required to start, and a session you already started keeps the pair it was started with. `Use server credentials` chooses whose AI key runs the session; the toggle is only available when your account may use server providers.
+From the report header, click `Chat`. The button is hidden for viewers, and the chat page opens at `/chat/{job_id}` for the job you came from. The header preselects the provider and model you last used in chat on this account (falling back to the job's analysis pair if none is remembered or available) — check they are the ones you want, or pick another pair — then click `Start Chat`. Chat picks stay scoped to chat and never carry over to new analyses, feedback, or issue creation. There is no reset to the analysed pair here: both fields are required to start, and a session you already started keeps the pair it was started with. `Use server credentials` chooses whose AI key runs the session; the toggle is only available when your account may use server providers.
 
-   Starting a chat creates a per-user, per-job workspace and session. RootCoz clones the job's tests repo and any additional repositories, then copies CI build data into that workspace when the source provides it. Chat clones through the same fan-out as an analysis and competes for the same slots: `max_concurrent_repo_clones` is the width for both, and each repository is cloned to `chat_clone_depth` commits (default `1`, because the assistant reads the working tree and never git history). Both are Server Settings; the depth is also settable from the CLI — `rootcoz admin settings set chat_clone_depth 1`, and `rootcoz admin settings history --key chat_clone_depth` shows its changes.
+Starting a chat creates a per-user, per-job workspace and session. RootCoz clones the job's tests repo and any additional repositories, then copies CI build data into that workspace when the source provides it. Chat clones through the same fan-out as an analysis and competes for the same slots: `max_concurrent_repo_clones` is the width for both, and each repository is cloned to `chat_clone_depth` commits (default `1`, because the assistant reads the working tree and never git history). Both are Server Settings; the depth is also settable from the CLI — `rootcoz admin settings set chat_clone_depth 1`, and `rootcoz admin settings history --key chat_clone_depth` shows its changes.
 
-   That preparation runs in the background: `Start Chat` returns at once and the page shows a step list — preparing, cloning each repository, fetching CI build data, starting the session — while the server works. While cloning, the step names how many clones are in flight (`cloning 3 of 17`), so a narrow clone width is visible on the page and not only in the server log. The list is the server's own progress, so reloading the page mid-preparation shows the same steps instead of losing them, and the message box becomes usable when the session appears, without another click. Because nothing waits on a proxy timeout, a workspace with many repositories no longer fails to start. A failure is reported as a message in the transcript with `Start Chat` ready to retry. If the server cannot record that message either, **no new message appears in the transcript**, `Start Chat` is still ready to retry, and the server log names the cause. If a repository could not be cloned, the transcript says which ones are missing and the chat still starts. RootCoz keeps that workspace — its sessions, clones and code graph — for as long as the job exists: `New Session` and `rootcoz chat clear` remove it (a clear that did not finish is completed by your next message in that job), and deleting the job removes it (a job removal that did not finish is reclaimed at the next server start). Whether it also outlives a server restart depends on where the server's temp root lives.
+That preparation runs in the background: `Start Chat` returns at once and the page shows a step list — preparing, cloning each repository, fetching CI build data, starting the session — while the server works. While cloning, the step names how many clones are in flight (`cloning 3 of 17`), so a narrow clone width is visible on the page and not only in the server log. The list is the server's own progress, so reloading the page mid-preparation shows the same steps instead of losing them, and the message box becomes usable when the session appears, without another click. Because nothing waits on a proxy timeout, a workspace with many repositories no longer fails to start. A failure is reported as a message in the transcript with `Start Chat` ready to retry. If the server cannot record that message either, **no new message appears in the transcript**, `Start Chat` is still ready to retry, and the server log names the cause. If a repository could not be cloned, the transcript says which ones are missing and the chat still starts. RootCoz keeps that workspace — its sessions, clones and code graph — for as long as the job exists: `New Session` and `rootcoz chat clear` remove it (a clear that did not finish is completed by your next message in that job), and deleting the job removes it (a job removal that did not finish is reclaimed at the next server start). Whether it also outlives a server restart depends on where the server's temp root lives.
 
-   > **Note:** Chat history and sessions are scoped to your own account on that job. Two reviewers opening the same result get two separate conversations, and RootCoz pins the provider, model, and credential source you started with for the life of the session.
+> **Note:** Chat history and sessions are scoped to your own account on that job. Two reviewers opening the same result get two separate conversations, and RootCoz pins the provider, model, and credential source you started with for the life of the session.
 
-2. Check what the assistant can reach before you ask.
+### 2. Check what the assistant can reach before you ask
 
-   The welcome message at the top of a new session lists the resources available for that job — and the transcript names any repository the server could not clone, so a partial workspace is never silent — and the assistant's working context is this one job's result and comments. Its history tools are the exception: `get_failure_history` and `get_classification_history` query by test name across the server and exclude only the current job, so the assistant can pull how a test has failed in *other* jobs. It has read-only filesystem tools (`read`, `ls`, `find`, `grep`, `subagent`) plus authenticated HTTP tools:
+The welcome message at the top of a new session lists the resources available for that job — and the transcript names any repository the server could not clone, so a partial workspace is never silent — and the assistant's working context is this one job's result and comments. Its history tools are the exception: `get_failure_history` and `get_classification_history` query by test name across the server and exclude only the current job, so the assistant can pull how a test has failed in *other* jobs. It has read-only filesystem tools (`read`, `ls`, `find`, `grep`, `subagent`) plus authenticated HTTP tools:
 
-   | Tool | What it returns |
-   | --- | --- |
-   | `get_job_result` | The full result: failures, classifications, AI analysis |
-   | `get_job_comments` | Comments and review discussion on this job |
-   | `get_job_tests` | Paginated test entries (`passed`, `skipped`, `failed`) |
-   | `get_failure_history` | Pass/fail history for one test, plus prior classifications |
-   | `get_classification_history` | Who changed a test's classification, when, and from what to what, plus `error_signature` / `error_signature_v2` and whether each row is a direct override or carried forward (`is_carried_forward`) |
-   | `search_jira` / `get_jira_issue` | Jira search and issue lookup — only when your account has Jira credentials |
-   | `search_github_issues` / `get_github_issue` | GitHub issue and PR search in the test repository — only when your account has a GitHub token |
+| Tool | What it returns |
+| --- | --- |
+| `get_job_result` | The full result: failures, classifications, AI analysis |
+| `get_job_comments` | Comments and review discussion on this job |
+| `get_job_tests` | Paginated test entries (`passed`, `skipped`, `failed`) |
+| `get_failure_history` | Pass/fail history for one test, plus prior classifications |
+| `get_classification_history` | Who changed a test's classification, when, and from what to what, plus `error_signature` / `error_signature_v2` and whether each row is a direct override or carried forward (`is_carried_forward`) |
+| `search_jira` / `get_jira_issue` | Jira search and issue lookup — only when your account has Jira credentials |
+| `search_github_issues` / `get_github_issue` | GitHub issue and PR search in the test repository — only when your account has a GitHub token |
 
-   When the workspace has source or CI data, the assistant can also read the cloned repositories and the build files `console-output.txt`, `build-info.json`, and `build-artifacts/`.
+When the workspace has source or CI data, the assistant can also read the cloned repositories and the build files `console-output.txt`, `build-info.json`, and `build-artifacts/`.
 
-   > **Warning:** The assistant has no shell and cannot write or edit files. It reads what RootCoz gave it and calls only the endpoints listed above; it will not execute commands or make changes on your behalf.
+> **Warning:** The assistant has no shell and cannot write or edit files. It reads what RootCoz gave it and calls only the endpoints listed above; it will not execute commands or make changes on your behalf.
 
-3. Ask your question.
+### 3. Ask your question
 
-   Type in the `Ask a question...` box and press `Enter` to send, `Shift+Enter` for a newline. The answer streams into the bubble as the model writes it, while `Thinking...` with the elapsed time and, for reviewers and above, a `Stop` button stay visible. `Stop` aborts the turn mid-stream and leaves `Aborted by user.` The stored reply is the final text — a reload, or a second tab, shows it whole — so you can close the page and come back later.
+Type in the `Ask a question...` box and press `Enter` to send, `Shift+Enter` for a newline. The answer streams into the bubble as the model writes it, while `Thinking...` with the elapsed time and, for reviewers and above, a `Stop` button stay visible. `Stop` aborts the turn mid-stream and leaves `Aborted by user.` The stored reply is the final text — a reload, or a second tab, shows it whole — so you can close the page and come back later.
 
-   > **Tip:** Because the assistant can read the cloned test code, questions like `Why does test_login assert on the old token format?` are often answered faster than asking for a re-analysis with a different model.
+> **Tip:** Because the assistant can read the cloned test code, questions like `Why does test_login assert on the old token format?` are often answered faster than asking for a re-analysis with a different model.
 
-   A good answer can become the issue itself: ask the assistant to file it and it drafts the title and body from the conversation. The issue uses the token saved in your account, so add one in Profile Settings if it says you have none. Browser job chat renders `Attach files` disabled with a tooltip, and the assistant's issue-creation tools explicitly refuse file attachments and local paths, because browser chat has no user-controlled local byte-approval flow. To attach log or screenshot files, file from the report page's `GitHub Issue` or `Jira Ticket` dialog, the header `Feedback` dialog, or the terminal CLI workflow using repeatable `--attach PATH` on `rootcoz propose-chat-issue` and `rootcoz create-chat-issue`; see [Creating Follow-Up Issues and Pushing Results](create-follow-up-issues-and-push-results.html) and [CLI Command Reference](cli-reference.html).
+A good answer can become the issue itself: ask the assistant to file it and it drafts the title and body from the conversation. The issue uses the token saved in your account, so add one in Profile Settings if it says you have none. Browser job chat renders `Attach files` disabled with a tooltip, and the assistant's issue-creation tools explicitly refuse file attachments and local paths, because browser chat has no user-controlled local byte-approval flow. To attach log or screenshot files, file from the report page's `GitHub Issue` or `Jira Ticket` dialog, the header `Feedback` dialog, or the terminal CLI workflow using repeatable `--attach PATH` on `rootcoz propose-chat-issue` and `rootcoz create-chat-issue`; see [Creating Follow-Up Issues and Pushing Results](create-follow-up-issues-and-push-results.html) and [CLI Command Reference](cli-reference.html).
 
-4. Comment on the failure, not just in the chat.
+### 4. Comment on the failure, not just in the chat
 
-   Expand a failure card and use the `Add a comment...` box, then click `Post`. Comments are attached to the specific test — including grouped cards, where the comment covers the group you clicked — and they persist independently of any chat session.
+Expand a failure card and use the `Add a comment...` box, then click `Post`. Comments are attached to the specific test — including grouped cards, where the comment covers the group you clicked — and they persist independently of any chat session.
 
-   Type `@` in the comment box to get a list of usernames you can mention. A mentioned teammate gets a navbar badge and unread entry in `Mentions`; if web push is configured on the server, they also get a push notification.
+Type `@` in the comment box to get a list of usernames you can mention. A mentioned teammate gets a navbar badge and unread entry in `Mentions`; if web push is configured on the server, they also get a push notification.
 
-   Jira keys and GitHub PR links pasted into a comment are enriched with their current status as a badge next to the link.
+Jira keys and GitHub PR links pasted into a comment are enriched with their current status as a badge next to the link.
 
-   > **Note:** After you post, RootCoz checks whether the comment suggests the failure is already resolved. If it does, it asks `Mark as reviewed?` and you confirm. That suggestion never marks anything on its own.
+> **Note:** After you post, RootCoz checks whether the comment suggests the failure is already resolved. If it does, it asks `Mark as reviewed?` and you confirm. That suggestion never marks anything on its own.
 
-5. Delete or clear when you are done.
+### 5. Delete or clear when you are done
 
-   Comments show a delete control to their author; admins can delete any comment. For chat, `New Session` clears your messages, session, and cloned repositories for that job so you can start again with a different model. While a workspace is being prepared, `New Session` — like sending a message — answers `425` and names the phase; it works once the preparation finishes.
+Comments show a delete control to their author; admins can delete any comment. For chat, `New Session` clears your messages, session, and cloned repositories for that job so you can start again with a different model. While a workspace is being prepared, `New Session` — like sending a message — answers `425` and names the phase; it works once the preparation finishes.
 
-   > **Warning:** `New Session` deletes your chat history for that job. It is per-user, so it does not touch a colleague's conversation.
+> **Warning:** `New Session` deletes your chat history for that job. It is per-user, so it does not touch a colleague's conversation.
 
-6. Use the same workflow from the CLI.
+### 6. Use the same workflow from the CLI
 
-   ```bash
-   rootcoz chat init JOB_ID --provider claude --model claude-opus-4-6
-   rootcoz chat send JOB_ID "Which failures are infrastructure rather than code issues?"
-   rootcoz chat history JOB_ID --limit 20
-   rootcoz chat abort JOB_ID
-   rootcoz chat clear JOB_ID
-   rootcoz chat close JOB_ID
+```bash
+rootcoz chat init JOB_ID --provider claude --model claude-opus-4-6
+rootcoz chat send JOB_ID "Which failures are infrastructure rather than code issues?"
+rootcoz chat history JOB_ID --limit 20
+rootcoz chat abort JOB_ID
+rootcoz chat clear JOB_ID
+rootcoz chat close JOB_ID
 
-   rootcoz comments list JOB_ID
-   rootcoz comments add JOB_ID --test "tests.test_auth.test_login" -m "Fixed in PROJ-1234."
-   rootcoz comments delete JOB_ID 42
-   ```
+rootcoz comments list JOB_ID
+rootcoz comments add JOB_ID --test "tests.test_auth.test_login" -m "Fixed in PROJ-1234."
+rootcoz comments delete JOB_ID 42
+```
 
-   `chat send` waits for the assistant reply and prints it; when the server accepted the turn with a recorded error it also prints the whole answer followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, so a partial reply never reads as a finished one (the same notice is a `[SYSTEM]` row in `rootcoz chat history`). `chat close` tells the server you left the page, while `chat clear` removes the conversation.
+`chat send` waits for the assistant reply and prints it; when the server accepted the turn with a recorded error it also prints the whole answer followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, so a partial reply never reads as a finished one (the same notice is a `[SYSTEM]` row in `rootcoz chat history`). `chat close` tells the server you left the page, while `chat clear` removes the conversation.
 
 ## Advanced Usage
 

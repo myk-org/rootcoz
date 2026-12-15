@@ -1,5 +1,7 @@
 # Deploying RootCoz
 
+Deploy RootCoz locally with Docker Compose or onto Kubernetes and OpenShift using the official Helm chart.
+
 > **Note:** The Helm chart bootstraps RootCoz itself. Configure Jenkins, Jira, GitHub, Report Portal, and other runtime settings in the UI after first login. See [Configuration Reference](configuration-reference.html), [Managing Users and Server Settings](manage-users-and-server-settings.html), and [Configure Jenkins and build artifacts](configure-jenkins.html) for details.
 
 
@@ -361,7 +363,7 @@ This is the shortest safe path for normal Helm updates once your release is alre
 
 A rollback to a build older than the one that wrote the data cannot read every row. If `result_json` was stored compressed, the older build skips those rows at startup instead of crashing on them, logs one line per skipped job naming its id, and logs one summary naming the count and the cause, for example:
 
-```
+```text
 Backfill skipped 13 result(s) whose result_json was written by a build with result_json compression, which this build cannot decode. Those rows are intact and untouched. Run a rootcoz build that has the result_json codec to read it, or restore a pre-compression copy of the database.
 ```
 

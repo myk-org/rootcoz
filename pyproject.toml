@@ -94,6 +94,3 @@ follow_imports = "skip"
 dev = [
     "pytest>=9.0.2",
 ]
-docs = [
-    "pi-docsite>=4.18.2",
-]
