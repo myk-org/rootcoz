@@ -2,9 +2,10 @@ import { StrictMode } from 'react'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, RouterProvider, createMemoryRouter } from 'react-router-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from '@/lib/api'
 import { SETTINGS_CHANGED_EVENT } from '@/lib/supportChat'
+import { stubBlobDownloads } from '@/test/downloadStubs'
 import { ServerSettingsPage } from '../ServerSettingsPage'
 
 vi.mock('@/lib/api', () => ({
@@ -3611,13 +3612,12 @@ describe('ServerSettingsPage export and import settings', () => {
   }
 
   // jsdom has no Blob URL support — stub the object-URL lifecycle.
-  let createObjectURL: ReturnType<typeof vi.fn>
-  let revokeObjectURL: ReturnType<typeof vi.fn>
+  let downloads: ReturnType<typeof stubBlobDownloads>
   beforeEach(() => {
-    createObjectURL = vi.fn(() => 'blob:settings')
-    revokeObjectURL = vi.fn()
-    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true })
-    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true })
+    downloads = stubBlobDownloads()
+  })
+  afterEach(() => {
+    downloads.restore()
   })
 
   const importFile = () => {
@@ -3640,9 +3640,15 @@ describe('ServerSettingsPage export and import settings', () => {
     expect(within(dialog).getByRole('checkbox', { name: 'Include secrets in export' })).not.toBeChecked()
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Export' }))
-    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(downloads.createObjectURL).toHaveBeenCalledTimes(1))
     expect(get).toHaveBeenLastCalledWith('/api/admin/settings/export')
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:settings')
+    expect(downloads.clickedDownloads).toEqual([
+      {
+        href: 'blob:mock-url',
+        download: expect.stringMatching(/^rootcoz-settings-\d{4}-\d{2}-\d{2}\.json$/),
+        attachedDuringClick: true,
+      },
+    ])
   })
 
   it('warns about plaintext when secrets are included in the export dialog', async () => {
@@ -3658,7 +3664,7 @@ describe('ServerSettingsPage export and import settings', () => {
     expect(dialog).toHaveTextContent('plaintext')
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Export' }))
-    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(downloads.createObjectURL).toHaveBeenCalledTimes(1))
     expect(get).toHaveBeenLastCalledWith('/api/admin/settings/export?include_sensitive=true')
   })
 
@@ -3785,6 +3791,18 @@ describe('ServerSettingsPage export and import settings', () => {
     })
     expect(await screen.findByRole('alert')).toHaveTextContent('not a valid JSON file')
     expect(post).not.toHaveBeenCalled()
+  })
+
+  it('triggers a native anchor download for the database backup', async () => {
+    renderPage()
+    await waitForRow('public_base_url')
+
+    fireEvent.click(screen.getByRole('button', { name: /Download DB/ }))
+
+    expect(downloads.createObjectURL).not.toHaveBeenCalled()
+    expect(downloads.clickedDownloads).toHaveLength(1)
+    expect(downloads.clickedDownloads[0].href.endsWith('/api/admin/db-backup')).toBe(true)
+    expect(downloads.clickedDownloads[0].download).toBe('')
   })
 })
 

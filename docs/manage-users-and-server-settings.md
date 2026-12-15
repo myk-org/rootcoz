@@ -313,11 +313,16 @@ That creates an active operator who can submit analyses, and one server setting 
 
 ### Database Backups
 
-RootCoz runs SQLite in WAL (Write-Ahead Logging) mode. Taking raw filesystem copies (`cp`, `tar`, or `rsync`) of a live database can capture mismatched main `.db`, `-wal`, and `-shm` files mid-checkpoint and silently produce a corrupt backup. Always use `GET /api/admin/db-backup` or `rootcoz admin db-backup` instead: the server creates a WAL-safe consistent snapshot with `sqlite3.Connection.backup()`, checks it with `PRAGMA quick_check` in a background worker thread, and streams a `gzip`-compressed archive.
+RootCoz runs SQLite in WAL (Write-Ahead Logging) mode. Taking raw filesystem copies (`cp`, `tar`, or `rsync`) of a live database can capture mismatched main `.db`, `-wal`, and `-shm` files mid-checkpoint and silently produce a corrupt backup. Always back up through the Admin UI, CLI (`rootcoz admin db-backup`), or API (`GET /api/admin/db-backup`) instead: the server creates a WAL-safe consistent snapshot with `sqlite3.Connection.backup()`, checks it with `PRAGMA quick_check` in a background worker thread, and streams a `gzip`-compressed archive.
 
-```bash
-rootcoz admin db-backup -o backup.db.gz
-```
+- **Admin UI:** Open **Server Settings** and click **Download DB** in the top toolbar (next to **Export settings** and **Import settings**) to stream the verified `.db.gz` archive straight to disk via the browser's native download. Only one backup runs at a time; if another backup is already in progress, the browser download fails with HTTP 409 (retry once it finishes, or use the CLI for explicit status output).
+- **CLI:** Stream the archive directly to disk with `rootcoz admin db-backup`:
+
+  ```bash
+  rootcoz admin db-backup -o backup.db.gz
+  ```
+
+- **API:** Download the archive programmatically via `GET /api/admin/db-backup`.
 
 - **Single-flight protection and audit trail.** Only one backup runs at a time; a concurrent request fails with `409 Conflict` so overlapping snapshots cannot exhaust I/O or temporary disk space. Authenticated attempts are recorded in the audit log as `admin.db_backup` (`success` once the full archive streams to EOF, `denied` on `403`/`409`, `failure` on `507`/`500`, pre-stream client cancellations/disconnects, or interrupted streams); missing-database `404` responses log server-side without inserting an audit row, and unauthenticated rejections do not write an `admin.db_backup` row. See [API Endpoint Reference](api-reference.html#database-backup) and [CLI Command Reference](cli-reference.html) for response headers, same-origin requirements, and options.
 - **Verify and decompress a backup.** Extract and check the archive in a fresh private temporary directory, separate from the live data directory, so the extracted database can never pair with leftover `-wal`/`-shm` sidecars from the running server:

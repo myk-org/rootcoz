@@ -6,6 +6,7 @@ import { useLatestRef } from '@/lib/useLatestRef'
 import { useSSE } from '@/lib/useSSE'
 import { useAuth } from '@/lib/auth'
 import { formatBytes, formatUptime } from '@/lib/format'
+import { triggerBlobDownload, triggerUrlDownload } from '@/lib/download'
 import { formatTimestamp } from '@/lib/utils'
 import { Card, CardContent } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
@@ -46,6 +47,7 @@ import {
   Zap,
   Download,
   Upload,
+  Database,
   X,
 } from 'lucide-react'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
@@ -1439,12 +1441,7 @@ export function ServerSettingsPage() {
         `/api/admin/settings/export${includeSecrets ? '?include_sensitive=true' : ''}`,
       )
       const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `rootcoz-settings-${new Date().toISOString().slice(0, 10)}.json`
-      link.click()
-      URL.revokeObjectURL(url)
+      triggerBlobDownload(blob, `rootcoz-settings-${new Date().toISOString().slice(0, 10)}.json`)
     } catch (err) {
       setSettingsIoError(
         err instanceof ApiError
@@ -2785,6 +2782,15 @@ export function ServerSettingsPage() {
               {importing ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1 h-3.5 w-3.5" />}
               Import settings
             </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-9 shrink-0"
+              onClick={() => triggerUrlDownload('/api/admin/db-backup')}
+            >
+              <Database className="mr-1 h-3.5 w-3.5" />
+              Download DB
+            </Button>
             <input
               ref={importFileRef}
               type="file"
@@ -2949,7 +2955,7 @@ export function ServerSettingsPage() {
           </div>
         ) : (
           <Tabs value={effectiveTab} onValueChange={handleTabChange}>
-            <TabsList>
+            <TabsList className="flex w-full">
               {allGroups.map(({ category }) => (
                 <TabsTrigger key={category} value={category}>
                   {category}
