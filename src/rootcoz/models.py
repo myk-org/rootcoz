@@ -476,32 +476,34 @@ class BaseAnalysisRequest(BaseModel):
     team: str | None = Field(
         default=None,
         description=(
-            "Owning team for job_metadata.team (at most 64 chars, trimmed; "
-            "empty string treated as omitted). Takes precedence over "
-            "metadata-rules.yaml when the stored column is NULL."
+            "Per-analysis owning team stored on this run (at most 64 chars, "
+            "trimmed; empty string treated as omitted and falls back to "
+            "job_metadata / metadata-rules.yaml). Never overwrites shared job_metadata."
         ),
     )
     tier: str | None = Field(
         default=None,
         description=(
-            "Service tier for job_metadata.tier (at most 32 chars, trimmed; "
-            "empty string treated as omitted). Takes precedence over "
-            "metadata-rules.yaml when the stored column is NULL."
+            "Per-analysis service tier stored on this run (at most 32 chars, "
+            "trimmed; empty string treated as omitted and falls back to "
+            "job_metadata / metadata-rules.yaml). Never overwrites shared job_metadata."
         ),
     )
     version: str | None = Field(
         default=None,
         description=(
-            "Version or release label for job_metadata.version (at most 64 chars, "
-            "trimmed; empty string treated as omitted). Takes precedence over "
-            "metadata-rules.yaml when the stored column is NULL."
+            "Per-analysis version or release label stored on this run (at most "
+            "64 chars, trimmed; empty string treated as omitted and falls back "
+            "to job_metadata / metadata-rules.yaml). Never overwrites shared job_metadata."
         ),
     )
     labels: list[str] = Field(
         default_factory=list,
         description=(
-            "Job-side metadata labels to merge into job_metadata.labels "
-            "(appended and deduplicated; does not replace rule-assigned labels)."
+            "Per-analysis metadata labels stored on this run (deduplicated, "
+            "merged with rule labels for this run only; never accumulated into "
+            "shared job_metadata). Omit to inherit fallback labels; send [] to "
+            "explicitly clear labels for this run."
         ),
     )
     waiver: WaiverConfig | None = Field(

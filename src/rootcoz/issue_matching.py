@@ -15,7 +15,11 @@ from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from rootcoz import get_child_logger
-from rootcoz.ai_client import DEFAULT_THINKING_LEVEL, call_ai_once
+from rootcoz.ai_client import (
+    DEFAULT_THINKING_LEVEL,
+    call_ai_once,
+    make_once_usage_recorder,
+)
 from rootcoz.models import AnalysisDetail, FailureAnalysis, ProductBugReport
 from rootcoz.url_utils import mask_stored_url, redact_urls_in_text
 
@@ -485,6 +489,18 @@ async def filter_issue_matches_with_ai(
         call_type,
         job_id,
     )
+    record_usage = (
+        make_once_usage_recorder(
+            job_id=job_id,
+            call_type=call_type,
+            prompt_chars=len(prompt),
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+        )
+        if job_id
+        else None
+    )
+
     result = await call_ai_once(
         prompt,
         ai_provider=ai_provider,
@@ -493,16 +509,11 @@ async def filter_issue_matches_with_ai(
         tools=[],
         thinking_level=DEFAULT_THINKING_LEVEL,
         accept_turn=lambda text: _parse_issue_evaluations(text) is not None,
+        record_usage=record_usage,
     )
 
-    if job_id:
-        await result.record_usage(
-            request_id=job_id,
-            call_type=call_type,
-            prompt_chars=len(prompt),
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-        )
+    if record_usage is not None:
+        await record_usage(result)
 
     if not result.success:
         logger.warning("AI relevance filtering failed: %s", result.text)

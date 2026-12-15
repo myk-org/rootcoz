@@ -28,6 +28,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Iterable,
     Iterator,
@@ -2283,8 +2284,11 @@ def _reconstruct_from_params(
         "team": params.get("team") or None,
         "tier": params.get("tier") or None,
         "version": params.get("version") or None,
-        "labels": params.get("labels", params.get("metadata_labels", [])),
     }
+    if "labels" in params and params["labels"] is not None:
+        unified_fields["labels"] = params["labels"]
+    elif "metadata_labels" in params and params["metadata_labels"] is not None:
+        unified_fields["labels"] = params["metadata_labels"]
     for jenkins_field in (
         "jenkins_url",
         "jenkins_user",
@@ -2698,6 +2702,9 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
             or body.job_name
             or ""
         )
+        # Preserve any already-resolved per-analysis metadata snapshot so
+        # restarting while waiting does not recompute changed rule values.
+        resumed_rm = await storage.get_result_metadata(job["job_id"])
 
         task = _spawn_background(
             _process_ci_source_analysis(
@@ -2716,6 +2723,7 @@ async def _resume_waiting_jobs(waiting_jobs: list[dict[str, Any]]) -> None:
                 username=resumed_username,
                 user_id=resumed_user_id,
                 ingest_only=ingest_only,
+                skip_metadata_assignment=resumed_rm is not None,
             )
         )
         _register_job_task(job["job_id"], task)
@@ -4996,6 +5004,80 @@ app.add_middleware(CacheControlMiddleware)
 app.add_middleware(_GZipMiddleware, minimum_size=500)
 
 
+_DISCONNECT_EVENT_SCOPE_KEY = "rootcoz.disconnect_event"
+
+
+class DisconnectTrackerMiddleware:
+    """Outermost pure-ASGI middleware that tracks real client disconnects.
+
+    Starlette's ``BaseHTTPMiddleware`` replaces ``receive`` with a synthetic
+    stream whose ``Request.is_disconnected()`` misses real ``http.disconnect``
+    events after the request body has been read. Watching raw ``receive`` here
+    with a strict single-reader invariant exposes an ``asyncio.Event`` in
+    ``scope`` so handlers can cancel in-flight work promptly on disconnect.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        disconnect_event = asyncio.Event()
+        scope[_DISCONNECT_EVENT_SCOPE_KEY] = disconnect_event
+        body_done = False
+        disconnect_watcher: asyncio.Task[None] | None = None
+
+        async def _watch_raw_disconnect() -> None:
+            try:
+                while True:
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        disconnect_event.set()
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - background receive watcher must never leak task exceptions
+                disconnect_event.set()
+                return
+
+        async def tracked_receive() -> dict[str, Any]:
+            nonlocal body_done, disconnect_watcher
+            if body_done:
+                await disconnect_event.wait()
+                return {"type": "http.disconnect"}
+            msg = await receive()
+            msg_type = msg.get("type")
+            if msg_type == "http.disconnect":
+                disconnect_event.set()
+                body_done = True
+            elif msg_type == "http.request" and not msg.get("more_body", False):
+                body_done = True
+                disconnect_watcher = asyncio.create_task(_watch_raw_disconnect())
+            return msg
+
+        try:
+            await self.app(scope, tracked_receive, send)
+        finally:
+            if disconnect_watcher is not None:
+                if not disconnect_watcher.done():
+                    disconnect_watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await disconnect_watcher
+
+
+# Registered LAST so it is outermost — outside GZipMiddleware and every
+# BaseHTTPMiddleware layer — and sees raw ASGI http.disconnect messages.
+app.add_middleware(DisconnectTrackerMiddleware)
+
+
 def _mask_pydantic_error(error: dict[str, Any]) -> dict[str, Any]:
     """Mask sensitive input values in a Pydantic validation error dict."""
     result = dict(error)
@@ -5540,6 +5622,7 @@ async def _match_and_auto_review_failures(
     failures: list[dict[str, Any]],
     child_job_name: str = "",
     child_build_number: int = 0,
+    result_cache: dict[str, storage.HistoricalFailureIndex | None] | None = None,
 ) -> tuple[int, int]:
     """Check failures against previous analyses and auto-review matches.
 
@@ -5553,12 +5636,16 @@ async def _match_and_auto_review_failures(
         failures: List of failure dicts to check.
         child_job_name: Child job name (empty for top-level failures).
         child_build_number: Child build number (0 for top-level failures).
+        result_cache: Optional per-pipeline cache of pre-indexed historical
+            failure buckets shared across root and child scopes.
 
     Returns:
         Tuple of (auto_reviewed_count, total_failure_count).
     """
     reviewed = 0
     total = 0
+    if result_cache is None:
+        result_cache = {}
 
     for failure in failures:
         total += 1
@@ -5579,8 +5666,16 @@ async def _match_and_auto_review_failures(
         # Comparing a single column is what would silently stop auto-review from
         # chaining across a deploy. That helper, not signatures_match, carries
         # the wider "same normalized message" last resort -- a human confirms the
-        # chain on the report, so only the history lookup may lean on it.
-        if not storage.previous_analysis_matches(previous, failure):
+        # chain on the report, so only the history lookup may lean on it. For
+        # pre-#799 v2 rows, the async helper checks the previous row's own stored
+        # payload on demand without rewriting any historical tables.
+        if not await storage.previous_analysis_matches_async(
+            previous,
+            failure,
+            test_name=test_name,
+            child_job_name=child_job_name,
+            result_cache=result_cache,
+        ):
             continue
 
         prev_job_id = previous["job_id"]
@@ -5629,10 +5724,14 @@ async def _auto_review_matching_failures(
         return
     auto_reviewed_count = 0
     total_failures = 0
+    result_cache: dict[str, storage.HistoricalFailureIndex | None] = {}
 
     # Process top-level failures
     reviewed, total = await _match_and_auto_review_failures(
-        job_id, job_name, result_data.get("failures", [])
+        job_id,
+        job_name,
+        result_data.get("failures", []),
+        result_cache=result_cache,
     )
     auto_reviewed_count += reviewed
     total_failures += total
@@ -5640,7 +5739,7 @@ async def _auto_review_matching_failures(
     # Process child job failures (recursive)
     for child in result_data.get("child_job_analyses", []):
         child_reviewed, child_total = await _auto_review_child_failures(
-            job_id, job_name, child
+            job_id, job_name, child, result_cache=result_cache
         )
         auto_reviewed_count += child_reviewed
         total_failures += child_total
@@ -5868,6 +5967,7 @@ async def _auto_review_child_failures(
     job_id: str,
     job_name: str,
     child: dict[str, Any],
+    result_cache: dict[str, storage.HistoricalFailureIndex | None] | None = None,
 ) -> tuple[int, int]:
     """Auto-review failures within a child job analysis.
 
@@ -5883,12 +5983,13 @@ async def _auto_review_child_failures(
         child.get("failures", []),
         child_job_name=child_job_name,
         child_build_number=child_build_number,
+        result_cache=result_cache,
     )
 
     # Recurse into nested failed_children
     for nested_child in child.get("failed_children", []):
         nested_reviewed, nested_total = await _auto_review_child_failures(
-            job_id, job_name, nested_child
+            job_id, job_name, nested_child, result_cache=result_cache
         )
         reviewed += nested_reviewed
         total += nested_total
@@ -6165,22 +6266,35 @@ async def _auto_assign_metadata(
     extra_labels: list[str] | None = None,
     *,
     explicit: dict[str, str] | None = None,
+    labels_explicit: bool = False,
+    metadata_snapshot: dict[str, Any] | None = None,
+    overridden_keys: Collection[str] = (),
     actor: str = "",
     job_id: str = "",
 ) -> None:
-    """Best-effort metadata auto-assignment, label merge, and ingest audit."""
+    """Best-effort per-analysis metadata assignment and ingest audit."""
+    if not job_id:
+        return
     rules = metadata_rules or []
     extras = extra_labels or []
     explicit_clean = {k: v for k, v in (explicit or {}).items() if v}
-    if not rules and not extras and not explicit_clean:
-        return
     try:
-        assigned = await storage.auto_assign_job_metadata(
-            display_name,
-            rules,
-            extra_labels=extras or None,
-            explicit=explicit_clean or None,
-        )
+        if metadata_snapshot is not None:
+            assigned = await storage.apply_result_metadata_snapshot(
+                job_id,
+                display_name,
+                metadata_snapshot,
+                overridden_keys=overridden_keys,
+            )
+        else:
+            assigned = await storage.assign_result_metadata(
+                job_id,
+                display_name,
+                rules,
+                extra_labels=extras or None,
+                explicit=explicit_clean or None,
+                labels_explicit=labels_explicit,
+            )
     except Exception:
         logger.warning(
             "Failed to auto-assign metadata for job '%s'",
@@ -6510,13 +6624,15 @@ def _apply_base_analysis_overrides(
     # Always persist peer_analysis_max_rounds so non-default values survive
     # re-analyze round-trips.
     params["peer_analysis_max_rounds"] = merged.peer_analysis_max_rounds
-    # Persist job metadata overrides & labels for resume/re-analyze round-trips
+    # Persist per-analysis metadata overrides & labels for resume/re-analyze
+    # round-trips (including explicit empty ``labels=[]`` so it stays distinct
+    # from omitted labels).
     for meta_key in ("team", "tier", "version"):
         meta_val = getattr(body, meta_key, None)
         if meta_val:
             params[meta_key] = meta_val
-    if body.labels:
-        params["labels"] = body.labels
+    if "labels" in body.model_fields_set or body.labels:
+        params["labels"] = list(body.labels)
 
 
 def _stamp_reanalysis_metadata(
@@ -6744,6 +6860,8 @@ async def _finish_ci_ingest(
     ingest_only: bool,
     source: CISource | None,
     explicit_metadata: dict[str, str] | None = None,
+    labels_explicit: bool = False,
+    skip_metadata_assignment: bool = False,
     actor: str = "",
 ) -> None:
     """Persist fetched CI results and stop before AI when ingest_only."""
@@ -6796,14 +6914,16 @@ async def _finish_ci_ingest(
         result_data.get("passed_count", passed_count),
         result_data.get("skipped_count", skipped_count),
     )
-    await _auto_assign_metadata(
-        metadata_job_name,
-        metadata_rules,
-        extra_labels=extra_labels,
-        explicit=explicit_metadata,
-        actor=actor,
-        job_id=job_id,
-    )
+    if not skip_metadata_assignment:
+        await _auto_assign_metadata(
+            metadata_job_name,
+            metadata_rules,
+            extra_labels=extra_labels,
+            explicit=explicit_metadata,
+            labels_explicit=labels_explicit,
+            actor=actor,
+            job_id=job_id,
+        )
     await update_status(job_id, "completed", result_data)
     notify_active_count_changed()
     notify_dashboard_changed()
@@ -6845,6 +6965,8 @@ async def _enqueue_ci_source_analysis(
     ingest_only: bool = False,
     existing_job_id: str = "",
     is_generic_fallback: bool | None = None,
+    metadata_snapshot: dict[str, Any] | None = None,
+    metadata_overridden_keys: Collection[str] = (),
 ) -> dict[str, Any]:
     """Build params, persist initial state, spawn task, and return response.
 
@@ -7001,6 +7123,33 @@ async def _enqueue_ci_source_analysis(
     await save_result(
         job_id, initial_build_url, initial_status, initial_result, waiver=waiver_dict
     )
+    # Persist per-analysis metadata immediately so pending/running/waiting/failed
+    # runs (including unnamed file/raw uploads) display and filter on their own
+    # metadata. Use the source's pre-persisted job_name (e.g. prow_job_name for
+    # Prow) and skip rule matching for generated fallback names until fetch.
+    enqueue_job_name = str(
+        initial_result.get("job_name")
+        or _resolve_submitted_job_name(body, display_name)
+    )
+    if metadata_snapshot is not None:
+        await _auto_assign_metadata(
+            enqueue_job_name,
+            [],
+            metadata_snapshot=metadata_snapshot,
+            overridden_keys=metadata_overridden_keys,
+            actor=username,
+            job_id=job_id,
+        )
+    else:
+        await _auto_assign_metadata(
+            enqueue_job_name,
+            [] if should_suffix else persist_merged.metadata_rules,
+            extra_labels=body.labels or None,
+            explicit=_extract_explicit_metadata(body),
+            labels_explicit="labels" in body.model_fields_set,
+            actor=username,
+            job_id=job_id,
+        )
     notify_active_count_changed()
     notify_dashboard_changed()
 
@@ -7023,6 +7172,7 @@ async def _enqueue_ci_source_analysis(
             user_id=resolved_enqueue_user_id,
             is_admin=is_admin,
             ingest_only=ingest_only,
+            skip_metadata_assignment=metadata_snapshot is not None,
         )
     )
     _register_job_task(job_id, task)
@@ -7302,6 +7452,8 @@ async def _analyze_failures_or_exit(
     child_test_scopes: list[tuple[str, int, list[dict[str, Any]]]] | None = None,
     extra_labels: list[str] | None = None,
     explicit_metadata: dict[str, str] | None = None,
+    labels_explicit: bool = False,
+    skip_metadata_assignment: bool = False,
     actor: str = "",
 ) -> tuple[list[Any], list[Any], int, list[CrossFailurePattern]] | None:
     """Resolve console-only / no-failure / junit analysis paths.
@@ -7402,14 +7554,16 @@ async def _analyze_failures_or_exit(
         await _persist_test_entries_and_cache_counts(
             job_id, source_result, child_test_scopes, result_data
         )
-        await _auto_assign_metadata(
-            metadata_job_name,
-            merged.metadata_rules,
-            extra_labels=extra_labels,
-            explicit=explicit_metadata,
-            actor=actor,
-            job_id=job_id,
-        )
+        if not skip_metadata_assignment:
+            await _auto_assign_metadata(
+                metadata_job_name,
+                merged.metadata_rules,
+                extra_labels=extra_labels,
+                explicit=explicit_metadata,
+                labels_explicit=labels_explicit,
+                actor=actor,
+                job_id=job_id,
+            )
         await update_status(job_id, "completed", result_data)
         notify_active_count_changed()
         notify_dashboard_changed()
@@ -7659,6 +7813,7 @@ async def _process_ci_source_analysis(
     user_id: int | None = None,
     is_admin: bool = False,
     ingest_only: bool = False,
+    skip_metadata_assignment: bool = False,
 ) -> None:
     """Background task for CISource plugin analysis (file/raw/prow/jenkins)."""
     job_id_var.set(job_id)
@@ -7671,9 +7826,12 @@ async def _process_ci_source_analysis(
     source: CISource | None = None  # set after source creation; used by cleanup
     source_result = None  # set after source.fetch(); used by _stamp_source_warnings
     metadata_job_name = (
-        body.job_name or body.prow_job_name or display_name
+        (body.prow_job_name if body.type == "prow" else body.job_name)
+        or body.prow_job_name
+        or display_name
     )  # updated from source_result.identity after fetch
     extra_labels = body.labels or None
+    labels_explicit = "labels" in body.model_fields_set
     explicit_metadata = _extract_explicit_metadata(body)
 
     try:
@@ -7748,6 +7906,8 @@ async def _process_ci_source_analysis(
                 ingest_only=ingest_only,
                 source=source,
                 explicit_metadata=explicit_metadata,
+                labels_explicit=labels_explicit,
+                skip_metadata_assignment=skip_metadata_assignment,
                 actor=username,
             )
             return
@@ -8102,14 +8262,16 @@ async def _process_ci_source_analysis(
                         job_id,
                         exc_info=True,
                     )
-                await _auto_assign_metadata(
-                    metadata_job_name,
-                    merged.metadata_rules,
-                    extra_labels=extra_labels,
-                    explicit=explicit_metadata,
-                    actor=username,
-                    job_id=job_id,
-                )
+                if not skip_metadata_assignment:
+                    await _auto_assign_metadata(
+                        metadata_job_name,
+                        merged.metadata_rules,
+                        extra_labels=extra_labels,
+                        explicit=explicit_metadata,
+                        labels_explicit=labels_explicit,
+                        actor=username,
+                        job_id=job_id,
+                    )
                 if fh_synced:
                     await update_status(job_id, "completed", result_data)
                 else:
@@ -8148,6 +8310,8 @@ async def _process_ci_source_analysis(
             child_test_scopes=child_test_scopes,
             extra_labels=extra_labels,
             explicit_metadata=explicit_metadata,
+            labels_explicit=labels_explicit,
+            skip_metadata_assignment=skip_metadata_assignment,
             actor=username,
         )
         if analysis_result_tuple is None:
@@ -8327,16 +8491,18 @@ async def _process_ci_source_analysis(
                 exc_info=True,
             )
 
-        # Auto-assign job metadata from request fields / rules / labels before
-        # flipping status to completed so dashboard filters see it immediately.
-        await _auto_assign_metadata(
-            metadata_job_name,
-            merged.metadata_rules,
-            extra_labels=extra_labels,
-            explicit=explicit_metadata,
-            actor=username,
-            job_id=job_id,
-        )
+        # Auto-assign per-analysis metadata from request fields / rules / labels
+        # before flipping status to completed so dashboard filters see it immediately.
+        if not skip_metadata_assignment:
+            await _auto_assign_metadata(
+                metadata_job_name,
+                merged.metadata_rules,
+                extra_labels=extra_labels,
+                explicit=explicit_metadata,
+                labels_explicit=labels_explicit,
+                actor=username,
+                job_id=job_id,
+            )
 
         if fh_synced:
             await update_status(job_id, analysis_status, result_data)
@@ -8752,11 +8918,15 @@ async def analyze_submitted_job(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    stored_rm = await storage.get_result_metadata(job_id)
     if stored.get("waiver") is not None:
         unified_fields["waiver"] = stored["waiver"]
     if body is not None:
         for field_name in body.model_fields_set:
             unified_fields[field_name] = getattr(body, field_name)
+    metadata_snapshot, metadata_overridden_keys = _merge_replay_metadata_snapshot(
+        stored_rm, body
+    )
     if "get_job_artifacts" not in unified_fields:
         unified_fields["get_job_artifacts"] = True
     try:
@@ -8820,6 +8990,8 @@ async def analyze_submitted_job(
             is_admin=bool(auth_principal.get_principal(request).is_admin),
             existing_job_id=job_id,
             is_generic_fallback=is_generic_fallback,
+            metadata_snapshot=metadata_snapshot,
+            metadata_overridden_keys=metadata_overridden_keys,
         )
     except Exception:
         await release_submitted_job_analyze_claim(
@@ -8833,6 +9005,46 @@ async def analyze_submitted_job(
         raise
     await _audit_analysis_rerun(**rerun, outcome="success")
     return queued
+
+
+_REPLAY_METADATA_FIELDS: frozenset[str] = frozenset(
+    {"team", "tier", "version", "labels"}
+)
+
+
+def _merge_replay_metadata_snapshot(
+    stored_rm: dict[str, Any] | None, body: ReAnalyzeRequest | None
+) -> tuple[dict[str, Any] | None, set[str]]:
+    """Build a preserved replay metadata snapshot and the set of overridden keys.
+
+    When the origin job already has a ``result_metadata`` snapshot, untouched
+    fields are carried forward verbatim (preserving rule-derived values even if
+    ``metadata-rules.yaml`` changed and avoiding false ``"request"`` audits),
+    while fields present in ``body.model_fields_set`` override (or clear) them.
+    Returns ``(None, set())`` when the origin has no ``result_metadata`` row so
+    legacy replays fall through to normal ingest resolution.
+    """
+    overridden = (
+        set(body.model_fields_set) & _REPLAY_METADATA_FIELDS
+        if body is not None
+        else set()
+    )
+    if stored_rm is None:
+        return None, overridden
+    snapshot: dict[str, Any] = {}
+    for key in ("team", "tier", "version"):
+        snapshot[key] = (
+            getattr(body, key)
+            if (body is not None and key in overridden)
+            else stored_rm.get(key)
+        )
+    if body is not None and "labels" in overridden:
+        snapshot["labels"] = list(body.labels)
+    else:
+        snapshot["labels"] = (
+            list(stored_rm["labels"]) if stored_rm.get("labels") is not None else None
+        )
+    return snapshot, overridden
 
 
 def _unified_fields_from_stored_params(
@@ -8915,6 +9127,7 @@ async def re_analyze(
     _validate_decrypted_sensitive_fields(decrypted_params)
 
     unified_fields = _unified_fields_from_stored_params(decrypted_params, analysis_type)
+    stored_rm = await storage.get_result_metadata(job_id)
     if stored.get("waiver") is not None:
         unified_fields["waiver"] = stored["waiver"]
     source_cls = CI_SOURCE_REGISTRY.get(analysis_type)
@@ -8927,6 +9140,9 @@ async def re_analyze(
     # Apply overrides from request body
     for field_name in body.model_fields_set:
         unified_fields[field_name] = getattr(body, field_name)
+    metadata_snapshot, metadata_overridden_keys = _merge_replay_metadata_snapshot(
+        stored_rm, body
+    )
 
     try:
         unified_body = UnifiedAnalyzeRequest.model_validate(
@@ -8988,6 +9204,8 @@ async def re_analyze(
             reanalyzed_from_job_name=origin_job_display_name,
             is_admin=bool(auth_principal.get_principal(request).is_admin),
             is_generic_fallback=is_generic_fallback,
+            metadata_snapshot=metadata_snapshot,
+            metadata_overridden_keys=metadata_overridden_keys,
         )
     except Exception:
         await _audit_analysis_rerun(**rerun, outcome="failure")
@@ -9279,16 +9497,14 @@ async def get_job_result(
         )
     # Attach tracked-in data per failure
     result["tracked_in"] = await storage.get_tracked_in_for_job(job_id)
-    # Attach job-level metadata (team, tier, version, labels) matching dashboard rows
+    # Attach effective metadata (per-analysis first, job_metadata fallback)
     job_name = (
         result["result"].get("job_name")
         if isinstance(result.get("result"), dict)
         else None
     )
-    result["metadata"] = (
-        await storage.get_job_metadata(job_name)
-        if isinstance(job_name, str) and job_name
-        else None
+    result["metadata"] = await storage.get_effective_result_metadata(
+        job_id, job_name if isinstance(job_name, str) and job_name else None
     )
     settings = get_settings()
     child_metadata: dict[str, dict[str, Any]] = {}
@@ -10750,12 +10966,23 @@ def _resolve_declared_metadata_for_job(
     return {"job_name": job_name, **matched}
 
 
-async def _fetch_declared_job_metadata(job_name: str) -> dict[str, Any] | None:
-    """Fetch a job's metadata row if it declares at least one dimension, else None."""
+async def _fetch_declared_metadata(
+    job_name: str | None, *, job_id: str | None = None
+) -> dict[str, Any] | None:
+    """Fetch declared metadata (per-analysis when *job_id* is set, else job-level)."""
     try:
-        row = await storage.get_job_metadata(job_name)
+        row = (
+            await storage.get_effective_result_metadata(job_id, job_name)
+            if job_id
+            else (await storage.get_job_metadata(job_name) if job_name else None)
+        )
     except Exception:
-        logger.debug("Failed to fetch job metadata for '%s'", job_name, exc_info=True)
+        logger.debug(
+            "Failed to fetch declared metadata for job_id='%s' job='%s'",
+            job_id,
+            job_name,
+            exc_info=True,
+        )
         return None
     return row if _has_declared_metadata_dimensions(row) else None
 
@@ -10764,13 +10991,15 @@ async def _resolve_effective_job_metadata(
     child_job_name: str | None,
     parent_job_name: str | None,
     *,
+    job_id: str | None = None,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     """Return effective declared metadata, 1:1 with ``GET /results/{job_id}``.
 
     Child candidates check their DB ``job_metadata`` row first and fall back to
-    ``metadata-rules.yaml``; ``parent_job_name`` checks DB ``job_metadata``
-    only (matching ``result["metadata"]`` and dashboard rows).
+    ``metadata-rules.yaml``; the parent analysis resolves per-analysis
+    ``result_metadata`` first with ``job_metadata`` fallback (matching
+    ``result["metadata"]`` and dashboard rows).
     """
     child = (
         child_job_name if isinstance(child_job_name, str) and child_job_name else None
@@ -10781,15 +11010,15 @@ async def _resolve_effective_job_metadata(
         else None
     )
     if child and child != parent:
-        row = await _fetch_declared_job_metadata(child)
+        row = await _fetch_declared_metadata(child)
         if row is not None:
             return row
         rules = _load_configured_metadata_rules(settings)
         matched = _resolve_declared_metadata_for_job(child, None, rules)
         if matched is not None:
             return matched
-    if parent:
-        row = await _fetch_declared_job_metadata(parent)
+    if job_id or parent:
+        row = await _fetch_declared_metadata(parent, job_id=job_id)
         if row is not None:
             return row
     return {}
@@ -11736,6 +11965,60 @@ async def _read_user_tokens_for_preview(username: str, job_id: str) -> dict[str,
         return {}
 
 
+def _get_disconnect_event(request: Request) -> asyncio.Event | None:
+    """Return the per-request disconnect event set by DisconnectTrackerMiddleware."""
+    scope = getattr(request, "scope", None)
+    if not isinstance(scope, Mapping):
+        return None
+    event = scope.get(_DISCONNECT_EVENT_SCOPE_KEY)
+    return event if isinstance(event, asyncio.Event) else None
+
+
+def _raise_if_disconnected(request: Request) -> None:
+    """Raise HTTP 499 if the client has already disconnected."""
+    disconnect_event = _get_disconnect_event(request)
+    if disconnect_event is not None and disconnect_event.is_set():
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+
+async def _run_until_disconnect[T](
+    request: Request,
+    coro: Coroutine[Any, Any, T],
+) -> T:
+    """Run *coro* until completion or client disconnect, cancelling work on disconnect."""
+    disconnect_event = _get_disconnect_event(request)
+    if disconnect_event is None:
+        return await coro
+    if disconnect_event.is_set():
+        coro.close()
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    work_task = asyncio.create_task(coro)
+    disconnect_task = asyncio.create_task(disconnect_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {work_task, disconnect_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if work_task in done:
+            return work_task.result()
+        work_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await work_task
+        raise HTTPException(status_code=499, detail="Client disconnected")
+    except BaseException:
+        if not work_task.done():
+            work_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await work_task
+        raise
+    finally:
+        if not disconnect_task.done():
+            disconnect_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await disconnect_task
+
+
 # NOTE: Preview/create bug endpoints intentionally bypass _merge_settings().
 # These are server-level operations (GITHUB_TOKEN, TESTS_REPO_URL, Jira config)
 # that act on behalf of the server, not per-request analysis overrides. The
@@ -11776,50 +12059,55 @@ async def preview_github_issue(
     )
 
     issue_prompt = (body.issue_prompt or "").strip()
-    token = ai_username.set(auth_principal.get_principal(request).username)
-    try:
-        content = await generate_github_issue_content(
-            failure=failure,
-            report_url=report_url,
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-            jenkins_url=jenkins_url,
-            include_links=effective_include_links,
-            job_id=job_id,
-            issue_prompt=issue_prompt,
-        )
-    finally:
-        ai_username.reset(token)
+    username = auth_principal.get_principal(request).username
 
-    # Duplicate detection (best-effort: failures must not break preview)
-    # Uses the caller's stored token — no body token, no server token.
-    # If no stored token, skip duplicate detection (preview still works).
-    tests_repo_url = _resolve_github_repo_url(settings)
-    user_tokens = await _read_user_tokens_for_preview(
-        auth_principal.get_principal(request).username, job_id
-    )
-    github_token = (user_tokens.get("github_token", "") or "").strip()
-    _debug_credential_source("github", bool(github_token))
-    similar: list[dict[str, Any]] = []
-    if tests_repo_url and github_token:
+    async def _generate_and_search() -> dict[str, Any]:
+        token = ai_username.set(username)
         try:
-            similar = await search_github_duplicates(
-                title=content["title"],
-                repo_url=tests_repo_url,
-                github_token=github_token,
+            content = await generate_github_issue_content(
+                failure=failure,
+                report_url=report_url,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                jenkins_url=jenkins_url,
+                include_links=effective_include_links,
+                job_id=job_id,
+                issue_prompt=issue_prompt,
             )
-        except Exception:
-            logger.warning(
-                "GitHub duplicate search failed for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
+        finally:
+            ai_username.reset(token)
 
-    return {
-        "title": content["title"],
-        "body": content["body"],
-        "similar_issues": similar,
-    }
+        _raise_if_disconnected(request)
+
+        # Duplicate detection (best-effort: failures must not break preview)
+        # Uses the caller's stored token — no body token, no server token.
+        # If no stored token, skip duplicate detection (preview still works).
+        tests_repo_url = _resolve_github_repo_url(settings)
+        user_tokens = await _read_user_tokens_for_preview(username, job_id)
+        github_token = (user_tokens.get("github_token", "") or "").strip()
+        _debug_credential_source("github", bool(github_token))
+        similar: list[dict[str, Any]] = []
+        if tests_repo_url and github_token:
+            try:
+                similar = await search_github_duplicates(
+                    title=content["title"],
+                    repo_url=tests_repo_url,
+                    github_token=github_token,
+                )
+            except Exception:
+                logger.warning(
+                    "GitHub duplicate search failed for job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
+
+        return {
+            "title": content["title"],
+            "body": content["body"],
+            "similar_issues": similar,
+        }
+
+    return await _run_until_disconnect(request, _generate_and_search())
 
 
 @app.post("/results/{job_id}/preview-jira-bug", operation_id="previewJiraBug")
@@ -11838,9 +12126,8 @@ async def preview_jira_bug(
         raise _tracker_refusal("jira", "server_disabled")
     # A legacy (non-ATOA) service-account secret must be rejected, not
     # silently dropped (which would fall back to the server credentials).
-    user_tokens = await _read_user_tokens_for_preview(
-        auth_principal.get_principal(request).username, job_id
-    )
+    username = auth_principal.get_principal(request).username
+    user_tokens = await _read_user_tokens_for_preview(username, job_id)
     user_jira_token = (user_tokens.get("jira_token", "") or "").strip()
     user_jira_sa_token = (user_tokens.get("jira_sa_token", "") or "").strip()
     _debug_credential_source("jira", bool(user_jira_token or user_jira_sa_token))
@@ -11859,9 +12146,7 @@ async def preview_jira_bug(
         settings,
         effective_jira_settings,
         caller_has_credential=bool(user_jira_token or user_jira_sa_token),
-        has_profile=await _account_has_profile(
-            auth_principal.get_principal(request).username
-        ),
+        has_profile=await _account_has_profile(username),
     )
     # The deployment's answer precedes any verdict on this caller's credential:
     # the legacy service-account sentence points at Profile Settings, which
@@ -11887,42 +12172,52 @@ async def preview_jira_bug(
     )
 
     issue_prompt = (body.issue_prompt or "").strip()
-    token = ai_username.set(auth_principal.get_principal(request).username)
-    try:
-        content = await generate_jira_bug_content(
-            failure=failure,
-            report_url=report_url,
-            ai_provider=ai_provider,
-            ai_model=ai_model,
-            jenkins_url=jenkins_url,
-            include_links=effective_include_links,
-            job_id=job_id,
-            issue_prompt=issue_prompt,
-        )
-    finally:
-        ai_username.reset(token)
 
-    # Duplicate detection (best-effort: failures must not break preview)
-    # Uses the caller's stored credential — no body token, no server token.
-    # If no stored credential, skip duplicate detection (preview still works).
-    similar: list[dict[str, Any]] = []
-    if (
-        (user_jira_token or user_jira_sa_token)
-        and jira_availability(effective_jira_settings)[0]
-        and jira_method_url(effective_jira_settings)
-        and effective_jira_settings.jira_project_key
-    ):
+    async def _generate_and_search() -> dict[str, Any]:
+        token = ai_username.set(username)
         try:
-            candidates = await search_jira_duplicates(
-                title=content["title"],
-                settings=effective_jira_settings,
+            content = await generate_jira_bug_content(
+                failure=failure,
+                report_url=report_url,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                jenkins_url=jenkins_url,
+                include_links=effective_include_links,
+                job_id=job_id,
+                issue_prompt=issue_prompt,
             )
+        finally:
+            ai_username.reset(token)
+
+        _raise_if_disconnected(request)
+
+        # Duplicate detection (best-effort: failures must not break preview)
+        # Uses the caller's stored credential — no body token, no server token.
+        # If no stored credential, skip duplicate detection (preview still works).
+        similar: list[dict[str, Any]] = []
+        if (
+            (user_jira_token or user_jira_sa_token)
+            and jira_availability(effective_jira_settings)[0]
+            and jira_method_url(effective_jira_settings)
+            and effective_jira_settings.jira_project_key
+        ):
+            candidates: list[dict[str, Any]] = []
+            try:
+                candidates = await search_jira_duplicates(
+                    title=content["title"],
+                    settings=effective_jira_settings,
+                )
+            except Exception:
+                logger.warning(
+                    "Jira duplicate search failed for job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
+            _raise_if_disconnected(request)
             # AI relevance filtering — reuse the exact AI pair resolved for the draft above
             if candidates and ai_provider and ai_model:
                 try:
-                    token = ai_username.set(
-                        auth_principal.get_principal(request).username
-                    )
+                    token = ai_username.set(username)
                     try:
                         matches = await filter_matches_with_ai(
                             bug_title=content["title"],
@@ -11963,18 +12258,14 @@ async def preview_jira_bug(
                     similar = candidates
             else:
                 similar = candidates
-        except Exception:
-            logger.warning(
-                "Jira duplicate search failed for job_id=%s",
-                job_id,
-                exc_info=True,
-            )
 
-    return {
-        "title": content["title"],
-        "body": content["body"],
-        "similar_issues": similar,
-    }
+        return {
+            "title": content["title"],
+            "body": content["body"],
+            "similar_issues": similar,
+        }
+
+    return await _run_until_disconnect(request, _generate_and_search())
 
 
 def _require_jira_available(
@@ -16328,7 +16619,7 @@ async def _build_export_context(
     # it must not shadow the parent's team, so the fallback keys on the
     # dimensions themselves.
     job_metadata = await _resolve_effective_job_metadata(
-        child_job_name, parent_job_name, settings=settings
+        child_job_name, parent_job_name, job_id=job_id, settings=settings
     )
 
     # Build history classifications, tracked-in links, and reviewer data
@@ -25522,6 +25813,15 @@ async def get_filter_facets() -> dict[str, Any]:
     return {"facets": facets}
 
 
+@app.get(
+    "/api/filters/metadata-options",
+    operation_id="getFilterMetadataOptions",
+)
+async def get_filter_metadata_options() -> dict[str, list[str]]:
+    """Return distinct filter options across per-analysis and job-level metadata."""
+    return await storage.get_filter_metadata_options()
+
+
 @app.get("/api/jobs/metadata", operation_id="listJobsMetadata")
 async def list_jobs_metadata(
     team: Annotated[list[str] | None, Query()] = None,
@@ -25908,12 +26208,11 @@ async def api_dashboard_filtered(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     jobs = result["jobs"]
 
-    metadata_by_name = await storage.get_job_metadata_bulk(
-        [job.get("job_name", "") for job in jobs]
+    metadata_by_id = await storage.get_effective_result_metadata_bulk(
+        [(job.get("job_id", ""), job.get("job_name", "")) for job in jobs]
     )
     for job in jobs:
-        jn = job.get("job_name", "")
-        job["metadata"] = metadata_by_name.get(jn, None)
+        job["metadata"] = metadata_by_id.get(job.get("job_id", ""), None)
 
     return {"jobs": jobs, "total": result["total"]}
 

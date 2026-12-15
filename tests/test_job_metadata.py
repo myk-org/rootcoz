@@ -270,6 +270,180 @@ class TestJobMetadataAPI:
         assert jobs[0]["job_name"] == "alpha-job"
         assert jobs[0]["metadata"]["team"] == "alpha"
 
+    @pytest.mark.parametrize(
+        ("params", "expected_ids"),
+        [
+            ({"version": "8.2.4"}, {"run-113"}),
+            ({"version": "8.3.4"}, {"run-115"}),
+            ({"version": "8.0.0"}, {"run-legacy"}),
+            (
+                {"team": "mta"},
+                {
+                    "run-113",
+                    "run-115",
+                    "run-116-clear",
+                    "run-117-omit-lbl",
+                    "run-legacy",
+                },
+            ),
+            ({"label": ["repo-stage"]}, {"run-113"}),
+            ({"label": ["repo-ga"]}, {"run-115"}),
+            ({"label": ["legacy-lbl"]}, {"run-117-omit-lbl", "run-legacy"}),
+            (
+                {"exclude_label": ["legacy-lbl"]},
+                {"run-113", "run-115", "run-116-clear"},
+            ),
+            (
+                {"exclude_label": ["repo-stage"]},
+                {"run-115", "run-116-clear", "run-117-omit-lbl", "run-legacy"},
+            ),
+        ],
+    )
+    def test_per_analysis_metadata_filtering_and_fallback_semantics(
+        self,
+        api_client,
+        temp_db_path: Path,
+        params: dict,
+        expected_ids: set[str],
+    ) -> None:
+        """Runs sharing job_name filter independently with explicit-empty & legacy fallback (#801)."""
+
+        async def _seed() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                for jid, bnum in (
+                    ("run-113", 113),
+                    ("run-115", 115),
+                    ("run-116-clear", 116),
+                    ("run-117-omit-lbl", 117),
+                    ("run-legacy", 100),
+                ):
+                    await storage.save_result(
+                        jid,
+                        f"https://jenkins.example.com/job/mta-ops-cli-tests/{bnum}",
+                        "completed",
+                        {
+                            "job_name": "mta-ops-cli-tests",
+                            "build_number": bnum,
+                            "failures": [],
+                        },
+                    )
+                # Manual job_metadata acts as fallback for omitted/legacy fields.
+                await storage.set_job_metadata(
+                    "mta-ops-cli-tests",
+                    team="mta",
+                    tier="t1",
+                    version="8.0.0",
+                    labels=["legacy-lbl"],
+                )
+                await storage.set_result_metadata(
+                    "run-113",
+                    version="8.2.4",
+                    labels=["mta-8.2.4", "repo-stage"],
+                )
+                await storage.set_result_metadata(
+                    "run-115",
+                    version="8.3.4",
+                    labels=["mta-8.3.4", "repo-ga"],
+                )
+                # Explicit empty labels=[] suppresses job_metadata fallback labels.
+                await storage.set_result_metadata(
+                    "run-116-clear",
+                    version="8.4.0",
+                    labels=[],
+                )
+                # Omitted labels (None) falls back to job_metadata_labels.
+                await storage.set_result_metadata(
+                    "run-117-omit-lbl",
+                    version="8.5.0",
+                    labels=None,
+                )
+
+        asyncio.run(_seed())
+
+        resp = api_client.get("/api/dashboard/filtered", params=params)
+        assert resp.status_code == 200
+        assert {j["job_id"] for j in resp.json()["jobs"]} == expected_ids
+
+        # Report GET /results/{job_id} & dashboard badges reflect each run's effective metadata.
+        r113 = api_client.get("/results/run-113").json()["metadata"]
+        r115 = api_client.get("/results/run-115").json()["metadata"]
+        r116 = api_client.get("/results/run-116-clear").json()["metadata"]
+        r117 = api_client.get("/results/run-117-omit-lbl").json()["metadata"]
+        rleg = api_client.get("/results/run-legacy").json()["metadata"]
+        assert r113 == {
+            "job_name": "mta-ops-cli-tests",
+            "team": "mta",
+            "tier": "t1",
+            "version": "8.2.4",
+            "labels": ["mta-8.2.4", "repo-stage"],
+        }
+        assert r115["version"] == "8.3.4" and r115["labels"] == ["mta-8.3.4", "repo-ga"]
+        assert r116["version"] == "8.4.0" and r116["labels"] == []
+        assert r117["version"] == "8.5.0" and r117["labels"] == ["legacy-lbl"]
+        assert rleg["version"] == "8.0.0" and rleg["labels"] == ["legacy-lbl"]
+
+        # /api/filters/metadata-options exposes distinct values across both tables.
+        opts = api_client.get("/api/filters/metadata-options")
+        assert opts.status_code == 200
+        assert opts.json() == {
+            "teams": ["mta"],
+            "tiers": ["t1"],
+            "versions": ["8.0.0", "8.2.4", "8.3.4", "8.4.0", "8.5.0"],
+            "labels": ["legacy-lbl", "mta-8.2.4", "mta-8.3.4", "repo-ga", "repo-stage"],
+        }
+
+        # Deleting a run removes its result_metadata/labels while keeping job_metadata.
+        assert api_client.delete("/results/run-113").status_code == 200
+        assert asyncio.run(storage.get_result_metadata("run-113")) is None
+        assert asyncio.run(storage.get_job_metadata("mta-ops-cli-tests")) is not None
+        opts_after = api_client.get("/api/filters/metadata-options").json()
+        assert "8.2.4" not in opts_after["versions"]
+        assert "repo-stage" not in opts_after["labels"]
+        assert "8.3.4" in opts_after["versions"]
+
+    async def test_stable_job_name_history_preserved_across_per_analysis_versions(
+        self, setup_test_db: Path
+    ) -> None:
+        """Runs sharing job_name with different per-analysis versions still match history."""
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            fail = {
+                "test_name": "test_cli_login",
+                "error": "Connection refused",
+                "error_signature": "sig-login-1",
+                "analysis": {"classification": "INFRASTRUCTURE"},
+            }
+            for jid, bnum, ver, lbls in (
+                ("run-113", 113, "8.2.4", ["mta-8.2.4", "repo-stage"]),
+                ("run-115", 115, "8.3.4", ["mta-8.3.4", "repo-ga"]),
+            ):
+                payload = {
+                    "job_name": "mta-ops-cli-tests",
+                    "build_number": bnum,
+                    "failures": [fail],
+                }
+                await storage.save_result(
+                    jid,
+                    f"https://jenkins.example.com/job/mta-ops-cli-tests/{bnum}",
+                    "completed",
+                    payload,
+                )
+                await storage.populate_failure_history(jid, payload)
+                await storage.set_result_metadata(jid, version=ver, labels=lbls)
+            await storage.set_reviewed(
+                "run-113", "test_cli_login", True, username="alice"
+            )
+            prev = await storage.find_matching_previous_analysis(
+                "mta-ops-cli-tests", "test_cli_login", "run-115"
+            )
+            assert prev is not None and prev["job_id"] == "run-113"
+            history = await storage.get_test_history(
+                "test_cli_login", job_name="mta-ops-cli-tests"
+            )
+            assert {h["job_id"] for h in history["recent_runs"]} == {
+                "run-113",
+                "run-115",
+            }
+
     def test_get_result_includes_metadata_and_tags(
         self, api_client, temp_db_path: Path
     ) -> None:
@@ -592,6 +766,16 @@ def _metadata_handler(request: httpx.Request) -> httpx.Response:
     if method == "PUT" and path == "/api/jobs/metadata/bulk":
         body = json_mod.loads(request.content)
         return httpx.Response(200, json={"updated": len(body.get("items", []))})
+    if method == "GET" and path == "/api/filters/metadata-options":
+        return httpx.Response(
+            200,
+            json={
+                "teams": ["mta"],
+                "tiers": ["t1"],
+                "versions": ["8.2.4", "8.3.4"],
+                "labels": ["repo-ga", "repo-stage"],
+            },
+        )
     return httpx.Response(404, json={"detail": "Not found"})
 
 
@@ -619,6 +803,23 @@ class TestJobMetadataCLI:
             )["updated"]
             == 2
         )
+        assert client.get_filter_metadata_options()["versions"] == ["8.2.4", "8.3.4"]
+
+    def test_client_preserves_explicit_empty_labels_and_omits_none(self) -> None:
+        """Programmatic labels=[] is sent verbatim to suppress fallback; labels=None is omitted."""
+        captured: list[dict] = []
+
+        def _capture(request: httpx.Request) -> httpx.Response:
+            captured.append(json_mod.loads(request.content))
+            return httpx.Response(202, json={"job_id": "j-1", "status": "queued"})
+
+        client = make_test_client(_capture)
+        client.analyze("mta-job", 1, labels=[])
+        client.analyze("mta-job", 2, labels=None)
+        client.submit_file("<testsuite/>", job_name="mta-job", labels=[])
+        assert captured[0]["labels"] == []
+        assert "labels" not in captured[1]
+        assert captured[2]["labels"] == []
 
     @pytest.mark.parametrize(
         ("args", "method_name", "return_value", "expected_sub", "expected_kwargs"),
@@ -677,6 +878,18 @@ class TestJobMetadataCLI:
                 "delete_job_metadata",
                 {"status": "deleted", "job_name": "my-job"},
                 "Metadata deleted",
+                None,
+            ),
+            (
+                ["metadata", "options"],
+                "get_filter_metadata_options",
+                {
+                    "teams": ["mta"],
+                    "tiers": ["t1"],
+                    "versions": ["8.2.4", "8.3.4"],
+                    "labels": ["repo-ga"],
+                },
+                "8.3.4",
                 None,
             ),
         ],

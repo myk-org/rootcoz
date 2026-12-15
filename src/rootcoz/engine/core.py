@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1468,11 +1469,44 @@ _LEGACY_NORMALIZE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
-# Pre-compiled patterns for signature normalization.
-# Strips run-specific data so the same underlying failure produces identical hashes.
-_NORMALIZE_PATTERNS: list[
-    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
-] = [
+# Slash-format timestamps: Ginkgo ("12/14/26 05:11:06.7", "12/14/26 05:46:59.942"),
+# MM/DD/YYYY HH:MM:SS(.frac), and Go log.LstdFlags ("2026/12/14 05:11:06(.frac)").
+# Uses calendar/clock bounds, same-line whitespace, and non-path/non-word
+# boundaries so file paths, log filenames, and numeric ratios stay untouched.
+_SLASH_TIMESTAMP_PATTERN = re.compile(
+    r"(?<![/\w])"
+    r"(?:(?P<m1>0[1-9]|1[0-2])/(?P<d1>0[1-9]|[12]\d|3[01])/(?P<y1>\d{4}|\d{2})"
+    r"|(?P<y2>\d{4})/(?P<m2>0[1-9]|1[0-2])/(?P<d2>0[1-9]|[12]\d|3[01]))"
+    r"[ \t]+(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?"
+    r"(?![/\w]|\.\w)"
+)
+
+
+def _normalize_slash_timestamp(match: re.Match[str]) -> str:
+    """Replace a slash-format timestamp only when its calendar date is valid."""
+    if match.group("m1") is not None:
+        month = int(match.group("m1"))
+        day = int(match.group("d1"))
+        raw_year = match.group("y1")
+        year = 2000 + int(raw_year) if len(raw_year) == 2 else int(raw_year)
+    else:
+        year = int(match.group("y2"))
+        month = int(match.group("m2"))
+        day = int(match.group("d2"))
+    try:
+        date(year, month, day)
+    except ValueError:
+        return match.group(0)
+    return "<TIMESTAMP>"
+
+
+# Frozen pre-#799 v2 normalization rules, split at the slash-timestamp slot so
+# no regex is duplicated. Never edit either tuple -- future rules belong in
+# _NORMALIZE_PATTERNS only, keeping console_sha256 anchors and pre-#799
+# historical v2 verification permanently frozen.
+_PRE_SLASH_RULES_HEAD: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
     # HTTP response header lines: "Date: Sun, 31 May 2026 06:50:48 GMT",
     # "Content-Length: 812", "X-Request-Id: 9c1f...". Must run before the date
     # rules below, otherwise the date part is replaced and the time-of-day
@@ -1498,8 +1532,13 @@ _NORMALIZE_PATTERNS: list[
         ),
         "<TIMESTAMP>",
     ),
-    # Date-time with spaces: 2026-05-31 06:50:48 or May 31 2026 / 31 May 2026
+    # Date-time with spaces: 2026-05-31 06:50:48
     (re.compile(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?"), "<TIMESTAMP>"),
+)
+
+_PRE_SLASH_RULES_TAIL: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
     (
         re.compile(
             r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{4}"
@@ -1530,6 +1569,21 @@ _NORMALIZE_PATTERNS: list[
     (re.compile(r"\b0[xX][0-9a-fA-F]{6,}\b"), "<PTR>"),
     # Bare long hex tokens: heap/object addresses, 7f3c8a1b2c40, commit SHAs.
     (re.compile(r"\b[0-9a-fA-F]{12,}\b"), "<HEX>"),
+)
+
+_PRE_SLASH_NORMALIZE_PATTERNS: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = _PRE_SLASH_RULES_HEAD + _PRE_SLASH_RULES_TAIL
+
+
+# Pre-compiled patterns for signature normalization.
+# Strips run-specific data so the same underlying failure produces identical hashes.
+_NORMALIZE_PATTERNS: list[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
+] = [
+    *_PRE_SLASH_RULES_HEAD,
+    (_SLASH_TIMESTAMP_PATTERN, _normalize_slash_timestamp),
+    *_PRE_SLASH_RULES_TAIL,
 ]
 
 
@@ -1551,8 +1605,22 @@ def normalize_for_signature(text: str) -> str:
     return text
 
 
+def normalize_pre_slash_for_signature(text: str) -> str:
+    """Strip run-specific data using the v2 rules in force before #799.
+
+    Used by console-only synthetic failures so the embedded ``console_sha256``
+    digest and its frozen anchor ``error_signature`` stay byte-for-byte
+    compatible with pre-#799 console overrides (both commit-SHA and
+    slash-timestamp logs) while v2 console signatures continue to collapse the
+    64-char hex digest via the ``<HEX>`` rule.
+    """
+    for pattern, replacement in _PRE_SLASH_NORMALIZE_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _hash_normalized(
-    error_message: str, stack_trace: str, patterns: list[tuple[Any, Any]]
+    error_message: str, stack_trace: str, patterns: Sequence[tuple[Any, Any]]
 ) -> str:
     """Apply *patterns* to both texts and hash the joined result."""
     texts = []
@@ -1578,6 +1646,11 @@ def compute_signature(error_message: str, stack_trace: str) -> str:
         SHA-256 hash string representing the failure signature.
     """
     return _hash_normalized(error_message, stack_trace, _NORMALIZE_PATTERNS)
+
+
+def compute_pre_slash_signature(error_message: str, stack_trace: str) -> str:
+    """Hash with the v2 rules in force just before slash-timestamp normalization."""
+    return _hash_normalized(error_message, stack_trace, _PRE_SLASH_NORMALIZE_PATTERNS)
 
 
 def compute_legacy_signature(error_message: str, stack_trace: str) -> str:

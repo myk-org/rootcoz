@@ -32,6 +32,7 @@ from contextlib import (
 )
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, get_args
@@ -2941,6 +2942,9 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_jm_tier ON job_metadata (tier)"
         )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jm_version ON job_metadata (version)"
+        )
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS job_metadata_labels (
@@ -2951,6 +2955,41 @@ async def init_db() -> None:
         """)
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_jml_label ON job_metadata_labels (label)"
+        )
+
+        # Per-analysis metadata table (#801): stores team/tier/version/labels
+        # per job_id so runs sharing a stable job_name never overwrite or
+        # accumulate metadata across releases. NULL columns fall back to
+        # job_metadata / job_metadata_labels; non-NULL values (including
+        # labels='[]') take precedence over fallback.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS result_metadata (
+                job_id TEXT PRIMARY KEY,
+                team TEXT,
+                tier TEXT,
+                version TEXT,
+                labels TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rm_team ON result_metadata (team)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rm_tier ON result_metadata (tier)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rm_version ON result_metadata (version)"
+        )
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS result_metadata_labels (
+                job_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                PRIMARY KEY (job_id, label)
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rml_label ON result_metadata_labels (label)"
         )
 
         # Backfill job_metadata_labels from existing job_metadata.labels JSON.
@@ -6163,14 +6202,21 @@ def _iter_all_failures(
     depth-first through ``failed_children``. Items are yielded as stored —
     callers type-check. The scope is what a review override resolves against.
     """
-    for failure in result_data.get("failures") or []:
-        yield failure, "", 0
+    if not isinstance(result_data, dict):
+        return
+
+    top_failures = result_data.get("failures")
+    if isinstance(top_failures, list):
+        for failure in top_failures:
+            yield failure, "", 0
 
     for child in _iter_child_analyses(result_data):
         child_job = str(child.get("job_name") or "")
         child_build = child.get("build_number") or 0
-        for failure in child.get("failures") or []:
-            yield failure, child_job, child_build
+        child_failures = child.get("failures")
+        if isinstance(child_failures, list):
+            for failure in child_failures:
+                yield failure, child_job, child_build
 
 
 def count_all_failures(result_data: dict[str, Any]) -> int:
@@ -6531,6 +6577,291 @@ def previous_analysis_matches(previous: Any, failure: Any) -> bool:
     return bool(left_message) and left_message == _message_signature(failure)
 
 
+def _record_bucket_entry[K](
+    mapping: dict[K, tuple[set[str], bool]],
+    key: K,
+    eff_v2: str,
+    changed: bool,
+) -> None:
+    existing = mapping.get(key)
+    if existing is None:
+        mapping[key] = ({eff_v2}, changed)
+    else:
+        existing[0].add(eff_v2)
+        if changed and not existing[1]:
+            mapping[key] = (existing[0], True)
+
+
+@dataclass(slots=True)
+class _HistoricalBucket:
+    """Pre-indexed effective v2 hashes for one ``(test_name, child_job_name)`` bucket."""
+
+    by_build_v2_anchor: dict[tuple[int, str, str], tuple[set[str], bool]] = (
+        dataclass_field(default_factory=dict)
+    )
+    by_build_v2: dict[tuple[int, str], tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    by_v2_anchor: dict[tuple[str, str], tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    by_v2: dict[str, tuple[set[str], bool]] = dataclass_field(default_factory=dict)
+    by_build_all: dict[int, tuple[set[str], bool]] = dataclass_field(
+        default_factory=dict
+    )
+    all_effective: set[str] = dataclass_field(default_factory=set)
+    any_changed: bool = False
+
+    def add(
+        self, build: int, stored_v2: str, anchor: str, eff_v2: str, changed: bool
+    ) -> None:
+        self.all_effective.add(eff_v2)
+        if changed:
+            self.any_changed = True
+        _record_bucket_entry(
+            self.by_build_v2_anchor, (build, stored_v2, anchor), eff_v2, changed
+        )
+        _record_bucket_entry(self.by_build_v2, (build, stored_v2), eff_v2, changed)
+        _record_bucket_entry(self.by_v2_anchor, (stored_v2, anchor), eff_v2, changed)
+        _record_bucket_entry(self.by_v2, stored_v2, eff_v2, changed)
+        _record_bucket_entry(self.by_build_all, build, eff_v2, changed)
+
+
+HistoricalFailureIndex = dict[tuple[str, str], _HistoricalBucket]
+# Cap per-pass historical index caches (auto-review and carry-forward) so a
+# wide rerun mismatching many distinct prior builds keeps O(1) memory even
+# under max_concurrent_analyses while still reusing hot shared pipeline jobs.
+_HISTORICAL_CACHE_MAX_JOBS = 16
+
+
+def _row_child_build_number(row: Any) -> int:
+    """Read ``child_build_number`` from a dict, sqlite3/aiosqlite Row, or model."""
+    if isinstance(row, dict):
+        value = row.get("child_build_number", 0)
+    elif hasattr(row, "keys"):
+        try:
+            value = row["child_build_number"]
+        except IndexError, KeyError:
+            value = 0
+    else:
+        value = getattr(row, "child_build_number", 0)
+    return _coerce_sqlite_build_number(value)
+
+
+def _decode_and_index_historical_failures(
+    raw_result_json: bytes | bytearray | str | None,
+    job_id: str,
+) -> HistoricalFailureIndex | None:
+    """Decode *raw_result_json*, compute each entry's effective v2 hash once, and index by scope.
+
+    Runs off the event loop via ``asyncio.to_thread`` so decoding, regex
+    normalization, and SHA-256 hashing happen at most once per stored payload
+    entry and never block concurrent requests.
+    """
+    result_data = parse_result_json_lenient(raw_result_json, job_id=job_id)
+    if not result_data:
+        return None
+
+    from rootcoz.engine.core import compute_pre_slash_signature, compute_signature
+
+    indexed: HistoricalFailureIndex = {}
+    for failure, f_child_job, f_child_build in _iter_all_failures(result_data):
+        if not isinstance(failure, dict):
+            continue
+        tname = failure.get("test_name")
+        if not isinstance(tname, str) or not tname:
+            continue
+        f_v2 = _signature_field(failure, "error_signature_v2")
+        if not f_v2:
+            continue
+        f_anchor = _signature_field(failure, "error_signature")
+        f_build = _coerce_sqlite_build_number(f_child_build)
+
+        err = failure.get("error")
+        trace = failure.get("stack_trace")
+        err_str = err if isinstance(err, str) else ""
+        trace_str = trace if isinstance(trace, str) else ""
+        eff_v2 = f_v2
+        changed = False
+        # No rule before _SLASH_TIMESTAMP_PATTERN introduces '/', so skipping
+        # slash-free inputs is sound even across rule interactions.
+        if "/" in err_str or "/" in trace_str:
+            new_v2 = compute_signature(err_str, trace_str)
+            if new_v2 != f_v2 and f_v2 == compute_pre_slash_signature(
+                err_str, trace_str
+            ):
+                eff_v2 = new_v2
+                changed = True
+
+        bucket = indexed.get((tname, f_child_job))
+        if bucket is None:
+            bucket = _HistoricalBucket()
+            indexed[(tname, f_child_job)] = bucket
+        bucket.add(f_build, f_v2, f_anchor, eff_v2, changed)
+    return indexed
+
+
+async def resolve_historical_v2_signatures(
+    job_id: str,
+    test_name: str,
+    *,
+    child_job_name: str = "",
+    child_build_number: int = 0,
+    stored_sigs: Sequence[Any] = (),
+    db: aiosqlite.Connection | None = None,
+    result_cache: dict[str, HistoricalFailureIndex | None] | None = None,
+) -> list[str]:
+    """Recompute the current-rules v2 hash on demand for a pre-#799 v2 candidate.
+
+    Reads, hashes, and indexes the candidate job's stored ``results.result_json``
+    once off the event loop (cached per ``job_id`` for O(1) lookups) without
+    rewriting any stored rows.
+
+    Returns ``[new_v2]`` only when:
+    - Every supplied candidate signature source resolves to the same single
+      effective current v2 hash for its exact build and anchor (missing builds,
+      anchorless entries when an anchor is expected, or unchanged siblings veto
+      partial wildcard matches so ambiguous overrides fail closed), and
+    - At least one matched entry genuinely changed from its pre-#799 v2 hash
+      under the slash-timestamp rule.
+    """
+    if not job_id or not test_name:
+        return []
+    sigs = list(stored_sigs)
+    if sigs and not all(_signature_field(s, "error_signature_v2") for s in sigs):
+        return []
+
+    if result_cache is not None and job_id in result_cache:
+        indexed = result_cache.pop(job_id)
+        result_cache[job_id] = indexed
+    else:
+        if db is not None:
+            cursor = await db.execute(
+                "SELECT result_json FROM results WHERE job_id = ?", (job_id,)
+            )
+            row = await cursor.fetchone()
+        else:
+            async with _connect_db() as conn:
+                cursor = await conn.execute(
+                    "SELECT result_json FROM results WHERE job_id = ?", (job_id,)
+                )
+                row = await cursor.fetchone()
+        raw_json = row["result_json"] if row else None
+        indexed = (
+            await asyncio.to_thread(
+                _decode_and_index_historical_failures, raw_json, job_id
+            )
+            if raw_json is not None
+            else None
+        )
+        if result_cache is not None:
+            while len(result_cache) >= _HISTORICAL_CACHE_MAX_JOBS:
+                result_cache.pop(next(iter(result_cache)))
+            result_cache[job_id] = indexed
+
+    if not indexed:
+        return []
+
+    bucket = indexed.get((test_name, child_job_name))
+    if bucket is None:
+        return []
+
+    effective_v2s: set[str] = set()
+    any_changed = False
+
+    if sigs:
+        seen_sources: set[tuple[int, str, str]] = set()
+        for src in sigs:
+            src_v2 = _signature_field(src, "error_signature_v2")
+            src_anchor = _signature_field(src, "error_signature")
+            if not child_job_name:
+                req_build = 0
+                exact_build = True
+            else:
+                src_build = _row_child_build_number(src)
+                req_build = src_build if src_build > 0 else child_build_number
+                exact_build = req_build > 0
+            source_key = (req_build if exact_build else -1, src_v2, src_anchor)
+            if source_key in seen_sources:
+                continue
+            seen_sources.add(source_key)
+
+            if exact_build and src_anchor:
+                hit = bucket.by_build_v2_anchor.get((req_build, src_v2, src_anchor))
+            elif exact_build:
+                hit = bucket.by_build_v2.get((req_build, src_v2))
+            elif src_anchor:
+                hit = bucket.by_v2_anchor.get((src_v2, src_anchor))
+            else:
+                hit = bucket.by_v2.get(src_v2)
+
+            if hit is None:
+                # Preserve the stored v2 so a missing build or anchor mismatch
+                # vetoes a partial wildcard match instead of being ignored.
+                effective_v2s.add(src_v2)
+            else:
+                effective_v2s.update(hit[0])
+                any_changed = any_changed or hit[1]
+    elif not child_job_name:
+        hit = bucket.by_build_all.get(0)
+        if hit is not None:
+            effective_v2s.update(hit[0])
+            any_changed = hit[1]
+    elif child_build_number > 0:
+        hit = bucket.by_build_all.get(child_build_number)
+        if hit is not None:
+            effective_v2s.update(hit[0])
+            any_changed = hit[1]
+    else:
+        effective_v2s.update(bucket.all_effective)
+        any_changed = bucket.any_changed
+
+    if len(effective_v2s) != 1 or not any_changed:
+        return []
+    return [next(iter(effective_v2s))]
+
+
+async def previous_analysis_matches_async(
+    previous: Any,
+    failure: Any,
+    *,
+    test_name: str,
+    child_job_name: str = "",
+    result_cache: dict[str, HistoricalFailureIndex | None] | None = None,
+) -> bool:
+    """Async counterpart to :func:`previous_analysis_matches` with on-demand v2 refresh.
+
+    Fast-paths through :func:`previous_analysis_matches` (zero extra DB reads
+    whenever stored hashes match or a pre-v2 row matches via message fallback).
+    Only when *previous* carries a v2 hash that disagreed with *failure* does it
+    check *previous*'s own stored payload for a pre-#799 slash-timestamp hash.
+    """
+    if previous_analysis_matches(previous, failure):
+        return True
+    if not _signature_field(previous, "error_signature_v2"):
+        return False
+    if not _signature_field(failure, "error_signature_v2"):
+        return False
+    prev_job_id = _signature_field(previous, "job_id")
+    prev_child_job = _signature_field(previous, "child_job_name") or child_job_name
+    raw_build = (
+        previous.get("child_build_number", 0)
+        if isinstance(previous, dict)
+        else getattr(previous, "child_build_number", 0)
+    )
+    recomputed = await resolve_historical_v2_signatures(
+        prev_job_id,
+        test_name,
+        child_job_name=prev_child_job,
+        child_build_number=_coerce_sqlite_build_number(raw_build),
+        stored_sigs=(previous,),
+        result_cache=result_cache,
+    )
+    return any(
+        signatures_match({"error_signature_v2": sig}, failure) for sig in recomputed
+    )
+
+
 async def find_matching_previous_analysis(
     job_name: str,
     test_name: str,
@@ -6581,7 +6912,8 @@ async def find_matching_previous_analysis(
         cursor = await db.execute(
             "SELECT fh.job_id, fh.build_number, fh.build_id, fh.error_signature, "
             "fh.error_signature_v2, fh.error_message, "
-            "fh.classification, fh.pattern, fh.analyzed_at "
+            "fh.classification, fh.pattern, fh.analyzed_at, "
+            "fh.child_job_name, fh.child_build_number "
             "FROM failure_history fh "
             "WHERE fh.job_name = ? AND fh.test_name = ? AND fh.job_id != ? "
             "AND fh.child_job_name = ? "
@@ -7166,6 +7498,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
         pending_inserts: list[
             tuple[str, str, str, str, str, str, str, int, str, str | None]
         ] = []
+        result_cache: dict[str, HistoricalFailureIndex | None] = {}
 
         for (
             failure_group,
@@ -7209,7 +7542,7 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                         candidate["child_build_number"] or 0,
                     )
                     fh_cursor = await db.execute(
-                        "SELECT error_signature, error_signature_v2 "
+                        "SELECT error_signature, error_signature_v2, child_build_number "
                         "FROM failure_history "
                         f"WHERE job_id = ? AND test_name = ?{cand_child_sql} "
                         "ORDER BY analyzed_at DESC, id DESC",
@@ -7232,6 +7565,28 @@ async def carry_forward_user_overrides(job_id: str, result_data: dict[str, Any])
                     ),
                     None,
                 )
+                if matched_failure is None and any(
+                    _signature_field(f, "error_signature_v2") for f in failure_group
+                ):
+                    recomputed_v2s = await resolve_historical_v2_signatures(
+                        candidate["job_id"],
+                        test_name,
+                        child_job_name=candidate["job_name"] or "",
+                        child_build_number=candidate["child_build_number"] or 0,
+                        stored_sigs=candidate_sig_sources,
+                        db=db,
+                        result_cache=result_cache,
+                    )
+                    if len(recomputed_v2s) == 1:
+                        refreshed = {"error_signature_v2": recomputed_v2s[0]}
+                        matched_failure = next(
+                            (
+                                f
+                                for f in failure_group
+                                if signatures_match(refreshed, f)
+                            ),
+                            None,
+                        )
                 if matched_failure is not None:
                     matched_row = candidate
                     break
@@ -9163,6 +9518,8 @@ _JOB_SCOPED_DELETES: tuple[tuple[str, str], ...] = (
     ("chat_messages", "job_id IN ({jobs})"),
     ("test_entries", "job_id IN ({jobs})"),
     ("result_child_jobs", "job_id IN ({jobs})"),
+    ("result_metadata_labels", "job_id IN ({jobs})"),
+    ("result_metadata", "job_id IN ({jobs})"),
     ("tracked_in_links", "job_id IN ({jobs})"),
     ("issue_attachments", "job_id != '' AND job_id IN ({jobs})"),
 )
@@ -13387,11 +13744,51 @@ async def list_jobs_with_metadata(
 
 
 async def get_live_job_labels() -> set[str]:
-    """Return every distinct label currently present in ``job_metadata_labels``."""
+    """Return every distinct label across live per-analysis and job-level metadata."""
     async with _connect_db() as db:
-        cursor = await db.execute("SELECT DISTINCT label FROM job_metadata_labels")
+        cursor = await db.execute(
+            "SELECT DISTINCT label FROM ("
+            "  SELECT label FROM job_metadata_labels "
+            "  UNION "
+            "  SELECT rml.label FROM result_metadata_labels rml "
+            "  JOIN results r ON r.job_id = rml.job_id"
+            ")"
+        )
         rows = await cursor.fetchall()
     return {row[0] for row in rows if row[0]}
+
+
+async def get_filter_metadata_options() -> dict[str, list[str]]:
+    """Return distinct non-empty filter options across live analyses and job metadata.
+
+    Combines ``result_metadata`` / ``result_metadata_labels`` (restricted to
+    existing ``results`` rows so deleted runs never linger in pickers) with
+    ``job_metadata`` / ``job_metadata_labels`` via indexed UNION queries.
+    """
+    async with _connect_db() as db:
+        out: dict[str, list[str]] = {}
+        for key, col in (("teams", "team"), ("tiers", "tier"), ("versions", "version")):
+            cursor = await db.execute(
+                f"SELECT DISTINCT {col} FROM ("
+                f"  SELECT rm.{col} FROM result_metadata rm "
+                f"  JOIN results r ON r.job_id = rm.job_id "
+                f"  WHERE rm.{col} IS NOT NULL AND rm.{col} != '' "
+                f"  UNION "
+                f"  SELECT {col} FROM job_metadata WHERE {col} IS NOT NULL AND {col} != ''"
+                f") ORDER BY {col}"
+            )
+            out[key] = [str(row[0]) for row in await cursor.fetchall() if row[0]]
+        cursor = await db.execute(
+            "SELECT DISTINCT label FROM ("
+            "  SELECT rml.label FROM result_metadata_labels rml "
+            "  JOIN results r ON r.job_id = rml.job_id "
+            "  WHERE rml.label IS NOT NULL AND rml.label != '' "
+            "  UNION "
+            "  SELECT label FROM job_metadata_labels WHERE label IS NOT NULL AND label != ''"
+            ") ORDER BY label"
+        )
+        out["labels"] = [str(row[0]) for row in await cursor.fetchall() if row[0]]
+    return out
 
 
 async def get_filter_facets_with_counts(
@@ -13399,9 +13796,11 @@ async def get_filter_facets_with_counts(
 ) -> list[dict[str, Any]]:
     """Return configured tag facets enriched with per-option match counts and missing tags.
 
-    Counts distinct analysis runs (``results.job_id``) whose ``job_name`` carries
-    at least one of the option's tags (OR semantics). Also flags tags that no
-    longer exist in ``job_metadata_labels`` without mutating the configuration.
+    Counts distinct analysis runs (``results.job_id``) whose effective labels
+    (per-analysis ``result_metadata_labels`` first, falling back to
+    ``job_metadata_labels`` only when ``result_metadata.labels IS NULL``)
+    carry at least one of the option's tags (OR semantics). Also flags tags
+    absent from both label tables without mutating the configuration.
     """
     active_facets = (
         list(facets) if facets is not None else get_settings().parsed_tag_facets
@@ -13423,7 +13822,14 @@ async def get_filter_facets_with_counts(
     tag_set_counts: dict[tuple[str, ...], int] = {}
 
     async with _connect_db() as db:
-        cursor = await db.execute("SELECT DISTINCT label FROM job_metadata_labels")
+        cursor = await db.execute(
+            "SELECT DISTINCT label FROM ("
+            "  SELECT label FROM job_metadata_labels "
+            "  UNION "
+            "  SELECT rml.label FROM result_metadata_labels rml "
+            "  JOIN results r ON r.job_id = rml.job_id"
+            ")"
+        )
         live_labels = {row[0] for row in await cursor.fetchall() if row[0]}
 
         # Batch tag sets so each query stays under 400 (opt_idx, label) pairs
@@ -13441,11 +13847,20 @@ async def get_filter_facets_with_counts(
                 flat_params.append(label)
             cur = await db.execute(
                 f"WITH opt_tags(opt_idx, label) AS (VALUES {values_sql}) "
-                "SELECT ot.opt_idx, COUNT(DISTINCT r.job_id) "
-                "FROM opt_tags ot "
-                "JOIN job_metadata_labels jml ON jml.label = ot.label "
-                "JOIN results r ON r.job_name = jml.job_name "
-                "GROUP BY ot.opt_idx",
+                "SELECT opt_idx, COUNT(DISTINCT job_id) FROM ("
+                "  SELECT ot.opt_idx, rml.job_id "
+                "  FROM opt_tags ot "
+                "  JOIN result_metadata_labels rml ON rml.label = ot.label "
+                "  JOIN results r ON r.job_id = rml.job_id "
+                "  UNION "
+                "  SELECT ot.opt_idx, r.job_id "
+                "  FROM opt_tags ot "
+                "  JOIN job_metadata_labels jml ON jml.label = ot.label "
+                "  JOIN results r ON r.job_name = jml.job_name "
+                "  LEFT JOIN result_metadata rm ON rm.job_id = r.job_id "
+                "  WHERE rm.labels IS NULL"
+                ") "
+                "GROUP BY opt_idx",
                 flat_params,
             )
             for opt_idx, count in await cur.fetchall():
@@ -13658,6 +14073,466 @@ async def auto_assign_job_metadata(
         f"labels={merged_labels}, sources={sources}"
     )
     return result
+
+
+# --- Per-Analysis Result Metadata (#801) ---
+
+
+def _result_metadata_row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    """Convert a ``result_metadata`` row to a dict, preserving ``labels=None``."""
+    d = dict(row)
+    labels_raw = d.get("labels")
+    if labels_raw is None:
+        d["labels"] = None
+    else:
+        try:
+            parsed = json.loads(labels_raw)
+            d["labels"] = parsed if isinstance(parsed, list) else []
+        except (json.JSONDecodeError, TypeError) as e:
+            logger.debug(
+                "Failed to parse result_metadata labels JSON, defaulting to empty: %s",
+                e,
+            )
+            d["labels"] = []
+    return d
+
+
+async def _upsert_result_metadata_row(
+    db: aiosqlite.Connection,
+    job_id: str,
+    *,
+    team: str | None = None,
+    tier: str | None = None,
+    version: str | None = None,
+    labels: list[str] | None = None,
+) -> None:
+    """Upsert one ``result_metadata`` row and sync ``result_metadata_labels``.
+
+    ``labels=None`` stores SQL ``NULL`` (leaving ``job_metadata_labels`` fallback
+    active); ``labels=[]`` stores ``'[]'`` (explicitly empty, suppressing
+    fallback); non-empty ``labels`` stores the JSON list and syncs rows in
+    ``result_metadata_labels``.
+    """
+    normalized_labels = merge_labels(labels) if labels is not None else None
+    labels_json = (
+        json.dumps(normalized_labels) if normalized_labels is not None else None
+    )
+    await db.execute(
+        "INSERT OR REPLACE INTO result_metadata "
+        "(job_id, team, tier, version, labels, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        (job_id, team, tier, version, labels_json),
+    )
+    await db.execute("DELETE FROM result_metadata_labels WHERE job_id = ?", (job_id,))
+    if normalized_labels:
+        await db.executemany(
+            "INSERT OR IGNORE INTO result_metadata_labels (job_id, label) VALUES (?, ?)",
+            [(job_id, label) for label in normalized_labels],
+        )
+
+
+async def get_result_metadata(job_id: str) -> dict[str, Any] | None:
+    """Return raw per-analysis metadata for *job_id*, or ``None`` if absent."""
+    if not job_id:
+        return None
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT job_id, team, tier, version, labels "
+            "FROM result_metadata WHERE job_id = ?",
+            (job_id,),
+        )
+        row = await cursor.fetchone()
+    return _result_metadata_row_to_dict(row) if row is not None else None
+
+
+async def get_result_metadata_bulk(
+    job_ids: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Fetch raw per-analysis metadata dicts for *job_ids* in chunked queries."""
+    unique = sorted({jid for jid in job_ids if jid})
+    if not unique:
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    chunk_size = 500
+    async with _connect_db() as db:
+        for start in range(0, len(unique), chunk_size):
+            chunk = unique[start : start + chunk_size]
+            placeholders = ", ".join("?" for _ in chunk)
+            cursor = await db.execute(
+                "SELECT job_id, team, tier, version, labels "
+                f"FROM result_metadata WHERE job_id IN ({placeholders})",
+                chunk,
+            )
+            for row in await cursor.fetchall():
+                result[row["job_id"]] = _result_metadata_row_to_dict(row)
+    return result
+
+
+async def set_result_metadata(
+    job_id: str,
+    *,
+    team: str | None = None,
+    tier: str | None = None,
+    version: str | None = None,
+    labels: list[str] | None = None,
+) -> dict[str, Any]:
+    """Directly upsert per-analysis metadata for *job_id*."""
+    normalized_labels = merge_labels(labels) if labels is not None else None
+    async with _connect_db() as db:
+        await _upsert_result_metadata_row(
+            db,
+            job_id,
+            team=team,
+            tier=tier,
+            version=version,
+            labels=normalized_labels,
+        )
+        await db.commit()
+    return {
+        "job_id": job_id,
+        "team": team,
+        "tier": tier,
+        "version": version,
+        "labels": normalized_labels,
+    }
+
+
+def _merge_result_and_job_metadata(
+    job_name: str,
+    rm: dict[str, Any] | None,
+    jm: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Merge per-analysis ``result_metadata`` over fallback ``job_metadata``.
+
+    Mirrors the SQL filtering contract 1:1:
+    - Each scalar (``team``, ``tier``, ``version``) takes ``rm.<field>`` when
+      not ``None``, else falls back to ``jm.<field>``.
+    - ``labels`` takes ``rm["labels"]`` when not ``None`` (so explicit ``[]``
+      suppresses ``jm["labels"]``), else falls back to ``jm["labels"]``.
+    - Returns ``None`` when neither row exists.
+    """
+    rm_has_value = rm is not None and (
+        any(rm.get(f) is not None for f in _METADATA_SCALAR_FIELDS)
+        or rm.get("labels") is not None
+    )
+    if not rm_has_value and jm is None:
+        return None
+    resolved_job_name = job_name or (jm.get("job_name", "") if jm is not None else "")
+    scalars: dict[str, str | None] = {}
+    for field in _METADATA_SCALAR_FIELDS:
+        rm_val = rm.get(field) if rm is not None else None
+        if rm_val is not None:
+            scalars[field] = rm_val
+        elif jm is not None:
+            scalars[field] = jm.get(field)
+        else:
+            scalars[field] = None
+    if rm is not None and rm.get("labels") is not None:
+        labels = list(rm["labels"])
+    elif jm is not None:
+        labels = list(jm.get("labels") or [])
+    else:
+        labels = []
+    return {
+        "job_name": resolved_job_name,
+        "team": scalars["team"],
+        "tier": scalars["tier"],
+        "version": scalars["version"],
+        "labels": labels,
+    }
+
+
+async def get_effective_result_metadata(
+    job_id: str, job_name: str | None = None
+) -> dict[str, Any] | None:
+    """Return effective metadata for one analysis: ``result_metadata`` first, ``job_metadata`` fallback."""
+    if not job_id and not job_name:
+        return None
+    rm: dict[str, Any] | None = None
+    jm: dict[str, Any] | None = None
+    async with _connect_db() as db:
+        if job_id:
+            cursor = await db.execute(
+                "SELECT job_id, team, tier, version, labels "
+                "FROM result_metadata WHERE job_id = ?",
+                (job_id,),
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                rm = _result_metadata_row_to_dict(row)
+        if job_name:
+            cursor = await db.execute(
+                "SELECT job_name, team, tier, version, labels "
+                "FROM job_metadata WHERE job_name = ?",
+                (job_name,),
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                jm = _job_metadata_row_to_dict(row)
+    return _merge_result_and_job_metadata(job_name or "", rm, jm)
+
+
+async def get_effective_result_metadata_bulk(
+    items: Sequence[tuple[str, str]],
+) -> dict[str, dict[str, Any]]:
+    """Return effective metadata keyed by ``job_id`` for ``(job_id, job_name)`` pairs."""
+    if not items:
+        return {}
+    job_ids = [jid for jid, _ in items if jid]
+    job_names = [jname for _, jname in items if jname]
+    rm_by_id = await get_result_metadata_bulk(job_ids)
+    jm_by_name = await get_job_metadata_bulk(job_names)
+    resolved: dict[str, dict[str, Any]] = {}
+    for jid, jname in items:
+        if not jid:
+            continue
+        merged = _merge_result_and_job_metadata(
+            jname, rm_by_id.get(jid), jm_by_name.get(jname) if jname else None
+        )
+        if merged is not None:
+            resolved[jid] = merged
+    return resolved
+
+
+async def _write_result_metadata_if_live(
+    job_id: str,
+    job_name: str,
+    scalars: dict[str, str | None],
+    resolved_labels: list[str] | None,
+    candidate_sources: dict[str, str],
+    *,
+    delete_when_empty: bool = True,
+) -> dict[str, Any] | None:
+    """Atomically upsert or delete ``result_metadata`` when ``results[job_id]`` exists.
+
+    Refuses to write when ``results[job_id]`` was already deleted (preventing
+    stale filter options from outliving deleted runs). When *delete_when_empty*
+    is True (ingest), deletes any existing ``result_metadata`` row when all four
+    fields resolve to ``None``; when False (replay snapshot), persists an
+    all-NULL snapshot row so subsequent reruns remember the deliberate clear
+    instead of re-applying ``metadata-rules.yaml``.
+    """
+    has_any_value = (
+        any(scalars[f] is not None for f in _METADATA_SCALAR_FIELDS)
+        or resolved_labels is not None
+    )
+    async with _connect_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            exists_cur = await db.execute(
+                "SELECT 1 FROM results WHERE job_id = ?", (job_id,)
+            )
+            if await exists_cur.fetchone() is None:
+                await db.rollback()
+                return None
+
+            cur_rm = await db.execute(
+                "SELECT job_id, team, tier, version, labels "
+                "FROM result_metadata WHERE job_id = ?",
+                (job_id,),
+            )
+            rm_row = await cur_rm.fetchone()
+            existing_rm = (
+                _result_metadata_row_to_dict(rm_row) if rm_row is not None else None
+            )
+
+            if delete_when_empty and not has_any_value:
+                if existing_rm is None:
+                    await db.rollback()
+                    return None
+                sources: dict[str, str] = {}
+                for field in _METADATA_SCALAR_FIELDS:
+                    if (
+                        existing_rm.get(field) is not None
+                        and field in candidate_sources
+                    ):
+                        sources[field] = candidate_sources[field]
+                if (
+                    existing_rm.get("labels") is not None
+                    and "labels" in candidate_sources
+                ):
+                    sources["labels"] = candidate_sources["labels"]
+                await db.execute(
+                    "DELETE FROM result_metadata_labels WHERE job_id = ?", (job_id,)
+                )
+                await db.execute(
+                    "DELETE FROM result_metadata WHERE job_id = ?", (job_id,)
+                )
+                await db.commit()
+                return {
+                    "job_id": job_id,
+                    "job_name": job_name,
+                    "team": None,
+                    "tier": None,
+                    "version": None,
+                    "labels": None,
+                    "sources": sources,
+                }
+
+            unchanged = (
+                existing_rm is not None
+                and scalars["team"] == existing_rm.get("team")
+                and scalars["tier"] == existing_rm.get("tier")
+                and scalars["version"] == existing_rm.get("version")
+                and resolved_labels == existing_rm.get("labels")
+            )
+            if unchanged:
+                await db.rollback()
+                return None
+
+            sources = {}
+            for field in _METADATA_SCALAR_FIELDS:
+                prev_val = existing_rm.get(field) if existing_rm is not None else None
+                if scalars[field] != prev_val and field in candidate_sources:
+                    sources[field] = candidate_sources[field]
+            prev_labels = existing_rm.get("labels") if existing_rm is not None else None
+            if resolved_labels != prev_labels and "labels" in candidate_sources:
+                sources["labels"] = candidate_sources["labels"]
+
+            await _upsert_result_metadata_row(
+                db,
+                job_id,
+                team=scalars["team"],
+                tier=scalars["tier"],
+                version=scalars["version"],
+                labels=resolved_labels,
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    result = {
+        "job_id": job_id,
+        "job_name": job_name,
+        "team": scalars["team"],
+        "tier": scalars["tier"],
+        "version": scalars["version"],
+        "labels": resolved_labels,
+        "sources": sources,
+    }
+    logger.info(
+        "Assigned per-analysis metadata for job_id='%s' (job='%s'): "
+        "team=%s, tier=%s, version=%s, labels=%s, sources=%s",
+        job_id,
+        job_name,
+        scalars["team"],
+        scalars["tier"],
+        scalars["version"],
+        resolved_labels,
+        sources,
+    )
+    return result
+
+
+async def assign_result_metadata(
+    job_id: str,
+    job_name: str,
+    rules: list[dict[str, Any]],
+    extra_labels: list[str] | None = None,
+    explicit: Mapping[str, str | None] | None = None,
+    *,
+    labels_explicit: bool = False,
+) -> dict[str, Any] | None:
+    """Assign per-analysis metadata to ``result_metadata`` without mutating ``job_metadata``.
+
+    Per-field scalar precedence (``team``, ``tier``, ``version``):
+    1. Explicit non-empty request value (``"request"``) — stored on this analysis.
+    2. Current ``metadata-rules.yaml`` match (``"rules"``) — snapshotted on this
+       analysis so stale startup-backfilled ``job_metadata`` never hides current rules.
+    3. ``NULL`` — falls back to ``job_metadata`` at read/filter/export time.
+
+    Labels semantics:
+    - Explicit non-empty request labels: ``merge_labels(rule_labels, extras)``
+      stored on this analysis only (never accumulated into ``job_metadata``).
+    - Explicit empty ``labels=[]`` (``labels_explicit=True`` and empty): stored
+      as ``'[]'`` on this analysis, suppressing both rule labels and
+      ``job_metadata_labels`` fallback.
+    - Omitted labels (``labels_explicit=False`` and empty): if rules match
+      labels, snapshotted on this analysis; else ``NULL`` (falls back to
+      ``job_metadata_labels``).
+
+    Deletes any stale provisional ``result_metadata`` row if all fields resolve
+    to ``None``, skips writes when ``results[job_id]`` has been deleted, and
+    returns ``None`` when nothing changed (idempotent across enqueue/completion).
+    """
+    if not job_id:
+        return None
+
+    extras = merge_labels(extra_labels)
+    rules = rules or []
+    explicit_clean = _clean_explicit_metadata(explicit)
+    matched = match_job_metadata(job_name, rules) if (job_name and rules) else None
+    rule_labels = list(matched.get("labels", [])) if matched is not None else []
+
+    scalars: dict[str, str | None] = {}
+    candidate_sources: dict[str, str] = {}
+    for field in _METADATA_SCALAR_FIELDS:
+        if field in explicit_clean:
+            scalars[field] = explicit_clean[field]
+            candidate_sources[field] = "request"
+        elif matched is not None and matched.get(field):
+            scalars[field] = matched[field]
+            candidate_sources[field] = "rules"
+        else:
+            scalars[field] = None
+
+    resolved_labels: list[str] | None
+    if labels_explicit and not extras:
+        resolved_labels = []
+        candidate_sources["labels"] = "request"
+    elif extras:
+        resolved_labels = merge_labels(rule_labels, extras)
+        extras_set = set(extras)
+        from_rules = any(lbl not in extras_set for lbl in rule_labels)
+        candidate_sources["labels"] = "request+rules" if from_rules else "request"
+    elif rule_labels:
+        resolved_labels = rule_labels
+        candidate_sources["labels"] = "rules"
+    else:
+        resolved_labels = None
+
+    return await _write_result_metadata_if_live(
+        job_id, job_name, scalars, resolved_labels, candidate_sources
+    )
+
+
+async def apply_result_metadata_snapshot(
+    job_id: str,
+    job_name: str,
+    snapshot: Mapping[str, Any],
+    *,
+    overridden_keys: Collection[str] = (),
+) -> dict[str, Any] | None:
+    """Persist a preserved replay snapshot onto *job_id*, auditing only *overridden_keys*.
+
+    Used by in-place analyze, re-analyze, and waiting-job resume so previously
+    snapshotted rule metadata is preserved verbatim without re-evaluating
+    changed rules or mis-attributing rule fields as request input.
+    """
+    if not job_id:
+        return None
+    scalars: dict[str, str | None] = {
+        field: (
+            val.strip() or None if isinstance(val := snapshot.get(field), str) else None
+        )
+        for field in _METADATA_SCALAR_FIELDS
+    }
+    raw_labels = snapshot.get("labels")
+    resolved_labels = merge_labels(raw_labels) if raw_labels is not None else None
+    candidate_sources = {
+        key: "request"
+        for key in overridden_keys
+        if key in (*_METADATA_SCALAR_FIELDS, "labels")
+    }
+    return await _write_result_metadata_if_live(
+        job_id,
+        job_name,
+        scalars,
+        resolved_labels,
+        candidate_sources,
+        delete_when_empty=False,
+    )
 
 
 VALID_CREDENTIAL_SOURCES: frozenset[str] = frozenset({"server", "user", "unknown"})
@@ -16510,6 +17385,7 @@ async def get_report_classification_overrides(
     compiled = compile_job_filter_sql(
         effective,
         job_name_col="tc.job_name",
+        fallback_job_name_col="r_filter.job_name",
         job_id_col="tc.job_id",
         date_col="tc.created_at",
         results_alias="r_filter",
@@ -16541,8 +17417,8 @@ async def get_report_classification_overrides(
                 fh.build_id,
                 'classification' AS override_axis
             FROM test_classifications tc
-            {compiled.meta_join}
             {compiled.results_join}
+            {compiled.meta_join}
             JOIN failure_history fh
                 ON fh.job_id = tc.job_id
                 AND fh.test_name = tc.test_name
@@ -16582,8 +17458,8 @@ async def get_report_classification_overrides(
                 fh.build_id,
                 'pattern' AS override_axis
             FROM test_classifications tc
-            {compiled.meta_join}
             {compiled.results_join}
+            {compiled.meta_join}
             JOIN failure_history fh
                 ON fh.job_id = tc.job_id
                 AND fh.test_name = tc.test_name
