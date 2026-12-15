@@ -291,11 +291,14 @@ missing:
    > upgrades, or inject the volume, mount, and `SSL_CERT_FILE` environment
    > variable with a Helm post-renderer or manifest overlay. For non-Kubernetes
    > deployments such as Docker Compose, extract the base bundle from the
-   > RootCoz image (for example
-   > `docker run --rm --entrypoint cat ghcr.io/myk-org/rootcoz:latest /etc/ssl/certs/ca-certificates.crt`),
-   > append the cluster CAs, keep the combined file mode `0644` (the container
-   > runs as non-root `appuser`), mount it read-only into the container, and
-   > set `SSL_CERT_FILE` to its container path.
+   > RootCoz image, append the cluster CAs, keep the combined file mode `0644`
+   > (the container runs as non-root `appuser`), mount it read-only into the
+   > container, and set `SSL_CERT_FILE` to its container path:
+   >
+   > ```bash
+   > docker run --rm --entrypoint cat ghcr.io/myk-org/rootcoz:latest \
+   >   /etc/ssl/certs/ca-certificates.crt > rootcoz-ca-bundle.crt
+   > ```
 
 4. Verify TLS from inside the pod against the API server, the OAuth server, and
    a public HTTPS endpoint:

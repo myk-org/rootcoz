@@ -78,17 +78,13 @@ RUN set -e \
     && find /sidecar/dist /sidecar/node_modules /sidecar/package.json -not -type l -exec chmod g+w {} +
 
 # Documentation build stage — renders docs/*.md + docs/nav.json into a static site
-# using the uv.lock-pinned pi-docsite dependency group and stages only the generated
-# web outputs with read-only permissions (a+rX,go-w).
+# using uvx pi-docsite@latest and stages only the generated web outputs with
+# read-only permissions (a+rX,go-w).
 FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim AS docs-builder
-
-WORKDIR /docs-build
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-install-project --only-group docs
 
 WORKDIR /docs-src
 COPY docs/*.md docs/nav.json ./
-RUN /docs-build/.venv/bin/pi-docsite --docs-dir /docs-src \
+RUN uvx pi-docsite@latest --docs-dir /docs-src \
         --project-name rootcoz \
         --repo-url https://github.com/myk-org/rootcoz \
         --tagline "AI-powered CI failure analysis for Jenkins, Prow, and JUnit XML" \

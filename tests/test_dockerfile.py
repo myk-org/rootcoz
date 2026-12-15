@@ -189,7 +189,7 @@ def test_build_identity_args_follow_last_run() -> None:
 
 
 def test_dockerfile_builds_and_copies_docs_site() -> None:
-    """Dockerfile builds docs with the pinned docs group and copies them read-only."""
+    """Dockerfile builds docs with uvx pi-docsite@latest and copies them read-only."""
     from rootcoz import main as rootcoz_main
 
     content = DOCKERFILE.read_text(encoding="utf-8")
@@ -198,8 +198,7 @@ def test_dockerfile_builds_and_copies_docs_site() -> None:
         content,
         re.MULTILINE,
     )
-    assert "uv sync --frozen --no-install-project --only-group docs" in content
-    assert "/docs-build/.venv/bin/pi-docsite --docs-dir /docs-src" in content
+    assert "uvx pi-docsite@latest --docs-dir /docs-src" in content
     assert "--project-name rootcoz" in content
     assert "chmod -R a+rX,go-w /docs-site" in content
     assert (
