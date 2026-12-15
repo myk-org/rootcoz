@@ -5956,6 +5956,90 @@ class TestAdminDbBackupEndpoint:
             == events[0]["details"]["compressed_bytes"]
         )
 
+    @pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+    def test_receive_exception_during_final_body_send_audits_stream_interrupted(
+        self,
+        api_client,
+        temp_db_path: Path,
+        _isolate_backup_state: Path,
+        spec_version: str,
+    ) -> None:
+        from rootcoz.main import app
+
+        content_length: int | None = None
+        delivered_bytes = 0
+        fired_receive_error = False
+
+        async def _drive() -> None:
+            nonlocal content_length, delivered_bytes, fired_receive_error
+            trigger_receive_error = asyncio.Event()
+            receive_error_raised = asyncio.Event()
+            sent_request = False
+            scope = _make_db_backup_asgi_scope(
+                [
+                    (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
+                    (b"host", b"testserver"),
+                ],
+                spec_version=spec_version,
+            )
+
+            async def receive() -> dict[str, Any]:
+                nonlocal sent_request
+                if not sent_request:
+                    sent_request = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await trigger_receive_error.wait()
+                receive_error_raised.set()
+                raise RuntimeError("transport read failed")
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal content_length, delivered_bytes, fired_receive_error
+                if message["type"] == "http.response.start":
+                    headers = {k.lower(): v for k, v in message.get("headers", [])}
+                    content_length = int(headers[b"content-length"])
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        delivered_bytes += len(body)
+                        if (
+                            content_length is not None
+                            and delivered_bytes == content_length
+                        ):
+                            fired_receive_error = True
+                            trigger_receive_error.set()
+                            await asyncio.wait_for(
+                                receive_error_raised.wait(), timeout=5.0
+                            )
+                            # Force _read_loop() to catch the receive exception while
+                            # _TrackedASGITransport.send() is still in flight.
+                            await asyncio.sleep(0)
+
+            try:
+                await app(scope, receive, send)
+            except RuntimeError as exc:
+                assert str(exc) == "transport read failed"
+
+            assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+            assert db_backup.try_acquire_backup_slot() is True
+            db_backup.release_backup_slot()
+
+        asyncio.run(_drive())
+
+        assert content_length is not None and content_length > 0
+        assert delivered_bytes == content_length
+        assert fired_receive_error is True
+        assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
+
+        events = _db_backup_audit_events()
+        assert [e for e in events if e["outcome"] == "success"] == []
+        assert len(events) == 1
+        assert events[0]["action"] == "admin.db_backup"
+        assert events[0]["outcome"] == "failure"
+        assert events[0]["target_id"] == temp_db_path.name
+        assert events[0]["details"]["reason"] == "stream_interrupted"
+        assert events[0]["details"]["bytes_sent"] == 0
+        assert events[0]["details"]["compressed_bytes"] == content_length
+
     @pytest.mark.parametrize(
         "trailer_exc",
         [

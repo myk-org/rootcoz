@@ -4800,9 +4800,7 @@ class _TrackedASGITransport:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Database backup transport receive failed: %s", exc)
             self._terminal_exc = exc
-            if not self.delivery_complete and not (
-                self._asgi_send_raises_on_disconnect and self._send_in_flight
-            ):
+            if not self.delivery_complete:
                 self.disconnected_before_eof = True
             async with self._cond:
                 self._cond.notify_all()
@@ -4895,12 +4893,15 @@ class _TrackedASGITransport:
                     more_body
                     and self._reader_task is not None
                     and not self._disconnect_seen
+                    and self._terminal_exc is None
                     and not self.delivery_complete
                 ):
                     # Yield so an ASGI 2.3 silent-drop disconnect during a blocked
                     # write is observed before accounting for this frame.
                     await asyncio.sleep(0)
-                if self._disconnect_seen and not self.delivery_complete:
+                if (
+                    self._disconnect_seen or self._terminal_exc is not None
+                ) and not self.delivery_complete:
                     self.disconnected_before_eof = True
             if not self.disconnected_before_eof:
                 if body:
