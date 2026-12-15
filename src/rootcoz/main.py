@@ -4781,17 +4781,16 @@ class _TrackedASGITransport:
             while True:
                 message = await self._receive()
                 if message.get("type") == "http.disconnect":
+                    self._disconnect_seen = True
+                    # Under ASGI >= 2.4 a client disconnect after the final payload
+                    # bytes can arrive while send() is still returning (before
+                    # bytes_sent updates delivery_complete), so defer marking
+                    # disconnected_before_eof until send() settles.
+                    if not self.delivery_complete and not (
+                        self._asgi_send_raises_on_disconnect and self._send_in_flight
+                    ):
+                        self.disconnected_before_eof = True
                     async with self._cond:
-                        self._disconnect_seen = True
-                        # Under ASGI >= 2.4 a client disconnect after the final payload
-                        # bytes can arrive while send() is still returning (before
-                        # bytes_sent updates delivery_complete), so defer marking
-                        # disconnected_before_eof until send() settles.
-                        if not self.delivery_complete and not (
-                            self._asgi_send_raises_on_disconnect
-                            and self._send_in_flight
-                        ):
-                            self.disconnected_before_eof = True
                         self._cond.notify_all()
                     return
                 async with self._cond:
@@ -4800,12 +4799,12 @@ class _TrackedASGITransport:
                         self._cond.notify_all()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Database backup transport receive failed: %s", exc)
+            self._terminal_exc = exc
+            if not self.delivery_complete and not (
+                self._asgi_send_raises_on_disconnect and self._send_in_flight
+            ):
+                self.disconnected_before_eof = True
             async with self._cond:
-                self._terminal_exc = exc
-                if not self.delivery_complete and not (
-                    self._asgi_send_raises_on_disconnect and self._send_in_flight
-                ):
-                    self.disconnected_before_eof = True
                 self._cond.notify_all()
             return
 
