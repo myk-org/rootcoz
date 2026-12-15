@@ -5384,6 +5384,7 @@ class TestAdminDbBackupEndpoint:
         async def _drive_disconnect() -> None:
             nonlocal content_length, body_chunks_seen, disconnected
             disconnect_event = asyncio.Event()
+            disconnect_delivered = asyncio.Event()
             scope = _make_db_backup_asgi_scope(
                 [
                     (b"authorization", f"Bearer {_ADMIN_KEY}".encode()),
@@ -5391,7 +5392,13 @@ class TestAdminDbBackupEndpoint:
                 ],
                 spec_version="2.3",
             )
-            receive = _make_asgi_receive(disconnect_event)
+            base_receive = _make_asgi_receive(disconnect_event)
+
+            async def receive() -> dict[str, Any]:
+                message = await base_receive()
+                if message.get("type") == "http.disconnect":
+                    disconnect_delivered.set()
+                return message
 
             async def send(message: dict[str, Any]) -> None:
                 nonlocal content_length, body_chunks_seen, disconnected
@@ -5409,6 +5416,8 @@ class TestAdminDbBackupEndpoint:
                         await asyncio.wait_for(inner_response_done.wait(), timeout=5.0)
                         disconnected = True
                         disconnect_event.set()
+                        await asyncio.wait_for(disconnect_delivered.wait(), timeout=5.0)
+                        await asyncio.sleep(0)
                         return
 
             await app_main.app(scope, receive, send)
