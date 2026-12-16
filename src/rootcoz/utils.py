@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from datetime import UTC, datetime
 from typing import Any
 
 import jenkins
@@ -107,6 +108,12 @@ def mask_sensitive_fields(data: Any, *, sanitize_text: bool = True) -> Any:
 def is_sensitive_key(key: str) -> bool:
     """Return True if *key* names a sensitive field."""
     return key in SENSITIVE_KEYS or bool(_GENERIC_SENSITIVE_RE.search(key))
+
+
+def default_backup_filename(now: datetime | None = None) -> str:
+    """Build the canonical UTC timestamped gzip archive filename."""
+    ts = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return f"rootcoz-results-{ts}.db.gz"
 
 
 #: ASCII control characters — stripped from identifiers and free-text

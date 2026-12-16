@@ -30,6 +30,7 @@ from collections.abc import (
     Set as AbstractSet,
 )
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -70,6 +71,14 @@ logger = get_child_logger(__name__)
 ADMIN_CHAT_JOB_ID = "__admin_chat__"
 SUPPORT_CHAT_JOB_ID = storage.SUPPORT_CHAT_JOB_ID
 CHAT_INDEX_DEADLINE_SECONDS = 180
+_REVOKED_SESSION_DELETE_TIMEOUT_SECONDS = 10.0
+_REVOKED_SESSION_CLEANUP_BATCH_SIZE = 50
+_REVOKED_SESSION_CLEANUP_MAX_SECONDS = 60.0
+# Per-sweep [deadline, stopped_early, last_processed] shared with revoke_ai_sessions
+# without changing the host/monkeypatch revoke_ai_sessions(sessions) signature.
+_REVOKED_CLEANUP_STATE: ContextVar[list[Any] | None] = ContextVar(
+    "_REVOKED_CLEANUP_STATE", default=None
+)
 
 # Payload-carrying SSE broadcast queue cap (shared with log/audit streams).
 _SSE_QUEUE_MAXSIZE = 1000
@@ -1246,6 +1255,8 @@ class ChatRuntime:
         self.chat_abort_signals: dict[str, asyncio.Event] = {}
         # Tracker/tool fingerprint a chat session was created with, keyed by session_id.
         self.chat_session_tracker_targets: dict[str, tuple[str, ...]] = {}
+        # Forward cursor for revoked-session cleanup sweeps capped by _REVOKED_SESSION_CLEANUP_MAX_SECONDS.
+        self._revoked_cleanup_cursor: str | None = None
 
     # -- Dynamic dispatch helpers (for host / monkeypatch compatibility) --
 
@@ -2191,20 +2202,93 @@ class ChatRuntime:
         """Delete revoked sessions without racing a replacement using the same ID."""
         from pi_sidecar_client import get_sidecar_client
 
+        cleanup_state = _REVOKED_CLEANUP_STATE.get()
+        deadline: float | None = cleanup_state[0] if cleanup_state is not None else None
+
+        async def _delete_with_timeout(sid: str) -> None:
+            timeout = _REVOKED_SESSION_DELETE_TIMEOUT_SECONDS
+            if deadline is not None:
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                timeout = min(timeout, remaining)
+            # shortcut: timeout assumes delete_session honors CancelledError; upgrade to detached task if a shielding client is ever introduced
+            await asyncio.wait_for(
+                get_sidecar_client().delete_session(sid),
+                timeout=timeout,
+            )
+
+        attempted = 0
         for session_id in sessions:
+            if deadline is not None and _time.monotonic() >= deadline:
+                if cleanup_state is not None:
+                    cleanup_state[1] = True
+                break
             try:
                 await storage.delete_revoked_ai_session(
                     session_id,
-                    get_sidecar_client().delete_session,
+                    _delete_with_timeout,
                 )
             except Exception:
                 logger.exception("Failed to delete revoked AI session", exc_info=False)
-        if sessions:
-            logger.info("Revoked %d AI sessions", len(sessions))
+            attempted += 1
+            if cleanup_state is not None:
+                cleanup_state[2] = session_id
+        if attempted:
+            logger.info("Revoked %d AI sessions", attempted)
 
     async def cleanup_revoked_ai_sessions(self) -> None:
-        """Retry tombstones left by a failed sidecar deletion on the next cleanup."""
-        await self._call_revoke_ai_sessions(await storage.list_revoked_ai_sessions())
+        """Retry claimable tombstones left by failed sidecar deletions in bounded batches."""
+        deadline = _time.monotonic() + _REVOKED_SESSION_CLEANUP_MAX_SECONDS
+        started_after = self._revoked_cleanup_cursor
+        after_session_id = started_after
+        wrapped = False
+        while _time.monotonic() < deadline:
+            batch = await storage.list_revoked_ai_sessions(
+                limit=_REVOKED_SESSION_CLEANUP_BATCH_SIZE,
+                after_session_id=after_session_id,
+                claimable_only=True,
+            )
+            if not batch:
+                if started_after is not None and not wrapped:
+                    after_session_id = None
+                    wrapped = True
+                    self._revoked_cleanup_cursor = None
+                    continue
+                self._revoked_cleanup_cursor = None
+                break
+            hit_start = False
+            if wrapped and started_after is not None:
+                hit_start = any(sid >= started_after for sid in batch)
+                batch = [sid for sid in batch if sid <= started_after]
+                if not batch:
+                    self._revoked_cleanup_cursor = None
+                    break
+            cleanup_state: list[Any] = [deadline, False, None]
+            token = _REVOKED_CLEANUP_STATE.set(cleanup_state)
+            try:
+                await self._call_revoke_ai_sessions(batch)
+            finally:
+                _REVOKED_CLEANUP_STATE.reset(token)
+            if cleanup_state[1]:
+                if cleanup_state[2] is not None:
+                    self._revoked_cleanup_cursor = cleanup_state[2]
+                break
+            after_session_id = batch[-1]
+            if hit_start:
+                self._revoked_cleanup_cursor = None
+                break
+            if len(batch) < _REVOKED_SESSION_CLEANUP_BATCH_SIZE:
+                if started_after is not None and not wrapped:
+                    after_session_id = None
+                    wrapped = True
+                    self._revoked_cleanup_cursor = None
+                else:
+                    self._revoked_cleanup_cursor = None
+                    break
+            else:
+                self._revoked_cleanup_cursor = after_session_id
+            await asyncio.sleep(0)
 
     # -- Shared credential scoping and session persistence for init & turns --
 

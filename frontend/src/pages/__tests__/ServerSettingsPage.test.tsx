@@ -2,13 +2,22 @@ import { StrictMode } from 'react'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, RouterProvider, createMemoryRouter } from 'react-router-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from '@/lib/api'
 import { SETTINGS_CHANGED_EVENT } from '@/lib/supportChat'
+import { stubBlobDownloads } from '@/test/downloadStubs'
 import { ServerSettingsPage } from '../ServerSettingsPage'
 
 vi.mock('@/lib/api', () => ({
-  api: { get: vi.fn(), put: vi.fn(), post: vi.fn(), delete: vi.fn(), testIntegration: vi.fn(), persistSetting: vi.fn() },
+  api: {
+    get: vi.fn(),
+    getBlob: vi.fn(),
+    put: vi.fn(),
+    post: vi.fn(),
+    delete: vi.fn(),
+    testIntegration: vi.fn(),
+    persistSetting: vi.fn(),
+  },
   extractApiDetail: (err: unknown) => {
     const detail = (err as { body?: { detail?: unknown } })?.body?.detail
     return typeof detail === 'string' ? detail : null
@@ -261,6 +270,7 @@ const baseSettings = (): TestSetting[] => [
 )
 
 const get = vi.mocked(api.get)
+const getBlob = vi.mocked(api.getBlob)
 const put = vi.mocked(api.put)
 const post = vi.mocked(api.post)
 const del = vi.mocked(api.delete)
@@ -3611,13 +3621,12 @@ describe('ServerSettingsPage export and import settings', () => {
   }
 
   // jsdom has no Blob URL support — stub the object-URL lifecycle.
-  let createObjectURL: ReturnType<typeof vi.fn>
-  let revokeObjectURL: ReturnType<typeof vi.fn>
+  let downloads: ReturnType<typeof stubBlobDownloads>
   beforeEach(() => {
-    createObjectURL = vi.fn(() => 'blob:settings')
-    revokeObjectURL = vi.fn()
-    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true })
-    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true })
+    downloads = stubBlobDownloads()
+  })
+  afterEach(() => {
+    downloads.restore()
   })
 
   const importFile = () => {
@@ -3640,9 +3649,15 @@ describe('ServerSettingsPage export and import settings', () => {
     expect(within(dialog).getByRole('checkbox', { name: 'Include secrets in export' })).not.toBeChecked()
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Export' }))
-    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(downloads.createObjectURL).toHaveBeenCalledTimes(1))
     expect(get).toHaveBeenLastCalledWith('/api/admin/settings/export')
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:settings')
+    expect(downloads.clickedDownloads).toEqual([
+      {
+        href: 'blob:mock-url',
+        download: expect.stringMatching(/^rootcoz-settings-\d{4}-\d{2}-\d{2}\.json$/),
+        attachedDuringClick: true,
+      },
+    ])
   })
 
   it('warns about plaintext when secrets are included in the export dialog', async () => {
@@ -3658,7 +3673,7 @@ describe('ServerSettingsPage export and import settings', () => {
     expect(dialog).toHaveTextContent('plaintext')
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Export' }))
-    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(downloads.createObjectURL).toHaveBeenCalledTimes(1))
     expect(get).toHaveBeenLastCalledWith('/api/admin/settings/export?include_sensitive=true')
   })
 
@@ -3786,6 +3801,154 @@ describe('ServerSettingsPage export and import settings', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('not a valid JSON file')
     expect(post).not.toHaveBeenCalled()
   })
+
+  it.each<{
+    label: string
+    serverFilename: string | null
+    expectedFilename: string
+  }>([
+    {
+      label: 'uses Content-Disposition filename from server',
+      serverFilename: 'rootcoz-results-20261215T120000Z.db.gz',
+      expectedFilename: 'rootcoz-results-20261215T120000Z.db.gz',
+    },
+    {
+      label: 'falls back to default filename when server sends none',
+      serverFilename: null,
+      expectedFilename: 'rootcoz-results.db.gz',
+    },
+  ])(
+    'downloads DB backup via api.getBlob, prevents duplicate clicks while pending, and $label',
+    async ({ serverFilename, expectedFilename }) => {
+      let resolveBlob!: (value: { blob: Blob; filename: string | null }) => void
+      getBlob.mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveBlob = resolve
+        }),
+      )
+
+      renderPage()
+      await waitForRow('public_base_url')
+
+      const downloadBtn = screen.getByRole('button', { name: /Download DB/ })
+      fireEvent.click(downloadBtn)
+
+      expect(getBlob).toHaveBeenCalledTimes(1)
+      expect(getBlob).toHaveBeenCalledWith('/api/admin/db-backup', expect.any(AbortSignal))
+      expect(downloadBtn).toBeDisabled()
+
+      // Clicking again while in flight must not trigger a second request
+      fireEvent.click(downloadBtn)
+      expect(getBlob).toHaveBeenCalledTimes(1)
+
+      const blob = new Blob(['gz-bytes'], { type: 'application/gzip' })
+      await act(async () => {
+        resolveBlob({ blob, filename: serverFilename })
+      })
+
+      await waitFor(() => expect(downloadBtn).toBeEnabled())
+      expect(downloads.createObjectURL).toHaveBeenCalledTimes(1)
+      expect(downloads.createObjectURL).toHaveBeenCalledWith(blob)
+      expect(downloads.clickedDownloads).toEqual([
+        { href: 'blob:mock-url', download: expectedFilename, attachedDuringClick: true },
+      ])
+    },
+  )
+
+  it.each<{
+    label: string
+    makeError: () => unknown
+    expectedAlert: RegExp | string
+  }>([
+    {
+      label: '409 Conflict JSON detail',
+      makeError: () => {
+        const err = new ApiError(0, '', null)
+        err.status = 409
+        err.body = { detail: 'A database backup is already in progress' }
+        return err
+      },
+      expectedAlert: 'A database backup is already in progress',
+    },
+    {
+      label: '507 Insufficient Storage without JSON detail',
+      makeError: () => {
+        const err = new ApiError(0, '', null)
+        err.status = 507
+        err.body = 'Insufficient storage'
+        return err
+      },
+      expectedAlert: /507/,
+    },
+    {
+      label: 'generic network error',
+      makeError: () => new Error('Network failure'),
+      expectedAlert: /database backup/i,
+    },
+  ])(
+    'surfaces DB backup failure inline, skips download, and allows retry ($label)',
+    async ({ makeError, expectedAlert }) => {
+      getBlob.mockRejectedValueOnce(makeError())
+      const retryBlob = new Blob(['retry-bytes'], { type: 'application/gzip' })
+      getBlob.mockResolvedValueOnce({ blob: retryBlob, filename: 'retry-backup.db.gz' })
+
+      renderPage()
+      await waitForRow('public_base_url')
+
+      const downloadBtn = screen.getByRole('button', { name: /Download DB/ })
+      fireEvent.click(downloadBtn)
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(expectedAlert)
+      expect(downloads.createObjectURL).not.toHaveBeenCalled()
+      expect(downloads.clickedDownloads).toHaveLength(0)
+      expect(downloadBtn).toBeEnabled()
+
+      // Admin can immediately retry and succeed, clearing the previous error
+      fireEvent.click(downloadBtn)
+      await waitFor(() => expect(downloads.clickedDownloads).toHaveLength(1))
+      expect(getBlob).toHaveBeenCalledTimes(2)
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(downloads.clickedDownloads[0].download).toBe('retry-backup.db.gz')
+    },
+  )
+
+  it.each(['resolve', 'reject'] as const)(
+    'aborts in-flight DB backup on unmount and ignores late %s',
+    async (outcome) => {
+      let capturedSignal: AbortSignal | undefined
+      let resolveBlob!: (value: { blob: Blob; filename: string | null }) => void
+      let rejectBlob!: (err: unknown) => void
+      getBlob.mockImplementationOnce((_path, signal) => {
+        capturedSignal = signal
+        return new Promise((resolve, reject) => {
+          resolveBlob = resolve
+          rejectBlob = reject
+        })
+      })
+
+      const { unmount } = renderPage()
+      await waitForRow('public_base_url')
+
+      fireEvent.click(screen.getByRole('button', { name: /Download DB/ }))
+
+      expect(getBlob).toHaveBeenCalledWith('/api/admin/db-backup', expect.any(AbortSignal))
+      expect(capturedSignal?.aborted).toBe(false)
+
+      unmount()
+      expect(capturedSignal?.aborted).toBe(true)
+
+      await act(async () => {
+        if (outcome === 'resolve') {
+          resolveBlob({ blob: new Blob(['late'], { type: 'application/gzip' }), filename: 'late.db.gz' })
+        } else {
+          rejectBlob(new Error('late network error'))
+        }
+      })
+
+      expect(downloads.createObjectURL).not.toHaveBeenCalled()
+      expect(downloads.clickedDownloads).toHaveLength(0)
+    },
+  )
 })
 
 // ---------------------------------------------------------------------------

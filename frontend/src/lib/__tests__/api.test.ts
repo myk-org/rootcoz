@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { api, ApiError, getRecentFailedCalls } from '../api'
+import { api, ApiError, getRecentFailedCalls, parseContentDispositionFilename } from '../api'
 
 describe('api', () => {
   beforeEach(() => {
@@ -132,5 +132,149 @@ describe('api', () => {
     const b = getRecentFailedCalls()
     expect(a).not.toBe(b)
     expect(a).toEqual(b)
+  })
+
+  it.each<{
+    label: string
+    header: string | null
+    expected: string | null
+  }>([
+    {
+      label: 'quoted filename',
+      header: 'attachment; filename="rootcoz-results-20261215T000000Z.db.gz"',
+      expected: 'rootcoz-results-20261215T000000Z.db.gz',
+    },
+    {
+      label: 'unquoted filename',
+      header: 'attachment; filename=backup.db.gz',
+      expected: 'backup.db.gz',
+    },
+    {
+      label: 'RFC 5987 filename*',
+      header: "attachment; filename*=UTF-8''backup%20file.db.gz",
+      expected: 'backup file.db.gz',
+    },
+    {
+      label: 'malformed percent-encoding falls back to plain filename',
+      header: 'attachment; filename*=UTF-8\'\'%E0%A4%A; filename="fallback.db.gz"',
+      expected: 'fallback.db.gz',
+    },
+    {
+      label: 'malformed percent-encoding without fallback returns null',
+      header: "attachment; filename*=UTF-8''%E0%A4%A",
+      expected: null,
+    },
+    {
+      label: 'strips POSIX path-traversal segments',
+      header: 'attachment; filename="../../evil/name.db.gz"',
+      expected: 'name.db.gz',
+    },
+    {
+      label: 'strips Windows backslash path segments',
+      header: 'attachment; filename="C:\\\\evil\\\\name.db.gz"',
+      expected: 'name.db.gz',
+    },
+    {
+      label: 'strips ASCII control characters',
+      header: "attachment; filename*=UTF-8''bad%00name%0d%0a.db.gz",
+      expected: 'badname.db.gz',
+    },
+    {
+      label: 'all-control-character filename returns null',
+      header: "attachment; filename*=UTF-8''%00%0d%0a%1f%7f",
+      expected: null,
+    },
+    { label: 'null header', header: null, expected: null },
+    { label: 'empty header', header: '', expected: null },
+    { label: 'missing filename parameter', header: 'attachment', expected: null },
+    { label: 'empty filename value', header: 'attachment; filename=""', expected: null },
+    { label: 'single dot filename', header: 'attachment; filename="."', expected: null },
+    { label: 'parent directory filename', header: 'attachment; filename=".."', expected: null },
+  ])('parseContentDispositionFilename: $label', ({ header, expected }) => {
+    expect(parseContentDispositionFilename(header)).toBe(expected)
+  })
+
+  it.each<{
+    label: string
+    headers: Record<string, string>
+    withSignal: boolean
+    expectedFilename: string | null
+  }>([
+    {
+      label: 'parses Content-Disposition filename and forwards AbortSignal',
+      headers: {
+        'Content-Type': 'application/gzip',
+        'Content-Disposition': 'attachment; filename="rootcoz-results-20261215T000000Z.db.gz"',
+      },
+      withSignal: true,
+      expectedFilename: 'rootcoz-results-20261215T000000Z.db.gz',
+    },
+    {
+      label: 'returns null filename when Content-Disposition header is absent',
+      headers: { 'Content-Type': 'application/gzip' },
+      withSignal: false,
+      expectedFilename: null,
+    },
+  ])('getBlob $label', async ({ headers, withSignal, expectedFilename }) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('gzip-payload', {
+        status: 200,
+        headers,
+      }),
+    )
+    const controller = withSignal ? new AbortController() : undefined
+
+    const result = await api.getBlob('/api/admin/db-backup', controller?.signal)
+
+    expect(fetchSpy).toHaveBeenCalledWith('/api/admin/db-backup', {
+      credentials: 'include',
+      signal: controller?.signal,
+    })
+    expect(result.filename).toBe(expectedFilename)
+    expect(result.blob.type).toBe('application/gzip')
+    expect(result.blob.size).toBe('gzip-payload'.length)
+    expect(await result.blob.text()).toBe('gzip-payload')
+  })
+
+  it.each<{
+    label: string
+    status: number
+    statusText: string
+    body: string
+    headers: Record<string, string>
+    expectedBody: unknown
+  }>([
+    {
+      label: '409 Conflict with JSON detail',
+      status: 409,
+      statusText: 'Conflict',
+      body: JSON.stringify({ detail: 'Backup already in progress' }),
+      headers: { 'Content-Type': 'application/json' },
+      expectedBody: { detail: 'Backup already in progress' },
+    },
+    {
+      label: '507 Insufficient Storage with plain text',
+      status: 507,
+      statusText: 'Insufficient Storage',
+      body: 'No space left on device',
+      headers: { 'Content-Type': 'text/plain' },
+      expectedBody: 'No space left on device',
+    },
+  ])('getBlob throws ApiError on $label', async ({ status, statusText, body, headers, expectedBody }) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(body, { status, statusText, headers }),
+    )
+
+    let caught: unknown
+    try {
+      await api.getBlob('/api/admin/db-backup')
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught).toBeInstanceOf(ApiError)
+    const apiErr = caught as ApiError
+    expect(apiErr.status).toBe(status)
+    expect(apiErr.body).toEqual(expectedBody)
   })
 })

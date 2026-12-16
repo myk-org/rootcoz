@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { Link, useNavigationType, useSearchParams } from 'react-router-dom'
 import { api, ApiError, extractApiDetail } from '@/lib/api'
+import { triggerUrlDownload } from '@/lib/download'
 import { useSignOut } from '@/lib/useSignOut'
 import { EMPTY_FILTERS, activeTimePreset, matchesFilters, presetSince, TIME_PRESETS, type AuditEvent, type AuditFilters } from '@/lib/auditFilters'
 import { parsePageSize } from '@/lib/pageParams'
@@ -826,10 +827,7 @@ export function AdminAuditPage() {
   }
 
   const runExport = (format: ExportFormat) => {
-    const link = document.createElement('a')
-    link.href = buildAuditExportUrl(filters, format)
-    link.download = `audit-export.${format}`
-    link.click()
+    triggerUrlDownload(buildAuditExportUrl(filters, format), `audit-export.${format}`)
     setExported({ filters: filtersKey, count: total, format })
   }
 
