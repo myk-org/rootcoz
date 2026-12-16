@@ -58,3 +58,6 @@ jobs:
             exit 1
           fi
           echo "No generated docs in the diff."
+      - uses: astral-sh/setup-uv@v6
+      - name: Validate docs with pi-docsite --check
+        run: uvx pi-docsite@latest --check --docs-dir docs
