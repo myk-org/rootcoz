@@ -366,6 +366,23 @@ def _provider_auth_status(monkeypatch, configured: dict[str, bool]) -> None:
     )
 
 
+def _scoped_to_thread(predicate, handler):
+    """Intercept matching ``asyncio.to_thread`` calls; forward all others untouched.
+
+    Prevents ``TestClient`` background lifespan tasks (such as startup workspace
+    reclaim calling ``_purge_legacy_http_tools_dumps`` on the portal thread) from
+    polluting or hanging tests that patch the process-global ``asyncio.to_thread``.
+    """
+    real_to_thread = asyncio.to_thread
+
+    async def _wrapper(func, *args, **kwargs):
+        if predicate(func):
+            return await handler(func, *args, **kwargs)
+        return await real_to_thread(func, *args, **kwargs)
+
+    return _wrapper
+
+
 @pytest.fixture
 def test_client(mock_settings, temp_db_path: Path):
     """Create a test client with mocked dependencies.
@@ -1471,13 +1488,19 @@ class TestFileAndRawJobNaming:
             "raw_xml": self.NAMED_XML,
             "job_name": "explicit-suite",
         }
+        test_tid = threading.get_ident()
         calls: list[object] = []
 
         async def _fake_to_thread(func, *args, **kwargs):
             calls.append(func)
             return func(*args, **kwargs)
 
-        with patch("rootcoz.main.asyncio.to_thread", side_effect=_fake_to_thread):
+        with patch(
+            "rootcoz.main.asyncio.to_thread",
+            side_effect=_scoped_to_thread(
+                lambda _func: threading.get_ident() == test_tid, _fake_to_thread
+            ),
+        ):
             dn, is_fb = asyncio.run(
                 _resolve_request_display_name(
                     UnifiedAnalyzeRequest(type="file", raw_xml=self.NAMED_XML)
@@ -10921,12 +10944,14 @@ class TestReAnalyzeFailure:
         )
         try:
             with (
-                patch("rootcoz.main.RepositoryManager"),
+                patch("rootcoz.main.RepositoryManager") as manager,
                 patch("rootcoz.main.copy_rootcoz_pi_resources"),
                 patch(
                     "rootcoz.engine.core.asyncio.to_thread",
-                    new_callable=AsyncMock,
-                    return_value=tmp_path / "extra",
+                    side_effect=_scoped_to_thread(
+                        lambda func: func is manager.return_value.clone_into,
+                        AsyncMock(return_value=tmp_path / "extra"),
+                    ),
                 ),
                 patch(
                     "rootcoz.main.analyze_failure_group",
@@ -11093,7 +11118,12 @@ class TestReAnalyzeFailure:
         with (
             patch("rootcoz.main.RepositoryManager") as manager,
             patch("rootcoz.main.copy_rootcoz_pi_resources"),
-            patch("rootcoz.main.asyncio.to_thread", side_effect=clone),
+            patch(
+                "rootcoz.main.asyncio.to_thread",
+                side_effect=_scoped_to_thread(
+                    lambda func: func is manager.return_value.clone_into, clone
+                ),
+            ),
             patch(
                 "rootcoz.main.analyze_failure_group",
                 new_callable=AsyncMock,
