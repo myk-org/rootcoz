@@ -5,6 +5,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { api, extractApiDetail } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
 import { useSubmitGuard } from '@/lib/useSubmitGuard'
+import { formatTimestamp } from '@/lib/utils'
 import {
   composeGreenwaveCommentPreview,
   dedupeStrings,
@@ -374,11 +375,17 @@ export function GreenwavePushForm({
                         ]
                           .filter(Boolean)
                           .join(' ')
+                        const formattedTs = tcStatus?.timestamp
+                          ? formatTimestamp(tcStatus.timestamp)
+                          : null
+                        const waivedTimestamp =
+                          formattedTs && formattedTs !== '—' ? formattedTs : null
+                        const waivedComment = tcStatus?.comment?.trim() || null
                         return (
                           <div
                             key={tc}
                             role="listitem"
-                            className="space-y-0.5 rounded-md border border-border-muted bg-surface-card/50 px-2.5 py-1.5 text-xs"
+                            className="space-y-1 rounded-md border border-border-muted bg-surface-card/50 px-2.5 py-1.5 text-xs"
                           >
                             <div className="flex items-start justify-between gap-2">
                               <span className="min-w-0 break-all font-mono text-text-secondary">
@@ -389,9 +396,19 @@ export function GreenwavePushForm({
                                 Waived
                               </span>
                             </div>
-                            {waivedMeta && (
-                              <div className="font-mono text-[11px] text-text-tertiary">
-                                {waivedMeta}
+                            {(waivedMeta || waivedTimestamp) && (
+                              <div className="flex flex-wrap items-baseline gap-x-1.5 font-mono text-[11px] text-text-tertiary">
+                                {waivedMeta && <span>{waivedMeta}</span>}
+                                {waivedMeta && waivedTimestamp && <span aria-hidden="true">·</span>}
+                                {waivedTimestamp && <span>{waivedTimestamp}</span>}
+                              </div>
+                            )}
+                            {waivedComment && (
+                              <div
+                                data-testid="greenwave-waived-comment"
+                                className="rounded border border-border-muted bg-surface-elevated/60 px-2 py-1 font-mono text-[11px] text-text-secondary whitespace-pre-line break-words"
+                              >
+                                {waivedComment}
                               </div>
                             )}
                           </div>
@@ -474,41 +491,45 @@ export function GreenwavePushForm({
           </p>
         )}
 
-        <div className="space-y-1">
-          <label
-            htmlFor={`${uid}-extra-comment`}
-            className="block text-xs font-medium text-text-secondary"
-          >
-            Additional comment{' '}
-            <span className="font-normal text-text-tertiary">(optional)</span>
-          </label>
-          <Textarea
-            id={`${uid}-extra-comment`}
-            value={extraComment}
-            onChange={(e) =>
-              setExtraCommentByScope((prev) => ({ ...prev, [scopeKey]: e.target.value }))
-            }
-            disabled={pushDisabled}
-            rows={2}
-            className="rounded-md font-mono text-xs"
-            placeholder="Optional comment appended on a new line..."
-          />
-        </div>
+        {!allWaived && (
+          <>
+            <div className="space-y-1">
+              <label
+                htmlFor={`${uid}-extra-comment`}
+                className="block text-xs font-medium text-text-secondary"
+              >
+                Additional comment{' '}
+                <span className="font-normal text-text-tertiary">(optional)</span>
+              </label>
+              <Textarea
+                id={`${uid}-extra-comment`}
+                value={extraComment}
+                onChange={(e) =>
+                  setExtraCommentByScope((prev) => ({ ...prev, [scopeKey]: e.target.value }))
+                }
+                disabled={pushDisabled}
+                rows={2}
+                className="rounded-md font-mono text-xs"
+                placeholder="Optional comment appended on a new line..."
+              />
+            </div>
 
-        <div className="space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-text-secondary">
-              Waiver comment
-            </span>
-            <span className="text-[11px] text-text-tertiary">Read-only</span>
-          </div>
-          <div
-            data-testid="greenwave-admin-comment"
-            className="rounded-md border border-border-default bg-surface-elevated px-3 py-2 text-xs text-text-secondary whitespace-pre-line font-mono"
-          >
-            {liveWaiverComment}
-          </div>
-        </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-text-secondary">
+                  Waiver comment
+                </span>
+                <span className="text-[11px] text-text-tertiary">Read-only</span>
+              </div>
+              <div
+                data-testid="greenwave-admin-comment"
+                className="rounded-md border border-border-default bg-surface-elevated px-3 py-2 text-xs text-text-secondary whitespace-pre-line font-mono"
+              >
+                {liveWaiverComment}
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       <div className={scrollable ? 'shrink-0 space-y-2.5 border-t border-border-default pt-3' : 'space-y-2.5'}>
