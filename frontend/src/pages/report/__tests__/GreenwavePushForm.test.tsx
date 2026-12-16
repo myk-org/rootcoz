@@ -413,6 +413,42 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByRole('button', { name: 'Push to Greenwave' })).toBeDisabled()
   })
 
+  it('collapses long existing WaiverDB comments behind an expand toggle without dropping text', async () => {
+    const longComment = `${'x'.repeat(420)} TAIL-MARKER`
+    getSpy.mockResolvedValueOnce(
+      makeStatusResponse([
+        {
+          testcase: 'suite.tier1.storage',
+          waived: true,
+          waiver_id: 901,
+          username: 'rootcoz-svc',
+          timestamp: null,
+          comment: longComment,
+        },
+        {
+          testcase: 'suite.tier1.network',
+          waived: true,
+          waiver_id: 902,
+          username: 'rootcoz-svc',
+          timestamp: null,
+          comment: null,
+        },
+      ]) as never,
+    )
+
+    renderForm()
+
+    const waivedList = await screen.findByRole('list', { name: 'Already waived testcases' })
+    const commentBox = within(waivedList).getByTestId('greenwave-waived-comment')
+    expect(commentBox.textContent).not.toContain('TAIL-MARKER')
+
+    fireEvent.click(within(waivedList).getByRole('button', { name: 'Show full comment' }))
+    expect(commentBox.textContent).toBe(longComment)
+
+    fireEvent.click(within(waivedList).getByRole('button', { name: 'Show less' }))
+    expect(commentBox.textContent).not.toContain('TAIL-MARKER')
+  })
+
   it('shows warning banner with Retry and falls back to selectable checkboxes when /greenwave-status fails', async () => {
     getSpy
       .mockRejectedValueOnce(
@@ -608,11 +644,12 @@ describe('GreenwavePushForm', () => {
     })
 
     // Waived testcase is immediately locked as a Waived badge with no checkbox;
-    // only the failed testcase remains selectable and checked.
+    // only the failed testcase remains selectable and checked, and no synthetic local comment is shown.
     expect(screen.queryByRole('button', { name: 'suite.tier1.storage' })).toBeNull()
     expect(screen.getByText('suite.tier1.storage')).toBeInTheDocument()
     expect(screen.getByText('Waived')).toBeInTheDocument()
     expect(screen.getByText('#501 by alice')).toBeInTheDocument()
+    expect(screen.queryByTestId('greenwave-waived-comment')).toBeNull()
     expect(screen.getByRole('button', { name: 'suite.tier1.network' })).toHaveAttribute('aria-pressed', 'true')
 
     // Retry pushes ONLY the failed testcase

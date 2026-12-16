@@ -39,6 +39,8 @@ interface GreenwavePushFormProps {
 const TESTCASE_LIST_CLASS =
   'space-y-1 rounded-md border border-border-default bg-surface-elevated p-1.5'
 
+const WAIVED_COMMENT_PREVIEW_CHARS = 400
+
 function extractStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
   return dedupeStrings(raw.filter((v): v is string => typeof v === 'string'))
@@ -162,9 +164,25 @@ export function GreenwavePushForm({
     [username, reportResult, capabilities, classifications, reviews, childJobName, childBuildNumber],
   )
 
-  // Scope-keyed selection and additional comment edits reset cleanly whenever the user switches jobs.
+  // Scope-keyed selection, comment edits, and expanded waived comments reset cleanly across jobs.
   const [selectedByScope, setSelectedByScope] = useState<Record<string, string[]>>({})
   const [extraCommentByScope, setExtraCommentByScope] = useState<Record<string, string>>({})
+  const [expandedCommentsByScope, setExpandedCommentsByScope] = useState<Record<string, string[]>>({})
+
+  const expandedCommentSet = useMemo(
+    () => new Set(expandedCommentsByScope[scopeKey] ?? []),
+    [expandedCommentsByScope, scopeKey],
+  )
+
+  const toggleExpandedComment = (testcase: string) => {
+    setExpandedCommentsByScope((prev) => {
+      const current = prev[scopeKey] ?? []
+      const next = current.includes(testcase)
+        ? current.filter((tc) => tc !== testcase)
+        : [...current, testcase]
+      return { ...prev, [scopeKey]: next }
+    })
+  }
 
   const selectedTestcases = useMemo(() => {
     if (!Object.hasOwn(selectedByScope, scopeKey)) {
@@ -252,8 +270,10 @@ export function GreenwavePushForm({
               waived: true,
               waiver_id: waiverId ?? existing?.waiver_id ?? null,
               username: username || existing?.username || null,
-              timestamp: existing?.timestamp ?? null,
-              comment: liveWaiverComment || existing?.comment || null,
+              timestamp: null,
+              // Leave comment unset until /greenwave-status returns the authoritative stored text
+              // (the local preview template may differ from the server's rendered comment).
+              comment: null,
             })
           }
           return {
@@ -381,6 +401,14 @@ export function GreenwavePushForm({
                         const waivedTimestamp =
                           formattedTs && formattedTs !== '—' ? formattedTs : null
                         const waivedComment = tcStatus?.comment?.trim() || null
+                        const isLongComment =
+                          waivedComment !== null &&
+                          waivedComment.length > WAIVED_COMMENT_PREVIEW_CHARS
+                        const isCommentExpanded = isLongComment && expandedCommentSet.has(tc)
+                        const displayedComment =
+                          waivedComment && isLongComment && !isCommentExpanded
+                            ? `${waivedComment.slice(0, WAIVED_COMMENT_PREVIEW_CHARS).trimEnd()}…`
+                            : waivedComment
                         return (
                           <div
                             key={tc}
@@ -403,12 +431,23 @@ export function GreenwavePushForm({
                                 {waivedTimestamp && <span>{waivedTimestamp}</span>}
                               </div>
                             )}
-                            {waivedComment && (
-                              <div
-                                data-testid="greenwave-waived-comment"
-                                className="rounded border border-border-muted bg-surface-elevated/60 px-2 py-1 font-mono text-[11px] text-text-secondary whitespace-pre-line break-words"
-                              >
-                                {waivedComment}
+                            {displayedComment && (
+                              <div className="space-y-1">
+                                <div
+                                  data-testid="greenwave-waived-comment"
+                                  className="max-h-36 overflow-y-auto rounded border border-border-muted bg-surface-elevated/60 px-2 py-1 font-mono text-[11px] text-text-secondary whitespace-pre-line break-words"
+                                >
+                                  {displayedComment}
+                                </div>
+                                {isLongComment && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleExpandedComment(tc)}
+                                    className="text-[11px] font-medium text-signal-blue hover:underline"
+                                  >
+                                    {isCommentExpanded ? 'Show less' : 'Show full comment'}
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
