@@ -70,8 +70,11 @@ class SessionStrategy(AuthStrategy):
 
         Returns:
             The token to re-issue as a cookie, or ``None`` when nothing was
-            renewed (still fresh, unparsable expiry, or renewal failed).
+            renewed (tool/AI session, still fresh, unparsable expiry, or
+            renewal failed).
         """
+        if session.get("is_tool_session") or session.get("is_ai_session"):
+            return None
         expires_at_str = session.get("expires_at", "")
         if not expires_at_str:
             return None

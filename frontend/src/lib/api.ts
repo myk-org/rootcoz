@@ -65,29 +65,66 @@ function requestInit(options?: RequestInit): RequestInit {
   }
 }
 
+async function throwApiError(res: Response, path: string): Promise<never> {
+  let body: unknown
+  try {
+    const text = await res.text()
+    try {
+      body = JSON.parse(text)
+    } catch {
+      body = text
+    }
+  } catch {
+    body = null
+  }
+  trackFailedCall({
+    status: res.status,
+    endpoint: path,
+    error: typeof body === 'string' ? body : body != null ? JSON.stringify(body) : '',
+    timestamp: Date.now(),
+  })
+  throw new ApiError(res.status, res.statusText, body)
+}
+
+function sanitizeDispositionFilename(raw: string): string | null {
+  // eslint-disable-next-line no-control-regex
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '')
+  const base = cleaned.split(/[/\\]/).pop()?.trim() ?? ''
+  if (!base || base === '.' || base === '..') return null
+  return base
+}
+
+/** Extract and sanitize the filename from a Content-Disposition header (RFC 6266 / 5987). */
+export function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null
+
+  const extMatch = /(?:^|;)\s*filename\*\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(header)
+  if (extMatch) {
+    const rawExt = (extMatch[1] ?? extMatch[2] ?? '').trim()
+    const valueMatch = /^[^']*'[^']*'(.*)$/.exec(rawExt)
+    if (valueMatch) {
+      try {
+        const sanitized = sanitizeDispositionFilename(decodeURIComponent(valueMatch[1]))
+        if (sanitized) return sanitized
+      } catch {
+        // Malformed percent-encoding — fall through to plain filename= parameter.
+      }
+    }
+  }
+
+  const plainMatch = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;]*))/i.exec(header)
+  if (!plainMatch) return null
+  const rawPlain =
+    plainMatch[1] !== undefined
+      ? plainMatch[1].replace(/\\(["\\])/g, '$1')
+      : (plainMatch[2] ?? '')
+  return sanitizeDispositionFilename(rawPlain)
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(path, requestInit(options))
 
-  if (!res.ok) {
-    let body: unknown
-    try {
-      const text = await res.text()
-      try {
-        body = JSON.parse(text)
-      } catch {
-        body = text
-      }
-    } catch {
-      body = null
-    }
-    trackFailedCall({
-      status: res.status,
-      endpoint: path,
-      error: typeof body === 'string' ? body : body != null ? JSON.stringify(body) : '',
-      timestamp: Date.now(),
-    })
-    throw new ApiError(res.status, res.statusText, body)
-  }
+  if (!res.ok) await throwApiError(res, path)
 
   // 204 No Content — intentional cast; callers (e.g. api.delete) do not use the return value.
   if (res.status === 204) return undefined as T
@@ -130,25 +167,20 @@ export const api = {
   /** GET returning raw text (e.g. JSONL transcript downloads). */
   getText: async (path: string): Promise<string> => {
     const res = await fetch(path)
-    // Read the body once — a failed res.json() consumes it, and reading
-    // res.text() afterwards rejects with "body already used".
-    const raw = await res.text()
-    if (!res.ok) {
-      let body: unknown = raw
-      try {
-        body = JSON.parse(raw)
-      } catch {
-        body = raw
-      }
-      trackFailedCall({
-        status: res.status,
-        endpoint: path,
-        error: typeof body === 'string' ? body : body != null ? JSON.stringify(body) : '',
-        timestamp: Date.now(),
-      })
-      throw new ApiError(res.status, res.statusText, body)
-    }
-    return raw
+    if (!res.ok) await throwApiError(res, path)
+    return res.text()
+  },
+
+  /** GET returning a binary Blob plus any sanitized Content-Disposition filename. */
+  getBlob: async (
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; filename: string | null }> => {
+    const res = await fetch(path, { credentials: 'include', signal })
+    if (!res.ok) await throwApiError(res, path)
+    const blob = await res.blob()
+    const filename = parseContentDispositionFilename(res.headers.get('content-disposition'))
+    return { blob, filename }
   },
 
   post: <T>(path: string, body?: unknown, options?: RequestInit) =>

@@ -6,7 +6,7 @@ import { useLatestRef } from '@/lib/useLatestRef'
 import { useSSE } from '@/lib/useSSE'
 import { useAuth } from '@/lib/auth'
 import { formatBytes, formatUptime } from '@/lib/format'
-import { triggerBlobDownload, triggerUrlDownload } from '@/lib/download'
+import { triggerBlobDownload } from '@/lib/download'
 import { formatTimestamp } from '@/lib/utils'
 import { Card, CardContent } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
@@ -1001,10 +1001,13 @@ export function ServerSettingsPage() {
   const [refreshingCatalogModels, setRefreshingCatalogModels] = useState(false)
   const catalogRefreshSeqRef = useRef(0)
   const mountedRef = useRef(false)
+  const dbDownloadAbortRef = useRef<AbortController | null>(null)
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      dbDownloadAbortRef.current?.abort()
+      dbDownloadAbortRef.current = null
     }
   }, [])
   const refreshCatalogModels = useCallback(async () => {
@@ -1105,6 +1108,7 @@ export function ServerSettingsPage() {
 
   // Settings export/import state (#361)
   const [exporting, setExporting] = useState(false)
+  const [downloadingDb, setDownloadingDb] = useState(false)
   const [includeSecrets, setIncludeSecrets] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
   const [importDoc, setImportDoc] = useState<{ name: string; doc: unknown } | null>(null)
@@ -1433,6 +1437,12 @@ export function ServerSettingsPage() {
   }
 
   // ---- Export / import server settings (#361) ----
+  function formatSettingsIoError(err: unknown, action: string, fallback: string): string {
+    return err instanceof ApiError
+      ? extractApiDetail(err) ?? `${action} failed (${err.status})`
+      : fallback
+  }
+
   async function runExport() {
     setExporting(true)
     setSettingsIoError(null)
@@ -1443,13 +1453,32 @@ export function ServerSettingsPage() {
       const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' })
       triggerBlobDownload(blob, `rootcoz-settings-${new Date().toISOString().slice(0, 10)}.json`)
     } catch (err) {
-      setSettingsIoError(
-        err instanceof ApiError
-          ? extractApiDetail(err) ?? `Export failed (${err.status})`
-          : 'Failed to export settings',
-      )
+      setSettingsIoError(formatSettingsIoError(err, 'Export', 'Failed to export settings'))
     } finally {
       setExporting(false)
+    }
+  }
+
+  async function handleDownloadDb() {
+    if (dbDownloadAbortRef.current) return
+    const controller = new AbortController()
+    dbDownloadAbortRef.current = controller
+    setDownloadingDb(true)
+    setSettingsIoError(null)
+    try {
+      const { blob, filename } = await api.getBlob('/api/admin/db-backup', controller.signal)
+      if (controller.signal.aborted || !mountedRef.current) return
+      triggerBlobDownload(blob, filename ?? 'rootcoz-results.db.gz')
+    } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) return
+      setSettingsIoError(
+        formatSettingsIoError(err, 'Database backup', 'Failed to download database backup'),
+      )
+    } finally {
+      if (dbDownloadAbortRef.current === controller) {
+        dbDownloadAbortRef.current = null
+      }
+      if (mountedRef.current) setDownloadingDb(false)
     }
   }
 
@@ -1502,11 +1531,7 @@ export function ServerSettingsPage() {
       await fetchSettings(true)
       notifySettingsChanged()
     } catch (err) {
-      setSettingsIoError(
-        err instanceof ApiError
-          ? extractApiDetail(err) ?? `Import failed (${err.status})`
-          : 'Failed to import settings',
-      )
+      setSettingsIoError(formatSettingsIoError(err, 'Import', 'Failed to import settings'))
       // importDoc is kept — the dialog stays open so the admin can retry
       // the same file without reselecting it.
     } finally {
@@ -2786,9 +2811,14 @@ export function ServerSettingsPage() {
               size="sm"
               variant="outline"
               className="h-9 shrink-0"
-              onClick={() => triggerUrlDownload('/api/admin/db-backup')}
+              onClick={handleDownloadDb}
+              disabled={downloadingDb}
             >
-              <Database className="mr-1 h-3.5 w-3.5" />
+              {downloadingDb ? (
+                <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Database className="mr-1 h-3.5 w-3.5" />
+              )}
               Download DB
             </Button>
             <input

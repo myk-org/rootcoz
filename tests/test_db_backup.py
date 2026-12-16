@@ -106,10 +106,11 @@ def _db_backup_audit_events() -> list[dict[str, Any]]:
 def _seed_legacy_pre_tool_session_db(
     db_path: Path,
     *,
-    sessions: list[tuple[str, str, int, int, str]],
+    sessions: list[tuple[str, str, int, int, str] | dict[str, Any]],
     chat_messages: list[tuple[str, str, str, str, str, str, str]],
     ai_session_sources: list[tuple[str, str, str, str]],
     users: list[tuple[str, str]] | None = None,
+    include_sso_columns: bool = False,
 ) -> None:
     """Seed a pre-``is_tool_session`` SQLite schema for upgrade-migration tests."""
     with sqlite3.connect(str(db_path)) as conn:
@@ -130,8 +131,13 @@ def _seed_legacy_pre_tool_session_db(
                 "INSERT INTO users (username, role) VALUES (?, ?)",
                 users,
             )
+        sso_cols_ddl = (
+            ",\n                auth_provider TEXT,\n                sso_tokens_enc TEXT"
+            if include_sso_columns
+            else ""
+        )
         conn.execute(
-            """
+            f"""
             CREATE TABLE sessions (
                 token TEXT PRIMARY KEY,
                 username TEXT NOT NULL,
@@ -139,15 +145,63 @@ def _seed_legacy_pre_tool_session_db(
                 is_ai_session INTEGER NOT NULL DEFAULT 0,
                 role TEXT NOT NULL DEFAULT 'reviewer',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                expires_at TIMESTAMP NOT NULL
+                expires_at TIMESTAMP NOT NULL{sso_cols_ddl}
             )
             """
         )
-        conn.executemany(
-            "INSERT INTO sessions (token, username, is_admin, is_ai_session, role, expires_at)"
-            " VALUES (?, ?, ?, ?, ?, datetime('now', '+1 hour'))",
-            sessions,
-        )
+        for row in sessions:
+            if isinstance(row, tuple):
+                token, username, is_admin, is_ai_session, role = row
+                spec: dict[str, Any] = {
+                    "token": token,
+                    "username": username,
+                    "is_admin": is_admin,
+                    "is_ai_session": is_ai_session,
+                    "role": role,
+                }
+            else:
+                spec = row
+            if "created_at" in spec:
+                created_expr = "?"
+                created_params: tuple[Any, ...] = (spec["created_at"],)
+            else:
+                created_offset = spec.get("created_offset", "+0 hours")
+                created_expr = (
+                    "NULL" if created_offset is None else "datetime('now', ?)"
+                )
+                created_params = () if created_offset is None else (created_offset,)
+            if "expires_at" in spec:
+                expires_expr = "?"
+                expires_param = spec["expires_at"]
+            else:
+                expires_expr = "datetime('now', ?)"
+                expires_param = spec.get("expires_offset", "+1 hour")
+            params: list[Any] = [
+                spec["token"],
+                spec["username"],
+                spec.get("is_admin", 0),
+                spec.get("is_ai_session", 0),
+                spec.get("role", "reviewer"),
+                *created_params,
+                expires_param,
+            ]
+            if include_sso_columns:
+                params.extend([spec.get("auth_provider"), spec.get("sso_tokens_enc")])
+                conn.execute(
+                    "INSERT INTO sessions"
+                    " (token, username, is_admin, is_ai_session, role, created_at,"
+                    " expires_at, auth_provider, sso_tokens_enc)"
+                    f" VALUES (?, ?, ?, ?, ?, {created_expr}, {expires_expr}, ?, ?)",
+                    params,
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO sessions"
+                    " (token, username, is_admin, is_ai_session, role, created_at,"
+                    " expires_at)"
+                    f" VALUES (?, ?, ?, ?, ?, {created_expr}, {expires_expr})",
+                    params,
+                )
         conn.execute(
             """
             CREATE TABLE ai_session_sources (
@@ -3998,42 +4052,147 @@ class TestAdminDbBackupEndpoint:
         assert resp.headers["content-type"] == "application/gzip"
         assert _leaked_backup_dirs(_isolate_backup_state, temp_db_path.parent) == []
 
+    @pytest.mark.parametrize(
+        "include_sso_columns",
+        [
+            pytest.param(True, id="with-sso-columns"),
+            pytest.param(False, id="pre-sso-columns-schema"),
+        ],
+    )
     async def test_init_db_migrates_legacy_sessions_missing_is_tool_session_idempotently(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        include_sso_columns: bool,
     ) -> None:
-        legacy_db = tmp_path / "legacy-sessions.db"
-        seeded_sessions = [
+        legacy_db = tmp_path / f"legacy-sessions-{include_sso_columns}.db"
+        preserved_specs: list[tuple[str, dict[str, Any]]] = [
             (
-                storage._hash_session_token("legacy-admin-token"),
-                "admin",
-                1,
-                0,
-                "admin",
-            ),
-            (
-                storage._hash_session_token("legacy-admin-job-chat-token"),
-                "alice-admin",
-                0,
-                0,
-                "reviewer",
-            ),
-            (
-                storage._hash_session_token("legacy-ai-token"),
-                "alice",
-                0,
-                1,
-                "reviewer",
-            ),
-            (
-                storage._hash_session_token("legacy-user-token"),
-                "bob",
-                0,
-                0,
-                "reviewer",
+                "legacy-long-lived-cli-token",
+                {
+                    "token": storage._hash_session_token("legacy-long-lived-cli-token"),
+                    "username": "admin",
+                    "is_admin": 1,
+                    "is_ai_session": 0,
+                    "role": "admin",
+                    "expires_offset": "+720 hours",
+                    "auth_provider": None,
+                    "sso_tokens_enc": None,
+                },
             ),
         ]
+        if include_sso_columns:
+            preserved_specs.extend(
+                [
+                    (
+                        "legacy-redhat-sso-token",
+                        {
+                            "token": storage._hash_session_token(
+                                "legacy-redhat-sso-token"
+                            ),
+                            "username": "redhat-user",
+                            "is_admin": 0,
+                            "is_ai_session": 0,
+                            "role": "reviewer",
+                            # Even a short 2h TTL SSO session is never an AI tool session.
+                            "expires_offset": "+2 hours",
+                            "auth_provider": "redhat",
+                            "sso_tokens_enc": "encrypted-blob",
+                        },
+                    ),
+                    (
+                        "legacy-google-sso-token",
+                        {
+                            "token": storage._hash_session_token(
+                                "legacy-google-sso-token"
+                            ),
+                            "username": "google-user",
+                            "is_admin": 0,
+                            "is_ai_session": 0,
+                            "role": "reviewer",
+                            "expires_offset": "+24 hours",
+                            "auth_provider": "google",
+                            "sso_tokens_enc": None,
+                        },
+                    ),
+                ]
+            )
+        revoked_specs: list[tuple[str, dict[str, Any]]] = [
+            (
+                "legacy-ai-token",
+                {
+                    "token": storage._hash_session_token("legacy-ai-token"),
+                    "username": "alice",
+                    "is_admin": 0,
+                    "is_ai_session": 1,
+                    "role": "reviewer",
+                    "expires_offset": "+720 hours",
+                    "auth_provider": None,
+                    "sso_tokens_enc": None,
+                },
+            ),
+            (
+                "legacy-chat-tool-token",
+                {
+                    "token": storage._hash_session_token("legacy-chat-tool-token"),
+                    "username": "alice-admin",
+                    "is_admin": 0,
+                    "is_ai_session": 0,
+                    "role": "reviewer",
+                    "expires_offset": "+8 hours",
+                    "auth_provider": None,
+                    "sso_tokens_enc": None,
+                },
+            ),
+            (
+                "legacy-expired-token",
+                {
+                    "token": storage._hash_session_token("legacy-expired-token"),
+                    "username": "expired-user",
+                    "is_admin": 0,
+                    "is_ai_session": 0,
+                    "role": "reviewer",
+                    # 720h span so deletion specifically exercises expires_at <= now.
+                    "created_offset": "-721 hours",
+                    "expires_offset": "-1 hour",
+                    "auth_provider": None,
+                    "sso_tokens_enc": None,
+                },
+            ),
+            (
+                "legacy-null-created-at-token",
+                {
+                    "token": storage._hash_session_token(
+                        "legacy-null-created-at-token"
+                    ),
+                    "username": "malformed-user",
+                    "is_admin": 0,
+                    "is_ai_session": 0,
+                    "role": "reviewer",
+                    "created_offset": None,
+                    "expires_offset": "+720 hours",
+                    "auth_provider": None,
+                    "sso_tokens_enc": None,
+                },
+            ),
+            (
+                "legacy-malformed-timestamp-token",
+                {
+                    "token": storage._hash_session_token(
+                        "legacy-malformed-timestamp-token"
+                    ),
+                    "username": "malformed-ts-user",
+                    "is_admin": 0,
+                    "is_ai_session": 0,
+                    "role": "reviewer",
+                    "created_at": "not-a-timestamp",
+                    "expires_offset": "+720 hours",
+                    "auth_provider": None,
+                    "sso_tokens_enc": None,
+                },
+            ),
+        ]
+        seeded_sessions = [spec for _, spec in [*preserved_specs, *revoked_specs]]
         seeded_chat_messages = [
             (
                 "job-1",
@@ -4084,21 +4243,35 @@ class TestAdminDbBackupEndpoint:
             sessions=seeded_sessions,
             chat_messages=seeded_chat_messages,
             ai_session_sources=seeded_sources,
+            include_sso_columns=include_sso_columns,
         )
 
         monkeypatch.setattr(storage, "DB_PATH", legacy_db)
         await storage.init_db()
 
-        for legacy_token in (
-            "legacy-admin-token",
-            "legacy-admin-job-chat-token",
-            "legacy-ai-token",
-            "legacy-user-token",
-        ):
-            assert await storage.get_session(legacy_token) is None
+        for revoked_token, _ in revoked_specs:
+            assert await storage.get_session(revoked_token) is None
+
+        for preserved_token, spec in preserved_specs:
+            session = await storage.get_session(preserved_token)
+            assert session is not None
+            assert session["username"] == spec["username"]
+            assert bool(session["is_admin"]) is bool(spec["is_admin"])
+            assert session["auth_provider"] == spec["auth_provider"]
+            assert session["is_tool_session"] is False
+            assert session["is_ai_session"] is False
 
         with sqlite3.connect(str(legacy_db)) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+            remaining_tokens = {
+                row[0] for row in conn.execute("SELECT token FROM sessions").fetchall()
+            }
+            assert remaining_tokens == {spec["token"] for _, spec in preserved_specs}
+            if include_sso_columns:
+                redhat_blob = conn.execute(
+                    "SELECT sso_tokens_enc FROM sessions WHERE token = ?",
+                    (storage._hash_session_token("legacy-redhat-sso-token"),),
+                ).fetchone()
+                assert redhat_blob == ("encrypted-blob",)
             chat_rows = conn.execute(
                 "SELECT job_id, session_id, session_revoked FROM chat_messages ORDER BY id"
             ).fetchall()
@@ -4164,6 +4337,13 @@ class TestAdminDbBackupEndpoint:
 
         await storage.init_db()
 
+        for preserved_token, spec in preserved_specs:
+            session = await storage.get_session(preserved_token)
+            assert session is not None
+            assert session["username"] == spec["username"]
+            assert session["auth_provider"] == spec["auth_provider"]
+            assert session["is_tool_session"] is False
+
         post_migration_admin = await storage.get_session(post_migration_admin_token)
         assert post_migration_admin is not None
         assert bool(post_migration_admin["is_admin"]) is True
@@ -4177,6 +4357,9 @@ class TestAdminDbBackupEndpoint:
         assert post_migration_user["is_ai_session"] is False
 
         with sqlite3.connect(str(legacy_db)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone() == (
+                len(preserved_specs) + 2,
+            )
             fresh_chat = conn.execute(
                 "SELECT session_id, session_revoked FROM chat_messages WHERE job_id = 'job-2'"
             ).fetchone()

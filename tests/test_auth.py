@@ -1440,9 +1440,9 @@ class TestAiSessionScoping:
                 )
                 await db.commit()
 
-            # First init_db() adds is_ai_session/is_tool_session and revokes all
-            # pre-upgrade sessions; subsequent runs must stay idempotent for
-            # post-migration sessions.
+            # First init_db() adds is_ai_session/is_tool_session and revokes legacy
+            # AI/tool sessions (<=8.5h TTL without SSO); subsequent runs must stay
+            # idempotent for post-migration sessions.
             await storage.init_db()
             assert await storage.get_session("legacy-token-value") is None
 

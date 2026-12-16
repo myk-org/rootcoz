@@ -543,6 +543,11 @@ def _parse_session_ttl() -> int:
 SESSION_TTL_HOURS = _parse_session_ttl()
 SESSION_TTL_SECONDS = SESSION_TTL_HOURS * 3600
 
+# Upper bound (hours) used by the one-time is_tool_session migration to identify
+# pre-upgrade AI/chat tool sessions (minted with _AI_SESSION_TTL_HOURS = 8h and
+# without SSO metadata) while preserving long-lived human sessions (default 720h).
+_LEGACY_AI_TOOL_SESSION_MAX_TTL_HOURS = 8.5
+
 #: The timestamp shape SQLite's ``CURRENT_TIMESTAMP``/``datetime('now')`` produce,
 #: used for every TEXT column compared against them: session expiry (parsed by
 #: :mod:`rootcoz.auth.session` to decide on a sliding-window renewal) and the SSO
@@ -2792,11 +2797,6 @@ async def init_db() -> None:
         migrated_is_tool_session = await _migrate_add_column(
             db, "sessions", "is_tool_session", "INTEGER NOT NULL DEFAULT 0"
         )
-        if migrated_is_tool_session:
-            # Pre-upgrade admin and non-admin chat tool sessions are indistinguishable
-            # from human sessions (both had is_ai_session = 0); revoke all pre-upgrade
-            # sessions once on upgrade so no legacy chat/tool token survives.
-            await db.execute("DELETE FROM sessions")
 
         # Migration: backfill session roles from users table so existing
         # operator/admin sessions are not downgraded to reviewer.
@@ -2816,6 +2816,39 @@ async def init_db() -> None:
         # at rest and attached to the session row, so deleting the row (logout,
         # revocation, expiry) wipes them with it.
         await _migrate_add_column(db, "sessions", "sso_tokens_enc", "TEXT")
+
+        if migrated_is_tool_session:
+            # Pre-upgrade AI/chat tool sessions were minted with _AI_SESSION_TTL_HOURS
+            # (8h) and never carried SSO provider/token fields; revoke legacy AI,
+            # short-lived non-SSO tool, expired, and malformed sessions once on upgrade
+            # while preserving human SSO and long-lived browser/CLI sessions (human
+            # non-SSO sessions on deployments with SESSION_TTL_HOURS <= 8 are
+            # conservatively revoked too, since they share the 8h TTL window).
+            cursor = await db.execute(
+                """
+                DELETE FROM sessions
+                WHERE is_ai_session = 1
+                   OR (
+                       auth_provider IS NULL
+                       AND sso_tokens_enc IS NULL
+                       AND (
+                           created_at IS NULL
+                           OR julianday(created_at) IS NULL
+                           OR julianday(expires_at) IS NULL
+                           OR expires_at <= datetime('now')
+                           OR (julianday(expires_at) - julianday(created_at)) * 24.0 <= ?
+                       )
+                   )
+                """,
+                (_LEGACY_AI_TOOL_SESSION_MAX_TTL_HOURS,),
+            )
+            if cursor.rowcount > 0:
+                logger.info(
+                    "[migration] Revoked %d legacy AI/tool session(s) on "
+                    "is_tool_session upgrade (preserving human SSO and "
+                    "long-lived sessions)",
+                    cursor.rowcount,
+                )
 
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions (username)"
