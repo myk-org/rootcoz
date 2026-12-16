@@ -1468,11 +1468,12 @@ class TestFileAndRawJobNaming:
         assert test_client.post(endpoint, json=payload).status_code == 422
 
     def test_file_suite_name_flows_to_dashboard_export_history_and_thread_offload(
-        self, test_client
+        self, test_client, tmp_path
     ) -> None:
         from rootcoz.main import (
             _build_export_context,
             _process_ci_source_analysis,
+            _purge_legacy_http_tools_dumps,
             _resolve_request_display_name,
         )
         from rootcoz.models import UnifiedAnalyzeRequest
@@ -1495,17 +1496,34 @@ class TestFileAndRawJobNaming:
             calls.append(func)
             return func(*args, **kwargs)
 
-        with patch(
-            "rootcoz.main.asyncio.to_thread",
-            side_effect=_scoped_to_thread(
-                lambda _func: threading.get_ident() == test_tid, _fake_to_thread
+        # Regression guard (#813): a concurrent portal-thread startup reclaim
+        # calling _purge_legacy_http_tools_dumps must be forwarded cleanly and
+        # must not pollute the spy's recorded calls.
+        from concurrent.futures import ThreadPoolExecutor
+
+        legacy_dump = tmp_path / ".stale.rootcoz-http-tools.json"
+        legacy_dump.write_text("{}", encoding="utf-8")
+
+        with (
+            patch(
+                "rootcoz.main.asyncio.to_thread",
+                side_effect=_scoped_to_thread(
+                    lambda _func: threading.get_ident() == test_tid, _fake_to_thread
+                ),
             ),
+            ThreadPoolExecutor(max_workers=1) as pool,
         ):
+            bg_future = pool.submit(
+                asyncio.run,
+                asyncio.to_thread(_purge_legacy_http_tools_dumps, tmp_path),
+            )
             dn, is_fb = asyncio.run(
                 _resolve_request_display_name(
                     UnifiedAnalyzeRequest(type="file", raw_xml=self.NAMED_XML)
                 )
             )
+            bg_future.result(timeout=5)
+        assert not legacy_dump.exists()
         assert (dn, is_fb) == ("qe-ui-check-submit", False)
         assert calls == [FileSource.resolve_display_name]
 
@@ -11155,6 +11173,19 @@ class TestReAnalyzeFailure:
                     len([e for e in running["progress_log"] if e["state"] == "cloning"])
                     == 2
                 )
+                # Regression guard (#813): unrelated background to_thread calls
+                # must forward immediately rather than blocking on ``release``.
+                from rootcoz.main import _purge_legacy_http_tools_dumps
+
+                bg_dir = tmp_path / "bg-reclaim"
+                bg_dir.mkdir()
+                bg_dump = bg_dir / ".stale.rootcoz-http-tools.json"
+                bg_dump.write_text("{}", encoding="utf-8")
+                await asyncio.wait_for(
+                    asyncio.to_thread(_purge_legacy_http_tools_dumps, bg_dir),
+                    timeout=2.0,
+                )
+                assert not bg_dump.exists()
             finally:
                 release.set()
             stored = await self._wait_for_result(
