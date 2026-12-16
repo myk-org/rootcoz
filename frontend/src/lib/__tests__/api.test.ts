@@ -231,7 +231,8 @@ describe('api', () => {
       signal: controller?.signal,
     })
     expect(result.filename).toBe(expectedFilename)
-    expect(result.blob).toBeInstanceOf(Blob)
+    expect(result.blob.type).toBe('application/gzip')
+    expect(result.blob.size).toBe('gzip-payload'.length)
     expect(await result.blob.text()).toBe('gzip-payload')
   })
 
