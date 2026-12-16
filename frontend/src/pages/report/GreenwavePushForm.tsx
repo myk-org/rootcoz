@@ -5,6 +5,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { api, extractApiDetail } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
 import { useSubmitGuard } from '@/lib/useSubmitGuard'
+import { formatTimestamp } from '@/lib/utils'
 import {
   composeGreenwaveCommentPreview,
   dedupeStrings,
@@ -37,6 +38,8 @@ interface GreenwavePushFormProps {
 
 const TESTCASE_LIST_CLASS =
   'space-y-1 rounded-md border border-border-default bg-surface-elevated p-1.5'
+
+const WAIVED_COMMENT_PREVIEW_CHARS = 400
 
 function extractStringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
@@ -161,9 +164,25 @@ export function GreenwavePushForm({
     [username, reportResult, capabilities, classifications, reviews, childJobName, childBuildNumber],
   )
 
-  // Scope-keyed selection and additional comment edits reset cleanly whenever the user switches jobs.
+  // Scope-keyed selection, comment edits, and expanded waived comments reset cleanly across jobs.
   const [selectedByScope, setSelectedByScope] = useState<Record<string, string[]>>({})
   const [extraCommentByScope, setExtraCommentByScope] = useState<Record<string, string>>({})
+  const [expandedCommentsByScope, setExpandedCommentsByScope] = useState<Record<string, string[]>>({})
+
+  const expandedCommentSet = useMemo(
+    () => new Set(expandedCommentsByScope[scopeKey] ?? []),
+    [expandedCommentsByScope, scopeKey],
+  )
+
+  const toggleExpandedComment = (testcase: string) => {
+    setExpandedCommentsByScope((prev) => {
+      const current = prev[scopeKey] ?? []
+      const next = current.includes(testcase)
+        ? current.filter((tc) => tc !== testcase)
+        : [...current, testcase]
+      return { ...prev, [scopeKey]: next }
+    })
+  }
 
   const selectedTestcases = useMemo(() => {
     if (!Object.hasOwn(selectedByScope, scopeKey)) {
@@ -251,8 +270,10 @@ export function GreenwavePushForm({
               waived: true,
               waiver_id: waiverId ?? existing?.waiver_id ?? null,
               username: username || existing?.username || null,
-              timestamp: existing?.timestamp ?? null,
-              comment: liveWaiverComment || existing?.comment || null,
+              timestamp: null,
+              // Leave comment unset until /greenwave-status returns the authoritative stored text
+              // (the local preview template may differ from the server's rendered comment).
+              comment: null,
             })
           }
           return {
@@ -374,11 +395,25 @@ export function GreenwavePushForm({
                         ]
                           .filter(Boolean)
                           .join(' ')
+                        const formattedTs = tcStatus?.timestamp
+                          ? formatTimestamp(tcStatus.timestamp)
+                          : null
+                        const waivedTimestamp =
+                          formattedTs && formattedTs !== '—' ? formattedTs : null
+                        const waivedComment = tcStatus?.comment?.trim() || null
+                        const isLongComment =
+                          waivedComment !== null &&
+                          waivedComment.length > WAIVED_COMMENT_PREVIEW_CHARS
+                        const isCommentExpanded = isLongComment && expandedCommentSet.has(tc)
+                        const displayedComment =
+                          waivedComment && isLongComment && !isCommentExpanded
+                            ? `${waivedComment.slice(0, WAIVED_COMMENT_PREVIEW_CHARS).trimEnd()}…`
+                            : waivedComment
                         return (
                           <div
                             key={tc}
                             role="listitem"
-                            className="space-y-0.5 rounded-md border border-border-muted bg-surface-card/50 px-2.5 py-1.5 text-xs"
+                            className="space-y-1 rounded-md border border-border-muted bg-surface-card/50 px-2.5 py-1.5 text-xs"
                           >
                             <div className="flex items-start justify-between gap-2">
                               <span className="min-w-0 break-all font-mono text-text-secondary">
@@ -389,9 +424,30 @@ export function GreenwavePushForm({
                                 Waived
                               </span>
                             </div>
-                            {waivedMeta && (
-                              <div className="font-mono text-[11px] text-text-tertiary">
-                                {waivedMeta}
+                            {(waivedMeta || waivedTimestamp) && (
+                              <div className="flex flex-wrap items-baseline gap-x-1.5 font-mono text-[11px] text-text-tertiary">
+                                {waivedMeta && <span>{waivedMeta}</span>}
+                                {waivedMeta && waivedTimestamp && <span aria-hidden="true">·</span>}
+                                {waivedTimestamp && <span>{waivedTimestamp}</span>}
+                              </div>
+                            )}
+                            {displayedComment && (
+                              <div className="space-y-1">
+                                <div
+                                  data-testid="greenwave-waived-comment"
+                                  className="max-h-36 overflow-y-auto rounded border border-border-muted bg-surface-elevated/60 px-2 py-1 font-mono text-[11px] text-text-secondary whitespace-pre-line break-words"
+                                >
+                                  {displayedComment}
+                                </div>
+                                {isLongComment && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleExpandedComment(tc)}
+                                    className="text-[11px] font-medium text-signal-blue hover:underline"
+                                  >
+                                    {isCommentExpanded ? 'Show less' : 'Show full comment'}
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
@@ -474,41 +530,45 @@ export function GreenwavePushForm({
           </p>
         )}
 
-        <div className="space-y-1">
-          <label
-            htmlFor={`${uid}-extra-comment`}
-            className="block text-xs font-medium text-text-secondary"
-          >
-            Additional comment{' '}
-            <span className="font-normal text-text-tertiary">(optional)</span>
-          </label>
-          <Textarea
-            id={`${uid}-extra-comment`}
-            value={extraComment}
-            onChange={(e) =>
-              setExtraCommentByScope((prev) => ({ ...prev, [scopeKey]: e.target.value }))
-            }
-            disabled={pushDisabled}
-            rows={2}
-            className="rounded-md font-mono text-xs"
-            placeholder="Optional comment appended on a new line..."
-          />
-        </div>
+        {!allWaived && (
+          <>
+            <div className="space-y-1">
+              <label
+                htmlFor={`${uid}-extra-comment`}
+                className="block text-xs font-medium text-text-secondary"
+              >
+                Additional comment{' '}
+                <span className="font-normal text-text-tertiary">(optional)</span>
+              </label>
+              <Textarea
+                id={`${uid}-extra-comment`}
+                value={extraComment}
+                onChange={(e) =>
+                  setExtraCommentByScope((prev) => ({ ...prev, [scopeKey]: e.target.value }))
+                }
+                disabled={pushDisabled}
+                rows={2}
+                className="rounded-md font-mono text-xs"
+                placeholder="Optional comment appended on a new line..."
+              />
+            </div>
 
-        <div className="space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-text-secondary">
-              Waiver comment
-            </span>
-            <span className="text-[11px] text-text-tertiary">Read-only</span>
-          </div>
-          <div
-            data-testid="greenwave-admin-comment"
-            className="rounded-md border border-border-default bg-surface-elevated px-3 py-2 text-xs text-text-secondary whitespace-pre-line font-mono"
-          >
-            {liveWaiverComment}
-          </div>
-        </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-text-secondary">
+                  Waiver comment
+                </span>
+                <span className="text-[11px] text-text-tertiary">Read-only</span>
+              </div>
+              <div
+                data-testid="greenwave-admin-comment"
+                className="rounded-md border border-border-default bg-surface-elevated px-3 py-2 text-xs text-text-secondary whitespace-pre-line font-mono"
+              >
+                {liveWaiverComment}
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       <div className={scrollable ? 'shrink-0 space-y-2.5 border-t border-border-default pt-3' : 'space-y-2.5'}>
