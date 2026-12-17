@@ -3555,6 +3555,50 @@ async def init_db() -> None:
             )
         """)
 
+        # Scheduled DB backup persistent state & bounded recent run history (#817).
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS db_backup_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_run_at TEXT,
+                last_scheduled_run_at TEXT,
+                last_success_at TEXT,
+                last_status TEXT,
+                last_trigger TEXT,
+                last_destination TEXT,
+                last_filename TEXT,
+                last_size_bytes INTEGER,
+                last_sha256 TEXT,
+                last_duration_seconds REAL,
+                last_error TEXT,
+                last_error_reason TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                total_failures INTEGER NOT NULL DEFAULT 0,
+                stored_count INTEGER,
+                stored_bytes INTEGER,
+                alert_firing INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS db_backup_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trigger TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL,
+                duration_seconds REAL NOT NULL,
+                filename TEXT,
+                size_bytes INTEGER,
+                pruned_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                error_reason TEXT
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_db_backup_runs_started_at "
+            "ON db_backup_runs (started_at DESC, id DESC)"
+        )
+
         # Migration: case-insensitive username uniqueness.
         # Lowercase all existing usernames, merge case-variant duplicates
         # (keep earliest created_at, upgrade to highest-privilege role),
@@ -19185,6 +19229,251 @@ async def enforce_audit_row_cap(max_rows: int) -> int:
             " SELECT id FROM audit_events ORDER BY created_at DESC, id DESC LIMIT ?)",
             (max_rows,),
         )
+
+
+_DB_BACKUP_HISTORY_MAX_ROWS = 50
+
+
+def _empty_db_backup_state() -> dict[str, Any]:
+    return {
+        "last_run_at": None,
+        "last_scheduled_run_at": None,
+        "last_success_at": None,
+        "last_status": None,
+        "last_trigger": None,
+        "last_destination": None,
+        "last_filename": None,
+        "last_size_bytes": None,
+        "last_sha256": None,
+        "last_duration_seconds": None,
+        "last_error": None,
+        "last_error_reason": None,
+        "consecutive_failures": 0,
+        "total_failures": 0,
+        "stored_count": None,
+        "stored_bytes": None,
+        "alert_firing": False,
+    }
+
+
+async def get_db_backup_state() -> dict[str, Any]:
+    """Return the persisted singleton scheduled DB backup state row."""
+    async with _connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """
+            SELECT last_run_at, last_scheduled_run_at, last_success_at,
+                   last_status, last_trigger, last_destination,
+                   last_filename, last_size_bytes, last_sha256,
+                   last_duration_seconds, last_error, last_error_reason,
+                   consecutive_failures, total_failures,
+                   stored_count, stored_bytes, alert_firing
+            FROM db_backup_state
+            WHERE id = 1
+            """
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        return _empty_db_backup_state()
+    data = dict(row)
+    data["alert_firing"] = bool(data.get("alert_firing"))
+    return data
+
+
+async def record_db_backup_run(
+    *,
+    trigger: str,
+    destination: str,
+    status: str,
+    started_at: str,
+    finished_at: str,
+    duration_seconds: float,
+    filename: str | None = None,
+    size_bytes: int | None = None,
+    sha256: str | None = None,
+    pruned_count: int = 0,
+    error: str | None = None,
+    error_reason: str | None = None,
+    stored_count: int | None = None,
+    stored_bytes: int | None = None,
+    alert_firing: bool | None = None,
+) -> dict[str, Any]:
+    """Persist one backup run and atomically update the singleton backup state."""
+    async with _connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM db_backup_state WHERE id = 1")
+        existing_row = await cursor.fetchone()
+        prev = (
+            dict(existing_row) if existing_row is not None else _empty_db_backup_state()
+        )
+
+        is_success = status == "success"
+        last_scheduled_run_at = (
+            finished_at if trigger == "scheduled" else prev.get("last_scheduled_run_at")
+        )
+        last_success_at = finished_at if is_success else prev.get("last_success_at")
+        last_filename = filename if is_success else prev.get("last_filename")
+        last_size_bytes = size_bytes if is_success else prev.get("last_size_bytes")
+        last_sha256 = sha256 if is_success else prev.get("last_sha256")
+        last_error = None if is_success else error
+        last_error_reason = None if is_success else error_reason
+        consecutive_failures = (
+            0 if is_success else int(prev.get("consecutive_failures") or 0) + 1
+        )
+        total_failures = int(prev.get("total_failures") or 0) + (0 if is_success else 1)
+        next_stored_count = (
+            stored_count if stored_count is not None else prev.get("stored_count")
+        )
+        next_stored_bytes = (
+            stored_bytes if stored_bytes is not None else prev.get("stored_bytes")
+        )
+        next_alert_firing = (
+            int(bool(alert_firing))
+            if alert_firing is not None
+            else int(bool(prev.get("alert_firing")))
+        )
+
+        await db.execute(
+            """
+            INSERT INTO db_backup_state (
+                id, last_run_at, last_scheduled_run_at, last_success_at,
+                last_status, last_trigger, last_destination,
+                last_filename, last_size_bytes, last_sha256,
+                last_duration_seconds, last_error, last_error_reason,
+                consecutive_failures, total_failures,
+                stored_count, stored_bytes, alert_firing
+            ) VALUES (
+                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                last_run_at = excluded.last_run_at,
+                last_scheduled_run_at = excluded.last_scheduled_run_at,
+                last_success_at = excluded.last_success_at,
+                last_status = excluded.last_status,
+                last_trigger = excluded.last_trigger,
+                last_destination = excluded.last_destination,
+                last_filename = excluded.last_filename,
+                last_size_bytes = excluded.last_size_bytes,
+                last_sha256 = excluded.last_sha256,
+                last_duration_seconds = excluded.last_duration_seconds,
+                last_error = excluded.last_error,
+                last_error_reason = excluded.last_error_reason,
+                consecutive_failures = excluded.consecutive_failures,
+                total_failures = excluded.total_failures,
+                stored_count = excluded.stored_count,
+                stored_bytes = excluded.stored_bytes,
+                alert_firing = excluded.alert_firing
+            """,
+            (
+                finished_at,
+                last_scheduled_run_at,
+                last_success_at,
+                status,
+                trigger,
+                destination,
+                last_filename,
+                last_size_bytes,
+                last_sha256,
+                round(float(duration_seconds), 3),
+                last_error,
+                last_error_reason,
+                consecutive_failures,
+                total_failures,
+                next_stored_count,
+                next_stored_bytes,
+                next_alert_firing,
+            ),
+        )
+        await db.execute(
+            """
+            INSERT INTO db_backup_runs (
+                trigger, destination, status, started_at, finished_at,
+                duration_seconds, filename, size_bytes, pruned_count,
+                error, error_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trigger,
+                destination,
+                status,
+                started_at,
+                finished_at,
+                round(float(duration_seconds), 3),
+                filename,
+                size_bytes,
+                int(pruned_count),
+                error,
+                error_reason,
+            ),
+        )
+        await db.execute(
+            """
+            DELETE FROM db_backup_runs
+            WHERE id NOT IN (
+                SELECT id FROM db_backup_runs
+                ORDER BY started_at DESC, id DESC
+                LIMIT ?
+            )
+            """,
+            (_DB_BACKUP_HISTORY_MAX_ROWS,),
+        )
+        await db.commit()
+    return await get_db_backup_state()
+
+
+async def update_db_backup_storage_stats(
+    *, stored_count: int, stored_bytes: int
+) -> None:
+    """Update cached stored backup count and byte total in ``db_backup_state``."""
+    async with _connect_db() as db:
+        await db.execute(
+            """
+            INSERT INTO db_backup_state (id, stored_count, stored_bytes)
+            VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                stored_count = excluded.stored_count,
+                stored_bytes = excluded.stored_bytes
+            """,
+            (int(stored_count), int(stored_bytes)),
+        )
+        await db.commit()
+
+
+async def list_db_backup_runs(limit: int = 20) -> list[dict[str, Any]]:
+    """Return recent scheduled and manual backup runs newest-first."""
+    bounded = max(1, min(int(limit), _DB_BACKUP_HISTORY_MAX_ROWS))
+    async with _connect_db() as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """
+            SELECT id, trigger, destination, status, started_at, finished_at,
+                   duration_seconds, filename, size_bytes, pruned_count,
+                   error, error_reason
+            FROM db_backup_runs
+            ORDER BY started_at DESC, id DESC
+            LIMIT ?
+            """,
+            (bounded,),
+        )
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def list_admin_usernames() -> list[str]:
+    """Return active admin usernames (plus bootstrap 'admin') for admin notifications."""
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            """
+            SELECT username FROM users
+            WHERE role = 'admin' AND status = 'active' AND disabled_at IS NULL
+            ORDER BY username ASC
+            """
+        )
+        rows = await cursor.fetchall()
+    usernames = [row[0] for row in rows if row and row[0]]
+    if "admin" not in usernames:
+        usernames.append("admin")
+    return usernames
 
 
 # Re-export SSO persistence boundary from ``rootcoz.sso_store`` after this

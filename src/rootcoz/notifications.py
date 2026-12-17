@@ -511,3 +511,41 @@ async def send_mention_notifications(
             "send_mention_notifications: unexpected error in notification dispatch",
             exc_info=True,
         )
+
+
+async def send_admin_alert_notifications(
+    *,
+    title: str,
+    body: str,
+    vapid_private_key: str,
+    vapid_claim_email: str,
+    public_base_url: str | None = None,
+    path: str = "/admin/settings",
+) -> None:
+    """Send best-effort Web Push alerts to all active admin subscribers."""
+    try:
+        from rootcoz.storage import list_admin_usernames
+
+        recipients = await list_admin_usernames()
+        if not recipients:
+            return
+        subscriptions = await get_push_subscriptions_for_users(recipients)
+        if not subscriptions:
+            return
+        url = f"{public_base_url.rstrip('/')}{path}" if public_base_url else path
+        payload = json.dumps({"title": title, "body": body, "url": url})
+        results = await asyncio.gather(
+            *[
+                _send_one(sub, payload, vapid_private_key, vapid_claim_email)
+                for sub in subscriptions
+            ],
+            return_exceptions=True,
+        )
+        stale_endpoints = [r for r in results if isinstance(r, str)]
+        if stale_endpoints:
+            await delete_stale_push_subscriptions(stale_endpoints)
+    except Exception:  # best-effort dispatch; never propagate
+        logger.warning(
+            "send_admin_alert_notifications: unexpected error in notification dispatch",
+            exc_info=True,
+        )

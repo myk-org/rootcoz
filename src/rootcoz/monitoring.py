@@ -1093,6 +1093,7 @@ def render_prometheus_metrics(
     audit_write_failures: int | None = None,
     data_used_bytes: int | None = None,
     data_capacity_bytes: int | None = None,
+    db_backup_metrics: dict[str, Any] | None = None,
 ) -> str:
     """Render metrics in Prometheus text exposition format.
 
@@ -1195,6 +1196,56 @@ def render_prometheus_metrics(
             lines.append(
                 f"rootcoz_data_used_ratio {data_used_bytes / data_capacity_bytes:.4f}"
             )
+
+    if db_backup_metrics is not None:
+        last_success_ts = db_backup_metrics.get("last_success_timestamp_seconds")
+        if last_success_ts is not None:
+            lines.append(
+                "# HELP rootcoz_db_backup_last_success_timestamp_seconds "
+                "Unix timestamp of the last successful scheduled or manual DB backup."
+            )
+            lines.append(
+                "# TYPE rootcoz_db_backup_last_success_timestamp_seconds gauge"
+            )
+            lines.append(
+                f"rootcoz_db_backup_last_success_timestamp_seconds {float(last_success_ts):.3f}"
+            )
+
+        last_status = db_backup_metrics.get("last_status")
+        if last_status is not None:
+            lines.append(
+                "# HELP rootcoz_db_backup_last_status "
+                "Status of the most recent DB backup run (1 = success, 0 = failure)."
+            )
+            lines.append("# TYPE rootcoz_db_backup_last_status gauge")
+            lines.append(f"rootcoz_db_backup_last_status {int(last_status)}")
+
+        failures_total = db_backup_metrics.get("failures_total")
+        if failures_total is not None:
+            lines.append(
+                "# HELP rootcoz_db_backup_failures_total "
+                "Total number of failed scheduled or manual DB backup runs."
+            )
+            lines.append("# TYPE rootcoz_db_backup_failures_total counter")
+            lines.append(f"rootcoz_db_backup_failures_total {int(failures_total)}")
+
+        stored_count = db_backup_metrics.get("stored_count")
+        if stored_count is not None:
+            lines.append(
+                "# HELP rootcoz_db_backup_stored_count "
+                "Number of verified DB backups currently stored at the active destination."
+            )
+            lines.append("# TYPE rootcoz_db_backup_stored_count gauge")
+            lines.append(f"rootcoz_db_backup_stored_count {int(stored_count)}")
+
+        stored_bytes = db_backup_metrics.get("stored_bytes")
+        if stored_bytes is not None:
+            lines.append(
+                "# HELP rootcoz_db_backup_stored_bytes "
+                "Total bytes of verified DB backups stored at the active destination."
+            )
+            lines.append("# TYPE rootcoz_db_backup_stored_bytes gauge")
+            lines.append(f"rootcoz_db_backup_stored_bytes {int(stored_bytes)}")
 
     lines.append("")
     return "\n".join(lines)

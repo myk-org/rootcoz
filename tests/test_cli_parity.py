@@ -124,3 +124,18 @@ def test_support_chat_routes_have_cli_methods() -> None:
         )
     # Parameterized proposal apply/cancel routes
     assert any(c.startswith("/api/admin/support-chat/proposals/") for c in wanted)
+
+
+def test_db_backup_routes_have_cli_methods() -> None:
+    """Every scheduled DB backup endpoint must have a CLI client method."""
+    wanted = _client_paths()
+    backup_paths = {
+        getattr(route, "path", "")
+        for route in app.routes
+        if getattr(route, "path", "").startswith("/api/admin/db-backup")
+    }
+    for path in sorted(backup_paths):
+        prefix = path.split("{")[0]
+        assert any(candidate.startswith(prefix) for candidate in wanted), (
+            f"{path} has no RootCozClient method"
+        )

@@ -3279,3 +3279,78 @@ class TestRootCozClientGreenwaveStatus:
         assert sent[2][0] == "/analyze" and sent[2][1]["waiver"] == waiver
         assert sent[3][0] == "/submit" and sent[3][1]["waiver"] == waiver
         assert sent[4][0] == "/analyze" and "waiver" not in sent[4][1]
+
+
+class TestAdminScheduledDbBackupClient:
+    """Client methods for scheduled DB backup management endpoints (#817)."""
+
+    def test_scheduled_db_backup_endpoints(self, tmp_path):
+        seen: list[tuple[str, str]] = []
+        payload = b"\x1f\x8b\x08\x00stored-backup"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path))
+            if request.url.path == "/api/admin/db-backup/destinations":
+                return httpx.Response(200, json=[{"name": "local", "configured": True}])
+            if request.url.path == "/api/admin/db-backup/status":
+                return httpx.Response(
+                    200, json={"enabled": True, "destination": "local"}
+                )
+            if request.url.path == "/api/admin/db-backup/test-destination":
+                return httpx.Response(200, json={"ok": True, "destination": "local"})
+            if request.url.path == "/api/admin/db-backup/run":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "filename": "rootcoz-results-20260417T020000Z.db.gz",
+                    },
+                )
+            if request.url.path == "/api/admin/db-backup/files":
+                return httpx.Response(200, json={"configured": True, "backups": []})
+            if (
+                request.url.path
+                == "/api/admin/db-backup/files/rootcoz-results-20260417T020000Z.db.gz"
+            ):
+                if request.method == "GET":
+                    return httpx.Response(200, content=payload)
+                return httpx.Response(200, json={"deleted": True})
+            return httpx.Response(404)
+
+        client = _make_client(handler)
+        assert client.admin_list_db_backup_destinations()[0]["name"] == "local"
+        assert client.admin_get_db_backup_status()["enabled"] is True
+        assert (
+            client.admin_test_db_backup_destination(
+                destination="local", db_backup_dir="/backups"
+            )["ok"]
+            is True
+        )
+        assert client.admin_run_db_backup()["status"] == "success"
+        assert client.admin_list_stored_db_backups()["configured"] is True
+        dest = tmp_path / "dl.db.gz"
+        assert client.admin_download_stored_db_backup(
+            "rootcoz-results-20260417T020000Z.db.gz", str(dest)
+        ) == len(payload)
+        assert dest.read_bytes() == payload
+        assert (
+            client.admin_delete_stored_db_backup(
+                "rootcoz-results-20260417T020000Z.db.gz"
+            )["deleted"]
+            is True
+        )
+        assert seen == [
+            ("GET", "/api/admin/db-backup/destinations"),
+            ("GET", "/api/admin/db-backup/status"),
+            ("POST", "/api/admin/db-backup/test-destination"),
+            ("POST", "/api/admin/db-backup/run"),
+            ("GET", "/api/admin/db-backup/files"),
+            (
+                "GET",
+                "/api/admin/db-backup/files/rootcoz-results-20260417T020000Z.db.gz",
+            ),
+            (
+                "DELETE",
+                "/api/admin/db-backup/files/rootcoz-results-20260417T020000Z.db.gz",
+            ),
+        ]

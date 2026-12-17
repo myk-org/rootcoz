@@ -6341,3 +6341,120 @@ class TestGreenwaveWaiverCommands:
         assert "cnv-4.18" not in help_res.output
 
         mock_client.analyze.assert_not_called()
+
+
+class TestAdminScheduledDbBackupSubcommands:
+    """Tests for `rootcoz admin db-backup <subcommand>` (#817)."""
+
+    @pytest.mark.parametrize(
+        ("args", "method_name", "return_value", "expected_output"),
+        [
+            (
+                ["admin", "db-backup", "destinations"],
+                "admin_list_db_backup_destinations",
+                [
+                    {
+                        "name": "local",
+                        "display_name": "Local directory",
+                        "configured": True,
+                        "config_error": None,
+                    }
+                ],
+                "local (Local directory)",
+            ),
+            (
+                ["admin", "db-backup", "status"],
+                "admin_get_db_backup_status",
+                {
+                    "enabled": True,
+                    "destination": "local",
+                    "destination_configured": True,
+                    "schedule_mode": "daily",
+                    "retention_count": 7,
+                    "next_run_at": "2026-04-18T02:00:00+00:00",
+                    "last_status": "success",
+                    "last_run_at": "2026-04-17T02:00:00+00:00",
+                    "last_filename": "rootcoz-results-20260417T020000Z.db.gz",
+                },
+                "Enabled: yes",
+            ),
+            (
+                [
+                    "admin",
+                    "db-backup",
+                    "test-destination",
+                    "--destination",
+                    "local",
+                    "--dir",
+                    "/backups",
+                ],
+                "admin_test_db_backup_destination",
+                {
+                    "ok": True,
+                    "destination": "local",
+                    "detail": "Directory is reachable and writable.",
+                },
+                "OK",
+            ),
+            (
+                ["admin", "db-backup", "run"],
+                "admin_run_db_backup",
+                {
+                    "status": "success",
+                    "destination": "local",
+                    "filename": "rootcoz-results-20260417T020000Z.db.gz",
+                    "size_bytes": 2048,
+                    "pruned_count": 1,
+                },
+                "rootcoz-results-20260417T020000Z.db.gz",
+            ),
+            (
+                ["admin", "db-backup", "list"],
+                "admin_list_stored_db_backups",
+                {
+                    "destination": "local",
+                    "configured": True,
+                    "backups": [
+                        {
+                            "filename": "rootcoz-results-20260417T020000Z.db.gz",
+                            "size_bytes": 2048,
+                            "created_at": "2026-04-17T02:00:00+00:00",
+                        }
+                    ],
+                },
+                "rootcoz-results-20260417T020000Z.db.gz",
+            ),
+            (
+                [
+                    "admin",
+                    "db-backup",
+                    "download",
+                    "rootcoz-results-20260417T020000Z.db.gz",
+                    "-o",
+                    "/tmp/out.db.gz",
+                ],
+                "admin_download_stored_db_backup",
+                2048,
+                "Downloaded rootcoz-results-20260417T020000Z.db.gz",
+            ),
+            (
+                [
+                    "admin",
+                    "db-backup",
+                    "delete",
+                    "rootcoz-results-20260417T020000Z.db.gz",
+                    "--yes",
+                ],
+                "admin_delete_stored_db_backup",
+                {"deleted": True, "destination": "local"},
+                "Deleted rootcoz-results-20260417T020000Z.db.gz",
+            ),
+        ],
+    )
+    def test_subcommands(
+        self, mock_client, args, method_name, return_value, expected_output
+    ):
+        getattr(mock_client, method_name).return_value = return_value
+        res = runner.invoke(app, args)
+        assert res.exit_code == 0, res.output
+        assert expected_output in res.output

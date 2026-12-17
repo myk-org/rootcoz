@@ -2279,6 +2279,148 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- Scheduled DB backups (#817) ---
+    # Pluggable destination architecture; destination-specific fields (like
+    # db_backup_dir for 'local') are declared on each BackupDestination plugin
+    # and surfaced automatically in Server Settings via settings_registry.
+    db_backup_schedule_enabled: bool = Field(
+        default=False,
+        description=(
+            "Enable automated scheduled SQLite database backups. Applied at "
+            "runtime without a restart."
+        ),
+    )
+    db_backup_destination: str = Field(
+        default="local",
+        description=(
+            "Destination plugin for scheduled and manual stored backups (e.g. 'local')."
+        ),
+    )
+    db_backup_schedule_mode: str = Field(
+        default="daily",
+        description=(
+            "Structured backup cadence: 'hourly', 'daily', or 'weekly' (UTC)."
+        ),
+    )
+    db_backup_interval_hours: int = Field(
+        default=6,
+        ge=1,
+        le=168,
+        description=(
+            "Hours between scheduled backups when schedule mode is 'hourly' (1-168)."
+        ),
+    )
+    db_backup_interval_days: int = Field(
+        default=1,
+        ge=1,
+        le=30,
+        description=(
+            "Days between scheduled backups when schedule mode is 'daily' (1-30)."
+        ),
+    )
+    db_backup_schedule_weekday: str = Field(
+        default="sun",
+        description=(
+            "UTC weekday for 'weekly' backups (mon, tue, wed, thu, fri, sat, sun)."
+        ),
+    )
+    db_backup_schedule_time: str = Field(
+        default="02:00",
+        description=(
+            "UTC time of day (HH:MM, 24-hour) for 'daily' and 'weekly' backups."
+        ),
+    )
+    db_backup_retention_count: int = Field(
+        default=7,
+        ge=1,
+        le=365,
+        description=(
+            "Number of newest verified backups to retain at the destination (1-365). "
+            "Older backups are pruned only after a new backup succeeds."
+        ),
+    )
+    db_backup_io_timeout_seconds: int = Field(
+        default=60,
+        ge=5,
+        le=3600,
+        description=(
+            "Hard timeout in seconds for destination I/O operations (5-3600) so "
+            "slow or wedged mounts cannot hang the server."
+        ),
+    )
+    db_backup_dir: str = Field(
+        default="",
+        description=(
+            "Absolute target directory for the 'local' backup destination "
+            "(local PVC, NFS mount, Docker volume, or host bind mount)."
+        ),
+    )
+
+    @field_validator("db_backup_destination", mode="before")
+    @classmethod
+    def _validate_db_backup_destination(cls, v: object) -> str:
+        from rootcoz.backups.registry import backup_destination_names
+
+        cleaned = str(v).strip().lower() if v is not None else ""
+        if not cleaned:
+            return "local"
+        known = backup_destination_names()
+        if cleaned not in known:
+            raise ValueError(
+                f"db_backup_destination must be one of {', '.join(known)} (got {v!r})"
+            )
+        return cleaned
+
+    @field_validator("db_backup_schedule_mode", mode="before")
+    @classmethod
+    def _validate_db_backup_schedule_mode(cls, v: object) -> str:
+        from rootcoz.backups.base import SCHEDULE_MODES
+
+        cleaned = str(v).strip().lower() if v is not None else ""
+        if not cleaned:
+            return "daily"
+        if cleaned not in SCHEDULE_MODES:
+            raise ValueError(
+                "db_backup_schedule_mode must be one of "
+                f"{', '.join(SCHEDULE_MODES)} (got {v!r})"
+            )
+        return cleaned
+
+    @field_validator("db_backup_schedule_weekday", mode="before")
+    @classmethod
+    def _validate_db_backup_schedule_weekday(cls, v: object) -> str:
+        from rootcoz.backups.base import SCHEDULE_WEEKDAYS
+
+        cleaned = str(v).strip().lower() if v is not None else ""
+        if not cleaned:
+            return "sun"
+        if cleaned not in SCHEDULE_WEEKDAYS:
+            raise ValueError(
+                "db_backup_schedule_weekday must be one of "
+                f"{', '.join(SCHEDULE_WEEKDAYS)} (got {v!r})"
+            )
+        return cleaned
+
+    @field_validator("db_backup_schedule_time", mode="before")
+    @classmethod
+    def _validate_db_backup_schedule_time(cls, v: object) -> str:
+        from rootcoz.backups.base import parse_schedule_time
+
+        cleaned = str(v).strip() if v is not None else ""
+        if not cleaned:
+            return "02:00"
+        parse_schedule_time(cleaned)
+        return cleaned
+
+    @field_validator("db_backup_dir", mode="before")
+    @classmethod
+    def _validate_db_backup_dir(cls, v: object) -> str:
+        from rootcoz.backups.local import validate_local_backup_dir_syntax
+
+        if v is None:
+            return ""
+        return validate_local_backup_dir_syntax(str(v))
+
     # --- Auth (#347) ---
     # Upper bound keeps datetime arithmetic in create_session/renew_session
     # well inside datetime.max even for the longest-lived deployment
@@ -2540,9 +2682,13 @@ class Settings(BaseSettings):
         # Single-source SSO provider field stripping & URL validation:
         # derived from auth.sso.PROVIDER_CLASSES via settings_registry so
         # adding a provider requires no edits to hardcoded tuples here.
-        from rootcoz.settings_registry import validate_and_strip_sso_fields
+        from rootcoz.settings_registry import (
+            validate_and_strip_backup_destination_fields,
+            validate_and_strip_sso_fields,
+        )
 
         validate_and_strip_sso_fields(self)
+        validate_and_strip_backup_destination_fields(self)
         # Auto-push depends on auto-review: failures are only pushed once
         # auto-review has marked them reviewed.  A deployment configuring
         # AUTO_PUSH_EXPORTERS with auto-review disabled is inert — warn,

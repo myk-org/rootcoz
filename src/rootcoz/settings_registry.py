@@ -44,6 +44,17 @@ from rootcoz.ai_client import (
 from rootcoz.auth import sso as auth_sso
 from rootcoz.auth.sso.base import SSOProvider
 from rootcoz.auth.sso.oidc import OIDCProvider
+from rootcoz.backups import (
+    BACKUP_DESTINATION_CLASSES,
+    SCHEDULE_MODES,
+    SCHEDULE_WEEKDAYS,
+    BackupDestination,
+    backup_destination_names,
+    backup_destination_sensitive_settings,
+    backup_destination_settings,
+    parse_schedule_time,
+    validate_local_backup_dir_syntax,
+)
 from rootcoz.config import (
     DEFAULT_USER_ROLES,
     GREENWAVE_AUTH_MODES,
@@ -448,6 +459,54 @@ class SettingSpec:
         if self.allow_custom:
             result["allow_custom"] = True
         return result
+
+
+def validate_and_strip_backup_destination_fields(
+    settings_obj: Settings,
+    destinations: Sequence[type[BackupDestination]] | None = None,
+) -> None:
+    """Strip whitespace for all registered backup destination Settings fields."""
+    sensitive = backup_destination_sensitive_settings(destinations)
+    for field_name in backup_destination_settings(destinations):
+        if not hasattr(settings_obj, field_name):
+            continue
+        value = getattr(settings_obj, field_name)
+        if field_name in sensitive or isinstance(value, SecretStr):
+            if isinstance(value, SecretStr):
+                stripped = value.get_secret_value().strip()
+                object.__setattr__(
+                    settings_obj,
+                    field_name,
+                    SecretStr(stripped) if stripped else None,
+                )
+        elif isinstance(value, str):
+            object.__setattr__(settings_obj, field_name, value.strip())
+
+
+def _build_backup_destination_specs(
+    destinations: Sequence[type[BackupDestination]] | None = None,
+) -> tuple[SettingSpec, ...]:
+    """Generate :class:`SettingSpec` entries from registered backup destination plugins."""
+    classes = BACKUP_DESTINATION_CLASSES if destinations is None else destinations
+    specs: list[SettingSpec] = []
+    for dest in classes:
+        sensitive_set = set(getattr(dest, "sensitive_settings", ()))
+        restart_set = set(getattr(dest, "restart_required_settings", ()))
+        for field_name in getattr(dest, "settings_fields", ()):
+            specs.append(
+                SettingSpec(
+                    key=field_name,
+                    defaults_hidden=True,
+                    sensitive=field_name in sensitive_set,
+                    restart_required=field_name in restart_set,
+                    section="db_backup",
+                    section_label="Scheduled DB backups",
+                    section_collapsible=False,
+                    visible_when=_mode_visible("db_backup_destination", [dest.name]),
+                    pre_validate_model=True,
+                )
+            )
+    return tuple(specs)
 
 
 def _build_sso_provider_specs(
@@ -1084,6 +1143,91 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 restart_required=True,
                 sidecar_bridge=True,
                 group="transcripts",
+            ),
+            # Scheduled DB backups (#817)
+            SettingSpec(
+                "db_backup_schedule_enabled",
+                label_override="Enable scheduled backups",
+                defaults_hidden=True,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+            ),
+            SettingSpec(
+                "db_backup_destination",
+                label_override="Backup destination",
+                defaults_hidden=True,
+                options_source="backup_destinations",
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+            ),
+            # Destination-specific fields derived dynamically from BACKUP_DESTINATION_CLASSES
+            *_build_backup_destination_specs(),
+            SettingSpec(
+                "db_backup_schedule_mode",
+                label_override="Schedule cadence",
+                defaults_hidden=True,
+                options=SCHEDULE_MODES,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+            ),
+            SettingSpec(
+                "db_backup_interval_hours",
+                label_override="Backup interval (hours)",
+                defaults_hidden=True,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+                visible_when=_mode_visible("db_backup_schedule_mode", ["hourly"]),
+            ),
+            SettingSpec(
+                "db_backup_interval_days",
+                label_override="Backup interval (days)",
+                defaults_hidden=True,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+                visible_when=_mode_visible("db_backup_schedule_mode", ["daily"]),
+            ),
+            SettingSpec(
+                "db_backup_schedule_weekday",
+                label_override="Backup weekday (UTC)",
+                defaults_hidden=True,
+                options=SCHEDULE_WEEKDAYS,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+                visible_when=_mode_visible("db_backup_schedule_mode", ["weekly"]),
+            ),
+            SettingSpec(
+                "db_backup_schedule_time",
+                label_override="Backup time (HH:MM UTC)",
+                defaults_hidden=True,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+                visible_when=_mode_visible(
+                    "db_backup_schedule_mode", ["daily", "weekly"]
+                ),
+                pre_validate_model=True,
+            ),
+            SettingSpec(
+                "db_backup_retention_count",
+                label_override="Backups retained",
+                defaults_hidden=True,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+            ),
+            SettingSpec(
+                "db_backup_io_timeout_seconds",
+                label_override="Destination I/O timeout (seconds)",
+                defaults_hidden=True,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
             ),
         ),
     ),
@@ -2054,6 +2198,43 @@ async def normalize_enumerated_value(
                 "hostname of your regional site"
             )
         return site, None
+    if key == "db_backup_destination":
+        dest_name = str(value).strip().lower()
+        known = backup_destination_names()
+        if dest_name not in known:
+            return value, (
+                f"db_backup_destination: unknown destination {value!r} "
+                f"(known: {', '.join(known)})"
+            )
+        return dest_name, None
+    if key == "db_backup_schedule_mode":
+        mode = str(value).strip().lower()
+        if mode not in SCHEDULE_MODES:
+            return value, (
+                f"db_backup_schedule_mode: must be one of {', '.join(SCHEDULE_MODES)}"
+            )
+        return mode, None
+    if key == "db_backup_schedule_weekday":
+        weekday = str(value).strip().lower()
+        if weekday not in SCHEDULE_WEEKDAYS:
+            return value, (
+                "db_backup_schedule_weekday: must be one of "
+                f"{', '.join(SCHEDULE_WEEKDAYS)}"
+            )
+        return weekday, None
+    if key == "db_backup_schedule_time":
+        cleaned = str(value).strip()
+        try:
+            parse_schedule_time(cleaned)
+        except ValueError as exc:
+            return value, str(exc)
+        return cleaned, None
+    if key == "db_backup_dir":
+        try:
+            normalized = validate_local_backup_dir_syntax(str(value))
+        except ValueError as exc:
+            return value, str(exc)
+        return normalized, None
     return value, None
 
 

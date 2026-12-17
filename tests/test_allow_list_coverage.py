@@ -131,7 +131,9 @@ def test_mutating_route_enforces_allow_list_or_is_exempt(
     non-admin, and ``_check_allow_list`` bypasses admins. Every other route is
     matched against the exact exemption list.
     """
-    if _calls(handler, "_require_admin"):
+    if _calls(handler, "_require_admin") or _calls(
+        handler, "_require_admin_db_backup_access"
+    ):
         return
     if (verb, path) in ALLOW_LIST_EXEMPT_ROUTES:
         return

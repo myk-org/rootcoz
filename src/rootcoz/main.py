@@ -75,6 +75,7 @@ from starlette.requests import ClientDisconnect
 from rootcoz import (
     ai_catalog,
     analysis_slots,
+    backups,
     db_backup,
     get_child_logger,
     issue_attachments,
@@ -3731,6 +3732,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             else "disabled",
         )
         _spawn_background(run_health_monitor())
+        logger.info(
+            "[startup] Scheduled DB backups %s",
+            f"enabled (destination={settings.db_backup_destination}, mode={settings.db_backup_schedule_mode})"
+            if settings.db_backup_schedule_enabled
+            else "disabled",
+        )
+        _spawn_background(backups.run_backup_scheduler(audit_fn=record_audit))
         if settings.admin_wait_approve_msg:
             logger.info("[startup] ADMIN_WAIT_APPROVE_MSG configured")
         if settings.metadata_rules:
@@ -3819,6 +3827,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             os._exit(0)
         _background_tasks.clear()
         _job_tasks.clear()
+        backups.shutdown_io_executor()
         cleanup_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await cleanup_task
@@ -4160,6 +4169,7 @@ def _is_tool_session_blocked_path(app_path_key: str) -> bool:
             "/api/auth/sso/",
             "/api/admin/users/",
             "/api/admin/settings/",
+            "/api/admin/db-backup/",
             "/api/admin/server-providers/",
             "/api/admin/support-chat/",
             "/api/user/tokens/",
@@ -19668,6 +19678,532 @@ async def download_database_backup(request: Request) -> Response:
                 db_backup.release_backup_slot()
 
 
+class TestBackupDestinationRequest(BaseModel):
+    """Optional override payload for testing a backup destination before saving."""
+
+    destination: str | None = None
+    db_backup_dir: str | None = None
+
+
+async def _require_admin_db_backup_access(
+    request: Request,
+    *,
+    action: str,
+    target_id: str,
+    require_same_origin: bool = False,
+) -> tuple[auth_principal.Principal, str]:
+    """Enforce admin role, non-tool session, and optional same-origin on backup routes."""
+    principal = auth_principal.get_principal(request)
+    actor = principal.username
+    try:
+        _require_admin(request)
+    except HTTPException as exc:
+        await _record_refused_attempt(
+            action=action,
+            request=request,
+            message=f"User '{actor}' attempted {action}",
+            target_type="database",
+            target_id=target_id,
+            exc=exc,
+        )
+        raise
+
+    if principal.is_tool_session or principal.is_ai_session:
+        await record_audit(
+            action=action,
+            actor=actor,
+            message=f"Admin '{actor}' denied {action} (internal AI tool session)",
+            target_type="database",
+            target_id=target_id,
+            outcome="denied",
+            details={"reason": "tool_session_forbidden"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Internal AI tool sessions cannot access database backup controls.",
+        )
+
+    if require_same_origin and auth_principal.request_is_forgeable(request, principal):
+        await record_audit(
+            action=action,
+            actor=actor,
+            message=f"Admin '{actor}' denied {action} (cross-origin request)",
+            target_type="database",
+            target_id=target_id,
+            outcome="denied",
+            details={"reason": "cross_origin"},
+            request=request,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Database backup actions with cookie or proxy authentication require "
+                "a same-origin request; use Bearer authentication for CLI or scripts."
+            ),
+        )
+
+    return principal, actor
+
+
+def _backup_error_to_http(exc: Exception) -> HTTPException:
+    """Map typed backup exceptions to consistent HTTP status codes."""
+    if isinstance(exc, backups.BackupInProgressError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, backups.BackupConfigError):
+        return HTTPException(status_code=422, detail=str(exc))
+    if isinstance(exc, backups.BackupNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, backups.BackupDestinationTimeoutError):
+        return HTTPException(status_code=504, detail=str(exc))
+    if isinstance(exc, backups.BackupDestinationError):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get(
+    "/api/admin/db-backup/destinations",
+    operation_id="listDbBackupDestinations",
+)
+async def list_db_backup_destinations(request: Request) -> list[dict[str, Any]]:
+    """List registered database backup destination plugins and readiness (admin only)."""
+    db_path = storage.current_db_path()
+    await _require_admin_db_backup_access(
+        request,
+        action="admin.db_backup_destinations",
+        target_id=db_path.name,
+    )
+    settings = get_settings()
+    return backups.list_destinations(settings, db_path=db_path)
+
+
+@app.get(
+    "/api/admin/db-backup/status",
+    operation_id="getDbBackupStatus",
+)
+async def get_db_backup_status(request: Request) -> dict[str, Any]:
+    """Return scheduled DB backup configuration, next run preview, and recent history (admin only)."""
+    db_path = storage.current_db_path()
+    await _require_admin_db_backup_access(
+        request,
+        action="admin.db_backup_status",
+        target_id=db_path.name,
+    )
+    return await backups.build_backup_status(db_path=db_path, include_recent_runs=True)
+
+
+@app.post(
+    "/api/admin/db-backup/test-destination",
+    operation_id="testDbBackupDestination",
+)
+async def test_db_backup_destination(
+    request: Request,
+    payload: TestBackupDestinationRequest | None = None,
+) -> dict[str, Any]:
+    """Probe the configured (or overridden) backup destination for reachability and writability."""
+    db_path = storage.current_db_path()
+    _, actor = await _require_admin_db_backup_access(
+        request,
+        action="admin.db_backup_test_destination",
+        target_id=db_path.name,
+        require_same_origin=True,
+    )
+    settings = get_settings()
+    dest_name = (
+        payload.destination
+        if payload and payload.destination
+        else settings.db_backup_destination
+    )
+    overrides: dict[str, Any] = {}
+    if payload and payload.db_backup_dir is not None:
+        overrides["db_backup_dir"] = payload.db_backup_dir
+    try:
+        dest = backups.get_destination(
+            dest_name, settings, db_path=db_path, overrides=overrides or None
+        )
+        result = await backups.run_destination_io(
+            dest.probe,
+            timeout=float(settings.db_backup_io_timeout_seconds),
+        )
+    except (
+        backups.BackupConfigError,
+        backups.BackupDestinationError,
+        backups.BackupInProgressError,
+    ) as exc:
+        await record_audit(
+            action="admin.db_backup_test_destination",
+            actor=actor,
+            message=f"Admin '{actor}' tested DB backup destination '{dest_name}': failed ({exc.reason})",
+            target_type="database",
+            target_id=db_path.name,
+            outcome="failure",
+            details={"destination": dest_name, "reason": exc.reason},
+            request=request,
+        )
+        raise _backup_error_to_http(exc) from exc
+
+    await record_audit(
+        action="admin.db_backup_test_destination",
+        actor=actor,
+        message=f"Admin '{actor}' tested DB backup destination '{result.destination}': ok",
+        target_type="database",
+        target_id=db_path.name,
+        outcome="success",
+        details={
+            "destination": result.destination,
+            "writable": result.writable,
+            "stored_count": result.stored_count,
+        },
+        request=request,
+    )
+    return result.to_dict()
+
+
+@app.post(
+    "/api/admin/db-backup/run",
+    operation_id="runDbBackupNow",
+)
+async def run_db_backup_now(request: Request) -> dict[str, Any]:
+    """Trigger an immediate two-phase DB backup to the active destination plugin (admin only)."""
+    db_path = storage.current_db_path()
+    _, actor = await _require_admin_db_backup_access(
+        request,
+        action="admin.db_backup_run",
+        target_id=db_path.name,
+        require_same_origin=True,
+    )
+    try:
+        result = await backups.run_backup_once(
+            trigger="manual",
+            actor=actor,
+            db_path=db_path,
+        )
+    except backups.BackupInProgressError as exc:
+        await record_audit(
+            action="admin.db_backup_run",
+            actor=actor,
+            message=f"Admin '{actor}' denied manual DB backup (already in progress)",
+            target_type="database",
+            target_id=db_path.name,
+            outcome="denied",
+            details={"reason": exc.reason},
+            request=request,
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if result.status == "failure":
+        reason = result.error_reason or "backup_failed"
+        await record_audit(
+            action="admin.db_backup_run",
+            actor=actor,
+            message=f"Admin '{actor}' manual DB backup to '{result.destination}' failed ({reason})",
+            target_type="database",
+            target_id=db_path.name,
+            outcome="failure",
+            details={
+                "destination": result.destination,
+                "reason": reason,
+                "duration_seconds": round(result.duration_seconds, 3),
+            },
+            request=request,
+        )
+        status_code = (
+            422
+            if reason
+            in {
+                "invalid_config",
+                "missing_backup_dir",
+                "relative_path",
+                "path_traversal",
+                "live_db_target",
+                "symlink_target",
+                "not_a_directory",
+                "unknown_destination",
+            }
+            else 504
+            if reason in {"io_timeout", "io_saturated"}
+            else 502
+            if reason
+            in {
+                "destination_error",
+                "mkdir_failed",
+                "open_dir_failed",
+                "create_part_failed",
+                "write_failed",
+                "rename_failed",
+                "not_writable",
+            }
+            else 500
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail=result.error or "Database backup failed",
+        )
+
+    await record_audit(
+        action="admin.db_backup_run",
+        actor=actor,
+        message=(
+            f"Admin '{actor}' ran manual DB backup to '{result.destination}': "
+            f"{result.filename} ({result.size_bytes} bytes)"
+        ),
+        target_type="database",
+        target_id=db_path.name,
+        outcome="success",
+        details={
+            "destination": result.destination,
+            "filename": result.filename,
+            "size_bytes": result.size_bytes,
+            "sha256": result.sha256,
+            "pruned_count": len(result.pruned_filenames),
+            "duration_seconds": round(result.duration_seconds, 3),
+        },
+        request=request,
+    )
+    return result.to_dict()
+
+
+@app.get(
+    "/api/admin/db-backup/files",
+    operation_id="listStoredDbBackups",
+)
+async def list_stored_db_backups(request: Request) -> dict[str, Any]:
+    """List verified backup archives stored at the active destination (admin only)."""
+    db_path = storage.current_db_path()
+    await _require_admin_db_backup_access(
+        request,
+        action="admin.db_backup_list",
+        target_id=db_path.name,
+    )
+    settings = get_settings()
+    dest_name = (settings.db_backup_destination or "local").strip().lower()
+    try:
+        dest = backups.get_destination(dest_name, settings, db_path=db_path)
+        dest.validate_config()
+    except backups.BackupConfigError as exc:
+        return {
+            "destination": dest_name,
+            "configured": False,
+            "config_error": str(exc),
+            "backups": [],
+            "total_count": 0,
+            "total_bytes": 0,
+        }
+
+    try:
+        entries = await backups.run_destination_io(
+            dest.list_backups,
+            timeout=float(settings.db_backup_io_timeout_seconds),
+        )
+    except (backups.BackupDestinationError, backups.BackupInProgressError) as exc:
+        raise _backup_error_to_http(exc) from exc
+
+    total_bytes = sum(entry.size_bytes for entry in entries)
+    with contextlib.suppress(Exception):
+        await storage.update_db_backup_storage_stats(
+            stored_count=len(entries), stored_bytes=total_bytes
+        )
+    return {
+        "destination": dest.name,
+        "configured": True,
+        "config_error": None,
+        "backups": [entry.to_dict() for entry in entries],
+        "total_count": len(entries),
+        "total_bytes": total_bytes,
+    }
+
+
+@app.get(
+    "/api/admin/db-backup/files/{filename}",
+    operation_id="downloadStoredDbBackup",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "Stored gzip-compressed SQLite database backup.",
+            "content": {
+                "application/gzip": {"schema": {"type": "string", "format": "binary"}}
+            },
+        }
+    },
+)
+async def download_stored_db_backup(request: Request, filename: str) -> Response:
+    """Download one stored backup archive from the active destination (admin only)."""
+    db_path = storage.current_db_path()
+    _, actor = await _require_admin_db_backup_access(
+        request,
+        action="admin.db_backup_download",
+        target_id=filename,
+        require_same_origin=True,
+    )
+    if not backups.is_valid_backup_filename(filename):
+        await record_audit(
+            action="admin.db_backup_download",
+            actor=actor,
+            message=f"Admin '{actor}' requested invalid backup filename",
+            target_type="database",
+            target_id=db_path.name,
+            outcome="denied",
+            details={"reason": "invalid_filename"},
+            request=request,
+        )
+        raise HTTPException(status_code=404, detail="Backup file not found")
+
+    settings = get_settings()
+    dest_name = (settings.db_backup_destination or "local").strip().lower()
+    timeout_seconds = float(settings.db_backup_io_timeout_seconds)
+    try:
+        dest = backups.get_destination(dest_name, settings, db_path=db_path)
+        stream, entry = await backups.run_destination_io(
+            dest.open_backup,
+            filename,
+            timeout=timeout_seconds,
+        )
+    except (
+        backups.BackupConfigError,
+        backups.BackupDestinationError,
+        backups.BackupInProgressError,
+    ) as exc:
+        await record_audit(
+            action="admin.db_backup_download",
+            actor=actor,
+            message=f"Admin '{actor}' failed to download stored DB backup '{filename}' ({exc.reason})",
+            target_type="database",
+            target_id=filename,
+            outcome="failure",
+            details={
+                "destination": dest_name,
+                "filename": filename,
+                "reason": exc.reason,
+            },
+            request=request,
+        )
+        raise _backup_error_to_http(exc) from exc
+
+    await record_audit(
+        action="admin.db_backup_download",
+        actor=actor,
+        message=f"Admin '{actor}' downloaded stored DB backup '{entry.filename}' ({entry.size_bytes} bytes)",
+        target_type="database",
+        target_id=entry.filename,
+        outcome="success",
+        details={
+            "destination": dest.name,
+            "filename": entry.filename,
+            "size_bytes": entry.size_bytes,
+        },
+        request=request,
+    )
+
+    async def _stream_chunks() -> AsyncIterator[bytes]:
+        try:
+            while True:
+                chunk = await backups.run_destination_io(
+                    stream.read,
+                    64 * 1024,
+                    timeout=timeout_seconds,
+                )
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            with contextlib.suppress(Exception):
+                stream.close()
+
+    return StreamingResponse(
+        _stream_chunks(),
+        media_type="application/gzip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{entry.filename}"',
+            "Content-Length": str(entry.size_bytes),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.delete(
+    "/api/admin/db-backup/files/{filename}",
+    operation_id="deleteStoredDbBackup",
+)
+async def delete_stored_db_backup(request: Request, filename: str) -> dict[str, Any]:
+    """Delete one RootCoz-owned backup archive from the active destination (admin only)."""
+    db_path = storage.current_db_path()
+    _, actor = await _require_admin_db_backup_access(
+        request,
+        action="admin.db_backup_delete",
+        target_id=filename,
+        require_same_origin=True,
+    )
+    if not backups.is_valid_backup_filename(filename):
+        await record_audit(
+            action="admin.db_backup_delete",
+            actor=actor,
+            message=f"Admin '{actor}' attempted to delete invalid backup filename",
+            target_type="database",
+            target_id=db_path.name,
+            outcome="denied",
+            details={"reason": "invalid_filename"},
+            request=request,
+        )
+        raise HTTPException(status_code=404, detail="Backup file not found")
+
+    settings = get_settings()
+    dest_name = (settings.db_backup_destination or "local").strip().lower()
+    timeout_seconds = float(settings.db_backup_io_timeout_seconds)
+    try:
+        dest = backups.get_destination(dest_name, settings, db_path=db_path)
+        await backups.run_destination_io(
+            dest.delete_backup,
+            filename,
+            timeout=timeout_seconds,
+        )
+    except (
+        backups.BackupConfigError,
+        backups.BackupDestinationError,
+        backups.BackupInProgressError,
+    ) as exc:
+        await record_audit(
+            action="admin.db_backup_delete",
+            actor=actor,
+            message=f"Admin '{actor}' failed to delete stored DB backup '{filename}' ({exc.reason})",
+            target_type="database",
+            target_id=filename,
+            outcome="failure",
+            details={
+                "destination": dest_name,
+                "filename": filename,
+                "reason": exc.reason,
+            },
+            request=request,
+        )
+        raise _backup_error_to_http(exc) from exc
+
+    # Best-effort refresh of cached stored_count / stored_bytes.
+    with contextlib.suppress(Exception):
+        remaining = await backups.run_destination_io(
+            dest.list_backups,
+            timeout=timeout_seconds,
+        )
+        await storage.update_db_backup_storage_stats(
+            stored_count=len(remaining),
+            stored_bytes=sum(e.size_bytes for e in remaining),
+        )
+
+    await record_audit(
+        action="admin.db_backup_delete",
+        actor=actor,
+        message=f"Admin '{actor}' deleted stored DB backup '{filename}' from '{dest.name}'",
+        target_type="database",
+        target_id=filename,
+        outcome="success",
+        details={
+            "destination": dest.name,
+            "filename": filename,
+        },
+        request=request,
+    )
+    return {"deleted": True, "filename": filename, "destination": dest.name}
+
+
 @app.get("/metrics", operation_id="prometheusMetrics")
 async def prometheus_metrics() -> Response:
     """Prometheus metrics endpoint."""
@@ -19725,6 +20261,12 @@ async def prometheus_metrics() -> Response:
     except Exception:
         logger.debug("Failed to read data usage for metrics", exc_info=True)
 
+    db_backup_metrics: dict[str, Any] | None = None
+    try:
+        db_backup_metrics = await backups.backup_metrics_snapshot()
+    except Exception:
+        logger.debug("Failed to read DB backup metrics", exc_info=True)
+
     return Response(
         content=render_prometheus_metrics(
             health_up=health_up,
@@ -19733,6 +20275,7 @@ async def prometheus_metrics() -> Response:
             audit_write_failures=audit_health_check()["write_failures"],
             data_used_bytes=data_used_bytes,
             data_capacity_bytes=data_capacity_bytes,
+            db_backup_metrics=db_backup_metrics,
         ),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )

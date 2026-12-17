@@ -761,8 +761,16 @@ def component_versions_cmd(json_output: bool = _JSON_OPTION) -> None:
         typer.echo(f"  {name}: {version if version else 'not installed'}")
 
 
-@admin_app.command("db-backup")
+admin_db_backup_app = typer.Typer(
+    help="Database backup download, schedule status, manual runs, and stored archive management (admin only).",
+    invoke_without_command=True,
+)
+admin_app.add_typer(admin_db_backup_app, name="db-backup")
+
+
+@admin_db_backup_app.callback()
 def admin_db_backup_cmd(
+    ctx: typer.Context,
     output: str = typer.Option(
         "",
         "--output",
@@ -770,7 +778,9 @@ def admin_db_backup_cmd(
         help="Destination file path (default: ./rootcoz-results-<UTC>.db.gz), or - for stdout.",
     ),
 ) -> None:
-    """Download a gzip-compressed SQLite database backup (.db.gz). Admin only."""
+    """Download an on-demand gzip-compressed SQLite database backup (.db.gz), or run a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
     output_path = output or default_backup_filename()
     try:
         client = _get_client()
@@ -782,6 +792,174 @@ def admin_db_backup_cmd(
         typer.echo(
             f"Saved database backup to {sanitize_terminal_text(output_path)} ({written} bytes)"
         )
+
+
+@admin_db_backup_app.command("destinations")
+def admin_db_backup_destinations_cmd(json_output: bool = _JSON_OPTION) -> None:
+    """List registered DB backup destination plugins and readiness. Admin only."""
+    _set_json(json_output)
+    try:
+        items = _get_client().admin_list_db_backup_destinations()
+    except RootCozError as exc:
+        _handle_error(exc)
+    if _state.get("json", False):
+        print_output(items, columns=[], as_json=True)
+        return
+    for item in items:
+        state_str = "configured" if item.get("configured") else "unconfigured"
+        line = f"{item.get('name')} ({item.get('display_name')}) — {state_str}"
+        if item.get("config_error"):
+            line += f": {item['config_error']}"
+        typer.echo(line)
+
+
+@admin_db_backup_app.command("status")
+def admin_db_backup_status_cmd(json_output: bool = _JSON_OPTION) -> None:
+    """Show scheduled DB backup configuration, next run preview, and last run status. Admin only."""
+    _set_json(json_output)
+    try:
+        data = _get_client().admin_get_db_backup_status()
+    except RootCozError as exc:
+        _handle_error(exc)
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+        return
+    typer.echo(f"Enabled: {'yes' if data.get('enabled') else 'no'}")
+    typer.echo(
+        f"Destination: {data.get('destination')} "
+        f"({'configured' if data.get('destination_configured') else 'unconfigured'})"
+    )
+    if data.get("destination_config_error"):
+        typer.echo(f"Destination error: {data['destination_config_error']}")
+    typer.echo(
+        f"Schedule: {data.get('schedule_mode')} "
+        f"(retain {data.get('retention_count')}, next: {data.get('next_run_at') or 'disabled'})"
+    )
+    typer.echo(
+        f"Last run: {data.get('last_status') or 'never'} "
+        f"(at {data.get('last_run_at') or '—'}, file: {data.get('last_filename') or '—'})"
+    )
+    if data.get("last_error"):
+        typer.echo(f"Last error: {data['last_error']}")
+
+
+@admin_db_backup_app.command("test-destination")
+def admin_db_backup_test_destination_cmd(
+    destination: str | None = typer.Option(
+        None, "--destination", help="Override destination plugin name to test."
+    ),
+    backup_dir: str | None = typer.Option(
+        None, "--dir", help="Override local backup directory path to test."
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Probe the configured (or overridden) DB backup destination. Admin only."""
+    _set_json(json_output)
+    try:
+        data = _get_client().admin_test_db_backup_destination(
+            destination=destination,
+            db_backup_dir=backup_dir,
+        )
+    except RootCozError as exc:
+        _handle_error(exc)
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+        return
+    typer.echo(
+        f"Destination '{data.get('destination')}': "
+        f"{'OK' if data.get('ok') else 'FAILED'} — {data.get('detail', '')}"
+    )
+
+
+@admin_db_backup_app.command("run")
+def admin_db_backup_run_cmd(json_output: bool = _JSON_OPTION) -> None:
+    """Trigger an immediate DB backup to the active destination. Admin only."""
+    _set_json(json_output)
+    try:
+        data = _get_client().admin_run_db_backup()
+    except RootCozError as exc:
+        _handle_error(exc)
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+        return
+    typer.echo(
+        f"Backup {data.get('status')} -> {data.get('destination')}: "
+        f"{data.get('filename') or '—'} ({data.get('size_bytes') or 0} bytes, "
+        f"pruned {data.get('pruned_count', 0)})"
+    )
+
+
+@admin_db_backup_app.command("list")
+def admin_db_backup_list_cmd(json_output: bool = _JSON_OPTION) -> None:
+    """List verified DB backups stored at the active destination. Admin only."""
+    _set_json(json_output)
+    try:
+        data = _get_client().admin_list_stored_db_backups()
+    except RootCozError as exc:
+        _handle_error(exc)
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+        return
+    if not data.get("configured"):
+        typer.echo(
+            f"Destination '{data.get('destination')}' is not configured: "
+            f"{data.get('config_error') or 'missing configuration'}"
+        )
+        return
+    items = data.get("backups") or []
+    if not items:
+        typer.echo(f"No stored backups at destination '{data.get('destination')}'.")
+        return
+    for item in items:
+        typer.echo(
+            f"{item.get('filename')}  {item.get('size_bytes')} bytes  {item.get('created_at')}"
+        )
+
+
+@admin_db_backup_app.command("download")
+def admin_db_backup_download_cmd(
+    filename: str = typer.Argument(..., help="Stored backup filename to download."),
+    output: str = typer.Option(
+        "",
+        "--output",
+        "-o",
+        help="Local destination file path (default: ./<filename>), or - for stdout.",
+    ),
+) -> None:
+    """Download one stored DB backup archive from the active destination. Admin only."""
+    output_path = output or filename
+    try:
+        written = _get_client().admin_download_stored_db_backup(filename, output_path)
+    except RootCozError as exc:
+        _handle_error(exc)
+        raise typer.Exit(1)
+    if output_path != "-":
+        typer.echo(
+            f"Downloaded {sanitize_terminal_text(filename)} to "
+            f"{sanitize_terminal_text(output_path)} ({written} bytes)"
+        )
+
+
+@admin_db_backup_app.command("delete")
+def admin_db_backup_delete_cmd(
+    filename: str = typer.Argument(..., help="Stored backup filename to delete."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Delete one stored DB backup archive from the active destination. Admin only."""
+    _set_json(json_output)
+    if not yes and not typer.confirm(f"Delete stored backup {filename}?"):
+        raise typer.Abort()
+    try:
+        data = _get_client().admin_delete_stored_db_backup(filename)
+    except RootCozError as exc:
+        _handle_error(exc)
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+        return
+    typer.echo(
+        f"Deleted {sanitize_terminal_text(filename)} from {data.get('destination', 'destination')}."
+    )
 
 
 @admin_app.command("server-status")
@@ -879,6 +1057,16 @@ def server_status_cmd(json_output: bool = _JSON_OPTION) -> None:
                 f"  {condition.get('label')}: firing — {measured}, "
                 f"threshold {_status_value(condition.get('threshold_seconds'))}s"
             )
+    backup_block = data.get("db_backup")
+    if backup_block:
+        b_state = "enabled" if backup_block.get("enabled") else "disabled"
+        b_last = backup_block.get("last_status") or "never"
+        b_dest = backup_block.get("destination") or "local"
+        _echo_status_block(
+            "Scheduled DB backups",
+            backup_block,
+            f"{b_state}, destination {b_dest}, last run {b_last}",
+        )
     for warning in data.get("warnings", []):
         typer.echo(f"[{warning.get('level', 'warn')}] {warning.get('message', '')}")
 

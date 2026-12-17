@@ -1074,6 +1074,66 @@ class RootCozClient:
             timeout=backup_timeout,
         )
 
+    def admin_list_db_backup_destinations(self) -> list[dict[str, Any]]:
+        """List registered DB backup destination plugins and readiness. Admin only."""
+        return self._request("GET", "/api/admin/db-backup/destinations")
+
+    def admin_get_db_backup_status(self) -> dict[str, Any]:
+        """Get scheduled DB backup status, next run preview, and recent runs. Admin only."""
+        return self._request("GET", "/api/admin/db-backup/status")
+
+    def admin_test_db_backup_destination(
+        self,
+        *,
+        destination: str | None = None,
+        db_backup_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Probe a DB backup destination for reachability and writability. Admin only."""
+        body: dict[str, Any] = {}
+        if destination is not None:
+            body["destination"] = destination
+        if db_backup_dir is not None:
+            body["db_backup_dir"] = db_backup_dir
+        return self._request(
+            "POST",
+            "/api/admin/db-backup/test-destination",
+            json=body if body else None,
+        )
+
+    def admin_run_db_backup(self) -> dict[str, Any]:
+        """Trigger an immediate DB backup to the active destination plugin. Admin only."""
+        return self._request(
+            "POST",
+            "/api/admin/db-backup/run",
+            timeout=max(self.timeout, _DB_BACKUP_READ_TIMEOUT),
+        )
+
+    def admin_list_stored_db_backups(self) -> dict[str, Any]:
+        """List verified DB backup archives stored at the active destination. Admin only."""
+        return self._request("GET", "/api/admin/db-backup/files")
+
+    def admin_download_stored_db_backup(self, filename: str, path: str) -> int:
+        """Download a stored DB backup archive to *path* (``-`` = stdout). Admin only."""
+        io_timeout = max(self.timeout, _DB_BACKUP_IO_TIMEOUT)
+        backup_timeout = httpx.Timeout(
+            connect=io_timeout,
+            read=max(self.timeout, _DB_BACKUP_READ_TIMEOUT),
+            write=io_timeout,
+            pool=io_timeout,
+        )
+        return self._stream_to_file(
+            f"/api/admin/db-backup/files/{quote(filename, safe='')}",
+            path,
+            timeout=backup_timeout,
+        )
+
+    def admin_delete_stored_db_backup(self, filename: str) -> dict[str, Any]:
+        """Delete a stored DB backup archive from the active destination. Admin only."""
+        return self._request(
+            "DELETE",
+            f"/api/admin/db-backup/files/{quote(filename, safe='')}",
+        )
+
     def _stream_to_file(
         self,
         url: str,

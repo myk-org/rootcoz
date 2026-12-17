@@ -69,6 +69,7 @@ import {
   type ProviderStatus,
 } from '@/lib/providerCatalog'
 import { ServerProvidersCard } from '@/components/shared/ServerProvidersCard'
+import { DbBackupPanel } from '@/components/shared/DbBackupPanel'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
@@ -77,6 +78,7 @@ import { parseTagFacetsJson, serializeTagFacets } from '@/lib/tagFacets'
 import type {
   AiModel,
   AiModelsResponse,
+  DbBackupDestinationInfo,
   ServerSetting,
   ServerSettingOptionSource as OptionSource,
   ServerStatusDisk,
@@ -511,6 +513,10 @@ async function fetchSettingOptions(
     // a plain input instead of a picker with nothing to pick.
     const catalog = await api.get<AiModelsResponse>('/api/ai-models')
     return { options: Object.keys(catalog.providers ?? {}), disabled: {} }
+  }
+  if (source === 'backup_destinations') {
+    const destinations = await api.get<DbBackupDestinationInfo[]>('/api/admin/db-backup/destinations')
+    return { options: destinations.map(d => d.name), disabled: {} }
   }
   const data = await api.get<{ users: { username: string }[] }>('/api/admin/users')
   return { options: data.users.map(u => u.username), disabled: {} }
@@ -1102,6 +1108,7 @@ export function ServerSettingsPage() {
 
   // Save-response warnings (e.g. the non-loopback sidecar_host trust warning).
   const [saveWarning, setSaveWarning] = useState<string | null>(null)
+  const [backupRefreshToken, setBackupRefreshToken] = useState(0)
 
   // "Save to DB" in-flight key (persisting an env-sourced setting into the DB).
   const [persistingKey, setPersistingKey] = useState<string | null>(null)
@@ -1261,6 +1268,9 @@ export function ServerSettingsPage() {
       if (Object.keys(updates).some(isSupportChatSettingKey)) {
         notifySettingsChanged()
       }
+      if (Object.keys(updates).some(k => k.startsWith('db_backup_'))) {
+        setBackupRefreshToken(n => n + 1)
+      }
       return null
     } catch (err) {
       let msg = 'Failed to save'
@@ -1365,6 +1375,7 @@ export function ServerSettingsPage() {
       if (key === 'active_server_providers') setServerProvidersDraft(null)
       if (key === 'peer_ai_configs') clearPeerDraft()
       if (key === 'additional_repos') setReposDraft(null)
+      if (key.startsWith('db_backup_')) setBackupRefreshToken(n => n + 1)
       if (key === 'tag_facets') setTagFacetsDraft(null)
       if (key === 'enable_support_chat') {
         setSupportChatEnabling(false)
@@ -2543,6 +2554,7 @@ export function ServerSettingsPage() {
                 <div className="divide-y divide-border-default">
                   {rows.map(renderSettingRowInRow)}
                 </div>
+                {id === 'db_backup' && <DbBackupPanel refreshToken={backupRefreshToken} />}
               </div>
             )
           })}
