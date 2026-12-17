@@ -518,14 +518,14 @@ class TestHealthEndpoint:
                     _gh_release("v4.7.2", "v4.7.2", "n2"),
                     _gh_release("v4.7.1", "v4.7.1", "n1"),
                 ],
-                ["4.7.1", "4.7.2"],
+                ["4.7.2", "4.7.1"],
                 "4.7.2",
             ),
             (
                 "4.7.2",
                 "4.7",
                 [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")],
-                ["4.7.1", "4.7.2"],
+                ["4.7.2", "4.7.1"],
                 "4.7.2",
             ),
             (
@@ -546,35 +546,35 @@ class TestHealthEndpoint:
                 "4.7.0",
                 None,
                 [_gh_release(f"v4.7.{i}") for i in range(17, 0, -1)],
-                [f"4.7.{i}" for i in range(3, 18)],
+                [f"4.7.{i}" for i in range(17, 2, -1)],
                 "4.7.17",
             ),
             (
                 "4.7.0",
                 "4.7.2",  # rollback clamps since down to server
                 [_gh_release("v4.7.2"), _gh_release("v4.7.1")],
-                ["4.7.1", "4.7.2"],
+                ["4.7.2", "4.7.1"],
                 "4.7.2",
             ),
             (
                 "4.7.0",
                 "4.6.0",  # nag mode ignores stale since older than server
                 [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")],
-                ["4.7.1", "4.7.2"],
+                ["4.7.2", "4.7.1"],
                 "4.7.2",
             ),
             (
                 "4.7.2",
                 "4.7.0",  # what's new mode aggregates from since
                 [_gh_release("v4.7.2"), _gh_release("v4.7.1"), _gh_release("v4.7.0")],
-                ["4.7.1", "4.7.2"],
+                ["4.7.2", "4.7.1"],
                 "4.7.2",
             ),
             (
                 "4.7.0",
                 None,
                 [_gh_release("v4.7.1"), _gh_release("v4.7.2")],  # out-of-order
-                ["4.7.1", "4.7.2"],
+                ["4.7.2", "4.7.1"],
                 "4.7.2",
             ),
             (
@@ -616,7 +616,7 @@ class TestHealthEndpoint:
         ]
         with patch.object(main, "_get_app_version", return_value="4.7.0"):
             payload = main._release_payload(releases)
-        entry = payload["releases"][0]
+        entry = payload["releases"][1]
         assert entry["version"] == "4.7.1"
         assert (
             entry["body"],
@@ -660,7 +660,7 @@ class TestHealthEndpoint:
             inst.get.call_args.kwargs["params"]["per_page"] == main._RELEASES_PER_PAGE
         )
         assert [r["version"] for r in first["releases"]] == []
-        assert [r["version"] for r in second["releases"]] == ["4.7.1", "4.7.2"]
+        assert [r["version"] for r in second["releases"]] == ["4.7.2", "4.7.1"]
 
         # 2. Walks past a full page of prereleases to find stable releases
         prerelease_page = [
@@ -679,7 +679,7 @@ class TestHealthEndpoint:
                 _mock_releases_response(stable_page),
             ]
             paged = test_client.get("/api/releases/latest?since=4.7.0").json()
-        assert [r["version"] for r in paged["releases"]] == ["4.7.1", "4.7.2"]
+        assert [r["version"] for r in paged["releases"]] == ["4.7.2", "4.7.1"]
         assert (
             inst.get.call_count == 2
             and inst.get.call_args_list[1].kwargs["params"]["page"] == 2
@@ -700,7 +700,7 @@ class TestHealthEndpoint:
         ):
             _mock_async_client(MockClient, error=httpx.ConnectError("boom"))
             stale_resp = test_client.get("/api/releases/latest?since=4.7.0").json()
-        assert [r["version"] for r in stale_resp["releases"]] == ["4.7.1", "4.7.2"]
+        assert [r["version"] for r in stale_resp["releases"]] == ["4.7.2", "4.7.1"]
 
         with (
             patch.dict(main._release_cache, {}, clear=True),
@@ -822,7 +822,7 @@ class TestHealthEndpoint:
                 for r in test_client.get("/api/releases/latest?since=4.7.0").json()[
                     "releases"
                 ]
-            ] == ["4.7.1", "4.7.2"]
+            ] == ["4.7.2", "4.7.1"]
             mock_time.monotonic.return_value = 4010.0
             assert [
                 r["version"]

@@ -230,7 +230,7 @@ describe('WhatsNewDialog', () => {
   })
 
   describe('aggregated release notes (#341)', () => {
-    it('aggregates entries from every release since the server version, oldest-first, in both modes', async () => {
+    it('aggregates entries from every release since the server version, newest-first, in both modes', async () => {
       // Nag: server on 4.7.0, latest 4.7.2
       mockApiGet.mockResolvedValue(nagAggregated)
       const nag = render(<WhatsNewDialog />)
@@ -242,10 +242,15 @@ describe('WhatsNewDialog', () => {
       expect(screen.getByText('SQLite concurrent access')).toBeInTheDocument()
       expect(screen.getByText('v4.7.2')).toBeInTheDocument()
       expect(screen.getByText('Dark theme scrollbars')).toBeInTheDocument()
-      // Oldest group first
-      const groups = screen.getAllByText(/^v4\.7\.[12]$/)
-      expect(groups[0]).toHaveTextContent('v4.7.1')
-      expect(groups[1]).toHaveTextContent('v4.7.2')
+      // Newest group first
+      const nagGroups = screen.getAllByText(/^v4\.7\.[12]$/)
+      expect(nagGroups[0]).toHaveTextContent('v4.7.2')
+      expect(nagGroups[1]).toHaveTextContent('v4.7.1')
+      // Full-notes link points at the newest release
+      expect(screen.getByText('View full release notes →')).toHaveAttribute(
+        'href',
+        nagAggregated.releases[0].html_url,
+      )
       // Nag subtitle still names the latest + running version
       expect(screen.getByText(/version 4\.7\.2 — your server runs 4\.7\.0/i)).toBeInTheDocument()
       nag.unmount()
@@ -259,6 +264,13 @@ describe('WhatsNewDialog', () => {
       })
       expect(screen.getByText('SQLite concurrent access')).toBeInTheDocument()
       expect(screen.getByText('Dark theme scrollbars')).toBeInTheDocument()
+      const whatsNewGroups = screen.getAllByText(/^v4\.7\.[12]$/)
+      expect(whatsNewGroups[0]).toHaveTextContent('v4.7.2')
+      expect(whatsNewGroups[1]).toHaveTextContent('v4.7.1')
+      expect(screen.getByText('View full release notes →')).toHaveAttribute(
+        'href',
+        nagAggregated.releases[0].html_url,
+      )
     })
 
     it('persists the baseline on payload processing: keeps the since value used, writes server_version when fresh', async () => {
@@ -321,8 +333,8 @@ describe('WhatsNewDialog', () => {
       mockApiGet.mockResolvedValue({
         ...whatsNewAggregated,
         releases: [
-          { ...whatsNewAggregated.releases[0], body: null as unknown as string },
-          whatsNewAggregated.releases[1],
+          whatsNewAggregated.releases[0],
+          { ...whatsNewAggregated.releases[1], body: null as unknown as string },
         ],
       })
       render(<WhatsNewDialog />)
@@ -437,18 +449,18 @@ const nagAggregated = {
   running_latest: false,
   releases: [
     {
-      version: '4.7.1',
-      name: 'v4.7.1',
-      body: '- **SQLite concurrent access** — Enable WAL mode (#12)',
-      published_at: '2026-05-28T00:00:00Z',
-      html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.1',
-    },
-    {
       version: '4.7.2',
       name: 'v4.7.2',
       body: '- **Dark theme scrollbars** — Add global scrollbar CSS (#13)',
       published_at: '2026-06-01T00:00:00Z',
       html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.2',
+    },
+    {
+      version: '4.7.1',
+      name: 'v4.7.1',
+      body: '- **SQLite concurrent access** — Enable WAL mode (#12)',
+      published_at: '2026-05-28T00:00:00Z',
+      html_url: 'https://github.com/myk-org/rootcoz/releases/tag/v4.7.1',
     },
   ],
 }
