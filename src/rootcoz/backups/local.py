@@ -49,6 +49,23 @@ _ORPHAN_PROBE_RE = re.compile(r"^\.rootcoz-probe-[0-9a-f]{16}\.tmp$")
 # concurrent cleanup_abandoned() calls never unlink a live write or probe.
 _active_staging_lock = threading.Lock()
 _active_staging_files: set[tuple[int, int, str]] = set()
+
+
+def _try_flock_exclusive(fd: int) -> bool:
+    """Attempt a non-blocking exclusive advisory flock on *fd*; return False if busy."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX platforms
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return False
+        raise
+    return True
+
+
 _DIR_OPEN_FLAGS = (
     os.O_RDONLY
     | getattr(os, "O_DIRECTORY", 0)
@@ -387,13 +404,14 @@ class LocalBackupDestination(BackupDestination):
                     reason="not_writable",
                 ) from exc
             try:
+                _try_flock_exclusive(probe_fd)
                 os.write(probe_fd, b"rootcoz-probe\n")
                 os.fsync(probe_fd)
+                with contextlib.suppress(OSError):
+                    os.unlink(probe_name, dir_fd=dir_fd)
             finally:
                 with contextlib.suppress(OSError):
                     os.close(probe_fd)
-                with contextlib.suppress(OSError):
-                    os.unlink(probe_name, dir_fd=dir_fd)
 
             entries = self._list_from_dir_fd(dir_fd)
             total_bytes = sum(e.size_bytes for e in entries)
@@ -438,6 +456,7 @@ class LocalBackupDestination(BackupDestination):
                 ) from exc
 
             try:
+                _try_flock_exclusive(part_fd)
                 with (
                     archive_path.open("rb") as src_fh,
                     os.fdopen(part_fd, "wb") as dst_fh,
@@ -447,6 +466,58 @@ class LocalBackupDestination(BackupDestination):
                         dst_fh.write(chunk)
                     dst_fh.flush()
                     os.fsync(dst_fh.fileno())
+
+                    # Atomic no-clobber publish while still holding the flock on
+                    # part_fd so another server process cannot reclaim part_name
+                    # between fsync and publication.
+                    try:
+                        os.link(
+                            part_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                        )
+                        published = True
+                        with contextlib.suppress(OSError):
+                            os.unlink(part_name, dir_fd=dir_fd)
+                    except FileExistsError as exc:
+                        raise BackupDestinationError(
+                            f"Backup archive already exists: {filename}",
+                            reason="filename_exists",
+                        ) from exc
+                    except OSError as exc:
+                        if exc.errno in (
+                            errno.EPERM,
+                            errno.EOPNOTSUPP,
+                            errno.ENOSYS,
+                            errno.EXDEV,
+                        ):
+                            try:
+                                os.lstat(filename, dir_fd=dir_fd)
+                            except FileNotFoundError:
+                                pass
+                            else:
+                                raise BackupDestinationError(
+                                    f"Backup archive already exists: {filename}",
+                                    reason="filename_exists",
+                                ) from None
+                            try:
+                                os.replace(
+                                    part_name,
+                                    filename,
+                                    src_dir_fd=dir_fd,
+                                    dst_dir_fd=dir_fd,
+                                )
+                                published = True
+                            except OSError as rep_exc:
+                                raise BackupDestinationError(
+                                    f"Failed to finalize backup archive atomically: {rep_exc}",
+                                    reason="rename_failed",
+                                ) from rep_exc
+                        else:
+                            raise BackupDestinationError(
+                                f"Failed to finalize backup archive atomically: {exc}",
+                                reason="rename_failed",
+                            ) from exc
+            except BackupDestinationError:
+                raise
             except OSError as exc:
                 raise BackupDestinationError(
                     f"Failed while writing backup archive: {exc}",
@@ -456,51 +527,6 @@ class LocalBackupDestination(BackupDestination):
                 if part_fd >= 0:
                     with contextlib.suppress(OSError):
                         os.close(part_fd)
-
-            # Atomic no-clobber publish via hard link + unlink so two backups in
-            # the same UTC second never silently overwrite an existing archive.
-            try:
-                os.link(part_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                published = True
-                with contextlib.suppress(OSError):
-                    os.unlink(part_name, dir_fd=dir_fd)
-            except FileExistsError as exc:
-                raise BackupDestinationError(
-                    f"Backup archive already exists: {filename}",
-                    reason="filename_exists",
-                ) from exc
-            except OSError as exc:
-                if exc.errno in (
-                    errno.EPERM,
-                    errno.EOPNOTSUPP,
-                    errno.ENOSYS,
-                    errno.EXDEV,
-                ):
-                    # Filesystem does not support hard links: guard with lstat then atomic replace.
-                    try:
-                        os.lstat(filename, dir_fd=dir_fd)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise BackupDestinationError(
-                            f"Backup archive already exists: {filename}",
-                            reason="filename_exists",
-                        ) from None
-                    try:
-                        os.replace(
-                            part_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
-                        )
-                        published = True
-                    except OSError as rep_exc:
-                        raise BackupDestinationError(
-                            f"Failed to finalize backup archive atomically: {rep_exc}",
-                            reason="rename_failed",
-                        ) from rep_exc
-                else:
-                    raise BackupDestinationError(
-                        f"Failed to finalize backup archive atomically: {exc}",
-                        reason="rename_failed",
-                    ) from exc
 
             with contextlib.suppress(OSError):
                 os.fsync(dir_fd)
@@ -549,27 +575,42 @@ class LocalBackupDestination(BackupDestination):
                     if active_key in _active_staging_files:
                         continue
                 try:
-                    st = os.lstat(name, dir_fd=dir_fd)
+                    cand_fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
                 except FileNotFoundError:
                     continue
                 except OSError:
                     continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                with _active_staging_lock:
-                    if active_key in _active_staging_files:
+                try:
+                    st = os.fstat(cand_fd)
+                    if not stat.S_ISREG(st.st_mode):
                         continue
-                    try:
-                        os.unlink(name, dir_fd=dir_fd)
-                        removed += 1
-                    except FileNotFoundError:
+                    # Acquire non-blocking exclusive flock so a staging file held
+                    # open by another live server process is never unlinked.
+                    if not _try_flock_exclusive(cand_fd):
                         continue
-                    except OSError as exc:
-                        logger.warning(
-                            "Failed to remove orphaned backup staging file %s: %s",
-                            name,
-                            exc,
-                        )
+                    with _active_staging_lock:
+                        if active_key in _active_staging_files:
+                            continue
+                        try:
+                            cur_st = os.lstat(name, dir_fd=dir_fd)
+                        except OSError:
+                            continue
+                        if (cur_st.st_dev, cur_st.st_ino) != (st.st_dev, st.st_ino):
+                            continue
+                        try:
+                            os.unlink(name, dir_fd=dir_fd)
+                            removed += 1
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            logger.warning(
+                                "Failed to remove orphaned backup staging file %s: %s",
+                                name,
+                                exc,
+                            )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(cand_fd)
             if removed:
                 logger.info(
                     "Backup destination '%s': reclaimed %d abandoned staging/probe file(s)",

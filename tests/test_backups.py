@@ -262,29 +262,42 @@ def test_local_destination_cleanup_abandoned_reclaims_orphans_and_skips_active(
     active_part = (
         backup_dir / ".rootcoz-results-20260417T030000Z.db.gz.aabbccddeeff.part"
     )
-    for f in (orphan_part1, orphan_part2, orphan_probe, active_part):
+    peer_locked_part = (
+        backup_dir / ".rootcoz-results-20260417T030001Z.db.gz.1122334455aa.part"
+    )
+    for f in (orphan_part1, orphan_part2, orphan_probe, active_part, peer_locked_part):
         f.write_bytes(b"partial")
+
+    import fcntl
 
     dir_st = backup_dir.stat()
     active_key = (dir_st.st_dev, dir_st.st_ino, active_part.name)
     with local_mod._active_staging_lock:
         local_mod._active_staging_files.add(active_key)
-    try:
-        dest = LocalBackupDestination(str(backup_dir))
-        removed = dest.cleanup_abandoned()
-    finally:
-        with local_mod._active_staging_lock:
-            local_mod._active_staging_files.discard(active_key)
+    with peer_locked_part.open("rb") as peer_fh:
+        fcntl.flock(peer_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            dest = LocalBackupDestination(str(backup_dir))
+            removed = dest.cleanup_abandoned()
+        finally:
+            with local_mod._active_staging_lock:
+                local_mod._active_staging_files.discard(active_key)
 
     assert removed == 3
     assert not orphan_part1.exists()
     assert not orphan_part2.exists()
     assert not orphan_probe.exists()
     assert active_part.exists()
+    assert peer_locked_part.exists()
     assert completed.exists()
     assert unrelated.exists()
     assert orphan_symlink.is_symlink()
     assert link_target.exists()
+
+    # Once both active tracking and peer flock are released, cleanup reclaims both leftover files.
+    assert dest.cleanup_abandoned() == 2
+    assert not peer_locked_part.exists()
+    assert not active_part.exists()
 
 
 @pytest.mark.asyncio
@@ -404,6 +417,50 @@ async def test_reclaim_abandoned_destination_files_startup_and_schedule_rearm(
         minutes_cfg
     )
     assert persisted["next_run_at"] == "2026-04-17T10:02:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_retries_reclaim_after_transient_failure(
+    backup_db: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, backup_dir = backup_db
+    cfg = Settings(
+        db_backup_schedule_enabled=True,
+        db_backup_destination="local",
+        db_backup_dir=str(backup_dir),
+        db_backup_schedule_mode="hourly",
+        db_backup_interval_hours=6,
+    )
+    monkeypatch.setattr("rootcoz.backups.scheduler.get_settings", lambda: cfg)
+
+    outcomes = iter([None, 1, 0])
+    reclaim_calls = 0
+
+    async def _fake_reclaim(**kwargs: Any) -> int | None:
+        nonlocal reclaim_calls
+        reclaim_calls += 1
+        return next(outcomes)
+
+    monkeypatch.setattr(
+        "rootcoz.backups.scheduler.reclaim_abandoned_destination_files", _fake_reclaim
+    )
+
+    sleeps = 0
+
+    async def _fake_sleep(_s: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps >= 3:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_backup_scheduler(
+            poll_seconds=15.0,
+            sleep=_fake_sleep,
+            now_fn=lambda: datetime(2026, 4, 17, 10, 0, tzinfo=UTC),
+        )
+    # Tick 1 failed (None -> NOT cached), Tick 2 succeeded (1 -> cached), Tick 3 skipped!
+    assert reclaim_calls == 2
 
 
 # ---------------------------------------------------------------------------

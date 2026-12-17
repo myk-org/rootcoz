@@ -790,12 +790,14 @@ async def reclaim_abandoned_destination_files(
     *,
     settings: Settings | None = None,
     db_path: Path | None = None,
-) -> int:
+) -> int | None:
     """Non-blocking startup/re-init reclaim of orphaned destination staging files.
 
     Runs ``destination.cleanup_abandoned()`` through the bounded destination-I/O
     executor with a hard timeout and swallows errors so a missing or wedged
-    destination can never stall startup or ``/api/health``.
+    destination can never stall startup or ``/api/health``. Returns the count of
+    removed files on success, or ``None`` if reclaim failed or was skipped so
+    callers can retry on a later tick.
     """
     cfg = settings if settings is not None else get_settings()
     target_db = db_path if db_path is not None else storage.current_db_path()
@@ -807,7 +809,7 @@ async def reclaim_abandoned_destination_files(
         )
         dest.validate_config()
     except BackupConfigError, BackupDestinationError, OSError, sqlite3.Error:
-        return 0
+        return None
 
     try:
         return await run_destination_io(
@@ -825,7 +827,7 @@ async def reclaim_abandoned_destination_files(
             dest_name,
             exc,
         )
-        return 0
+        return None
 
 
 async def run_backup_scheduler(
@@ -882,8 +884,11 @@ async def run_backup_scheduler(
                     ),
                 )
                 if target_key not in reclaimed_targets:
-                    reclaimed_targets.add(target_key)
-                    await reclaim_abandoned_destination_files(settings=settings)
+                    reclaimed = await reclaim_abandoned_destination_files(
+                        settings=settings
+                    )
+                    if reclaimed is not None:
+                        reclaimed_targets.add(target_key)
 
                 now_utc = now_fn().astimezone(UTC)
                 state = await storage.get_db_backup_state()
