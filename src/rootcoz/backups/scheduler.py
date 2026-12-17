@@ -3,8 +3,9 @@
 Implements two-phase execution:
 1. Build and ``PRAGMA quick_check``-verify the ``.db.gz`` archive locally via
    :func:`rootcoz.db_backup.create_compressed_db_backup` (and its single-flight
-   slot), then immediately release the backup slot so slow or wedged mounts
-   never hold a SQLite WAL lock.
+   slot), releasing the slot inside the snapshot worker thread once Phase 1
+   completes so slow or wedged mounts never hold a SQLite WAL lock and
+   cancellation cannot release the slot prematurely.
 2. Store the verified archive through the active :class:`BackupDestination`
    plugin on the dedicated bounded I/O executor with a hard timeout, then prune
    oldest backups **only after** the new backup succeeds.
@@ -13,7 +14,10 @@ Implements two-phase execution:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import sqlite3
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -29,12 +33,14 @@ from rootcoz.backups.base import (
     BackupInProgressError,
     BackupRunResult,
     is_destination_write_in_flight,
+    parse_backup_timestamp,
     parse_schedule_time,
     run_destination_io,
 )
 from rootcoz.backups.registry import get_destination, get_destination_class
 from rootcoz.config import get_settings
 from rootcoz.monitoring import dispatch_alert
+from rootcoz.utils import default_backup_filename
 
 if TYPE_CHECKING:
     from rootcoz.config import Settings
@@ -59,6 +65,19 @@ def _parse_iso_utc(value: str | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
+
+
+def _schedule_signature(settings: Settings) -> str:
+    return json.dumps(
+        {
+            "mode": (settings.db_backup_schedule_mode or "daily").strip().lower(),
+            "interval_hours": int(settings.db_backup_interval_hours),
+            "interval_days": int(settings.db_backup_interval_days),
+            "weekday": (settings.db_backup_schedule_weekday or "sun").strip().lower(),
+            "time": (settings.db_backup_schedule_time or "02:00").strip(),
+        },
+        sort_keys=True,
+    )
 
 
 def compute_next_run(
@@ -88,9 +107,6 @@ def compute_next_run(
         interval_hours = max(1, int(settings.db_backup_interval_hours))
         if last_dt is not None:
             return last_dt + timedelta(hours=interval_hours)
-        # Deterministic wall-clock boundary on the N-hour UTC grid so repeated
-        # status queries stay stable and the first run does not fire instantly
-        # while the operator is still finishing settings edits.
         epoch_hour = int(now_utc.timestamp() // 3600)
         next_epoch_hour = ((epoch_hour // interval_hours) + 1) * interval_hours
         return datetime.fromtimestamp(next_epoch_hour * 3600, tz=UTC)
@@ -177,6 +193,37 @@ async def _dispatch_backup_alert(
         logger.debug("Backup Web Push notification failed", exc_info=True)
 
 
+async def _store_without_clobber(
+    destination: Any,
+    archive_path: Path,
+    base_filename: str,
+    *,
+    timeout_seconds: float,
+) -> Any:
+    """Store *archive_path* using *base_filename*, advancing +1s if a same-second file exists."""
+    candidate = base_filename
+    base_dt = parse_backup_timestamp(base_filename) or datetime.now(UTC)
+    for offset in range(5):
+        if offset > 0:
+            candidate = default_backup_filename(base_dt + timedelta(seconds=offset))
+        try:
+            return await run_destination_io(
+                destination.store,
+                archive_path,
+                candidate,
+                timeout=timeout_seconds,
+                is_write=True,
+            )
+        except BackupDestinationError as exc:
+            if exc.reason == "filename_exists" and offset < 4:
+                continue
+            raise
+    raise BackupDestinationError(
+        "Unable to allocate unique backup filename after retries",
+        reason="filename_exists",
+    )
+
+
 async def run_backup_once(
     *,
     trigger: Literal["scheduled", "manual"],
@@ -191,8 +238,7 @@ async def run_backup_once(
     Raises :class:`BackupInProgressError` on overlapping manual triggers;
     overlapping scheduled triggers return a ``skipped`` :class:`BackupRunResult`.
     All other failures persist state, update failure counters, dispatch a
-    failure alert on transition, and return a ``failure`` result (the caller
-    can inspect ``result.status`` / ``result.error_reason``).
+    failure alert on transition, and return a ``failure`` result.
     """
     cfg = settings if settings is not None else get_settings()
     target_db = db_path if db_path is not None else storage.current_db_path()
@@ -239,12 +285,27 @@ async def run_backup_once(
 
         prior_state = await storage.get_db_backup_state()
         was_alerting = bool(prior_state.get("alert_firing"))
+        installation_id = await storage.ensure_db_backup_installation_id()
         timeout_seconds = float(cfg.db_backup_io_timeout_seconds)
 
         async def _finish_failure(error_msg: str, error_reason: str) -> BackupRunResult:
-            finished_iso = now_fn().astimezone(UTC).isoformat()
+            finished_dt = now_fn().astimezone(UTC)
+            finished_iso = finished_dt.isoformat()
             duration = time.monotonic() - started_mono
             should_alert = not was_alerting
+            next_due = (
+                compute_next_run(
+                    cfg,
+                    now=finished_dt,
+                    last_scheduled_run_at=(
+                        finished_dt
+                        if trigger == "scheduled"
+                        else prior_state.get("last_scheduled_run_at")
+                    ),
+                )
+                if cfg.db_backup_schedule_enabled
+                else None
+            )
             await storage.record_db_backup_run(
                 trigger=trigger,
                 destination=dest_name,
@@ -255,6 +316,8 @@ async def run_backup_once(
                 error=error_msg,
                 error_reason=error_reason,
                 alert_firing=True,
+                next_run_at=next_due.isoformat() if next_due is not None else None,
+                schedule_signature=_schedule_signature(cfg),
             )
             if should_alert:
                 await _dispatch_backup_alert(
@@ -286,9 +349,14 @@ async def run_backup_once(
                 error_reason=error_reason,
             )
 
-        # Validate destination config BEFORE acquiring the SQLite backup slot.
+        # Pure syntax validation BEFORE acquiring the SQLite backup slot (zero I/O).
         try:
-            destination = get_destination(dest_name, cfg, db_path=target_db)
+            destination = get_destination(
+                dest_name,
+                cfg,
+                db_path=target_db,
+                installation_id=installation_id,
+            )
             destination.validate_config()
         except (BackupConfigError, BackupDestinationError) as exc:
             logger.warning(
@@ -299,6 +367,9 @@ async def run_backup_once(
             return await _finish_failure(str(exc), exc.reason)
 
         # Phase 1: create & PRAGMA quick_check-verify compressed local snapshot.
+        # Release the single-flight slot inside the worker thread's own finally
+        # block so coroutine cancellation can never release the slot while a
+        # snapshot thread is still executing.
         if not db_backup.try_acquire_backup_slot():
             if trigger == "manual":
                 raise BackupInProgressError(
@@ -318,11 +389,32 @@ async def run_backup_once(
                 error_reason="backup_in_progress",
             )
 
+        cancel_event = threading.Event()
+        handoff_lock = threading.Lock()
+        cancelled_before_handoff = False
+
+        def _phase1_snapshot() -> db_backup.DatabaseBackupArtifact:
+            try:
+                created = db_backup.create_compressed_db_backup(
+                    target_db, cancel_event=cancel_event
+                )
+            finally:
+                db_backup.release_backup_slot()
+            with handoff_lock:
+                if cancelled_before_handoff or cancel_event.is_set():
+                    with contextlib.suppress(OSError):
+                        created.cleanup()
+                    raise db_backup.BackupCancelledError("Database backup cancelled")
+            return created
+
         artifact: db_backup.DatabaseBackupArtifact | None = None
         try:
-            artifact = await asyncio.to_thread(
-                db_backup.create_compressed_db_backup, target_db
-            )
+            artifact = await asyncio.to_thread(_phase1_snapshot)
+        except asyncio.CancelledError:
+            with handoff_lock:
+                cancelled_before_handoff = True
+            cancel_event.set()
+            raise
         except (
             db_backup.BackupSourceMissingError,
             db_backup.BackupIntegrityError,
@@ -346,19 +438,14 @@ async def run_backup_once(
             )
             logger.warning("Database backup Phase 1 snapshot failed: %s", exc)
             return await _finish_failure(str(exc), reason)
-        finally:
-            # Release the SQLite single-flight slot BEFORE Phase 2 I/O so a slow
-            # or wedged destination mount never blocks SQLite or on-demand exports.
-            db_backup.release_backup_slot()
 
         # Phase 2: deliver verified archive to destination plugin, then prune.
         try:
-            stored_entry = await run_destination_io(
-                destination.store,
+            stored_entry = await _store_without_clobber(
+                destination,
                 artifact.archive_path,
                 artifact.filename,
-                timeout=timeout_seconds,
-                is_write=True,
+                timeout_seconds=timeout_seconds,
             )
 
             # Prune oldest backups ONLY after the new backup succeeded.
@@ -371,7 +458,6 @@ async def run_backup_once(
                     timeout=timeout_seconds,
                 )
                 keep_count = max(1, int(cfg.db_backup_retention_count))
-                # Never prune the archive we just wrote even under clock skew.
                 kept: list[Any] = []
                 to_delete: list[Any] = []
                 for entry in all_entries:
@@ -421,8 +507,22 @@ async def run_backup_once(
                     list_exc,
                 )
 
-            finished_iso = now_fn().astimezone(UTC).isoformat()
+            finished_dt = now_fn().astimezone(UTC)
+            finished_iso = finished_dt.isoformat()
             duration = time.monotonic() - started_mono
+            next_due = (
+                compute_next_run(
+                    cfg,
+                    now=finished_dt,
+                    last_scheduled_run_at=(
+                        finished_dt
+                        if trigger == "scheduled"
+                        else prior_state.get("last_scheduled_run_at")
+                    ),
+                )
+                if cfg.db_backup_schedule_enabled
+                else None
+            )
             await storage.record_db_backup_run(
                 trigger=trigger,
                 destination=dest_name,
@@ -437,6 +537,8 @@ async def run_backup_once(
                 stored_count=stored_count,
                 stored_bytes=stored_bytes,
                 alert_firing=False,
+                next_run_at=next_due.isoformat() if next_due is not None else None,
+                schedule_signature=_schedule_signature(cfg),
             )
 
             if was_alerting:
@@ -521,7 +623,7 @@ async def build_backup_status(
     now: datetime | None = None,
     include_recent_runs: bool = True,
 ) -> dict[str, Any]:
-    """Assemble the complete backup schedule + last-run status payload (never does destination I/O)."""
+    """Assemble the complete backup schedule + last-run status payload (zero destination I/O)."""
     cfg = settings if settings is not None else get_settings()
     target_db = db_path if db_path is not None else storage.current_db_path()
     state = await storage.get_db_backup_state()
@@ -539,11 +641,19 @@ async def build_backup_status(
         config_error = str(exc)
 
     now_utc = (now or datetime.now(UTC)).astimezone(UTC)
-    next_dt = compute_next_run(
-        cfg,
-        now=now_utc,
-        last_scheduled_run_at=state.get("last_scheduled_run_at"),
-    )
+    sig = _schedule_signature(cfg)
+    if not cfg.db_backup_schedule_enabled:
+        next_dt = None
+    elif state.get("last_scheduled_run_at") is not None:
+        next_dt = compute_next_run(
+            cfg,
+            now=now_utc,
+            last_scheduled_run_at=state.get("last_scheduled_run_at"),
+        )
+    elif state.get("next_run_at") and state.get("schedule_signature") == sig:
+        next_dt = _parse_iso_utc(state.get("next_run_at"))
+    else:
+        next_dt = compute_next_run(cfg, now=now_utc, last_scheduled_run_at=None)
 
     payload: dict[str, Any] = {
         "enabled": bool(cfg.db_backup_schedule_enabled),
@@ -675,13 +785,10 @@ async def run_backup_scheduler(
 ) -> None:
     """Background loop that checks settings every *poll_seconds* and runs due backups.
 
-    Spawned unconditionally at app startup (just like ``run_health_monitor``) so
-    enabling or reconfiguring scheduled backups in Server Settings takes effect
-    at runtime with no restart required.
+    Persists armed ``next_run_at`` in SQLite so container restarts before the
+    first scheduled run retain the exact pending deadline.
     """
     was_enabled: bool | None = None
-    armed_signature: tuple[Any, ...] | None = None
-    armed_next_due: datetime | None = None
     logger.debug(
         "DB backup scheduler loop running (settings poll every %.0fs)",
         poll_seconds,
@@ -692,9 +799,11 @@ async def run_backup_scheduler(
             if not settings.db_backup_schedule_enabled:
                 if was_enabled is not False:
                     logger.debug("Scheduled DB backups disabled")
+                    with contextlib.suppress(OSError, sqlite3.Error):
+                        await storage.set_db_backup_next_run(
+                            next_run_at=None, schedule_signature=None
+                        )
                 was_enabled = False
-                armed_signature = None
-                armed_next_due = None
             else:
                 if was_enabled is not True:
                     logger.info(
@@ -706,41 +815,45 @@ async def run_backup_scheduler(
                 now_utc = now_fn().astimezone(UTC)
                 state = await storage.get_db_backup_state()
                 last_scheduled = state.get("last_scheduled_run_at")
-                sig = (
-                    settings.db_backup_schedule_mode,
-                    int(settings.db_backup_interval_hours),
-                    int(settings.db_backup_interval_days),
-                    settings.db_backup_schedule_weekday,
-                    settings.db_backup_schedule_time,
-                )
+                sig = _schedule_signature(settings)
                 if last_scheduled is not None:
-                    armed_signature = None
-                    armed_next_due = None
                     next_due = compute_next_run(
                         settings,
                         now=now_utc,
                         last_scheduled_run_at=last_scheduled,
                     )
+                    next_iso = next_due.isoformat() if next_due is not None else None
+                    if (
+                        state.get("next_run_at") != next_iso
+                        or state.get("schedule_signature") != sig
+                    ):
+                        await storage.set_db_backup_next_run(
+                            next_run_at=next_iso, schedule_signature=sig
+                        )
                 else:
-                    # Before the first scheduled run is persisted, pin the computed
-                    # initial deadline so crossing it triggers rather than rolling
-                    # forward to the following period.
-                    if armed_next_due is None or armed_signature != sig:
-                        armed_signature = sig
-                        armed_next_due = compute_next_run(
+                    persisted_next = (
+                        _parse_iso_utc(state.get("next_run_at"))
+                        if state.get("schedule_signature") == sig
+                        else None
+                    )
+                    if persisted_next is None:
+                        next_due = compute_next_run(
                             settings, now=now_utc, last_scheduled_run_at=None
                         )
-                    next_due = armed_next_due
+                        if next_due is not None:
+                            await storage.set_db_backup_next_run(
+                                next_run_at=next_due.isoformat(),
+                                schedule_signature=sig,
+                            )
+                    else:
+                        next_due = persisted_next
                 if next_due is not None and now_utc >= next_due:
-                    result = await runner(
+                    await runner(
                         trigger="scheduled",
                         actor=storage.AI_SYSTEM_USERNAME,
                         settings=settings,
                         audit_fn=audit_fn,
                     )
-                    if result.status != "skipped":
-                        armed_next_due = None
-                        armed_signature = None
             await sleep(poll_seconds)
         except asyncio.CancelledError:
             raise

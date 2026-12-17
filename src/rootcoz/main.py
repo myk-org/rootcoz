@@ -3810,7 +3810,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # it past the grace period. When everything finished inside the budget
         # this is skipped and the fast path below runs.
         reaper_busy = not reaper_idle()
-        backup_busy = not _backup_threads_idle()
+        backups.shutdown_io_executor()
+        backup_busy = not _backup_threads_idle() or backups.is_destination_io_busy()
         if unfinished or reaper_busy or backup_busy:
             logger.warning(
                 f"Shutdown budget ({SHUTDOWN_DRAIN_SECONDS}s) expired or work is "
@@ -3827,7 +3828,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             os._exit(0)
         _background_tasks.clear()
         _job_tasks.clear()
-        backups.shutdown_io_executor()
         cleanup_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await cleanup_task
@@ -19761,6 +19761,36 @@ def _backup_error_to_http(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=str(exc))
 
 
+async def _audit_backup_file_error(
+    *,
+    action: str,
+    actor: str,
+    verb: str,
+    dest_name: str,
+    filename: str,
+    exc: backups.BackupConfigError
+    | backups.BackupDestinationError
+    | backups.BackupInProgressError,
+    request: Request,
+) -> HTTPException:
+    """Record a failure audit row for stored backup download/delete and map to HTTPException."""
+    await record_audit(
+        action=action,
+        actor=actor,
+        message=f"Admin '{actor}' failed to {verb} stored DB backup '{filename}' ({exc.reason})",
+        target_type="database",
+        target_id=filename,
+        outcome="failure",
+        details={
+            "destination": dest_name,
+            "filename": filename,
+            "reason": exc.reason,
+        },
+        request=request,
+    )
+    return _backup_error_to_http(exc)
+
+
 @app.get(
     "/api/admin/db-backup/destinations",
     operation_id="listDbBackupDestinations",
@@ -19817,9 +19847,14 @@ async def test_db_backup_destination(
     overrides: dict[str, Any] = {}
     if payload and payload.db_backup_dir is not None:
         overrides["db_backup_dir"] = payload.db_backup_dir
+    installation_id = await storage.ensure_db_backup_installation_id()
     try:
         dest = backups.get_destination(
-            dest_name, settings, db_path=db_path, overrides=overrides or None
+            dest_name,
+            settings,
+            db_path=db_path,
+            overrides=overrides or None,
+            installation_id=installation_id,
         )
         result = await backups.run_destination_io(
             dest.probe,
@@ -19977,8 +20012,11 @@ async def list_stored_db_backups(request: Request) -> dict[str, Any]:
     )
     settings = get_settings()
     dest_name = (settings.db_backup_destination or "local").strip().lower()
+    installation_id = await storage.ensure_db_backup_installation_id()
     try:
-        dest = backups.get_destination(dest_name, settings, db_path=db_path)
+        dest = backups.get_destination(
+            dest_name, settings, db_path=db_path, installation_id=installation_id
+        )
         dest.validate_config()
     except backups.BackupConfigError as exc:
         return {
@@ -19995,7 +20033,11 @@ async def list_stored_db_backups(request: Request) -> dict[str, Any]:
             dest.list_backups,
             timeout=float(settings.db_backup_io_timeout_seconds),
         )
-    except (backups.BackupDestinationError, backups.BackupInProgressError) as exc:
+    except (
+        backups.BackupConfigError,
+        backups.BackupDestinationError,
+        backups.BackupInProgressError,
+    ) as exc:
         raise _backup_error_to_http(exc) from exc
 
     total_bytes = sum(entry.size_bytes for entry in entries)
@@ -20051,8 +20093,11 @@ async def download_stored_db_backup(request: Request, filename: str) -> Response
     settings = get_settings()
     dest_name = (settings.db_backup_destination or "local").strip().lower()
     timeout_seconds = float(settings.db_backup_io_timeout_seconds)
+    installation_id = await storage.ensure_db_backup_installation_id()
     try:
-        dest = backups.get_destination(dest_name, settings, db_path=db_path)
+        dest = backups.get_destination(
+            dest_name, settings, db_path=db_path, installation_id=installation_id
+        )
         stream, entry = await backups.run_destination_io(
             dest.open_backup,
             filename,
@@ -20063,38 +20108,20 @@ async def download_stored_db_backup(request: Request, filename: str) -> Response
         backups.BackupDestinationError,
         backups.BackupInProgressError,
     ) as exc:
-        await record_audit(
+        raise await _audit_backup_file_error(
             action="admin.db_backup_download",
             actor=actor,
-            message=f"Admin '{actor}' failed to download stored DB backup '{filename}' ({exc.reason})",
-            target_type="database",
-            target_id=filename,
-            outcome="failure",
-            details={
-                "destination": dest_name,
-                "filename": filename,
-                "reason": exc.reason,
-            },
+            verb="download",
+            dest_name=dest_name,
+            filename=filename,
+            exc=exc,
             request=request,
-        )
-        raise _backup_error_to_http(exc) from exc
-
-    await record_audit(
-        action="admin.db_backup_download",
-        actor=actor,
-        message=f"Admin '{actor}' downloaded stored DB backup '{entry.filename}' ({entry.size_bytes} bytes)",
-        target_type="database",
-        target_id=entry.filename,
-        outcome="success",
-        details={
-            "destination": dest.name,
-            "filename": entry.filename,
-            "size_bytes": entry.size_bytes,
-        },
-        request=request,
-    )
+        ) from exc
 
     async def _stream_chunks() -> AsyncIterator[bytes]:
+        bytes_sent = 0
+        stream_ok = False
+        failure_reason = "stream_interrupted"
         try:
             while True:
                 chunk = await backups.run_destination_io(
@@ -20103,11 +20130,44 @@ async def download_stored_db_backup(request: Request, filename: str) -> Response
                     timeout=timeout_seconds,
                 )
                 if not chunk:
+                    stream_ok = bytes_sent == entry.size_bytes
+                    if not stream_ok:
+                        failure_reason = "size_mismatch"
                     break
+                bytes_sent += len(chunk)
                 yield chunk
+        except backups.BackupDestinationError as exc:
+            failure_reason = exc.reason
+            raise
         finally:
             with contextlib.suppress(Exception):
                 stream.close()
+            with anyio.CancelScope(shield=True):
+                try:
+                    await record_audit(
+                        action="admin.db_backup_download",
+                        actor=actor,
+                        message=(
+                            f"Admin '{actor}' downloaded stored DB backup '{entry.filename}' ({bytes_sent} bytes)"
+                            if stream_ok
+                            else f"Admin '{actor}' stored DB backup download '{entry.filename}' failed ({failure_reason})"
+                        ),
+                        target_type="database",
+                        target_id=entry.filename,
+                        outcome="success" if stream_ok else "failure",
+                        details={
+                            "destination": dest.name,
+                            "filename": entry.filename,
+                            "size_bytes": entry.size_bytes,
+                            "bytes_sent": bytes_sent,
+                            **({} if stream_ok else {"reason": failure_reason}),
+                        },
+                        request=request,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Stored DB backup download audit failed", exc_info=True
+                    )
 
     return StreamingResponse(
         _stream_chunks(),
@@ -20149,8 +20209,11 @@ async def delete_stored_db_backup(request: Request, filename: str) -> dict[str, 
     settings = get_settings()
     dest_name = (settings.db_backup_destination or "local").strip().lower()
     timeout_seconds = float(settings.db_backup_io_timeout_seconds)
+    installation_id = await storage.ensure_db_backup_installation_id()
     try:
-        dest = backups.get_destination(dest_name, settings, db_path=db_path)
+        dest = backups.get_destination(
+            dest_name, settings, db_path=db_path, installation_id=installation_id
+        )
         await backups.run_destination_io(
             dest.delete_backup,
             filename,
@@ -20161,21 +20224,15 @@ async def delete_stored_db_backup(request: Request, filename: str) -> dict[str, 
         backups.BackupDestinationError,
         backups.BackupInProgressError,
     ) as exc:
-        await record_audit(
+        raise await _audit_backup_file_error(
             action="admin.db_backup_delete",
             actor=actor,
-            message=f"Admin '{actor}' failed to delete stored DB backup '{filename}' ({exc.reason})",
-            target_type="database",
-            target_id=filename,
-            outcome="failure",
-            details={
-                "destination": dest_name,
-                "filename": filename,
-                "reason": exc.reason,
-            },
+            verb="delete",
+            dest_name=dest_name,
+            filename=filename,
+            exc=exc,
             request=request,
-        )
-        raise _backup_error_to_http(exc) from exc
+        ) from exc
 
     # Best-effort refresh of cached stored_count / stored_bytes.
     with contextlib.suppress(Exception):

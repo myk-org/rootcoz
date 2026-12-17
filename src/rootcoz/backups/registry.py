@@ -42,6 +42,21 @@ def backup_destination_names(
     return tuple(cls.name for cls in classes)
 
 
+def normalize_backup_destination(
+    value: object, *, allow_empty_default: bool = False
+) -> str:
+    """Single-source validator/normalizer for ``db_backup_destination``."""
+    cleaned = str(value).strip().lower() if value is not None else ""
+    if not cleaned and allow_empty_default:
+        return "local"
+    known = backup_destination_names()
+    if cleaned not in known:
+        raise ValueError(
+            f"db_backup_destination must be one of {', '.join(known)} (got {value!r})"
+        )
+    return cleaned
+
+
 def backup_destination_settings(
     destinations: Sequence[type[BackupDestination]] | None = None,
 ) -> tuple[str, ...]:
@@ -66,18 +81,6 @@ def backup_destination_sensitive_settings(
     )
 
 
-def backup_destination_restart_required_settings(
-    destinations: Sequence[type[BackupDestination]] | None = None,
-) -> frozenset[str]:
-    """Return restart-required Settings field names declared by backup destinations."""
-    classes = BACKUP_DESTINATION_CLASSES if destinations is None else destinations
-    return frozenset(
-        field_name
-        for cls in classes
-        for field_name in getattr(cls, "restart_required_settings", ())
-    )
-
-
 def get_destination_class(name: str) -> type[BackupDestination] | None:
     """Look up a destination plugin class by machine name (case-insensitive)."""
     cleaned = (name or "").strip().lower()
@@ -90,6 +93,7 @@ def get_destination(
     *,
     db_path: Path | None = None,
     overrides: dict[str, Any] | None = None,
+    installation_id: str | None = None,
 ) -> BackupDestination:
     """Instantiate a registered destination plugin or raise :class:`BackupConfigError`."""
     cls = get_destination_class(name)
@@ -99,7 +103,12 @@ def get_destination(
             f"Unknown backup destination {name!r} (known: {known})",
             reason="unknown_destination",
         )
-    return cls.from_settings(settings, db_path=db_path, overrides=overrides)
+    return cls.from_settings(
+        settings,
+        db_path=db_path,
+        overrides=overrides,
+        installation_id=installation_id,
+    )
 
 
 def list_destinations(
@@ -107,7 +116,10 @@ def list_destinations(
     *,
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return discovery metadata and current configuration readiness for every plugin."""
+    """Return discovery metadata and syntax configuration readiness for every plugin.
+
+    Pure (zero destination I/O) so it never blocks the asyncio event loop.
+    """
     items: list[dict[str, Any]] = []
     for cls in BACKUP_DESTINATION_CLASSES:
         instance = cls.from_settings(settings, db_path=db_path)
@@ -115,7 +127,7 @@ def list_destinations(
         config_error: str | None = None
         try:
             instance.validate_config()
-        except (BackupConfigError, BackupDestinationError, OSError) as exc:
+        except (BackupConfigError, BackupDestinationError) as exc:
             configured = False
             config_error = str(exc)
         items.append(

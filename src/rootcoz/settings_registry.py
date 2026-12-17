@@ -48,11 +48,15 @@ from rootcoz.backups import (
     BACKUP_DESTINATION_CLASSES,
     SCHEDULE_MODES,
     SCHEDULE_WEEKDAYS,
+    BackupConfigError,
     BackupDestination,
-    backup_destination_names,
     backup_destination_sensitive_settings,
     backup_destination_settings,
-    parse_schedule_time,
+    get_destination,
+    normalize_backup_destination,
+    normalize_schedule_mode,
+    normalize_schedule_time,
+    normalize_schedule_weekday,
     validate_local_backup_dir_syntax,
 )
 from rootcoz.config import (
@@ -2199,36 +2203,25 @@ async def normalize_enumerated_value(
             )
         return site, None
     if key == "db_backup_destination":
-        dest_name = str(value).strip().lower()
-        known = backup_destination_names()
-        if dest_name not in known:
-            return value, (
-                f"db_backup_destination: unknown destination {value!r} "
-                f"(known: {', '.join(known)})"
-            )
-        return dest_name, None
-    if key == "db_backup_schedule_mode":
-        mode = str(value).strip().lower()
-        if mode not in SCHEDULE_MODES:
-            return value, (
-                f"db_backup_schedule_mode: must be one of {', '.join(SCHEDULE_MODES)}"
-            )
-        return mode, None
-    if key == "db_backup_schedule_weekday":
-        weekday = str(value).strip().lower()
-        if weekday not in SCHEDULE_WEEKDAYS:
-            return value, (
-                "db_backup_schedule_weekday: must be one of "
-                f"{', '.join(SCHEDULE_WEEKDAYS)}"
-            )
-        return weekday, None
-    if key == "db_backup_schedule_time":
-        cleaned = str(value).strip()
         try:
-            parse_schedule_time(cleaned)
+            return normalize_backup_destination(value), None
         except ValueError as exc:
             return value, str(exc)
-        return cleaned, None
+    if key == "db_backup_schedule_mode":
+        try:
+            return normalize_schedule_mode(value), None
+        except ValueError as exc:
+            return value, str(exc)
+    if key == "db_backup_schedule_weekday":
+        try:
+            return normalize_schedule_weekday(value), None
+        except ValueError as exc:
+            return value, str(exc)
+    if key == "db_backup_schedule_time":
+        try:
+            return normalize_schedule_time(value), None
+        except ValueError as exc:
+            return value, str(exc)
     if key == "db_backup_dir":
         try:
             normalized = validate_local_backup_dir_syntax(str(value))
@@ -2323,6 +2316,53 @@ def _setting_reset_fallback(key: str) -> Any:
         if env_val is not None and (env_val != "" or not isinstance(default_val, bool))
         else default_val
     )
+
+
+_DB_BACKUP_SCHEDULE_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"db_backup_schedule_enabled", "db_backup_destination"}
+    | set(backup_destination_settings())
+)
+
+
+def db_backup_schedule_config_error(
+    effective: Settings,
+    *,
+    touched_keys: frozenset[str] | set[str] | None = None,
+) -> str | None:
+    """Require valid destination configuration whenever scheduled DB backups are enabled.
+
+    Turning ``db_backup_schedule_enabled`` off alone is always allowed so an
+    operator can disable an incomplete schedule.
+    """
+    if (
+        touched_keys is not None
+        and touched_keys == {"db_backup_schedule_enabled"}
+        and not effective.db_backup_schedule_enabled
+    ):
+        return None
+    if not effective.db_backup_schedule_enabled:
+        return None
+    try:
+        dest = get_destination(effective.db_backup_destination, effective)
+        dest.validate_config()
+    except BackupConfigError as exc:
+        return (
+            f"db_backup_schedule_enabled cannot be enabled until destination "
+            f"'{effective.db_backup_destination}' is configured: {exc}"
+        )
+    return None
+
+
+def _db_backup_schedule_validation_error(
+    settings_updates: dict[str, Any],
+) -> str | None:
+    touched = settings_updates.keys() & _DB_BACKUP_SCHEDULE_CONFIG_KEYS
+    if not touched:
+        return None
+    proposed = _effective_proposed_settings(settings_updates)
+    if proposed is None:
+        return None
+    return db_backup_schedule_config_error(proposed, touched_keys=touched)
 
 
 def _support_chat_pair_validation_error(settings_updates: dict[str, Any]) -> str | None:
@@ -2781,6 +2821,11 @@ async def validate_settings_updates(
     ):
         errors.append(pair_error)
 
+    if not errors and (
+        backup_error := _db_backup_schedule_validation_error(settings_updates)
+    ):
+        errors.append(backup_error)
+
     return errors
 
 
@@ -3111,6 +3156,11 @@ async def reset_setting(
             effective_after_reset = validate_effective_setting(
                 {key: _setting_reset_fallback(key)}
             )
+            backup_reset_error = db_backup_schedule_config_error(
+                effective_after_reset, touched_keys={key}
+            )
+            if backup_reset_error:
+                raise HTTPException(status_code=422, detail=backup_reset_error)
             pair_error = support_chat_pairing_error(
                 effective_after_reset, touched_keys={key}
             )

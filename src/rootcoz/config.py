@@ -2359,58 +2359,30 @@ class Settings(BaseSettings):
     @field_validator("db_backup_destination", mode="before")
     @classmethod
     def _validate_db_backup_destination(cls, v: object) -> str:
-        from rootcoz.backups.registry import backup_destination_names
+        from rootcoz.backups.registry import normalize_backup_destination
 
-        cleaned = str(v).strip().lower() if v is not None else ""
-        if not cleaned:
-            return "local"
-        known = backup_destination_names()
-        if cleaned not in known:
-            raise ValueError(
-                f"db_backup_destination must be one of {', '.join(known)} (got {v!r})"
-            )
-        return cleaned
+        return normalize_backup_destination(v, allow_empty_default=True)
 
     @field_validator("db_backup_schedule_mode", mode="before")
     @classmethod
     def _validate_db_backup_schedule_mode(cls, v: object) -> str:
-        from rootcoz.backups.base import SCHEDULE_MODES
+        from rootcoz.backups.base import normalize_schedule_mode
 
-        cleaned = str(v).strip().lower() if v is not None else ""
-        if not cleaned:
-            return "daily"
-        if cleaned not in SCHEDULE_MODES:
-            raise ValueError(
-                "db_backup_schedule_mode must be one of "
-                f"{', '.join(SCHEDULE_MODES)} (got {v!r})"
-            )
-        return cleaned
+        return normalize_schedule_mode(v, allow_empty_default=True)
 
     @field_validator("db_backup_schedule_weekday", mode="before")
     @classmethod
     def _validate_db_backup_schedule_weekday(cls, v: object) -> str:
-        from rootcoz.backups.base import SCHEDULE_WEEKDAYS
+        from rootcoz.backups.base import normalize_schedule_weekday
 
-        cleaned = str(v).strip().lower() if v is not None else ""
-        if not cleaned:
-            return "sun"
-        if cleaned not in SCHEDULE_WEEKDAYS:
-            raise ValueError(
-                "db_backup_schedule_weekday must be one of "
-                f"{', '.join(SCHEDULE_WEEKDAYS)} (got {v!r})"
-            )
-        return cleaned
+        return normalize_schedule_weekday(v, allow_empty_default=True)
 
     @field_validator("db_backup_schedule_time", mode="before")
     @classmethod
     def _validate_db_backup_schedule_time(cls, v: object) -> str:
-        from rootcoz.backups.base import parse_schedule_time
+        from rootcoz.backups.base import normalize_schedule_time
 
-        cleaned = str(v).strip() if v is not None else ""
-        if not cleaned:
-            return "02:00"
-        parse_schedule_time(cleaned)
-        return cleaned
+        return normalize_schedule_time(v, allow_empty_default=True)
 
     @field_validator("db_backup_dir", mode="before")
     @classmethod

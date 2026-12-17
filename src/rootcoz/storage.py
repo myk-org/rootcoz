@@ -3559,6 +3559,9 @@ async def init_db() -> None:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS db_backup_state (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                installation_id TEXT,
+                next_run_at TEXT,
+                schedule_signature TEXT,
                 last_run_at TEXT,
                 last_scheduled_run_at TEXT,
                 last_success_at TEXT,
@@ -3578,6 +3581,21 @@ async def init_db() -> None:
                 alert_firing INTEGER NOT NULL DEFAULT 0
             )
         """)
+        existing_backup_cols = {
+            row[1]
+            for row in await (
+                await db.execute("PRAGMA table_info(db_backup_state)")
+            ).fetchall()
+        }
+        for col_name, col_type in (
+            ("installation_id", "TEXT"),
+            ("next_run_at", "TEXT"),
+            ("schedule_signature", "TEXT"),
+        ):
+            if col_name not in existing_backup_cols:
+                await db.execute(
+                    f"ALTER TABLE db_backup_state ADD COLUMN {col_name} {col_type}"
+                )
         await db.execute("""
             CREATE TABLE IF NOT EXISTS db_backup_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -19236,6 +19254,9 @@ _DB_BACKUP_HISTORY_MAX_ROWS = 50
 
 def _empty_db_backup_state() -> dict[str, Any]:
     return {
+        "installation_id": None,
+        "next_run_at": None,
+        "schedule_signature": None,
         "last_run_at": None,
         "last_scheduled_run_at": None,
         "last_success_at": None,
@@ -19256,13 +19277,59 @@ def _empty_db_backup_state() -> dict[str, Any]:
     }
 
 
+async def ensure_db_backup_installation_id() -> str:
+    """Return this database's persistent backup installation ID, creating it once."""
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT installation_id FROM db_backup_state WHERE id = 1"
+        )
+        row = await cursor.fetchone()
+        if row is not None and row[0]:
+            return str(row[0])
+        new_id = str(uuid.uuid4())
+        await db.execute(
+            """
+            INSERT INTO db_backup_state (id, installation_id)
+            VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                installation_id = COALESCE(db_backup_state.installation_id, excluded.installation_id)
+            """,
+            (new_id,),
+        )
+        await db.commit()
+        cursor = await db.execute(
+            "SELECT installation_id FROM db_backup_state WHERE id = 1"
+        )
+        final_row = await cursor.fetchone()
+        return str(final_row[0]) if final_row and final_row[0] else new_id
+
+
+async def set_db_backup_next_run(
+    *, next_run_at: str | None, schedule_signature: str | None
+) -> None:
+    """Persist the armed next scheduled backup timestamp and schedule signature."""
+    async with _connect_db() as db:
+        await db.execute(
+            """
+            INSERT INTO db_backup_state (id, next_run_at, schedule_signature)
+            VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                next_run_at = excluded.next_run_at,
+                schedule_signature = excluded.schedule_signature
+            """,
+            (next_run_at, schedule_signature),
+        )
+        await db.commit()
+
+
 async def get_db_backup_state() -> dict[str, Any]:
     """Return the persisted singleton scheduled DB backup state row."""
     async with _connect_db() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             """
-            SELECT last_run_at, last_scheduled_run_at, last_success_at,
+            SELECT installation_id, next_run_at, schedule_signature,
+                   last_run_at, last_scheduled_run_at, last_success_at,
                    last_status, last_trigger, last_destination,
                    last_filename, last_size_bytes, last_sha256,
                    last_duration_seconds, last_error, last_error_reason,
@@ -19297,6 +19364,8 @@ async def record_db_backup_run(
     stored_count: int | None = None,
     stored_bytes: int | None = None,
     alert_firing: bool | None = None,
+    next_run_at: str | None = None,
+    schedule_signature: str | None = None,
 ) -> dict[str, Any]:
     """Persist one backup run and atomically update the singleton backup state."""
     async with _connect_db() as db:
@@ -19332,20 +19401,31 @@ async def record_db_backup_run(
             if alert_firing is not None
             else int(bool(prev.get("alert_firing")))
         )
+        persisted_next_run = (
+            next_run_at if schedule_signature is not None else prev.get("next_run_at")
+        )
+        persisted_sig = (
+            schedule_signature
+            if schedule_signature is not None
+            else prev.get("schedule_signature")
+        )
 
         await db.execute(
             """
             INSERT INTO db_backup_state (
-                id, last_run_at, last_scheduled_run_at, last_success_at,
+                id, next_run_at, schedule_signature,
+                last_run_at, last_scheduled_run_at, last_success_at,
                 last_status, last_trigger, last_destination,
                 last_filename, last_size_bytes, last_sha256,
                 last_duration_seconds, last_error, last_error_reason,
                 consecutive_failures, total_failures,
                 stored_count, stored_bytes, alert_firing
             ) VALUES (
-                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             ON CONFLICT(id) DO UPDATE SET
+                next_run_at = excluded.next_run_at,
+                schedule_signature = excluded.schedule_signature,
                 last_run_at = excluded.last_run_at,
                 last_scheduled_run_at = excluded.last_scheduled_run_at,
                 last_success_at = excluded.last_success_at,
@@ -19365,6 +19445,8 @@ async def record_db_backup_run(
                 alert_firing = excluded.alert_firing
             """,
             (
+                persisted_next_run,
+                persisted_sig,
                 finished_at,
                 last_scheduled_run_at,
                 last_success_at,

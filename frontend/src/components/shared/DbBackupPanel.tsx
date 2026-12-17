@@ -67,6 +67,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
   const [fileActionError, setFileActionError] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
+  const refreshGenRef = useRef(0)
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -75,6 +76,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
   }, [])
 
   const refresh = useCallback(async (silent = false) => {
+    const gen = ++refreshGenRef.current
     if (!silent) setLoading(true)
     setLoadError(null)
     try {
@@ -82,14 +84,14 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
         api.get<DbBackupStatus>('/api/admin/db-backup/status'),
         api.get<DbBackupFilesResponse>('/api/admin/db-backup/files'),
       ])
-      if (!mountedRef.current) return
+      if (!mountedRef.current || gen !== refreshGenRef.current) return
       setStatus(nextStatus)
       setFilesData(nextFiles)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || gen !== refreshGenRef.current) return
       setLoadError(extractApiDetail(err) ?? 'Failed to load backup status')
     } finally {
-      if (mountedRef.current && !silent) setLoading(false)
+      if (mountedRef.current && gen === refreshGenRef.current && !silent) setLoading(false)
     }
   }, [])
 

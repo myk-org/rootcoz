@@ -42,13 +42,15 @@ WEEKDAY_TO_INDEX: dict[str, int] = {
 #: Strict ``HH:MM`` 24-hour UTC time-of-day pattern.
 SCHEDULE_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
-# Dedicated bounded executor for destination I/O (separate from asyncio's default
-# pool so a wedged hard-mounted NFS syscall can never starve /api/health, UI,
-# chat, analyses, or SQLite operations).
-_IO_MAX_WORKERS = 2
+# Separate bounded executors for destination writes vs reads/probes/downloads so
+# an active upload cannot starve concurrent reads or chunked downloads, while a
+# wedged hard-mounted NFS syscall still stays isolated from asyncio's default pool.
+_WRITE_MAX_WORKERS = 1
+_READ_MAX_WORKERS = 4
 _io_lock = threading.Lock()
-_io_executor: concurrent.futures.ThreadPoolExecutor | None = None
-_io_in_flight_count = 0
+_write_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_read_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_read_in_flight_count = 0
 _write_in_flight = False
 
 
@@ -115,6 +117,42 @@ def parse_schedule_time(value: str) -> tuple[int, int]:
         )
     hour_str, minute_str = cleaned.split(":", 1)
     return int(hour_str), int(minute_str)
+
+
+def normalize_schedule_mode(value: object, *, allow_empty_default: bool = False) -> str:
+    """Single-source validator/normalizer for ``db_backup_schedule_mode``."""
+    cleaned = str(value).strip().lower() if value is not None else ""
+    if not cleaned and allow_empty_default:
+        return "daily"
+    if cleaned not in SCHEDULE_MODES:
+        raise ValueError(
+            f"db_backup_schedule_mode must be one of {', '.join(SCHEDULE_MODES)} (got {value!r})"
+        )
+    return cleaned
+
+
+def normalize_schedule_weekday(
+    value: object, *, allow_empty_default: bool = False
+) -> str:
+    """Single-source validator/normalizer for ``db_backup_schedule_weekday``."""
+    cleaned = str(value).strip().lower() if value is not None else ""
+    if not cleaned and allow_empty_default:
+        return "sun"
+    if cleaned not in SCHEDULE_WEEKDAYS:
+        raise ValueError(
+            "db_backup_schedule_weekday must be one of "
+            f"{', '.join(SCHEDULE_WEEKDAYS)} (got {value!r})"
+        )
+    return cleaned
+
+
+def normalize_schedule_time(value: object, *, allow_empty_default: bool = False) -> str:
+    """Single-source validator/normalizer for ``db_backup_schedule_time``."""
+    cleaned = str(value).strip() if value is not None else ""
+    if not cleaned and allow_empty_default:
+        return "02:00"
+    parse_schedule_time(cleaned)
+    return cleaned
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +239,10 @@ class BackupDestination(ABC):
 
     Subclasses declare their configuration fields via class attributes so
     ``settings_registry.py`` derives Server Settings metadata automatically.
+    ``validate_config()`` MUST remain pure (no filesystem or network I/O) so it
+    can be called safely on the event loop; I/O validation belongs inside
+    ``probe()``, ``store()``, ``list_backups()``, ``open_backup()``, and
+    ``delete_backup()``.
     """
 
     name: ClassVar[str] = ""
@@ -217,12 +259,13 @@ class BackupDestination(ABC):
         *,
         db_path: Path | None = None,
         overrides: dict[str, Any] | None = None,
+        installation_id: str | None = None,
     ) -> BackupDestination:
         """Build a destination instance from effective *settings* and optional *overrides*."""
 
     @abstractmethod
     def validate_config(self) -> None:
-        """Validate configuration synchronously; raise :class:`BackupConfigError` if invalid."""
+        """Validate configuration syntax purely (zero I/O); raise :class:`BackupConfigError` if invalid."""
 
     @abstractmethod
     def probe(self) -> BackupProbeResult:
@@ -230,7 +273,7 @@ class BackupDestination(ABC):
 
     @abstractmethod
     def store(self, archive_path: Path, filename: str) -> BackupEntry:
-        """Store verified *archive_path* under *filename* atomically."""
+        """Store verified *archive_path* under *filename* atomically without clobbering."""
 
     @abstractmethod
     def list_backups(self) -> list[BackupEntry]:
@@ -245,16 +288,26 @@ class BackupDestination(ABC):
         """Delete one RootCoz-owned backup; raise :class:`BackupNotFoundError` if absent."""
 
 
-def _get_io_executor() -> concurrent.futures.ThreadPoolExecutor:
-    """Return the dedicated bounded backup-I/O executor (lazily created)."""
-    global _io_executor
+def _get_write_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _write_executor
     with _io_lock:
-        if _io_executor is None:
-            _io_executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=_IO_MAX_WORKERS,
-                thread_name_prefix="rootcoz-backup-io",
+        if _write_executor is None:
+            _write_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_WRITE_MAX_WORKERS,
+                thread_name_prefix="rootcoz-backup-write",
             )
-        return _io_executor
+        return _write_executor
+
+
+def _get_read_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _read_executor
+    with _io_lock:
+        if _read_executor is None:
+            _read_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_READ_MAX_WORKERS,
+                thread_name_prefix="rootcoz-backup-read",
+            )
+        return _read_executor
 
 
 def is_destination_write_in_flight() -> bool:
@@ -263,20 +316,24 @@ def is_destination_write_in_flight() -> bool:
         return _write_in_flight
 
 
-def is_destination_io_saturated() -> bool:
-    """Return True if all dedicated backup-I/O worker slots are currently occupied."""
+def is_destination_io_busy() -> bool:
+    """Return True if any backup-I/O worker (read or write) is currently running or wedged."""
     with _io_lock:
-        return _io_in_flight_count >= _IO_MAX_WORKERS
+        return _write_in_flight or _read_in_flight_count > 0
 
 
 def shutdown_io_executor() -> None:
-    """Shut down the dedicated backup-I/O executor without blocking on wedged threads."""
-    global _io_executor
+    """Shut down the dedicated backup-I/O executors without blocking on wedged threads."""
+    global _write_executor, _read_executor
     with _io_lock:
-        executor = _io_executor
-        _io_executor = None
-    if executor is not None:
-        executor.shutdown(wait=False, cancel_futures=True)
+        w_exec = _write_executor
+        r_exec = _read_executor
+        _write_executor = None
+        _read_executor = None
+    if w_exec is not None:
+        w_exec.shutdown(wait=False, cancel_futures=True)
+    if r_exec is not None:
+        r_exec.shutdown(wait=False, cancel_futures=True)
 
 
 async def run_destination_io[T](
@@ -286,48 +343,51 @@ async def run_destination_io[T](
     is_write: bool = False,
     **kwargs: Any,
 ) -> T:
-    """Run blocking destination I/O on the dedicated bounded executor with a hard timeout.
+    """Run blocking destination I/O on a dedicated bounded executor with a hard timeout.
 
-    If a previous thread is wedged (for example on a hard-mounted NFS share), the
-    in-flight counters remain held until that thread actually exits so subsequent
-    requests fail fast with :class:`BackupDestinationTimeoutError` instead of
-    exhausting the pool or hanging the asyncio event loop.
+    Writes and reads use separate bounded pools so an active upload never starves
+    concurrent reads or downloads. If a previous thread is wedged (for example on
+    a hard-mounted NFS share), the in-flight counters remain held until that thread
+    actually exits so subsequent requests fail fast without hanging the event loop.
     """
-    global _io_in_flight_count, _write_in_flight
+    global _read_in_flight_count, _write_in_flight
 
     with _io_lock:
-        if is_write and _write_in_flight:
-            raise BackupInProgressError(
-                "A previous backup destination write is still in progress or timed out.",
-                reason="write_in_flight",
-            )
-        if _io_in_flight_count >= _IO_MAX_WORKERS:
-            raise BackupDestinationTimeoutError(
-                "Backup destination I/O workers are busy (previous operation still in flight).",
-                reason="io_saturated",
-            )
-        _io_in_flight_count += 1
         if is_write:
+            if _write_in_flight:
+                raise BackupInProgressError(
+                    "A previous backup destination write is still in progress or timed out.",
+                    reason="write_in_flight",
+                )
             _write_in_flight = True
+        else:
+            if _read_in_flight_count >= _READ_MAX_WORKERS:
+                raise BackupDestinationTimeoutError(
+                    "Backup destination read workers are busy (previous operation still in flight).",
+                    reason="io_saturated",
+                )
+            _read_in_flight_count += 1
 
     def _wrapped() -> T:
-        global _io_in_flight_count, _write_in_flight
+        global _read_in_flight_count, _write_in_flight
         try:
             return func(*args, **kwargs)
         finally:
             with _io_lock:
-                _io_in_flight_count = max(0, _io_in_flight_count - 1)
                 if is_write:
                     _write_in_flight = False
+                else:
+                    _read_in_flight_count = max(0, _read_in_flight_count - 1)
 
-    executor = _get_io_executor()
+    executor = _get_write_executor() if is_write else _get_read_executor()
     try:
         future = executor.submit(_wrapped)
     except Exception:
         with _io_lock:
-            _io_in_flight_count = max(0, _io_in_flight_count - 1)
             if is_write:
                 _write_in_flight = False
+            else:
+                _read_in_flight_count = max(0, _read_in_flight_count - 1)
         raise
 
     try:

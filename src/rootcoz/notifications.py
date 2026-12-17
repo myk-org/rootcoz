@@ -541,7 +541,16 @@ async def send_admin_alert_notifications(
             ],
             return_exceptions=True,
         )
-        stale_endpoints = [r for r in results if isinstance(r, str)]
+        stale_endpoints: list[str] = []
+        for sub, res in zip(subscriptions, results, strict=False):
+            if isinstance(res, BaseException):
+                logger.warning(
+                    "send_admin_alert_notifications: delivery failed for %s: %s",
+                    sub.get("username", "<unknown>"),
+                    res,
+                )
+            elif isinstance(res, str):
+                stale_endpoints.append(res)
         if stale_endpoints:
             await delete_stale_push_subscriptions(stale_endpoints)
     except Exception:  # best-effort dispatch; never propagate

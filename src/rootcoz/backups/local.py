@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 logger = get_child_logger(__name__)
 
 _COPY_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+_OWNER_MARKER_FILENAME = ".rootcoz-backup-owner"
 _DIR_OPEN_FLAGS = (
     os.O_RDONLY
     | getattr(os, "O_DIRECTORY", 0)
@@ -52,7 +53,7 @@ _FILE_WRITE_EXCL_FLAGS = (
 
 
 def validate_local_backup_dir_syntax(raw_path: str) -> str:
-    """Validate syntax of a configured local backup directory path (without touching disk).
+    """Validate syntax of a configured local backup directory path (zero filesystem I/O).
 
     Returns the normalized path string (stripped; trailing slash trimmed except
     for root). Empty string is returned as ``""`` so callers that allow an unset
@@ -78,9 +79,7 @@ def validate_local_backup_dir_syntax(raw_path: str) -> str:
             "db_backup_dir must not contain '..' path traversal components",
             reason="path_traversal",
         )
-    # Normalize redundant slashes without resolving symlinks (we check lstat later).
-    normalized = os.path.normpath(cleaned)
-    return normalized
+    return os.path.normpath(cleaned)
 
 
 class LocalBackupDestination(BackupDestination):
@@ -92,9 +91,16 @@ class LocalBackupDestination(BackupDestination):
     sensitive_settings: ClassVar[tuple[str, ...]] = ()
     restart_required_settings: ClassVar[tuple[str, ...]] = ()
 
-    def __init__(self, backup_dir: str, *, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        backup_dir: str,
+        *,
+        db_path: Path | None = None,
+        installation_id: str | None = None,
+    ) -> None:
         self.raw_backup_dir = (backup_dir or "").strip()
         self.db_path = db_path
+        self.installation_id = (installation_id or "").strip() or None
 
     @classmethod
     def from_settings(
@@ -103,6 +109,7 @@ class LocalBackupDestination(BackupDestination):
         *,
         db_path: Path | None = None,
         overrides: dict[str, Any] | None = None,
+        installation_id: str | None = None,
     ) -> LocalBackupDestination:
         raw_dir = settings.db_backup_dir
         if (
@@ -111,7 +118,11 @@ class LocalBackupDestination(BackupDestination):
             and overrides["db_backup_dir"] is not None
         ):
             raw_dir = str(overrides["db_backup_dir"])
-        return cls(backup_dir=raw_dir, db_path=db_path)
+        return cls(
+            backup_dir=raw_dir,
+            db_path=db_path,
+            installation_id=installation_id,
+        )
 
     def _target_path(self) -> Path:
         normalized = validate_local_backup_dir_syntax(self.raw_backup_dir)
@@ -122,108 +133,210 @@ class LocalBackupDestination(BackupDestination):
             )
         return Path(normalized)
 
-    def _reject_live_db_target(self, target: Path) -> None:
+    def validate_config(self) -> None:
+        """Pure syntax validation only (never performs filesystem syscalls)."""
+        target = self._target_path()
+        if self.db_path is not None and os.path.normpath(
+            str(target)
+        ) == os.path.normpath(str(self.db_path)):
+            raise BackupConfigError(
+                "db_backup_dir must not point to the live SQLite database file",
+                reason="live_db_target",
+            )
+
+    def _check_not_live_db_fd(self, dir_fd: int) -> None:
+        """Verify opened *dir_fd* is not the live SQLite DB inode (runs on I/O worker)."""
         if self.db_path is None:
             return
-        db_candidates = {self.db_path}
-        with contextlib.suppress(OSError):
-            db_candidates.add(self.db_path.resolve())
-        for candidate in db_candidates:
-            if target == candidate:
-                raise BackupConfigError(
-                    "db_backup_dir must not point to the live SQLite database file",
-                    reason="live_db_target",
-                )
         try:
-            if (
-                target.exists()
-                and self.db_path.exists()
-                and os.path.samefile(target, self.db_path)
-            ):
-                raise BackupConfigError(
-                    "db_backup_dir must not point to the live SQLite database file",
-                    reason="live_db_target",
-                )
+            db_st = os.lstat(self.db_path)
+            dir_st = os.fstat(dir_fd)
         except OSError:
-            pass
-
-    def validate_config(self) -> None:
-        target = self._target_path()
-        self._reject_live_db_target(target)
-        try:
-            st = os.lstat(target)
-        except FileNotFoundError:
-            # Directory does not exist yet — allowed; store/probe will create it.
             return
-        except OSError as exc:
-            raise BackupDestinationError(
-                f"Cannot inspect backup directory: {exc}",
-                reason="stat_failed",
-            ) from exc
-
-        if stat.S_ISLNK(st.st_mode):
+        if (dir_st.st_dev, dir_st.st_ino) == (db_st.st_dev, db_st.st_ino):
             raise BackupConfigError(
-                "db_backup_dir must not be a symlink",
-                reason="symlink_target",
-            )
-        if not stat.S_ISDIR(st.st_mode):
-            raise BackupConfigError(
-                "db_backup_dir exists but is not a directory",
-                reason="not_a_directory",
+                "db_backup_dir must not point to the live SQLite database file",
+                reason="live_db_target",
             )
 
-    def _open_dir_fd(self, *, create: bool) -> int | None:
-        """Open the validated target directory with ``O_DIRECTORY | O_NOFOLLOW``.
+    def _verify_or_claim_owner(self, dir_fd: int, *, allow_claim: bool) -> None:
+        """Ensure *dir_fd* is not owned by a different RootCoz installation.
 
-        Returns ``None`` when ``create=False`` and the directory does not exist.
+        When ``installation_id`` is set, writes ``.rootcoz-backup-owner`` once on
+        first probe/store so two installations sharing a filesystem cannot delete
+        or expose each other's archives while preserving the canonical filename
+        pattern.
         """
-        self.validate_config()
-        target = self._target_path()
-        if create:
+        if not self.installation_id:
+            return
+        try:
+            marker_fd = os.open(_OWNER_MARKER_FILENAME, _FILE_READ_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if not allow_claim:
+                return
             try:
-                os.makedirs(target, mode=0o750, exist_ok=True)
+                claim_fd = os.open(
+                    _OWNER_MARKER_FILENAME,
+                    _FILE_WRITE_EXCL_FLAGS,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except FileExistsError:
+                # Race: another call claimed it first — re-verify.
+                self._verify_or_claim_owner(dir_fd, allow_claim=False)
+                return
             except OSError as exc:
                 raise BackupDestinationError(
-                    f"Failed to create backup directory: {exc}",
-                    reason="mkdir_failed",
+                    f"Failed to write backup ownership marker: {exc}",
+                    reason="not_writable",
                 ) from exc
-        try:
-            dir_fd = os.open(target, _DIR_OPEN_FLAGS)
-        except FileNotFoundError:
-            if not create:
-                return None
-            raise BackupDestinationError(
-                "Backup directory disappeared before open",
-                reason="dir_missing",
-            ) from None
+            try:
+                os.write(claim_fd, (self.installation_id + "\n").encode("utf-8"))
+                os.fsync(claim_fd)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(claim_fd)
+            return
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise BackupConfigError(
-                    "db_backup_dir must not be a symlink",
+                    "Backup directory ownership marker must not be a symlink",
                     reason="symlink_target",
                 ) from exc
-            if exc.errno == errno.ENOTDIR:
-                raise BackupConfigError(
-                    "db_backup_dir exists but is not a directory",
-                    reason="not_a_directory",
-                ) from exc
             raise BackupDestinationError(
-                f"Cannot open backup directory: {exc}",
+                f"Cannot read backup directory ownership marker: {exc}",
                 reason="open_dir_failed",
             ) from exc
 
         try:
-            st = os.fstat(dir_fd)
+            st = os.fstat(marker_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BackupConfigError(
+                    "Backup directory ownership marker is not a regular file",
+                    reason="directory_owner_mismatch",
+                )
+            with os.fdopen(marker_fd, "r", encoding="utf-8") as fh:
+                marker_fd = -1
+                recorded = fh.read(256).strip()
+        finally:
+            if marker_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(marker_fd)
+
+        if recorded and recorded != self.installation_id:
+            raise BackupConfigError(
+                "Backup directory is owned by another RootCoz installation; "
+                "configure a dedicated directory per installation",
+                reason="directory_owner_mismatch",
+            )
+
+    def _open_dir_fd(self, *, create: bool) -> int | None:
+        """Open the target directory component-by-component with ``O_DIRECTORY | O_NOFOLLOW``.
+
+        Walking from ``/`` without following symlinks on any component ensures
+        neither the target directory nor any ancestor can be redirected via a
+        symlink. Returns ``None`` when ``create=False`` and any component is absent.
+        """
+        self.validate_config()
+        target = self._target_path()
+        parts = [p for p in target.parts if p not in ("", "/")]
+
+        try:
+            cur_fd = os.open("/", _DIR_OPEN_FLAGS)
+        except OSError as exc:
+            raise BackupDestinationError(
+                f"Cannot open root directory: {exc}",
+                reason="open_dir_failed",
+            ) from exc
+
+        try:
+            for idx, part in enumerate(parts):
+                is_leaf = idx == len(parts) - 1
+                try:
+                    next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    if not create:
+                        return None
+                    try:
+                        os.mkdir(part, 0o750, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                    except OSError as mk_exc:
+                        raise BackupDestinationError(
+                            f"Failed to create backup directory: {mk_exc}",
+                            reason="mkdir_failed",
+                        ) from mk_exc
+                    try:
+                        next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                    except OSError as open_exc:
+                        if open_exc.errno == errno.ELOOP:
+                            raise BackupConfigError(
+                                "db_backup_dir must not traverse or target a symlink",
+                                reason="symlink_target",
+                            ) from open_exc
+                        if open_exc.errno == errno.ENOTDIR:
+                            raise BackupConfigError(
+                                "db_backup_dir exists but is not a directory",
+                                reason="not_a_directory",
+                            ) from open_exc
+                        raise BackupDestinationError(
+                            f"Cannot open backup directory: {open_exc}",
+                            reason="open_dir_failed",
+                        ) from open_exc
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise BackupConfigError(
+                            "db_backup_dir must not traverse or target a symlink",
+                            reason="symlink_target",
+                        ) from exc
+                    if exc.errno == errno.ENOTDIR:
+                        # POSIX allows open(symlink, O_DIRECTORY | O_NOFOLLOW) to
+                        # return either ELOOP or ENOTDIR depending on kernel/fs.
+                        try:
+                            part_st = os.lstat(part, dir_fd=cur_fd)
+                        except OSError:
+                            part_st = None
+                        if part_st is not None and stat.S_ISLNK(part_st.st_mode):
+                            raise BackupConfigError(
+                                "db_backup_dir must not traverse or target a symlink",
+                                reason="symlink_target",
+                            ) from exc
+                        # If the leaf matches the live DB file, surface the specific reason.
+                        if is_leaf and self.db_path is not None:
+                            try:
+                                if os.path.samefile(target, self.db_path):
+                                    raise BackupConfigError(
+                                        "db_backup_dir must not point to the live SQLite database file",
+                                        reason="live_db_target",
+                                    ) from exc
+                            except OSError:
+                                pass
+                        raise BackupConfigError(
+                            "db_backup_dir exists but is not a directory",
+                            reason="not_a_directory",
+                        ) from exc
+                    raise BackupDestinationError(
+                        f"Cannot open backup directory: {exc}",
+                        reason="open_dir_failed",
+                    ) from exc
+
+                os.close(cur_fd)
+                cur_fd = next_fd
+
+            st = os.fstat(cur_fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise BackupConfigError(
                     "db_backup_dir is not a directory",
                     reason="not_a_directory",
                 )
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(dir_fd)
-            raise
-        return dir_fd
+            self._check_not_live_db_fd(cur_fd)
+            result_fd = cur_fd
+            cur_fd = -1
+            return result_fd
+        finally:
+            if cur_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(cur_fd)
 
     def _entry_from_stat(self, filename: str, st: os.stat_result) -> BackupEntry:
         parsed_ts = parse_backup_timestamp(filename)
@@ -244,6 +357,7 @@ class LocalBackupDestination(BackupDestination):
         assert dir_fd is not None
         probe_name = f".rootcoz-probe-{secrets.token_hex(8)}.tmp"
         try:
+            self._verify_or_claim_owner(dir_fd, allow_claim=False)
             try:
                 probe_fd = os.open(
                     probe_name, _FILE_WRITE_EXCL_FLAGS, 0o600, dir_fd=dir_fd
@@ -285,8 +399,9 @@ class LocalBackupDestination(BackupDestination):
         dir_fd = self._open_dir_fd(create=True)
         assert dir_fd is not None
         part_name = f".{filename}.{secrets.token_hex(6)}.part"
-        replaced = False
+        published = False
         try:
+            self._verify_or_claim_owner(dir_fd, allow_claim=True)
             try:
                 part_fd = os.open(
                     part_name, _FILE_WRITE_EXCL_FLAGS, 0o600, dir_fd=dir_fd
@@ -317,14 +432,50 @@ class LocalBackupDestination(BackupDestination):
                     with contextlib.suppress(OSError):
                         os.close(part_fd)
 
+            # Atomic no-clobber publish via hard link + unlink so two backups in
+            # the same UTC second never silently overwrite an existing archive.
             try:
-                os.replace(part_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                replaced = True
-            except OSError as exc:
+                os.link(part_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                published = True
+                with contextlib.suppress(OSError):
+                    os.unlink(part_name, dir_fd=dir_fd)
+            except FileExistsError as exc:
                 raise BackupDestinationError(
-                    f"Failed to finalize backup archive atomically: {exc}",
-                    reason="rename_failed",
+                    f"Backup archive already exists: {filename}",
+                    reason="filename_exists",
                 ) from exc
+            except OSError as exc:
+                if exc.errno in (
+                    errno.EPERM,
+                    errno.EOPNOTSUPP,
+                    errno.ENOSYS,
+                    errno.EXDEV,
+                ):
+                    # Filesystem does not support hard links: guard with lstat then atomic replace.
+                    try:
+                        os.lstat(filename, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise BackupDestinationError(
+                            f"Backup archive already exists: {filename}",
+                            reason="filename_exists",
+                        ) from None
+                    try:
+                        os.replace(
+                            part_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                        )
+                        published = True
+                    except OSError as rep_exc:
+                        raise BackupDestinationError(
+                            f"Failed to finalize backup archive atomically: {rep_exc}",
+                            reason="rename_failed",
+                        ) from rep_exc
+                else:
+                    raise BackupDestinationError(
+                        f"Failed to finalize backup archive atomically: {exc}",
+                        reason="rename_failed",
+                    ) from exc
 
             with contextlib.suppress(OSError):
                 os.fsync(dir_fd)
@@ -332,7 +483,7 @@ class LocalBackupDestination(BackupDestination):
             st = os.lstat(filename, dir_fd=dir_fd)
             return self._entry_from_stat(filename, st)
         finally:
-            if not replaced:
+            if not published:
                 with contextlib.suppress(OSError):
                     os.unlink(part_name, dir_fd=dir_fd)
             with contextlib.suppress(OSError):
@@ -359,7 +510,6 @@ class LocalBackupDestination(BackupDestination):
                 continue
             entries.append(self._entry_from_stat(name, st))
 
-        # Filenames embed YYYYMMDDTHHMMSSZ so reverse lexicographical order is newest-first.
         entries.sort(key=lambda e: e.filename, reverse=True)
         return entries
 
@@ -368,6 +518,7 @@ class LocalBackupDestination(BackupDestination):
         if dir_fd is None:
             return []
         try:
+            self._verify_or_claim_owner(dir_fd, allow_claim=False)
             return self._list_from_dir_fd(dir_fd)
         finally:
             with contextlib.suppress(OSError):
@@ -386,6 +537,7 @@ class LocalBackupDestination(BackupDestination):
                 reason="not_found",
             )
         try:
+            self._verify_or_claim_owner(dir_fd, allow_claim=False)
             try:
                 file_fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=dir_fd)
             except FileNotFoundError:
@@ -436,6 +588,7 @@ class LocalBackupDestination(BackupDestination):
                 reason="not_found",
             )
         try:
+            self._verify_or_claim_owner(dir_fd, allow_claim=False)
             try:
                 st = os.lstat(filename, dir_fd=dir_fd)
             except FileNotFoundError:

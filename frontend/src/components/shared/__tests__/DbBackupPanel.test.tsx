@@ -188,7 +188,7 @@ describe('DbBackupPanel', () => {
       screen.getByRole('button', { name: 'Delete rootcoz-results-20260417T020000Z.db.gz' }),
     )
     await waitFor(() => {
-      expect(screen.getByText('Delete stored backup?')).toBeInTheDocument()
+      expect(screen.getByRole('alertdialog')).toBeInTheDocument()
     })
 
     fireEvent.click(screen.getByRole('button', { name: /^Delete$/i }))

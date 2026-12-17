@@ -113,26 +113,66 @@ def test_validate_local_backup_dir_syntax(raw_path: str, valid: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_local_destination_rejects_symlink_file_and_live_db(tmp_path: Path) -> None:
+def test_local_destination_rejects_symlink_parent_file_owner_and_live_db(
+    tmp_path: Path,
+) -> None:
     db_file = tmp_path / "results.db"
     db_file.write_bytes(b"sqlite")
     real_dir = tmp_path / "real_backups"
     real_dir.mkdir()
     symlink_dir = tmp_path / "link_backups"
     symlink_dir.symlink_to(real_dir)
+    parent_link_child = symlink_dir / "nested"
     regular_file = tmp_path / "not_a_dir"
     regular_file.write_text("hi")
 
+    # Syntax-only validation rejects empty & lexical live DB without touching disk.
     for bad_path, expected_reason in [
         ("", "missing_backup_dir"),
         (str(db_file), "live_db_target"),
-        (str(symlink_dir), "symlink_target"),
-        (str(regular_file), "not_a_directory"),
     ]:
         dest = LocalBackupDestination(bad_path, db_path=db_file)
         with pytest.raises(BackupConfigError) as exc_info:
             dest.validate_config()
         assert exc_info.value.reason == expected_reason
+
+    # Filesystem checks (symlinks, parent symlinks, non-dir) run during I/O ops.
+    for bad_path, expected_reason in [
+        (str(symlink_dir), "symlink_target"),
+        (str(parent_link_child), "symlink_target"),
+        (str(regular_file), "not_a_directory"),
+    ]:
+        dest = LocalBackupDestination(bad_path, db_path=db_file)
+        dest.validate_config()  # pure syntax check does not touch disk
+        with pytest.raises(BackupConfigError) as exc_info:
+            dest.probe()
+        assert exc_info.value.reason == expected_reason
+
+    # Directory owned by another installation is refused across list/open/delete/store.
+    shared_dir = tmp_path / "owned_dir"
+    shared_dir.mkdir()
+    src_archive = tmp_path / "staged.db.gz"
+    src_archive.write_bytes(gzip.compress(b"data"))
+    inst_a = LocalBackupDestination(str(shared_dir), installation_id="install-a")
+    inst_b = LocalBackupDestination(str(shared_dir), installation_id="install-b")
+    fname = "rootcoz-results-20260417T030000Z.db.gz"
+    inst_a.store(src_archive, fname)
+
+    for op in (
+        lambda: inst_b.probe(),
+        lambda: inst_b.list_backups(),
+        lambda: inst_b.open_backup(fname),
+        lambda: inst_b.delete_backup(fname),
+        lambda: inst_b.store(src_archive, "rootcoz-results-20260417T030001Z.db.gz"),
+    ):
+        with pytest.raises(BackupConfigError) as exc_info:
+            op()
+        assert exc_info.value.reason == "directory_owner_mismatch"
+
+    # Same-second store refuses overwrite (no-clobber).
+    with pytest.raises(backups.BackupDestinationError) as exc_info:
+        inst_a.store(src_archive, fname)
+    assert exc_info.value.reason == "filename_exists"
 
 
 def test_local_destination_probe_store_list_open_delete_and_scoping(
@@ -210,13 +250,15 @@ async def test_run_destination_io_times_out_without_blocking_event_loop() -> Non
         with pytest.raises(BackupDestinationTimeoutError) as exc_info:
             await run_destination_io(_wedged_write, timeout=0.05, is_write=True)
         assert exc_info.value.reason == "io_timeout"
+        assert backups.is_destination_io_busy() is True
 
-        # Overlapping write fails fast while the wedged thread is still blocked.
+        # Overlapping write fails fast while the wedged thread is still blocked,
+        # while reads on the separate read executor still succeed!
         with pytest.raises(BackupInProgressError):
             await run_destination_io(lambda: "second", timeout=1.0, is_write=True)
+        assert await run_destination_io(lambda: "read-ok", timeout=1.0) == "read-ok"
     finally:
         gate.set()
-        # Allow worker thread to exit cleanly.
         await asyncio.sleep(0.05)
 
 
@@ -239,6 +281,7 @@ def test_registry_derives_plugin_settings_declaratively() -> None:
             *,
             db_path: Path | None = None,
             overrides: dict[str, Any] | None = None,
+            installation_id: str | None = None,
         ):
             return cls()
 
@@ -636,6 +679,15 @@ def test_db_backup_api_full_lifecycle_metrics_and_audit(
     assert del_resp.status_code == 200
     assert del_resp.json()["deleted"] is True
     assert not (backup_dir / filename).exists()
+
+    # Enabling schedule without db_backup_dir is rejected (400 from PUT /api/admin/settings).
+    bad_enable = client.put(
+        "/api/admin/settings",
+        headers=_admin_headers(),
+        json={"settings": {"db_backup_schedule_enabled": "true", "db_backup_dir": ""}},
+    )
+    assert bad_enable.status_code == 400
+    assert "db_backup_dir" in str(bad_enable.json().get("detail", ""))
 
     # Audit events exist for test, run, download, delete
     audit_resp = client.get("/api/admin/audit", headers=_admin_headers())
