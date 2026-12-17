@@ -831,9 +831,21 @@ def admin_db_backup_status_cmd(json_output: bool = _JSON_OPTION) -> None:
     )
     if data.get("destination_config_error"):
         typer.echo(f"Destination error: {data['destination_config_error']}")
+    mode = data.get("schedule_mode")
+    cadence_detail = (
+        f"every {data.get('interval_minutes')}m"
+        if mode == "minutes"
+        else f"every {data.get('interval_hours')}h"
+        if mode == "hourly"
+        else f"every {data.get('interval_days')}d at {data.get('schedule_time')} UTC"
+        if mode == "daily"
+        else f"{data.get('schedule_weekday')} at {data.get('schedule_time')} UTC"
+        if mode == "weekly"
+        else str(mode or "unknown")
+    )
     typer.echo(
-        f"Schedule: {data.get('schedule_mode')} "
-        f"(retain {data.get('retention_count')}, next: {data.get('next_run_at') or 'disabled'})"
+        f"Schedule: {mode} ({cadence_detail}, "
+        f"retain {data.get('retention_count')}, next: {data.get('next_run_at') or 'disabled'})"
     )
     typer.echo(
         f"Last run: {data.get('last_status') or 'never'} "

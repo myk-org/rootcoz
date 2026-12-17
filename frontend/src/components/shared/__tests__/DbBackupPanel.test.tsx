@@ -30,6 +30,7 @@ const BASE_STATUS: DbBackupStatus = {
   destination_configured: true,
   destination_config_error: null,
   schedule_mode: 'daily',
+  interval_minutes: 30,
   interval_hours: 6,
   interval_days: 1,
   schedule_weekday: 'sun',

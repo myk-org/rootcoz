@@ -2299,7 +2299,15 @@ class Settings(BaseSettings):
     db_backup_schedule_mode: str = Field(
         default="daily",
         description=(
-            "Structured backup cadence: 'hourly', 'daily', or 'weekly' (UTC)."
+            "Structured backup cadence: 'minutes', 'hourly', 'daily', or 'weekly' (UTC)."
+        ),
+    )
+    db_backup_interval_minutes: int = Field(
+        default=30,
+        ge=1,
+        le=59,
+        description=(
+            "Minutes between scheduled backups when schedule mode is 'minutes' (1-59)."
         ),
     )
     db_backup_interval_hours: int = Field(

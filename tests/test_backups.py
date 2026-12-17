@@ -233,6 +233,179 @@ def test_local_destination_probe_store_list_open_delete_and_scoping(
     assert unrelated.exists()
 
 
+def test_local_destination_cleanup_abandoned_reclaims_orphans_and_skips_active(
+    tmp_path: Path,
+) -> None:
+    from rootcoz.backups import local as local_mod
+
+    backup_dir = tmp_path / "reclaim_dir"
+    backup_dir.mkdir()
+
+    # Completed archive + unrelated file + symlink disguised as orphan must survive.
+    completed = backup_dir / "rootcoz-results-20260417T020000Z.db.gz"
+    completed.write_bytes(gzip.compress(b"valid-archive"))
+    unrelated = backup_dir / "notes.txt"
+    unrelated.write_text("keep")
+    link_target = tmp_path / "external.txt"
+    link_target.write_text("do-not-unlink")
+    orphan_symlink = backup_dir / ".rootcoz-probe-abcdef0123456789.tmp"
+    orphan_symlink.symlink_to(link_target)
+
+    # Genuine orphaned staging files (plain + suffixed timestamp + probe tmp).
+    orphan_part1 = (
+        backup_dir / ".rootcoz-results-20260417T010000Z.db.gz.0123456789ab.part"
+    )
+    orphan_part2 = (
+        backup_dir / ".rootcoz-results-20260417T010001Z-a1b2c3.db.gz.fedcba987654.part"
+    )
+    orphan_probe = backup_dir / ".rootcoz-probe-0123456789abcdef.tmp"
+    active_part = (
+        backup_dir / ".rootcoz-results-20260417T030000Z.db.gz.aabbccddeeff.part"
+    )
+    for f in (orphan_part1, orphan_part2, orphan_probe, active_part):
+        f.write_bytes(b"partial")
+
+    dir_st = backup_dir.stat()
+    active_key = (dir_st.st_dev, dir_st.st_ino, active_part.name)
+    with local_mod._active_staging_lock:
+        local_mod._active_staging_files.add(active_key)
+    try:
+        dest = LocalBackupDestination(str(backup_dir))
+        removed = dest.cleanup_abandoned()
+    finally:
+        with local_mod._active_staging_lock:
+            local_mod._active_staging_files.discard(active_key)
+
+    assert removed == 3
+    assert not orphan_part1.exists()
+    assert not orphan_part2.exists()
+    assert not orphan_probe.exists()
+    assert active_part.exists()
+    assert completed.exists()
+    assert unrelated.exists()
+    assert orphan_symlink.is_symlink()
+    assert link_target.exists()
+
+
+@pytest.mark.asyncio
+async def test_reclaim_abandoned_destination_files_startup_and_schedule_rearm(
+    backup_db: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path, backup_dir = backup_db
+    backup_dir.mkdir(parents=True)
+    orphan = backup_dir / ".rootcoz-results-20260417T000000Z.db.gz.112233445566.part"
+    orphan.write_bytes(b"sigkill-leftover")
+    valid = backup_dir / "rootcoz-results-20260417T000000Z.db.gz"
+    valid.write_bytes(gzip.compress(b"good"))
+
+    daily_cfg = Settings(
+        db_backup_schedule_enabled=True,
+        db_backup_destination="local",
+        db_backup_dir=str(backup_dir),
+        db_backup_schedule_mode="daily",
+        db_backup_interval_days=1,
+        db_backup_schedule_time="02:00",
+    )
+    removed = await backups.reclaim_abandoned_destination_files(
+        settings=daily_cfg, db_path=db_path
+    )
+    assert removed == 1
+    assert not orphan.exists()
+    assert valid.exists()
+
+    # Record a past daily scheduled run (yesterday 02:00 UTC) under daily signature.
+    await storage.record_db_backup_run(
+        trigger="scheduled",
+        destination="local",
+        status="success",
+        started_at="2026-04-16T02:00:00+00:00",
+        finished_at="2026-04-16T02:00:02+00:00",
+        duration_seconds=2.0,
+        filename=valid.name,
+        size_bytes=valid.stat().st_size,
+        next_run_at="2026-04-17T02:00:00+00:00",
+        schedule_signature=backups.scheduler._schedule_signature(daily_cfg),
+    )
+
+    # Admin switches to `minutes` (every 2m) at 10:00:10 UTC:
+    # build_backup_status and scheduler must re-arm fresh from `now` (10:02:00),
+    # NOT anchored to yesterday's 02:00 + 2m!
+    minutes_cfg = Settings(
+        db_backup_schedule_enabled=True,
+        db_backup_destination="local",
+        db_backup_dir=str(backup_dir),
+        db_backup_schedule_mode="minutes",
+        db_backup_interval_minutes=2,
+    )
+    now_t0 = datetime(2026, 4, 17, 10, 0, 10, tzinfo=UTC)
+    status = await backups.build_backup_status(
+        settings=minutes_cfg, db_path=db_path, now=now_t0, include_recent_runs=False
+    )
+    assert status["schedule_mode"] == "minutes"
+    assert status["interval_minutes"] == 2
+    assert status["next_run_at"] == "2026-04-17T10:02:00+00:00"
+
+    # Also verify changing daily time from 02:00 -> 15:30 re-arms to today 15:30, not overdue 02:00.
+    daily_changed = Settings(
+        db_backup_schedule_enabled=True,
+        db_backup_destination="local",
+        db_backup_dir=str(backup_dir),
+        db_backup_schedule_mode="daily",
+        db_backup_interval_days=1,
+        db_backup_schedule_time="15:30",
+    )
+    status_daily = await backups.build_backup_status(
+        settings=daily_changed, db_path=db_path, now=now_t0, include_recent_runs=False
+    )
+    assert status_daily["next_run_at"] == "2026-04-17T15:30:00+00:00"
+
+    # Verify scheduler persists new signature + next_run_at without firing immediately
+    # at 10:00:10, and DOES fire once clock crosses 10:02:00.
+    monkeypatch.setattr("rootcoz.backups.scheduler.get_settings", lambda: minutes_cfg)
+    ticks = iter(
+        [
+            datetime(2026, 4, 17, 10, 0, 10, tzinfo=UTC),
+            datetime(2026, 4, 17, 10, 1, 0, tzinfo=UTC),
+            datetime(2026, 4, 17, 10, 2, 1, tzinfo=UTC),
+        ]
+    )
+    triggered_at: list[int] = []
+    tick_idx = 0
+
+    async def _fake_runner(**kwargs: Any):
+        triggered_at.append(tick_idx)
+        return backups.BackupRunResult(
+            status="success",
+            trigger="scheduled",
+            destination="local",
+            started_at="2026-04-17T10:02:01+00:00",
+            finished_at="2026-04-17T10:02:02+00:00",
+            duration_seconds=1.0,
+            filename="rootcoz-results-20260417T100201Z.db.gz",
+            size_bytes=100,
+        )
+
+    async def _fake_sleep(_s: float) -> None:
+        nonlocal tick_idx
+        tick_idx += 1
+        if tick_idx >= 3:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_backup_scheduler(
+            poll_seconds=15.0,
+            sleep=_fake_sleep,
+            now_fn=lambda: next(ticks),
+            runner=_fake_runner,
+        )
+    assert triggered_at == [2]
+    persisted = await storage.get_db_backup_state()
+    assert persisted["schedule_signature"] == backups.scheduler._schedule_signature(
+        minutes_cfg
+    )
+    assert persisted["next_run_at"] == "2026-04-17T10:02:00+00:00"
+
+
 # ---------------------------------------------------------------------------
 # Dedicated bounded I/O executor timeout isolation
 # ---------------------------------------------------------------------------
@@ -330,6 +503,26 @@ def test_registry_derives_plugin_settings_declaratively() -> None:
             None,
         ),
         # Hourly without prior run -> deterministic next N-hour UTC boundary
+        (
+            {
+                "db_backup_schedule_enabled": True,
+                "db_backup_schedule_mode": "minutes",
+                "db_backup_interval_minutes": 15,
+            },
+            datetime(2026, 4, 17, 7, 17, 30, tzinfo=UTC),
+            None,
+            datetime(2026, 4, 17, 7, 30, tzinfo=UTC),
+        ),
+        (
+            {
+                "db_backup_schedule_enabled": True,
+                "db_backup_schedule_mode": "minutes",
+                "db_backup_interval_minutes": 2,
+            },
+            datetime(2026, 4, 17, 7, 17, 30, tzinfo=UTC),
+            datetime(2026, 4, 17, 7, 16, 0, tzinfo=UTC),
+            datetime(2026, 4, 17, 7, 18, 0, tzinfo=UTC),
+        ),
         (
             {
                 "db_backup_schedule_enabled": True,

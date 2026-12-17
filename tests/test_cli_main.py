@@ -6397,6 +6397,23 @@ class TestAdminScheduledDbBackupSubcommands:
                 "OK",
             ),
             (
+                ["admin", "db-backup", "status"],
+                "admin_get_db_backup_status",
+                {
+                    "enabled": True,
+                    "destination": "local",
+                    "destination_configured": True,
+                    "schedule_mode": "minutes",
+                    "interval_minutes": 15,
+                    "retention_count": 7,
+                    "next_run_at": "2026-04-18T02:15:00+00:00",
+                    "last_status": "success",
+                    "last_run_at": "2026-04-18T02:00:00+00:00",
+                    "last_filename": "rootcoz-results-20260418T020000Z.db.gz",
+                },
+                "every 15m",
+            ),
+            (
                 ["admin", "db-backup", "run"],
                 "admin_run_db_backup",
                 {

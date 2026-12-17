@@ -9,8 +9,10 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import secrets
 import stat
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar
@@ -34,6 +36,19 @@ logger = get_child_logger(__name__)
 
 _COPY_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 _OWNER_MARKER_FILENAME = ".rootcoz-backup-owner"
+
+# Strict regexes for staging/probe files created by LocalBackupDestination.
+# cleanup_abandoned() ONLY unlinks regular files matching one of these two
+# patterns and never touches completed archives or unrelated files.
+_ORPHAN_PART_RE = re.compile(
+    r"^\.rootcoz-results-\d{8}T\d{6}Z(?:-[0-9a-f]{4,8})?\.db\.gz\.[0-9a-f]{12}\.part$"
+)
+_ORPHAN_PROBE_RE = re.compile(r"^\.rootcoz-probe-[0-9a-f]{16}\.tmp$")
+
+# Process-wide tracker of staging/probe filenames currently active in-flight so
+# concurrent cleanup_abandoned() calls never unlink a live write or probe.
+_active_staging_lock = threading.Lock()
+_active_staging_files: set[tuple[int, int, str]] = set()
 _DIR_OPEN_FLAGS = (
     os.O_RDONLY
     | getattr(os, "O_DIRECTORY", 0)
@@ -356,6 +371,10 @@ class LocalBackupDestination(BackupDestination):
         dir_fd = self._open_dir_fd(create=True)
         assert dir_fd is not None
         probe_name = f".rootcoz-probe-{secrets.token_hex(8)}.tmp"
+        dir_st = os.fstat(dir_fd)
+        active_key = (dir_st.st_dev, dir_st.st_ino, probe_name)
+        with _active_staging_lock:
+            _active_staging_files.add(active_key)
         try:
             self._verify_or_claim_owner(dir_fd, allow_claim=False)
             try:
@@ -387,6 +406,8 @@ class LocalBackupDestination(BackupDestination):
                 stored_bytes=total_bytes,
             )
         finally:
+            with _active_staging_lock:
+                _active_staging_files.discard(active_key)
             with contextlib.suppress(OSError):
                 os.close(dir_fd)
 
@@ -399,7 +420,11 @@ class LocalBackupDestination(BackupDestination):
         dir_fd = self._open_dir_fd(create=True)
         assert dir_fd is not None
         part_name = f".{filename}.{secrets.token_hex(6)}.part"
+        dir_st = os.fstat(dir_fd)
+        active_key = (dir_st.st_dev, dir_st.st_ino, part_name)
         published = False
+        with _active_staging_lock:
+            _active_staging_files.add(active_key)
         try:
             self._verify_or_claim_owner(dir_fd, allow_claim=True)
             try:
@@ -486,6 +511,73 @@ class LocalBackupDestination(BackupDestination):
             if not published:
                 with contextlib.suppress(OSError):
                     os.unlink(part_name, dir_fd=dir_fd)
+            with _active_staging_lock:
+                _active_staging_files.discard(active_key)
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+
+    def cleanup_abandoned(self) -> int:
+        """Safely unlink orphaned ``.part`` / ``.tmp`` staging files left by a prior crash.
+
+        Never touches completed backup archives, unrelated files, symlinks,
+        directories, or any file currently tracked as active in-flight in this
+        process.
+        """
+        dir_fd = self._open_dir_fd(create=False)
+        if dir_fd is None:
+            return 0
+        removed = 0
+        try:
+            self._verify_or_claim_owner(dir_fd, allow_claim=False)
+            dir_st = os.fstat(dir_fd)
+            dir_id = (dir_st.st_dev, dir_st.st_ino)
+            try:
+                names = os.listdir(dir_fd)
+            except OSError as exc:
+                raise BackupDestinationError(
+                    f"Failed to list backup directory during crash recovery: {exc}",
+                    reason="list_failed",
+                ) from exc
+
+            for name in names:
+                if not (
+                    _ORPHAN_PART_RE.fullmatch(name) or _ORPHAN_PROBE_RE.fullmatch(name)
+                ):
+                    continue
+                active_key = (dir_id[0], dir_id[1], name)
+                with _active_staging_lock:
+                    if active_key in _active_staging_files:
+                        continue
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                with _active_staging_lock:
+                    if active_key in _active_staging_files:
+                        continue
+                    try:
+                        os.unlink(name, dir_fd=dir_fd)
+                        removed += 1
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        logger.warning(
+                            "Failed to remove orphaned backup staging file %s: %s",
+                            name,
+                            exc,
+                        )
+            if removed:
+                logger.info(
+                    "Backup destination '%s': reclaimed %d abandoned staging/probe file(s)",
+                    self.name,
+                    removed,
+                )
+            return removed
+        finally:
             with contextlib.suppress(OSError):
                 os.close(dir_fd)
 

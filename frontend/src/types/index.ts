@@ -933,6 +933,7 @@ export interface DbBackupStatus {
   destination_configured: boolean
   destination_config_error: string | null
   schedule_mode: string
+  interval_minutes: number
   interval_hours: number
   interval_days: number
   schedule_weekday: string

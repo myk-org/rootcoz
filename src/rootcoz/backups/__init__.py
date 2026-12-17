@@ -47,6 +47,7 @@ from rootcoz.backups.scheduler import (
     backup_status_block,
     build_backup_status,
     compute_next_run,
+    reclaim_abandoned_destination_files,
     run_backup_once,
     run_backup_scheduler,
 )
@@ -87,6 +88,7 @@ __all__ = [
     "normalize_schedule_weekday",
     "parse_backup_timestamp",
     "parse_schedule_time",
+    "reclaim_abandoned_destination_files",
     "run_backup_once",
     "run_backup_scheduler",
     "run_destination_io",

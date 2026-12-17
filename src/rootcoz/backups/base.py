@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 BACKUP_FILENAME_RE = re.compile(r"^rootcoz-results-\d{8}T\d{6}Z\.db\.gz$")
 
 #: Supported structured schedule cadences (no raw cron syntax).
-SCHEDULE_MODES: tuple[str, ...] = ("hourly", "daily", "weekly")
+SCHEDULE_MODES: tuple[str, ...] = ("minutes", "hourly", "daily", "weekly")
 
 #: Supported UTC weekdays for weekly backups.
 SCHEDULE_WEEKDAYS: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -286,6 +286,14 @@ class BackupDestination(ABC):
     @abstractmethod
     def delete_backup(self, filename: str) -> bool:
         """Delete one RootCoz-owned backup; raise :class:`BackupNotFoundError` if absent."""
+
+    def cleanup_abandoned(self) -> int:
+        """Remove orphaned staging/probe artifacts left behind by a prior crash.
+
+        Returns the count of abandoned files removed. Destinations without
+        staging files inherit this no-op returning ``0``.
+        """
+        return 0
 
 
 def _get_write_executor() -> concurrent.futures.ThreadPoolExecutor:

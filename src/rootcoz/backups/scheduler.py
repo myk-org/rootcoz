@@ -71,6 +71,7 @@ def _schedule_signature(settings: Settings) -> str:
     return json.dumps(
         {
             "mode": (settings.db_backup_schedule_mode or "daily").strip().lower(),
+            "interval_minutes": int(settings.db_backup_interval_minutes),
             "interval_hours": int(settings.db_backup_interval_hours),
             "interval_days": int(settings.db_backup_interval_days),
             "weekday": (settings.db_backup_schedule_weekday or "sun").strip().lower(),
@@ -102,6 +103,14 @@ def compute_next_run(
         else (last_scheduled_run_at.astimezone(UTC) if last_scheduled_run_at else None)
     )
     mode = (settings.db_backup_schedule_mode or "daily").strip().lower()
+
+    if mode == "minutes":
+        interval_minutes = max(1, int(settings.db_backup_interval_minutes))
+        if last_dt is not None:
+            return last_dt + timedelta(minutes=interval_minutes)
+        epoch_minute = int(now_utc.timestamp() // 60)
+        next_epoch_minute = ((epoch_minute // interval_minutes) + 1) * interval_minutes
+        return datetime.fromtimestamp(next_epoch_minute * 60, tz=UTC)
 
     if mode == "hourly":
         interval_hours = max(1, int(settings.db_backup_interval_hours))
@@ -297,13 +306,9 @@ async def run_backup_once(
                 compute_next_run(
                     cfg,
                     now=finished_dt,
-                    last_scheduled_run_at=(
-                        finished_dt
-                        if trigger == "scheduled"
-                        else prior_state.get("last_scheduled_run_at")
-                    ),
+                    last_scheduled_run_at=finished_dt,
                 )
-                if cfg.db_backup_schedule_enabled
+                if trigger == "scheduled" and cfg.db_backup_schedule_enabled
                 else None
             )
             await storage.record_db_backup_run(
@@ -317,7 +322,9 @@ async def run_backup_once(
                 error_reason=error_reason,
                 alert_firing=True,
                 next_run_at=next_due.isoformat() if next_due is not None else None,
-                schedule_signature=_schedule_signature(cfg),
+                schedule_signature=(
+                    _schedule_signature(cfg) if trigger == "scheduled" else None
+                ),
             )
             if should_alert:
                 await _dispatch_backup_alert(
@@ -514,13 +521,9 @@ async def run_backup_once(
                 compute_next_run(
                     cfg,
                     now=finished_dt,
-                    last_scheduled_run_at=(
-                        finished_dt
-                        if trigger == "scheduled"
-                        else prior_state.get("last_scheduled_run_at")
-                    ),
+                    last_scheduled_run_at=finished_dt,
                 )
-                if cfg.db_backup_schedule_enabled
+                if trigger == "scheduled" and cfg.db_backup_schedule_enabled
                 else None
             )
             await storage.record_db_backup_run(
@@ -538,7 +541,9 @@ async def run_backup_once(
                 stored_bytes=stored_bytes,
                 alert_firing=False,
                 next_run_at=next_due.isoformat() if next_due is not None else None,
-                schedule_signature=_schedule_signature(cfg),
+                schedule_signature=(
+                    _schedule_signature(cfg) if trigger == "scheduled" else None
+                ),
             )
 
             if was_alerting:
@@ -644,15 +649,20 @@ async def build_backup_status(
     sig = _schedule_signature(cfg)
     if not cfg.db_backup_schedule_enabled:
         next_dt = None
-    elif state.get("last_scheduled_run_at") is not None:
-        next_dt = compute_next_run(
-            cfg,
-            now=now_utc,
-            last_scheduled_run_at=state.get("last_scheduled_run_at"),
-        )
-    elif state.get("next_run_at") and state.get("schedule_signature") == sig:
-        next_dt = _parse_iso_utc(state.get("next_run_at"))
+    elif state.get("schedule_signature") == sig:
+        persisted_next = _parse_iso_utc(state.get("next_run_at"))
+        if persisted_next is not None:
+            next_dt = persisted_next
+        else:
+            next_dt = compute_next_run(
+                cfg,
+                now=now_utc,
+                last_scheduled_run_at=state.get("last_scheduled_run_at"),
+            )
     else:
+        # Schedule settings changed (or never armed under this signature):
+        # compute a fresh deadline from `now`, never anchored to the old schedule's
+        # `last_scheduled_run_at`.
         next_dt = compute_next_run(cfg, now=now_utc, last_scheduled_run_at=None)
 
     payload: dict[str, Any] = {
@@ -662,6 +672,7 @@ async def build_backup_status(
         "destination_configured": configured,
         "destination_config_error": config_error,
         "schedule_mode": cfg.db_backup_schedule_mode,
+        "interval_minutes": int(cfg.db_backup_interval_minutes),
         "interval_hours": int(cfg.db_backup_interval_hours),
         "interval_days": int(cfg.db_backup_interval_days),
         "schedule_weekday": cfg.db_backup_schedule_weekday,
@@ -775,6 +786,48 @@ async def _emit_scheduled_audit(
         logger.debug("Scheduled backup audit write failed", exc_info=True)
 
 
+async def reclaim_abandoned_destination_files(
+    *,
+    settings: Settings | None = None,
+    db_path: Path | None = None,
+) -> int:
+    """Non-blocking startup/re-init reclaim of orphaned destination staging files.
+
+    Runs ``destination.cleanup_abandoned()`` through the bounded destination-I/O
+    executor with a hard timeout and swallows errors so a missing or wedged
+    destination can never stall startup or ``/api/health``.
+    """
+    cfg = settings if settings is not None else get_settings()
+    target_db = db_path if db_path is not None else storage.current_db_path()
+    dest_name = (cfg.db_backup_destination or "local").strip().lower()
+    try:
+        installation_id = await storage.ensure_db_backup_installation_id()
+        dest = get_destination(
+            dest_name, cfg, db_path=target_db, installation_id=installation_id
+        )
+        dest.validate_config()
+    except BackupConfigError, BackupDestinationError, OSError, sqlite3.Error:
+        return 0
+
+    try:
+        return await run_destination_io(
+            dest.cleanup_abandoned,
+            timeout=float(cfg.db_backup_io_timeout_seconds),
+        )
+    except (
+        BackupConfigError,
+        BackupDestinationError,
+        BackupInProgressError,
+        OSError,
+    ) as exc:
+        logger.warning(
+            "Abandoned backup staging reclaim skipped for destination '%s': %s",
+            dest_name,
+            exc,
+        )
+        return 0
+
+
 async def run_backup_scheduler(
     *,
     poll_seconds: float = _SCHEDULER_POLL_SECONDS,
@@ -785,10 +838,12 @@ async def run_backup_scheduler(
 ) -> None:
     """Background loop that checks settings every *poll_seconds* and runs due backups.
 
-    Persists armed ``next_run_at`` in SQLite so container restarts before the
-    first scheduled run retain the exact pending deadline.
+    Persists armed ``next_run_at`` and ``schedule_signature`` in SQLite so
+    restarts retain pending deadlines and schedule edits re-arm cleanly from
+    ``now`` rather than anchoring on an obsolete schedule's ``last_scheduled_run_at``.
     """
     was_enabled: bool | None = None
+    reclaimed_targets: set[tuple[str, tuple[tuple[str, Any], ...]]] = set()
     logger.debug(
         "DB backup scheduler loop running (settings poll every %.0fs)",
         poll_seconds,
@@ -796,6 +851,7 @@ async def run_backup_scheduler(
     while True:
         try:
             settings = get_settings()
+            sleep_for = poll_seconds
             if not settings.db_backup_schedule_enabled:
                 if was_enabled is not False:
                     logger.debug("Scheduled DB backups disabled")
@@ -812,41 +868,54 @@ async def run_backup_scheduler(
                         settings.db_backup_schedule_mode,
                     )
                 was_enabled = True
+                dest_name = (settings.db_backup_destination or "local").strip().lower()
+                dest_cls = get_destination_class(dest_name)
+                sensitive_fields = (
+                    set(dest_cls.sensitive_settings) if dest_cls else set()
+                )
+                target_key = (
+                    dest_name,
+                    tuple(
+                        (field, getattr(settings, field, None))
+                        for field in (dest_cls.settings_fields if dest_cls else ())
+                        if field not in sensitive_fields
+                    ),
+                )
+                if target_key not in reclaimed_targets:
+                    reclaimed_targets.add(target_key)
+                    await reclaim_abandoned_destination_files(settings=settings)
+
                 now_utc = now_fn().astimezone(UTC)
                 state = await storage.get_db_backup_state()
-                last_scheduled = state.get("last_scheduled_run_at")
                 sig = _schedule_signature(settings)
-                if last_scheduled is not None:
+                if state.get("schedule_signature") != sig:
+                    # Schedule changed (or first time arming this signature):
+                    # re-arm fresh from `now` instead of anchoring on old schedule history.
                     next_due = compute_next_run(
-                        settings,
-                        now=now_utc,
-                        last_scheduled_run_at=last_scheduled,
+                        settings, now=now_utc, last_scheduled_run_at=None
                     )
-                    next_iso = next_due.isoformat() if next_due is not None else None
-                    if (
-                        state.get("next_run_at") != next_iso
-                        or state.get("schedule_signature") != sig
-                    ):
-                        await storage.set_db_backup_next_run(
-                            next_run_at=next_iso, schedule_signature=sig
-                        )
+                    await storage.set_db_backup_next_run(
+                        next_run_at=next_due.isoformat()
+                        if next_due is not None
+                        else None,
+                        schedule_signature=sig,
+                    )
                 else:
-                    persisted_next = (
-                        _parse_iso_utc(state.get("next_run_at"))
-                        if state.get("schedule_signature") == sig
-                        else None
-                    )
-                    if persisted_next is None:
+                    persisted_next = _parse_iso_utc(state.get("next_run_at"))
+                    if persisted_next is not None:
+                        next_due = persisted_next
+                    else:
                         next_due = compute_next_run(
-                            settings, now=now_utc, last_scheduled_run_at=None
+                            settings,
+                            now=now_utc,
+                            last_scheduled_run_at=state.get("last_scheduled_run_at"),
                         )
                         if next_due is not None:
                             await storage.set_db_backup_next_run(
                                 next_run_at=next_due.isoformat(),
                                 schedule_signature=sig,
                             )
-                    else:
-                        next_due = persisted_next
+
                 if next_due is not None and now_utc >= next_due:
                     await runner(
                         trigger="scheduled",
@@ -854,7 +923,12 @@ async def run_backup_scheduler(
                         settings=settings,
                         audit_fn=audit_fn,
                     )
-            await sleep(poll_seconds)
+                elif next_due is not None:
+                    # Wake promptly when the next due deadline is sooner than poll_seconds.
+                    remaining = (next_due - now_utc).total_seconds()
+                    if remaining < poll_seconds:
+                        sleep_for = max(1.0, remaining)
+            await sleep(sleep_for)
         except asyncio.CancelledError:
             raise
         except Exception:

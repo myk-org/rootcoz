@@ -448,7 +448,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     | `DB_BACKUP_SCHEDULE_ENABLED` | `false` | boolean | no | no | yes |
     | `DB_BACKUP_DESTINATION` | `local` | string | no | no | yes |
     | `DB_BACKUP_DIR` | empty | string (absolute path) | no | no | yes |
-    | `DB_BACKUP_SCHEDULE_MODE` | `daily` | `hourly` \| `daily` \| `weekly` | no | no | yes |
+    | `DB_BACKUP_SCHEDULE_MODE` | `daily` | `minutes` \| `hourly` \| `daily` \| `weekly` | no | no | yes |
+    | `DB_BACKUP_INTERVAL_MINUTES` | `30` | integer 1–59 | no | no | yes |
     | `DB_BACKUP_INTERVAL_HOURS` | `6` | integer 1–168 | no | no | yes |
     | `DB_BACKUP_INTERVAL_DAYS` | `1` | integer 1–30 | no | no | yes |
     | `DB_BACKUP_SCHEDULE_WEEKDAY` | `sun` | `mon`..`sun` | no | no | yes |
@@ -629,6 +630,7 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `DB_BACKUP_DESTINATION` | `db_backup_destination` | Data & retention | runtime |
 | `DB_BACKUP_DIR` | `db_backup_dir` | Data & retention | runtime |
 | `DB_BACKUP_SCHEDULE_MODE` | `db_backup_schedule_mode` | Data & retention | runtime |
+| `DB_BACKUP_INTERVAL_MINUTES` | `db_backup_interval_minutes` | Data & retention | runtime |
 | `DB_BACKUP_INTERVAL_HOURS` | `db_backup_interval_hours` | Data & retention | runtime |
 | `DB_BACKUP_INTERVAL_DAYS` | `db_backup_interval_days` | Data & retention | runtime |
 | `DB_BACKUP_SCHEDULE_WEEKDAY` | `db_backup_schedule_weekday` | Data & retention | runtime |

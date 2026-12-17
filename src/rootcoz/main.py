@@ -3738,6 +3738,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             if settings.db_backup_schedule_enabled
             else "disabled",
         )
+        _spawn_background(backups.reclaim_abandoned_destination_files())
         _spawn_background(backups.run_backup_scheduler(audit_fn=record_audit))
         if settings.admin_wait_approve_msg:
             logger.info("[startup] ADMIN_WAIT_APPROVE_MSG configured")

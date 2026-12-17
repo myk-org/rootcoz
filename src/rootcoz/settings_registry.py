@@ -1178,6 +1178,15 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 section_collapsible=False,
             ),
             SettingSpec(
+                "db_backup_interval_minutes",
+                label_override="Backup interval (minutes)",
+                defaults_hidden=True,
+                section="db_backup",
+                section_label="Scheduled DB backups",
+                section_collapsible=False,
+                visible_when=_mode_visible("db_backup_schedule_mode", ["minutes"]),
+            ),
+            SettingSpec(
                 "db_backup_interval_hours",
                 label_override="Backup interval (hours)",
                 defaults_hidden=True,
