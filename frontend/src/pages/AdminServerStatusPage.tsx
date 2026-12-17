@@ -118,6 +118,28 @@ interface ServerWarning {
   message: string
 }
 
+interface DbBackupStatusBlock {
+  available: boolean
+  reason?: string
+  enabled?: boolean
+  destination?: string
+  destination_display_name?: string
+  destination_configured?: boolean
+  destination_config_error?: string | null
+  schedule_mode?: string
+  next_run_at?: string | null
+  in_progress?: boolean
+  last_run_at?: string | null
+  last_success_at?: string | null
+  last_status?: string | null
+  last_filename?: string | null
+  last_size_bytes?: number | null
+  last_error?: string | null
+  consecutive_failures?: number
+  stored_count?: number | null
+  stored_bytes?: number | null
+}
+
 export interface ServerStatus {
   disk: ServerStatusDisk
   cpu: CpuBlock
@@ -128,6 +150,7 @@ export interface ServerStatus {
   activity: ActivityBlock
   /** Optional: a server of another version never sent one. */
   health_monitor?: HealthMonitorBlock
+  db_backup?: DbBackupStatusBlock
   warnings: ServerWarning[]
 }
 
@@ -176,18 +199,23 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 function StatusCard({
   title,
   icon,
+  badge,
   children,
 }: {
   title: string
   icon: React.ReactNode
+  badge?: React.ReactNode
   children: React.ReactNode
 }) {
   return (
     <Card>
       <CardHeader className="pb-2">
-        <CardTitle className="flex items-center gap-2 font-display text-sm font-medium text-text-primary">
-          <span className="text-text-tertiary">{icon}</span>
-          {title}
+        <CardTitle className="flex items-center justify-between gap-2 font-display text-sm font-medium text-text-primary">
+          <span className="flex items-center gap-2">
+            <span className="text-text-tertiary">{icon}</span>
+            {title}
+          </span>
+          {badge}
         </CardTitle>
       </CardHeader>
       <CardContent>{children}</CardContent>
@@ -585,6 +613,53 @@ export function AdminServerStatusPage() {
                       ? NOT_VISIBLE
                       : `${monitor.interval_seconds}s`}
                   </Field>
+                </dl>
+              )}
+            </StatusCard>
+          )}
+          {data?.db_backup && (
+            <StatusCard
+              title="Scheduled DB backups"
+              icon={<Database className="h-4 w-4 text-text-tertiary" />}
+              badge={
+                !data.db_backup.available ? (
+                  <Badge variant="outline">Unavailable</Badge>
+                ) : data.db_backup.last_status === 'failure' ? (
+                  <Badge variant="destructive">Failing</Badge>
+                ) : data.db_backup.enabled ? (
+                  <Badge variant="success">Active</Badge>
+                ) : (
+                  <Badge variant="outline">Disabled</Badge>
+                )
+              }
+            >
+              {!data.db_backup.available ? (
+                <NotVisible reason={data.db_backup.reason} />
+              ) : (
+                <dl>
+                  <Field label="Destination">
+                    {data.db_backup.destination_display_name || data.db_backup.destination || 'local'}
+                  </Field>
+                  <Field label="Next scheduled run">
+                    {data.db_backup.enabled && data.db_backup.next_run_at
+                      ? data.db_backup.next_run_at.slice(0, 16).replace('T', ' ') + ' UTC'
+                      : 'Disabled'}
+                  </Field>
+                  <Field label="Last run">
+                    {data.db_backup.last_status
+                      ? `${data.db_backup.last_status}${data.db_backup.last_run_at ? ` (${data.db_backup.last_run_at.slice(0, 16).replace('T', ' ')} UTC)` : ''}`
+                      : 'Never'}
+                  </Field>
+                  <Field label="Stored backups">
+                    {data.db_backup.stored_count == null
+                      ? '—'
+                      : `${data.db_backup.stored_count} (${formatBytes(data.db_backup.stored_bytes ?? 0)})`}
+                  </Field>
+                  {data.db_backup.last_error && (
+                    <Field label="Last error">
+                      <span className="text-signal-red">{data.db_backup.last_error}</span>
+                    </Field>
+                  )}
                 </dl>
               )}
             </StatusCard>

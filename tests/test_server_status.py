@@ -697,6 +697,7 @@ class TestCollectServerStatus:
             "sidecar",
             "activity",
             "health_monitor",
+            "db_backup",
             "warnings",
         }
         assert status["disk"]["used_ratio"] == 0.25

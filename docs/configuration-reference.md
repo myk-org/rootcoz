@@ -439,6 +439,24 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
     The two limits are **OR-ed, not a floor**: a job older than `RESULTS_RETENTION_DAYS` is deleted even when it is among the newest `RESULTS_MAX_ROWS`. Ingest-only jobs (`analysis_state: submitted`), jobs still being analysed, and jobs with a chat turn or single-failure re-analysis in flight are never pruned. The pass runs in the background at most once a day, at startup and then on the hourly wake; a failed, truncated or cleanup-incomplete pass keeps the slot open so the next hourly wake retries, and every pass that selected a candidate writes one audit row (`storage.results_retention`) naming every deleted job id. Preview before saving anything with `rootcoz admin retention preview` or `GET /api/admin/results-retention` — a read-only dry run that deletes nothing. The full contract, the retained data and the four consequences are in [Managing Users and Server Settings](manage-users-and-server-settings.html), step 14.
 
+19. ### Scheduled DB backups
+
+    Built-in, runtime-editable SQLite backup scheduler with pluggable destination plugins (shipping `local` for PVCs, NFS mounts, Docker volumes, or host bind mounts).
+
+    | Variable | Default | Type | Secret | Restart | After login |
+    | --- | --- | --- | --- | --- | --- |
+    | `DB_BACKUP_SCHEDULE_ENABLED` | `false` | boolean | no | no | yes |
+    | `DB_BACKUP_DESTINATION` | `local` | string | no | no | yes |
+    | `DB_BACKUP_DIR` | empty | string (absolute path) | no | no | yes |
+    | `DB_BACKUP_SCHEDULE_MODE` | `daily` | `minutes` \| `hourly` \| `daily` \| `weekly` | no | no | yes |
+    | `DB_BACKUP_INTERVAL_MINUTES` | `30` | integer 1–59 | no | no | yes |
+    | `DB_BACKUP_INTERVAL_HOURS` | `6` | integer 1–168 | no | no | yes |
+    | `DB_BACKUP_INTERVAL_DAYS` | `1` | integer 1–30 | no | no | yes |
+    | `DB_BACKUP_SCHEDULE_WEEKDAY` | `sun` | `mon`..`sun` | no | no | yes |
+    | `DB_BACKUP_SCHEDULE_TIME` | `02:00` | string `HH:MM` UTC | no | no | yes |
+    | `DB_BACKUP_RETENTION_COUNT` | `7` | integer 1–365 | no | no | yes |
+    | `DB_BACKUP_IO_TIMEOUT_SECONDS` | `60` | integer 5–3600 | no | no | yes |
+
 ### Environment variable audit (#347)
 
 Every environment variable rootcoz or the sidecar consumes, in exactly one row. "Setting key" is the Server Settings field (empty field name in the UI clears the override and falls back to the env value). "Runtime" means a saved change applies without a restart; "restart" means it applies at the next boot (sidecar rows apply through the `/data/pi-sidecar/env` bridge).
@@ -608,6 +626,17 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB` | `pi_sidecar_transcripts_max_size_mb` | Sidecar | restart (env bridge) |
 | `RESULTS_RETENTION_DAYS` | `results_retention_days` | Storage | runtime |
 | `RESULTS_MAX_ROWS` | `results_max_rows` | Storage | runtime |
+| `DB_BACKUP_SCHEDULE_ENABLED` | `db_backup_schedule_enabled` | Data & retention | runtime |
+| `DB_BACKUP_DESTINATION` | `db_backup_destination` | Data & retention | runtime |
+| `DB_BACKUP_DIR` | `db_backup_dir` | Data & retention | runtime |
+| `DB_BACKUP_SCHEDULE_MODE` | `db_backup_schedule_mode` | Data & retention | runtime |
+| `DB_BACKUP_INTERVAL_MINUTES` | `db_backup_interval_minutes` | Data & retention | runtime |
+| `DB_BACKUP_INTERVAL_HOURS` | `db_backup_interval_hours` | Data & retention | runtime |
+| `DB_BACKUP_INTERVAL_DAYS` | `db_backup_interval_days` | Data & retention | runtime |
+| `DB_BACKUP_SCHEDULE_WEEKDAY` | `db_backup_schedule_weekday` | Data & retention | runtime |
+| `DB_BACKUP_SCHEDULE_TIME` | `db_backup_schedule_time` | Data & retention | runtime |
+| `DB_BACKUP_RETENTION_COUNT` | `db_backup_retention_count` | Data & retention | runtime |
+| `DB_BACKUP_IO_TIMEOUT_SECONDS` | `db_backup_io_timeout_seconds` | Data & retention | runtime |
 | `DB_PATH` | — (no setting) | excluded | env-only |
 | `ROOTCOZ_ENCRYPTION_KEY` | — (no setting) | excluded | env-only |
 | `PORT` | — (no setting) | excluded | env-only |

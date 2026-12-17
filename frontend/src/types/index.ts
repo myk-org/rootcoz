@@ -873,7 +873,106 @@ export interface FeedbackCreateResponse {
 }
 
 /** Dynamic option source keys accepted by GET /api/admin/settings rows. */
-export type ServerSettingOptionSource = 'exporters' | 'providers' | 'users'
+export type ServerSettingOptionSource = 'exporters' | 'providers' | 'users' | 'backup_destinations'
+
+export interface DbBackupDestinationInfo {
+  name: string
+  display_name: string
+  settings_fields: string[]
+  configured: boolean
+  config_error: string | null
+}
+
+export interface DbBackupEntry {
+  filename: string
+  size_bytes: number
+  created_at: string
+  destination: string
+}
+
+export interface DbBackupFilesResponse {
+  destination: string
+  configured: boolean
+  config_error: string | null
+  backups: DbBackupEntry[]
+  total_count: number
+  total_bytes: number
+}
+
+export interface DbBackupProbeResult {
+  ok: boolean
+  destination: string
+  detail: string
+  writable: boolean
+  stored_count: number | null
+  stored_bytes: number | null
+}
+
+export interface DbBackupRunResult {
+  status: 'success' | 'failure' | 'skipped'
+  trigger: 'scheduled' | 'manual'
+  destination: string
+  started_at: string
+  finished_at: string
+  duration_seconds: number
+  filename: string | null
+  size_bytes: number | null
+  sha256: string | null
+  pruned_filenames: string[]
+  pruned_count: number
+  stored_count: number | null
+  stored_bytes: number | null
+  error: string | null
+  error_reason: string | null
+}
+
+export interface DbBackupStatus {
+  enabled: boolean
+  destination: string
+  destination_display_name: string
+  destination_configured: boolean
+  destination_config_error: string | null
+  schedule_mode: string
+  interval_minutes: number
+  interval_hours: number
+  interval_days: number
+  schedule_weekday: string
+  schedule_time: string
+  retention_count: number
+  io_timeout_seconds: number
+  next_run_at: string | null
+  in_progress: boolean
+  last_run_at: string | null
+  last_scheduled_run_at: string | null
+  last_success_at: string | null
+  last_status: string | null
+  last_trigger: string | null
+  last_destination: string | null
+  last_filename: string | null
+  last_size_bytes: number | null
+  last_duration_seconds: number | null
+  last_error: string | null
+  last_error_reason: string | null
+  consecutive_failures: number
+  total_failures: number
+  stored_count: number | null
+  stored_bytes: number | null
+  alert_firing: boolean
+  recent_runs?: Array<{
+    id: number
+    trigger: string
+    destination: string
+    status: string
+    started_at: string
+    finished_at: string
+    duration_seconds: number
+    filename: string | null
+    size_bytes: number | null
+    pruned_count: number
+    error: string | null
+    error_reason: string | null
+  }>
+}
 
 /** Admin setting row returned by GET /api/admin/settings. */
 export interface ServerSetting {

@@ -24,6 +24,7 @@ from typing import Any
 import aiosqlite
 
 from rootcoz import get_child_logger, storage
+from rootcoz.backups.scheduler import backup_status_block
 from rootcoz.health_monitor import monitor_block
 from rootcoz.monitoring import _check_http_service, _get_app_version, read_data_usage
 
@@ -861,7 +862,7 @@ async def collect_server_status(
 
     # Guarded like every other probe: the activity queries share the same
     # deadline, so a stalled database read cannot hold the request open.
-    activity, health_monitor = await asyncio.gather(
+    activity, health_monitor, db_backup = await asyncio.gather(
         _guarded(
             "activity",
             _activity_block(chat_turns=chat_turns, sse_clients=sse_clients),
@@ -874,6 +875,11 @@ async def collect_server_status(
             monitor_block(),
             _unavailable("monitor state unavailable"),
         ),
+        _guarded(
+            "db_backup",
+            backup_status_block(),
+            _unavailable("backup status unavailable"),
+        ),
     )
 
     status: dict[str, Any] = {
@@ -885,6 +891,7 @@ async def collect_server_status(
         "sidecar": sidecar,
         "activity": activity,
         "health_monitor": health_monitor,
+        "db_backup": db_backup,
     }
     status["warnings"] = build_warnings(
         disk=disk, memory=memory, process=status["process"], sidecar=sidecar
