@@ -19887,7 +19887,7 @@ def _release_payload(
 
     Top-level fields describe the newest release (unchanged shape, #333);
     ``releases`` aggregates every release strictly newer than the baseline,
-    oldest→newest, bounded at 15 entries (#341). The baseline is the running
+    newest-first, bounded at 15 entries (#341). The baseline is the running
     server version in update-nag mode (a stale ``since`` must not resurface
     already-installed releases); otherwise the older of ``since`` (when
     parseable) and the server version — a ``since`` newer than the server
@@ -19934,8 +19934,8 @@ def _release_payload(
     else:
         baseline = server_version
     newer = [e for e in entries if _is_newer_release(e["version"], baseline)]
-    # The list is newest-first: keep the newest 15, then flip to oldest-first
-    newer = list(reversed(newer[:_RELEASES_PAYLOAD_BOUND]))
+    # The list is already newest-first: keep the newest 15
+    newer = newer[:_RELEASES_PAYLOAD_BOUND]
     return {
         "version": latest["version"],
         "name": latest["name"],

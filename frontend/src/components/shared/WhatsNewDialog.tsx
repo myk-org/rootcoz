@@ -33,7 +33,7 @@ interface ReleaseData extends ReleaseSummary {
   update_available: boolean | null
   /** true when the release denotes the same version the server runs (4.7 == 4.7.0) */
   running_latest: boolean | null
-  /** Every release strictly newer than the `since` baseline, oldest→newest; [] when none */
+  /** Every release strictly newer than the `since` baseline, newest→oldest; [] when none */
   releases?: ReleaseSummary[]
 }
 
@@ -100,10 +100,10 @@ export function WhatsNewDialog() {
         // (title + link still inform)
         if (!summaries.some((g) => (g.body ?? '').trim().length > 0) && !data.update_available) return
 
-        // "View full release notes" points at the newest release (last in
-        // the oldest→newest list), or the top-level release when ungrouped
+        // "View full release notes" points at the newest release (first in
+        // the newest→oldest list), or the top-level release when ungrouped
         const newest = data.releases?.length
-          ? data.releases[data.releases.length - 1]
+          ? data.releases[0]
           : data
 
         setRelease(data)
