@@ -596,6 +596,7 @@ export interface ResultResponse {
     exporters?: ExporterInfo[]
     feedback_enabled?: boolean
     greenwave_default_waiver_comment?: string
+    ai_system_username?: string
     public_base_url?: string
   }
 }

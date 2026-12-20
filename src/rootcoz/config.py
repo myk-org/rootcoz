@@ -1987,8 +1987,10 @@ class Settings(BaseSettings):
         default="",
         description=(
             "Comma-separated list of exporter plugin names to auto-push to when all "
-            "failures are reviewed. Example: 'reportportal'. Empty string disables "
-            "auto-push. Only takes effect when enable_auto_review is also enabled."
+            "failures are auto-reviewed (e.g. 'reportportal', 'datadog', 'greenwave'; "
+            "'greenwave' only auto-pushes for jobs with valid waiver metadata and a "
+            "non-'sso' auth mode). Empty string disables auto-push. Only takes effect "
+            "when enable_auto_review is also enabled."
         ),
     )
 

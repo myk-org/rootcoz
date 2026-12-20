@@ -20967,6 +20967,7 @@ class TestGetResultChildMetadata:
     ) -> None:
         """End-to-end WaiverConfig persistence on /analyze & /submit, capabilities, and WaiverDB push."""
         from rootcoz.config import DEFAULT_GREENWAVE_WAIVER_COMMENT
+        from rootcoz.storage import AI_SYSTEM_USERNAME
 
         waiver_input = {
             "subject_type": "  koji_build  ",
@@ -20996,6 +20997,7 @@ class TestGetResultChildMetadata:
                 caps["greenwave_default_waiver_comment"]
                 == DEFAULT_GREENWAVE_WAIVER_COMMENT
             )
+            assert caps["ai_system_username"] == AI_SYSTEM_USERNAME
             assert "greenwave_policy_configured" not in caps
             assert "greenwave_defaults" not in caps
 
