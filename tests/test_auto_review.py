@@ -33,6 +33,7 @@ from rootcoz.engine.core import (
     normalize_for_signature,
     normalize_pre_slash_for_signature,
 )
+from rootcoz.exporters.base import ExporterResult
 from rootcoz.main import _push_scopes
 from rootcoz.models import AnalysisDetail, FailedTest
 from rootcoz.sources.base import CISourceResult
@@ -2393,6 +2394,14 @@ class TestAutoReviewMatchingFailures:
 # ---------------------------------------------------------------------------
 # Auto-push helpers (shared by the gating / audit classes below)
 # ---------------------------------------------------------------------------
+_VALID_GREENWAVE_WAIVER = {
+    "subject_type": "product-build",
+    "subject_identifier": "my-pkg-1.0.0-1",
+    "product_version": "my-product-1.0",
+    "testcases": ["suite.tier1.net"],
+}
+
+
 def _auto_push_settings(exporters: str) -> Settings:
     """Settings carrying only AUTO_PUSH_EXPORTERS=*exporters*."""
     return Settings(
@@ -2400,6 +2409,31 @@ def _auto_push_settings(exporters: str) -> Settings:
             k.lower(): v
             for k, v in build_test_env(AUTO_PUSH_EXPORTERS=exporters).items()
         }
+    )
+
+
+def _greenwave_auto_push_settings(
+    exporters: str = "greenwave",
+    *,
+    enabled: bool = True,
+    auth_mode: str = "bearer",
+) -> Settings:
+    """Settings for Greenwave auto-push tests across enabled/disabled and auth modes."""
+    env = build_test_env(AUTO_PUSH_EXPORTERS=exporters, ENABLE_AUTO_REVIEW="true")
+    if enabled:
+        env["ENABLE_GREENWAVE"] = "true"
+        env["GREENWAVE_URL"] = "https://waiverdb.example.com"
+        if auth_mode == "bearer":
+            env["GREENWAVE_API_TOKEN"] = "gw-test-token"  # pragma: allowlist secret
+        elif auth_mode == "sso":
+            env["SSO_REDHAT_ISSUER"] = (
+                "https://sso.redhat.com/auth/realms/redhat-external"
+            )
+            env["SSO_REDHAT_CLIENT_ID"] = "rootcoz"
+            env["SSO_REDHAT_CLIENT_SECRET"] = "sec"  # pragma: allowlist secret
+    return Settings(
+        **{k.lower(): v for k, v in env.items()},
+        greenwave_auth_mode=auth_mode if enabled else "",
     )
 
 
@@ -2627,39 +2661,85 @@ class TestAutoPushAiReviewGate:
             for c in mock_ctx.call_args_list
         )
 
-    async def test_greenwave_auto_push_skipped_requires_subject(self, setup_test_db):
-        """AUTO_PUSH_EXPORTERS=greenwave: exporter never constructed/pushed."""
+    async def test_greenwave_auto_push_succeeds_once_across_multi_scope_pipeline(
+        self, setup_test_db
+    ):
+        """Opt-in Greenwave auto-push runs once per job, passes waiver, and audits."""
         from rootcoz.exporters.greenwave_exporter import GreenwaveExporter
+        from rootcoz.main import _auto_review_matching_failures
 
-        # The skip is driven by the class flag, not an exception path
         assert GreenwaveExporter.requires_subject_identifier is True
 
         await self._seed_human_reviewed_history(setup_test_db)
         result_data = _root_and_child_result()
-        settings = _auto_push_settings("greenwave")
-
-        from rootcoz.main import _auto_review_matching_failures
+        settings = _greenwave_auto_push_settings(
+            "greenwave", enabled=True, auth_mode="bearer"
+        )
+        assert settings.greenwave_enabled is True
 
         mock_exporter = _mock_exporter()
+        mock_exporter.push.return_value = ExporterResult(
+            success=True,
+            message="Submitted 1 waiver to Greenwave",
+            details={
+                "pushed": 1,
+                "skipped": 0,
+                "waived": 1,
+                "errors": [],
+                "details": {
+                    "subject_type": _VALID_GREENWAVE_WAIVER["subject_type"],
+                    "subject_identifier": _VALID_GREENWAVE_WAIVER["subject_identifier"],
+                    "product_version": _VALID_GREENWAVE_WAIVER["product_version"],
+                    "testcase": _VALID_GREENWAVE_WAIVER["testcases"][0],
+                    "testcases": list(_VALID_GREENWAVE_WAIVER["testcases"]),
+                    "waived_testcases": list(_VALID_GREENWAVE_WAIVER["testcases"]),
+                    "waiver_ids": [42],
+                    "auto_reviewed_failures": 1,
+                },
+            },
+        )
         with (
             patch.object(storage, "DB_PATH", setup_test_db),
             patch(
                 "rootcoz.main._create_exporter", return_value=mock_exporter
             ) as mock_create,
-            patch("rootcoz.main.logger") as mock_logger,
         ):
+            await storage.save_result(
+                "current-job",
+                "https://jenkins.example.com/job/my-job/101/",
+                "completed",
+                result_data,
+                waiver=_VALID_GREENWAVE_WAIVER,
+            )
             await _auto_review_matching_failures(
                 "current-job", "my-job", 101, result_data, settings
             )
+            page = await storage.list_audit_events(action="export.push", limit=20)
 
-            mock_create.assert_not_called()
-            mock_exporter.push.assert_not_called()
-            skip_logs = [
-                c
-                for c in mock_logger.info.call_args_list
-                if c.args and "requires an explicit subject identifier" in c.args[0]
-            ]
-            assert skip_logs, "Expected the requires-subject-identifier skip log"
+        # Even though root + child has 2 scopes, Greenwave pushes ONCE to avoid duplicate waivers.
+        mock_create.assert_called_once_with("greenwave", settings)
+        assert mock_exporter.push.await_count == 1
+        pushed_ctx = mock_exporter.push.call_args.args[0]
+        assert pushed_ctx.waiver == _VALID_GREENWAVE_WAIVER
+        assert pushed_ctx.pushed_by == AI_SYSTEM_USERNAME
+
+        rows = _audit_rows(page)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["actor"] == AI_SYSTEM_USERNAME
+        assert row["outcome"] == "success"
+        assert row["target_id"] == "current-job"
+        details = row["details"]
+        assert details["plugin"] == "greenwave"
+        assert details["trigger"] == "auto"
+        assert details["waived"] == 1
+        assert details["waiver_ids"] == [42]
+        assert (
+            details["subject_identifier"]
+            == _VALID_GREENWAVE_WAIVER["subject_identifier"]
+        )
+        assert details["auto_reviewed_failures"] == 1
+        assert "waiver_comment" not in details
 
     async def test_reportportal_auto_push_still_pushes(self, setup_test_db):
         """AUTO_PUSH_EXPORTERS=reportportal is unaffected by the skip flag."""
@@ -2863,27 +2943,121 @@ class TestAutoPushSuppressionAudit:
 
 
 class TestGatingOnlyAutoPushAudit:
-    """AUTO_PUSH_EXPORTERS with only gating exporters still leaves a row."""
+    """Greenwave auto-push skips record exact reasons without constructing the exporter."""
 
-    async def test_gating_only_configuration_is_audited(self, setup_test_db):
+    @pytest.mark.parametrize(
+        ("enabled", "auth_mode", "waiver", "review_mode", "expected_reason"),
+        [
+            pytest.param(
+                False,
+                "",
+                _VALID_GREENWAVE_WAIVER,
+                "all_ai",
+                "greenwave_disabled",
+                id="greenwave-disabled",
+            ),
+            pytest.param(
+                True,
+                "sso",
+                _VALID_GREENWAVE_WAIVER,
+                "all_ai",
+                "greenwave_sso_mode",
+                id="greenwave-sso-mode",
+            ),
+            pytest.param(
+                True,
+                "bearer",
+                None,
+                "all_ai",
+                "missing_waiver_metadata",
+                id="missing-waiver-metadata",
+            ),
+            pytest.param(
+                True,
+                "bearer",
+                {"subject_type": "product-build"},
+                "all_ai",
+                "invalid_waiver_metadata",
+                id="invalid-waiver-metadata",
+            ),
+            pytest.param(
+                True,
+                "bearer",
+                _VALID_GREENWAVE_WAIVER,
+                "mixed_human",
+                "not_ai_reviewed",
+                id="mixed-human-stops-auto-push",
+            ),
+            pytest.param(
+                True,
+                "bearer",
+                _VALID_GREENWAVE_WAIVER,
+                "unreviewed",
+                "unreviewed",
+                id="unreviewed-stops-auto-push",
+            ),
+        ],
+    )
+    async def test_greenwave_auto_push_skip_reasons_are_audited(
+        self,
+        setup_test_db,
+        enabled: bool,
+        auth_mode: str,
+        waiver: dict | None,
+        review_mode: str,
+        expected_reason: str,
+    ):
         from rootcoz.main import _auto_review_matching_failures
 
-        result_data = _root_and_child_result()
-        settings = _auto_push_settings("greenwave")
+        result_data = {
+            "job_name": "my-job",
+            "build_number": 101,
+            "failures": [
+                {
+                    "test_name": "test_a",
+                    "error": "err",
+                    "error_signature": "sig-a",
+                    "analysis": {"classification": "INFRASTRUCTURE"},
+                },
+                {
+                    "test_name": "test_b",
+                    "error": "err",
+                    "error_signature": "sig-b",
+                    "analysis": {"classification": "INFRASTRUCTURE"},
+                },
+            ],
+        }
+        settings = _greenwave_auto_push_settings(
+            "greenwave", enabled=enabled, auth_mode=auth_mode
+        )
+        assert settings.greenwave_enabled is enabled
+
         with (
             patch.object(storage, "DB_PATH", setup_test_db),
-            patch(
-                "rootcoz.main._match_and_auto_review_failures",
-                new_callable=AsyncMock,
-                return_value=(1, 1),
-            ),
-            patch(
-                "rootcoz.main._auto_review_child_failures",
-                new_callable=AsyncMock,
-                return_value=(0, 0),
-            ),
             patch("rootcoz.main._create_exporter") as mock_create,
         ):
+            await _seed_history(setup_test_db, "prev-job", "test_a")
+            if review_mode == "all_ai":
+                await _seed_history(
+                    setup_test_db, "prev-job2", "test_b", error_signature="sig-b"
+                )
+            elif review_mode == "mixed_human":
+                async with aiosqlite.connect(setup_test_db) as db:
+                    await db.execute(
+                        "INSERT INTO failure_reviews "
+                        "(job_id, test_name, child_job_name, child_build_number, "
+                        "reviewed, username) VALUES (?, ?, ?, ?, 1, 'human-reviewer')",
+                        ("current-job", "test_b", "", 0),
+                    )
+                    await db.commit()
+            await storage.save_result(
+                "current-job",
+                "https://jenkins.example.com/job/my-job/101/",
+                "completed",
+                result_data,
+                waiver=waiver,
+            )
+
             await _auto_review_matching_failures(
                 "current-job", "my-job", 101, result_data, settings
             )
@@ -2891,6 +3065,11 @@ class TestGatingOnlyAutoPushAudit:
             page = await storage.list_audit_events(action="export.push", limit=20)
 
         rows = _audit_rows(page)
-        assert rows, "an all-gating configuration must still explain itself"
-        assert rows[0]["details"]["reason"] == "gating_exporter_only"
-        assert rows[0]["details"]["plugin"] == "greenwave"
+        assert rows, f"expected export.push audit row for {expected_reason}"
+        row = rows[0]
+        assert row["actor"] == AI_SYSTEM_USERNAME
+        assert row["outcome"] == "failure"
+        assert row["target_id"] == "current-job"
+        assert row["details"]["plugin"] == "greenwave"
+        assert row["details"]["trigger"] == "auto"
+        assert row["details"]["reason"] == expected_reason

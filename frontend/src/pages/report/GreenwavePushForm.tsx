@@ -11,6 +11,7 @@ import {
   dedupeStrings,
   hasValidWaiverConfig,
   sanitizeGatingFreeText,
+  summarizeGreenwaveScopeReviews,
 } from '@/lib/greenwaveDefaults'
 import { useReportState } from './reportState'
 import { pushFullySucceeded, useExporterPush } from './useExporterPush'
@@ -38,6 +39,9 @@ interface GreenwavePushFormProps {
 
 const TESTCASE_LIST_CLASS =
   'space-y-1 rounded-md border border-border-default bg-surface-elevated p-1.5'
+
+const AMBER_BANNER_CLASS =
+  'rounded-md border border-signal-amber/30 bg-signal-amber/10 px-2.5 py-1.5 text-xs text-signal-amber'
 
 const WAIVED_COMMENT_PREVIEW_CHARS = 400
 
@@ -164,6 +168,11 @@ export function GreenwavePushForm({
     [username, reportResult, capabilities, classifications, reviews, childJobName, childBuildNumber],
   )
 
+  const reviewSummary = useMemo(
+    () => summarizeGreenwaveScopeReviews(reportResult, reviews, childJobName, childBuildNumber),
+    [reportResult, reviews, childJobName, childBuildNumber],
+  )
+
   // Scope-keyed selection, comment edits, and expanded waived comments reset cleanly across jobs.
   const [selectedByScope, setSelectedByScope] = useState<Record<string, string[]>>({})
   const [extraCommentByScope, setExtraCommentByScope] = useState<Record<string, string>>({})
@@ -215,6 +224,11 @@ export function GreenwavePushForm({
   const allWaived = !statusLoading && availableTestcases.length > 0 && unwaivedTestcases.length === 0
   const allSelected =
     unwaivedTestcases.length > 0 && selectedTestcases.length === unwaivedTestcases.length
+  const autoReviewedNotice = reviewSummary.allAutoReviewed
+    ? reviewSummary.totalFailures === 1
+      ? 'This failure was auto-reviewed by RootCoz.'
+      : `All ${reviewSummary.totalFailures} failures in this scope were auto-reviewed by RootCoz.`
+    : `${reviewSummary.autoReviewedCount} of ${reviewSummary.totalFailures} failures in this scope were auto-reviewed by RootCoz.`
 
   const canPush = hasWaiver && !statusLoading && selectedTestcases.length > 0
   const pushDisabled = !canPush || pushing
@@ -343,6 +357,17 @@ export function GreenwavePushForm({
               </div>
             </dl>
 
+            {reviewSummary.hasAutoReviewed && !allWaived && (
+              <div
+                role="status"
+                data-testid="greenwave-auto-reviewed-notice"
+                className={`flex items-center gap-1.5 ${AMBER_BANNER_CLASS}`}
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 break-words">{autoReviewedNotice}</span>
+              </div>
+            )}
+
             {statusLoading ? (
               <div className="space-y-1.5">
                 <span className="block text-xs font-medium text-text-secondary">Testcases</span>
@@ -359,7 +384,7 @@ export function GreenwavePushForm({
                 {statusError && (
                   <div
                     role="alert"
-                    className="flex items-center justify-between gap-2 rounded-md border border-signal-amber/30 bg-signal-amber/10 px-2.5 py-1.5 text-xs text-signal-amber"
+                    className={`flex items-center justify-between gap-2 ${AMBER_BANNER_CLASS}`}
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

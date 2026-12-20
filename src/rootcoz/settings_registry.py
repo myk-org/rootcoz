@@ -1655,7 +1655,7 @@ class SettingsRuntimeHooks:
 
 
 def _default_exporter_names() -> list[str]:
-    return ["reportportal", "datadog"]
+    return ["reportportal", "datadog", "greenwave"]
 
 
 def _noop_broadcast() -> None:

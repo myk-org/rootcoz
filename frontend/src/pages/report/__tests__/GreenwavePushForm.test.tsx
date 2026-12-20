@@ -821,4 +821,102 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
   })
+
+  it.each<{
+    label: string
+    failures: FailureAnalysis[]
+    reviews: Record<string, ReviewState>
+    allWaived: boolean
+    expectedNotice: string | null
+    expectedCommentPrefix: string | null
+  }>([
+    {
+      label: 'pure single auto-reviewed failure',
+      failures: [makeFailure('test-a')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: false,
+      expectedNotice: 'This failure was auto-reviewed by RootCoz.',
+      expectedCommentPrefix: 'Reviewed by: Auto-reviewed by RootCoz.',
+    },
+    {
+      label: 'pure multiple auto-reviewed failures',
+      failures: [makeFailure('test-a'), makeFailure('test-b')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+        'test-b': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: false,
+      expectedNotice: 'All 2 failures in this scope were auto-reviewed by RootCoz.',
+      expectedCommentPrefix: 'Reviewed by: Auto-reviewed by RootCoz.',
+    },
+    {
+      label: 'mixed human and auto-reviewed failures',
+      failures: [makeFailure('test-a'), makeFailure('test-b')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+        'test-b': { reviewed: true, username: 'bob', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: false,
+      expectedNotice: '1 of 2 failures in this scope were auto-reviewed by RootCoz.',
+      expectedCommentPrefix: 'Reviewed by: bob, Auto-reviewed by RootCoz.',
+    },
+    {
+      label: 'pure human reviews omit auto-reviewed notice',
+      failures: [makeFailure('test-a')],
+      reviews: DEFAULT_REVIEWS,
+      allWaived: false,
+      expectedNotice: null,
+      expectedCommentPrefix: 'Reviewed by: bob.',
+    },
+    {
+      label: 'all testcases already waived omits auto-reviewed notice',
+      failures: [makeFailure('test-a')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: true,
+      expectedNotice: null,
+      expectedCommentPrefix: null,
+    },
+  ])(
+    'handles auto-reviewed status notice and comment preview: $label',
+    async ({ failures, reviews, allWaived, expectedNotice, expectedCommentPrefix }) => {
+      if (allWaived) {
+        getSpy.mockResolvedValueOnce(
+          makeStatusResponse(
+            DEFAULT_WAIVER.testcases.map((tc, i) => ({
+              testcase: tc,
+              waived: true,
+              waiver_id: i + 1,
+              username: 'alice',
+              timestamp: '2026-01-01T00:00:00Z',
+              comment: 'already waived',
+            })),
+          ) as never,
+        )
+      }
+
+      renderForm({ result: makeResult({ failures }), reviews })
+
+      await waitFor(() => {
+        expect(screen.queryByText('Checking existing waivers...')).toBeNull()
+      })
+
+      if (expectedNotice) {
+        const notice = screen.getByTestId('greenwave-auto-reviewed-notice')
+        expect(notice).toHaveAttribute('role', 'status')
+        expect(notice).toHaveTextContent(expectedNotice)
+      } else {
+        expect(screen.queryByTestId('greenwave-auto-reviewed-notice')).toBeNull()
+      }
+
+      if (expectedCommentPrefix) {
+        expect(screen.getByTestId('greenwave-admin-comment').textContent).toContain(
+          expectedCommentPrefix,
+        )
+      }
+    },
+  )
 })

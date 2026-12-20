@@ -188,9 +188,9 @@ class Exporter(ABC):
     needs_effective_classifications: bool = False
 
     #: Whether this exporter writes gating-relevant records (e.g. WaiverDB
-    #: waivers via :attr:`ExportContext.waiver`) that require explicit human
-    #: review/confirmation and must never be triggered by the automatic push
-    #: path.
+    #: waivers via :attr:`ExportContext.waiver`) that require per-job
+    #: waiver/subject metadata and may only auto-push when that metadata and a
+    #: non-user-delegated auth mode are available.
     requires_subject_identifier: bool = False
 
     @property
