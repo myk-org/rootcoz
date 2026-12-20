@@ -151,6 +151,66 @@ export interface TestIntegrationResult {
   details?: Record<string, unknown>
 }
 
+export type CustomActionTokenType = 'jira' | 'github' | 'gitlab'
+
+export interface CustomActionInputField {
+  name: string
+  label: string
+  type: 'text' | 'select' | 'checkbox' | 'password'
+  required: boolean
+  default: string | boolean | null
+  placeholder: string
+  description: string
+  options: string[]
+}
+
+export interface CustomAction {
+  id: string
+  label: string
+  description: string
+  scope: 'job' | 'failure'
+  min_role: 'reviewer' | 'operator' | 'admin'
+  confirm: string
+  inputs: CustomActionInputField[]
+  url: string
+  timeout: number
+  forward_caller_tokens: CustomActionTokenType[]
+}
+
+export interface CustomActionLink {
+  id: number
+  action_id: string
+  action_label: string
+  label: string
+  url: string
+  created_by: string
+  created_at: string
+}
+
+export interface JobCustomActionsResponse {
+  job_id: string
+  job_actions: CustomAction[]
+  failure_actions: Record<string, CustomAction[]>
+  links: {
+    job: CustomActionLink[]
+    failures: Record<string, CustomActionLink[]>
+  }
+}
+
+export interface CustomActionExecuteRequest {
+  inputs?: Record<string, string | boolean>
+  test_name?: string
+  child_job_name?: string
+  child_build_number?: number
+}
+
+export interface CustomActionExecuteResponse {
+  ok: boolean
+  action_id: string
+  message: string
+  links: CustomActionLink[]
+}
+
 export const api = {
   get: <T>(path: string, options?: RequestInit) => request<T>(path, options),
 
@@ -208,6 +268,22 @@ export const api = {
     requestWithJsonBody<TestIntegrationResult>(
       'POST',
       `/api/user/tokens/test/${encodeURIComponent(integration)}`,
+    ),
+
+  /** List matching custom HTTP actions and attached links for a job. */
+  getJobCustomActions: (jobId: string) =>
+    request<JobCustomActionsResponse>(`/api/results/${encodeURIComponent(jobId)}/actions`),
+
+  /** Execute an admin-defined custom HTTP action against a job or failure. */
+  executeJobCustomAction: (
+    jobId: string,
+    actionId: string,
+    body: CustomActionExecuteRequest = {},
+  ) =>
+    requestWithJsonBody<CustomActionExecuteResponse>(
+      'POST',
+      `/api/results/${encodeURIComponent(jobId)}/actions/${encodeURIComponent(actionId)}`,
+      body,
     ),
 
   delete: <T>(path: string, body?: unknown, options?: RequestInit) =>

@@ -200,6 +200,10 @@ src/rootcoz/
                             # UUID session-id gate (traversal-safe), env bridge
                             # for RECORD_TRANSCRIPTS, read-only listing
   peer_analysis.py          # Multi-AI peer debate loop
+  custom_actions.py         # Admin-defined custom HTTP actions (#821): schema validation,
+                            # YAML/JSON file loading + DB override merging, role/``when``
+                            # matching, caller-only credential forwarding, HTTPS/allowlist
+                            # URL policy, and bounded async HTTP execution
   ...                       # Other modules (jira, github_issues, monitoring, etc.)
 ```
 
@@ -450,6 +454,18 @@ A caller with no credentials gets a clear, actionable error and the action is bl
 
 The write helper is also shaped so it *cannot* resolve one: `bug_creation.create_jira_bug` takes a resolved `JiraConnection` and has **no** `Settings` argument (the same structural property `create_github_issue` gets from its required `github_token`), and it runs `jira.require_caller_connection(connection)` first, which refuses a connection whose secret is the deployment's own (`get_settings()`, resolved inside the guard so a caller cannot weaken the reference). A new tracker write helper follows that shape — required credential parameter, no settings to resolve from, a guard at the top.
 
+### Custom HTTP Actions (#821)
+
+Admin-defined action buttons that POST job/failure context to an external HTTP endpoint and render the endpoint's reply and links on the report. Definitions merge from two sources by `id`: a YAML/JSON file (`CUSTOM_ACTIONS_FILE`, re-read on every request — a runtime setting, no restart) and DB-managed rows (`GET`/`PUT`/`DELETE /api/admin/custom-actions*`, admin only). A DB action with the same `id` replaces the file action in place; remaining DB actions append in order. All module logic lives in `custom_actions.py`.
+
+- **Schema**: `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `label`, `scope` (`job`|`failure`), `min_role` (`reviewer`|`operator`|`admin` — never `viewer`), optional `when` visibility predicates (`tier`, `team`, `labels`, `classification`, `analysis_type`; AND across fields, OR within, case-insensitive), `inputs` (`text`, `select`, `checkbox`, `password`), `url`, `timeout` (1–120 s, default 15), `confirm`, `forward_caller_tokens`, and an out-of-band `secret`.
+- **Secret**: never part of the public config. DB actions store it Fernet-encrypted (`custom_actions.secret_enc`); file actions read it from the entry's `secret` key. It travels only as the `X-Rootcoz-Action-Secret` request header and never appears in a response (admins see `has_secret`).
+- **Transport policy**: action URLs must be `https://` — plain `http://` is refused unless the host matches `CUSTOM_ACTIONS_HTTP_ALLOWLIST` (comma-separated `host`, `host:port`, or `.suffix` entries; enforced at admin-save time and re-validated immediately before dispatch). URLs may not embed credentials, redirects are refused, and responses are capped at 1 MiB.
+- **Caller-only credentials** — the write rule applied to custom actions: `forward_caller_tokens` (`jira`, `github`, `gitlab`) forwards the requesting user's own stored tokens in the request body's `caller_credentials` object. Server settings contribute configuration only (Jira site URL, project key, cloud ID, OAuth client ID) — never a deployment secret. There is **zero fallback** to the deployment's `GITHUB_TOKEN` or Jira credentials, and **no exception for the bootstrap `admin`** (no `users` row → `400` with the same actionable message the tracker endpoints use). A caller missing any requested token is refused with `400` before any HTTP call is made.
+- **Guards**: listing actions is authenticated (viewer+); execution requires `reviewer`+ **and** the `ALLOWED_USERS` write check; admin management endpoints require `admin`. Internal AI tool sessions are refused on `/api/user/tokens`, `/api/user/tokens/*`, `/api/admin/custom-actions`, `/api/admin/custom-actions/*`, and `/api/results/{job_id}/actions(/{action_id})` (audited as `auth.tool_session_denied`).
+- **Links**: an `ok` response may return `links: [{label, url}]`; entries are sanitized and persisted in `custom_action_links` (upsert keyed by job/scope/failure/action/url — a failure-scoped link is keyed by `test_name` + child scope), and listed back by `GET /api/results/{job_id}/actions` alongside the matching action buttons.
+- **Audit**: `custom_action.execute` (success/refused/failure; details carry `action_id`, `scope`, `test_name`, child scope, `forwarded_token_types`, `ok`, and returned `link_urls` — never inputs, secrets, or caller credentials), `admin.custom_action_set` (with `has_secret`, `secret_updated`), `admin.custom_action_delete`.
+
 ### Feedback System
 
 Users submit feedback (bugs, feature requests) via the FeedbackDialog component. Feedback is previewed with AI-generated issue content, then created as a GitHub issue. This replaces the old "Report Bug" flow.
@@ -601,6 +617,8 @@ Exceptions (server-level only, no payload equivalent):
 - `LOG_LEVEL` — server log verbosity
 - `PUBLIC_BASE_URL` — trusted server-only origin for building absolute links; never derive from request headers to prevent host-header injection
 - `METADATA_RULES_FILE` — server-only path to metadata classification rules file
+- `CUSTOM_ACTIONS_FILE` — server-only path to a YAML/JSON file of custom HTTP action definitions (Server Settings → Server → Custom Actions; runtime-editable and re-read per request, no restart)
+- `CUSTOM_ACTIONS_HTTP_ALLOWLIST` — server-only comma-separated hosts (`host`, `host:port`, `.suffix`) allowed over plaintext `http://` for custom action endpoints; empty requires `https://`
 - `SECURE_COOKIES` — server-only deployment toggle for HTTPS cookie flags (default: True, set False for local HTTP dev)
 - `TRUST_PROXY_HEADERS` — server-only trust toggle for reverse-proxy user identification; only enable behind a trusted proxy. When enabled, `X-Forwarded-User` satisfies authentication for all routes without requiring API key registration — the proxy is the authentication boundary.
 - `VAPID_CLAIM_EMAIL` — server-only contact email for VAPID claims (Web Push notifications)
@@ -628,7 +646,7 @@ Sensitive data (passwords, API tokens, credentials) must be:
 2. **Stripped from responses** — use `strip_sensitive_from_response()` before returning to API consumers
 3. **Never logged or pasted** — do not log passwords, tokens, or credentials at any log level, and never paste a live cookie, bearer token or API key into a PR body, a doc, a transcript or captured e2e evidence
 
-Sensitive fields: `jenkins_password`, `jenkins_user`, `jira_api_token`, `jira_pat`, `jira_oauth_client_secret`, `jira_atst_token`, `jira_email`, `jira_sa_token`, `github_token`, `tests_repo_token`, `reportportal_api_token`, `datadog_api_key`, `datadog_app_key`, `greenwave_api_token`, `greenwave_oidc_client_secret`, `greenwave_basic_password`, `smtp_password`, `slack_webhook_url`, `vapid_private_key`
+Sensitive fields: `jenkins_password`, `jenkins_user`, `jira_api_token`, `jira_pat`, `jira_oauth_client_secret`, `jira_atst_token`, `jira_email`, `jira_sa_token`, `github_token`, `gitlab_token`, `tests_repo_token`, `reportportal_api_token`, `datadog_api_key`, `datadog_app_key`, `greenwave_api_token`, `greenwave_oidc_client_secret`, `greenwave_basic_password`, `smtp_password`, `slack_webhook_url`, `vapid_private_key`
 
 Encryption uses Fernet (AES-128-CBC + HMAC-SHA256). Set `ROOTCOZ_ENCRYPTION_KEY` env var for production; falls back to an auto-generated file-based key under `$XDG_DATA_HOME/rootcoz/.encryption_key` (default: `~/.local/share/rootcoz/.encryption_key`) for development.
 

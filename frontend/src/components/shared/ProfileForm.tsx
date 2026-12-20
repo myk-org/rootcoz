@@ -34,6 +34,9 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
   const [jiraEmail, setJiraEmailValue] = useState('')
   const [jiraToken, setJiraTokenValue] = useState('')
   const [jiraSaToken, setJiraSaTokenValue] = useState('')
+  const [gitlabToken, setGitlabTokenValue] = useState('')
+  const [gitlabTokenSet, setGitlabTokenSet] = useState(false)
+  const [clearGitlabToken, setClearGitlabToken] = useState(false)
   const [validatingGithub, setValidatingGithub] = useState(false)
   const [validatingJira, setValidatingJira] = useState(false)
   const [validatingJiraSa, setValidatingJiraSa] = useState(false)
@@ -56,7 +59,13 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
 
   const hydrateTokensFromServer = useCallback(async () => {
     try {
-      const tokens = await api.get<{ github_token: string; jira_email: string; jira_token: string; jira_sa_token: string }>('/api/user/tokens')
+      const tokens = await api.get<{
+        github_token: string
+        jira_email: string
+        jira_token: string
+        jira_sa_token: string
+        gitlab_token_set?: boolean
+      }>('/api/user/tokens')
       const server = {
         gh: (tokens.github_token || '').trim(),
         je: (tokens.jira_email || '').trim(),
@@ -67,6 +76,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       // and the baseline a save compares against, so an untouched credential is
       // never re-validated and a stale value cannot win (#294).
       setBaseline(server)
+      setGitlabTokenSet(Boolean(tokens.gitlab_token_set))
       setTokensHydrated(true)
       setTokensError(null)
       // Only fill a field the user has not typed into yet (empty): a slow read
@@ -146,7 +156,10 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       const je = jiraEmail.trim()
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
-      await persistTokensToServer(gh, je, jt, jst)
+      const gl = gitlabToken.trim()
+      // Omit gitlab_token when untouched so saving GitHub/Jira tokens never wipes a saved GitLab token.
+      const gitlabPayload = gl ? gl : clearGitlabToken ? '' : undefined
+      await persistTokensToServer(gh, je, jt, jst, gitlabPayload)
     }
 
     // Validate only what this save introduces. A stored token the user never
@@ -185,6 +198,8 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
 
     try {
       await commitProfile(trimmed)
+      setGitlabTokenValue('')
+      setClearGitlabToken(false)
       // Re-fetch tokens from server before navigating away (onSaved unmounts the component)
       await refreshTokensFromServer()
       await onSaved()
@@ -319,6 +334,14 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
             onJiraTokenChange={(v) => { setJiraTokenValue(v); setJiraValidation(null) }}
             jiraSaToken={jiraSaToken}
             onJiraSaTokenChange={(v) => { setJiraSaTokenValue(v); setJiraSaValidation(null) }}
+            gitlabToken={gitlabToken}
+            onGitlabTokenChange={(v) => {
+              setGitlabTokenValue(v)
+              if (v) setClearGitlabToken(false)
+            }}
+            gitlabTokenSet={gitlabTokenSet}
+            clearGitlabToken={clearGitlabToken}
+            onToggleClearGitlabToken={() => setClearGitlabToken((prev) => !prev)}
             jiraSaValidation={jiraSaValidation}
             githubValidation={githubValidation}
             jiraValidation={jiraValidation}

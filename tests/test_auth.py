@@ -514,6 +514,7 @@ class TestUserTokens:
             "jira_email": "a@b.com",
             "jira_token": "jira_tok",
             "jira_sa_token": "ATOA-user-secret",
+            "gitlab_token_set": False,
         }
 
         # ATST-prefixed scoped SA token is also accepted.
@@ -560,7 +561,10 @@ class TestUserTokens:
         empty = client.put("/api/user/tokens", json={}, cookies=cookies)
         assert empty.status_code == 200
         assert empty.json() == {"ok": True, "saved": False}
-        assert client.get("/api/user/tokens", cookies=cookies).json() == initial
+        assert client.get("/api/user/tokens", cookies=cookies).json() == {
+            **initial,
+            "gitlab_token_set": False,
+        }
 
         # Partial update & single-field empty-string clear leave siblings intact.
         assert (
@@ -576,6 +580,7 @@ class TestUserTokens:
             "jira_email": "orig@test.com",
             "jira_token": "jira_orig",
             "jira_sa_token": "",
+            "gitlab_token_set": False,
         }
 
         # Null clears without storing literal "None", and stays cleared on next partial save.
@@ -594,6 +599,7 @@ class TestUserTokens:
             "jira_email": "",
             "jira_token": "",
             "jira_sa_token": "",
+            "gitlab_token_set": False,
         }
         assert "None" not in json.dumps(after_null)
 
@@ -614,7 +620,93 @@ class TestUserTokens:
             "jira_email": "",
             "jira_token": "",
             "jira_sa_token": "",
+            "gitlab_token_set": False,
         }
+
+    @pytest.mark.parametrize("clear_value", ["", None], ids=["empty-str", "null"])
+    def test_gitlab_token_encrypted_write_only_preserved_cleared_and_audited(
+        self, client, temp_db_path, clear_value
+    ):
+        """gitlab_token is encrypted at rest, write-only on GET, preserved on partial PUT, clearable, and safely audited."""
+        secret = "glpat-super-secret-value"  # pragma: allowlist secret
+        cookies = _register_user(client, "gitlabuser")
+
+        save_resp = client.put(
+            "/api/user/tokens", json={"gitlab_token": secret}, cookies=cookies
+        )
+        assert save_resp.status_code == 200 and save_resp.json()["saved"] is True
+
+        # Stored encrypted in SQLite, never plaintext.
+        async def raw_gitlab_enc() -> str | None:
+            async with aiosqlite.connect(temp_db_path) as db:
+                cursor = await db.execute(
+                    "SELECT gitlab_token_enc FROM users WHERE username = 'gitlabuser'"
+                )
+                row = await cursor.fetchone()
+                return row[0] if row else None
+
+        enc = asyncio.run(raw_gitlab_enc())
+        assert enc is not None and enc != secret and enc.startswith("enc:")
+
+        # GET returns boolean indicator only — never the raw gitlab_token key or value.
+        get_resp = client.get("/api/user/tokens", cookies=cookies)
+        assert get_resp.status_code == 200
+        body = get_resp.json()
+        assert body["gitlab_token_set"] is True
+        assert "gitlab_token" not in body
+        assert secret not in get_resp.text
+
+        # Partial update omitting gitlab_token preserves it.
+        assert (
+            client.put(
+                "/api/user/tokens",
+                json={"github_token": "ghp_sibling"},
+                cookies=cookies,
+            ).status_code
+            == 200
+        )
+        after_partial = client.get("/api/user/tokens", cookies=cookies).json()
+        assert after_partial["gitlab_token_set"] is True
+        assert (
+            asyncio.run(storage.get_user_tokens("gitlabuser"))["gitlab_token"] == secret
+        )
+
+        # Clearing with "" or None removes gitlab_token.
+        assert (
+            client.put(
+                "/api/user/tokens",
+                json={"gitlab_token": clear_value},
+                cookies=cookies,
+            ).status_code
+            == 200
+        )
+        after_clear = client.get("/api/user/tokens", cookies=cookies).json()
+        assert after_clear["gitlab_token_set"] is False
+        assert "gitlab_token" not in after_clear
+        assert asyncio.run(storage.get_user_tokens("gitlabuser"))["gitlab_token"] == ""
+
+        # Audit trail records set & delete with field="gitlab_token" and NEVER the secret.
+        set_events = [
+            e
+            for e in _audit_rows("user.tracker_token_set")
+            if e["details"].get("field") == "gitlab_token"
+        ]
+        del_events = [
+            e
+            for e in _audit_rows("user.tracker_token_delete")
+            if e["details"].get("field") == "gitlab_token"
+        ]
+        assert len(set_events) == 1 and set_events[0]["actor"] == "gitlabuser"
+        assert len(del_events) == 1 and del_events[0]["actor"] == "gitlabuser"
+
+        async def all_audit_text() -> str:
+            async with aiosqlite.connect(temp_db_path) as db:
+                cursor = await db.execute(
+                    "SELECT action, actor, target_id, outcome, details FROM audit_events"
+                )
+                return json.dumps(await cursor.fetchall())
+
+        assert secret not in asyncio.run(all_audit_text())
 
     @pytest.mark.parametrize(
         ("method", "body", "cookies"),

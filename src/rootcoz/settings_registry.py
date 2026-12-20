@@ -618,6 +618,27 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 section_collapsible=False,
                 visible_when={"key": "enable_support_chat", "in": ["true"]},
             ),
+            SettingSpec(
+                "custom_actions_file",
+                defaults_hidden=True,
+                section="custom_actions",
+                section_label="Custom Actions",
+                section_collapsible=True,
+                hint="Path to a YAML or JSON file defining custom HTTP action buttons.",
+            ),
+            SettingSpec(
+                "custom_actions_http_allowlist",
+                defaults_hidden=True,
+                label_override="Custom actions HTTP allowlist",
+                section="custom_actions",
+                section_label="Custom Actions",
+                section_collapsible=True,
+                hint=(
+                    "Comma-separated hosts (e.g. localhost, action-sidecar:8080, "
+                    ".svc.cluster.local) allowed over plain http://. Leave empty "
+                    "to require https://."
+                ),
+            ),
         ),
     ),
     (

@@ -5,7 +5,7 @@ import { ApiError } from '@/lib/api'
 import { ProfileForm } from '@/components/shared/ProfileForm'
 
 const apiMock = vi.hoisted(() => ({
-  get: vi.fn(async (path: string) => (path === '/api/user/tokens' ? { github_token: '', jira_email: '', jira_token: '', jira_sa_token: '' } : {})),
+  get: vi.fn(async (path: string): Promise<Record<string, unknown>> => (path === '/api/user/tokens' ? { github_token: '', jira_email: '', jira_token: '', jira_sa_token: '', gitlab_token_set: false } : {})),
   post: vi.fn(async (path: string) => (path === '/api/validate-token' ? { valid: true, username: 'jdoe', message: 'ok' } : {})),
   put: vi.fn(async () => ({})),
   delete: vi.fn(async () => ({})),
@@ -507,5 +507,89 @@ describe('ProfileForm server error detail surfacing (#645)', () => {
     expect(
       await screen.findByText('Bootstrap admin cannot rotate key via this endpoint. Use ADMIN_KEY env var.'),
     ).toBeInTheDocument()
+  })
+})
+
+describe('ProfileForm GitLab write-only token (#821)', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    apiMock.get.mockReset()
+    apiMock.post.mockReset()
+    apiMock.put.mockReset()
+    apiMock.put.mockResolvedValue({})
+    role.value = 'reviewer'
+  })
+
+  it('shows Saved badge with an empty input and omits gitlab_token when saving untouched', async () => {
+    apiMock.get.mockResolvedValue({
+      github_token: '',
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+      gitlab_token_set: true,
+    })
+    const onSaved = renderForm()
+    const gitlab = await screen.findByLabelText(/GitLab Token/i)
+    await waitFor(() => expect(screen.getByText('Saved')).toBeInTheDocument())
+    expect(gitlab).toHaveValue('')
+    expect(gitlab).toHaveAttribute('autocomplete', 'new-password')
+
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+    expect(apiMock.put).toHaveBeenCalledWith('/api/user/tokens', {
+      github_token: '',
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+    })
+  })
+
+  it('sends gitlab_token: "" when Clear saved token is toggled', async () => {
+    apiMock.get.mockResolvedValue({
+      github_token: '',
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+      gitlab_token_set: true,
+    })
+    const onSaved = renderForm()
+    await userEvent.click(await screen.findByRole('button', { name: /clear saved token/i }))
+    expect(screen.getByText('Will clear on save')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+    expect(apiMock.put).toHaveBeenCalledWith('/api/user/tokens', {
+      github_token: '',
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+      gitlab_token: '',
+    })
+  })
+
+  it('cancels pending clear when typing a new token, saves it, and resets the input', async () => {
+    apiMock.get.mockResolvedValue({
+      github_token: '',
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+      gitlab_token_set: true,
+    })
+    const onSaved = renderForm()
+    await userEvent.click(await screen.findByRole('button', { name: /clear saved token/i }))
+    const gitlab = screen.getByLabelText(/GitLab Token/i)
+    await userEvent.type(gitlab, 'glpat-abc')
+    expect(screen.queryByText('Will clear on save')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+    expect(apiMock.put).toHaveBeenCalledWith('/api/user/tokens', {
+      github_token: '',
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+      gitlab_token: 'glpat-abc',
+    })
+    expect(gitlab).toHaveValue('')
   })
 })

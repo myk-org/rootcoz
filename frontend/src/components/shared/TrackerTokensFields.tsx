@@ -18,6 +18,13 @@ interface TrackerTokensFieldsProps {
   onJiraTokenChange: (v: string) => void
   jiraSaToken: string
   onJiraSaTokenChange: (v: string) => void
+  gitlabToken?: string
+  onGitlabTokenChange?: (v: string) => void
+  /** True when the server holds a saved GitLab token (the raw value is never returned). */
+  gitlabTokenSet?: boolean
+  /** True when the user toggled "Clear saved token" for GitLab. */
+  clearGitlabToken?: boolean
+  onToggleClearGitlabToken?: () => void
   /** Service account token validation result (ProfileForm passes it; RegisterPage passes undefined) */
   jiraSaValidation?: TokenValidationResult | null
   /** Token validation results (ProfileForm uses these, RegisterPage passes undefined) */
@@ -49,6 +56,11 @@ export function TrackerTokensFields({
   onJiraTokenChange,
   jiraSaToken,
   onJiraSaTokenChange,
+  gitlabToken = '',
+  onGitlabTokenChange,
+  gitlabTokenSet = false,
+  clearGitlabToken = false,
+  onToggleClearGitlabToken,
   jiraSaValidation,
   githubValidation,
   jiraValidation,
@@ -61,6 +73,7 @@ export function TrackerTokensFields({
   const [showGithubToken, setShowGithubToken] = useState(false)
   const [showJiraToken, setShowJiraToken] = useState(false)
   const [showJiraSaToken, setShowJiraSaToken] = useState(false)
+  const [showGitlabToken, setShowGitlabToken] = useState(false)
   const [testing, setTesting] = useState<Tracker | null>(null)
   const [testResult, setTestResult] = useState<{ tracker: Tracker; result: TestIntegrationResult } | null>(null)
   // A ref, not the state above: two clicks inside one render must still be one request.
@@ -209,6 +222,54 @@ export function TrackerTokensFields({
       />
 
       {testControls('jira', 'Jira')}
+
+      {/* GitLab Token field (write-only: empty input always renders empty, never masked dots) */}
+      {onGitlabTokenChange && (
+        <TokenField
+          id={`${prefix}gitlab-token`}
+          label="GitLab Token"
+          value={gitlabToken}
+          onChange={(v) => {
+            if (v && clearGitlabToken && onToggleClearGitlabToken) {
+              onToggleClearGitlabToken()
+            }
+            onGitlabTokenChange(v)
+          }}
+          show={showGitlabToken}
+          onToggleShow={() => setShowGitlabToken(!showGitlabToken)}
+          newPasswordAutoComplete={newPasswordAutoComplete}
+          placeholder="glpat-..."
+          labelEnd={
+            gitlabTokenSet && !gitlabToken ? (
+              <div className="flex items-center gap-2">
+                {clearGitlabToken ? (
+                  <span className="inline-flex items-center rounded-full bg-signal-amber/15 px-2 py-0.5 text-[10px] font-medium text-signal-amber">
+                    Will clear on save
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center rounded-full bg-signal-green/15 px-2 py-0.5 text-[10px] font-medium text-signal-green">
+                    Saved
+                  </span>
+                )}
+                {onToggleClearGitlabToken && (
+                  <button
+                    type="button"
+                    onClick={onToggleClearGitlabToken}
+                    className="text-xs text-text-tertiary hover:text-text-primary underline transition-colors"
+                  >
+                    {clearGitlabToken ? 'Keep saved token' : 'Clear saved token'}
+                  </button>
+                )}
+              </div>
+            ) : undefined
+          }
+          helpContent={
+            gitlabTokenSet && !gitlabToken && !clearGitlabToken
+              ? 'A GitLab Personal Access Token is saved on the server. Leave blank to keep it, enter a new token to replace it, or click Clear saved token.'
+              : 'Personal Access Token for GitLab integrations and custom actions. Stored write-only on the server.'
+          }
+        />
+      )}
     </>
   )
 }

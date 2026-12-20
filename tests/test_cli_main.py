@@ -6475,3 +6475,418 @@ class TestAdminScheduledDbBackupSubcommands:
         res = runner.invoke(app, args)
         assert res.exit_code == 0, res.output
         assert expected_output in res.output
+
+
+class TestUserTokensAndCustomActionsCli:
+    """Table-driven CLI tests for user tokens (gitlab_token) and custom HTTP actions (#821)."""
+
+    def test_user_tokens_show_never_echoes_raw_secrets(self, mock_client):
+        mock_client.get_user_tokens.return_value = {
+            "github_token": "ghp_raw_secret_value",
+            "gitlab_token_set": True,
+            "jira_email": "alice@example.com",
+            "jira_token": "jira_raw_secret_value",
+            "jira_sa_token": "ATST-raw-sa-secret",
+        }
+        res = _invoke("user tokens show")
+        assert res.exit_code == 0, res.output
+        assert "gitlab_token" in res.output and "alice@example.com" in res.output
+        for secret in (
+            "ghp_raw_secret_value",
+            "jira_raw_secret_value",
+            "ATST-raw-sa-secret",
+        ):
+            assert secret not in res.output
+
+        # Unset gitlab_token renders cleanly as unset.
+        mock_client.get_user_tokens.return_value = {
+            "github_token": "",
+            "gitlab_token_set": False,
+            "jira_email": "",
+            "jira_token": "",
+            "jira_sa_token": "",
+        }
+        unset = _invoke("user tokens show")
+        assert unset.exit_code == 0 and "unset" in unset.output
+
+    @pytest.mark.parametrize(
+        ("args", "expected_kwargs", "expected_exit", "expected_sub"),
+        [
+            (
+                ["user", "tokens", "set", "--gitlab-token", "glpat-abc"],
+                {"gitlab_token": "glpat-abc"},
+                0,
+                "gitlab_token (set)",
+            ),
+            (
+                ["user", "tokens", "set", "--clear-gitlab-token"],
+                {"gitlab_token": ""},
+                0,
+                "gitlab_token (cleared)",
+            ),
+            (
+                [
+                    "user",
+                    "tokens",
+                    "set",
+                    "--gitlab-token",
+                    "glpat-abc",
+                    "--clear-gitlab-token",
+                ],
+                None,
+                1,
+                "Cannot combine --gitlab-token and --clear-gitlab-token",
+            ),
+            (
+                ["user", "tokens", "set"],
+                None,
+                1,
+                "Specify at least one token option",
+            ),
+        ],
+        ids=["set-gitlab", "clear-gitlab", "conflict-gitlab", "no-options"],
+    )
+    def test_user_tokens_set(
+        self, mock_client, args, expected_kwargs, expected_exit, expected_sub
+    ):
+        mock_client.save_user_tokens.return_value = {"ok": True, "saved": True}
+        res = _invoke(args)
+        assert res.exit_code == expected_exit, res.output
+        assert expected_sub in res.output
+        if expected_kwargs is None:
+            mock_client.save_user_tokens.assert_not_called()
+        else:
+            mock_client.save_user_tokens.assert_called_once_with(**expected_kwargs)
+
+    @pytest.mark.parametrize(
+        ("payload", "args", "expected_subs"),
+        [
+            (
+                {
+                    "job_id": "job-1",
+                    "job_actions": [
+                        {
+                            "id": "notify",
+                            "label": "Notify Team",
+                            "min_role": "reviewer",
+                            "description": "Send alert",
+                        }
+                    ],
+                    "failure_actions": {
+                        "test_a": [
+                            {
+                                "id": "retrigger",
+                                "label": "Retrigger",
+                                "min_role": "operator",
+                            }
+                        ]
+                    },
+                    "links": {
+                        "job": [
+                            {
+                                "action_label": "Notify Team",
+                                "label": "Alert #1",
+                                "url": "https://hook.test/1",
+                            }
+                        ],
+                        "failures": {
+                            "test_a": [
+                                {
+                                    "action_id": "retrigger",
+                                    "label": "Build #42",
+                                    "url": "https://ci.test/42",
+                                }
+                            ]
+                        },
+                    },
+                },
+                ["results", "actions", "job-1"],
+                (
+                    "Job actions (1):",
+                    "notify: Notify Team",
+                    "Failure actions:",
+                    "test_a:",
+                    "retrigger: Retrigger",
+                    "Alert #1: https://hook.test/1",
+                    "Build #42: https://ci.test/42",
+                ),
+            ),
+            (
+                {
+                    "job_id": "job-1",
+                    "job_actions": [],
+                    "failure_actions": {},
+                    "links": {"job": [], "failures": {}},
+                },
+                ["results", "actions", "job-1"],
+                ("No custom actions or links available",),
+            ),
+            (
+                {
+                    "job_id": "job-1",
+                    "job_actions": [{"id": "notify", "label": "Notify"}],
+                    "failure_actions": {},
+                    "links": {"job": [], "failures": {}},
+                },
+                ["--json", "results", "actions", "job-1"],
+                ('"job_id": "job-1"', '"id": "notify"'),
+            ),
+        ],
+        ids=["human-full", "human-empty", "json"],
+    )
+    def test_results_actions(self, mock_client, payload, args, expected_subs):
+        mock_client.list_job_actions.return_value = payload
+        res = _invoke(args)
+        assert res.exit_code == 0, res.output
+        for sub in expected_subs:
+            assert sub in res.output
+        mock_client.list_job_actions.assert_called_once_with("job-1")
+
+    @pytest.mark.parametrize(
+        ("args", "api_resp", "expected_call", "expected_exit", "expected_sub"),
+        [
+            (
+                [
+                    "results",
+                    "run-action",
+                    "job-1",
+                    "retrigger",
+                    "--test-name",
+                    "test_a",
+                    "--child-job",
+                    "child-1",
+                    "--child-build",
+                    "5",
+                    "--input-json",
+                    '{"dry_run": true, "env": "dev"}',
+                    "--input",
+                    "env=stage",
+                    "--input",
+                    "note=a=b",
+                ],
+                {
+                    "ok": True,
+                    "action_id": "retrigger",
+                    "message": "Queued",
+                    "links": [{"label": "Run #9", "url": "https://ci.test/9"}],
+                },
+                {
+                    "inputs": {"dry_run": True, "env": "stage", "note": "a=b"},
+                    "test_name": "test_a",
+                    "child_job_name": "child-1",
+                    "child_build_number": 5,
+                },
+                0,
+                "retrigger: OK - Queued",
+            ),
+            (
+                ["results", "run-action", "job-1", "notify"],
+                {
+                    "ok": False,
+                    "action_id": "notify",
+                    "message": "Denied remotely",
+                    "links": [],
+                },
+                {
+                    "inputs": {},
+                    "test_name": "",
+                    "child_job_name": "",
+                    "child_build_number": 0,
+                },
+                1,
+                "notify: FAILED - Denied remotely",
+            ),
+            (
+                ["--json", "results", "run-action", "job-1", "notify"],
+                {"ok": False, "action_id": "notify", "message": "Nope", "links": []},
+                {
+                    "inputs": {},
+                    "test_name": "",
+                    "child_job_name": "",
+                    "child_build_number": 0,
+                },
+                1,
+                '"ok": false',
+            ),
+            (
+                [
+                    "results",
+                    "run-action",
+                    "job-1",
+                    "notify",
+                    "--input",
+                    "bad_pair_secret_pw",
+                ],
+                None,
+                None,
+                1,
+                "KEY=VALUE",
+            ),
+            (
+                [
+                    "results",
+                    "run-action",
+                    "job-1",
+                    "notify",
+                    "--input-json",
+                    "{bad-secret",
+                ],
+                None,
+                None,
+                1,
+                "Invalid --input-json",
+            ),
+            (
+                [
+                    "results",
+                    "run-action",
+                    "job-1",
+                    "notify",
+                    "--input-json",
+                    '["not-obj"]',
+                ],
+                None,
+                None,
+                1,
+                "must be a JSON object",
+            ),
+        ],
+        ids=[
+            "ok-with-inputs-and-override",
+            "remote-ok-false-human",
+            "remote-ok-false-json",
+            "bad-input-pair-no-leak",
+            "bad-input-json-no-leak",
+            "non-object-input-json",
+        ],
+    )
+    def test_results_run_action(
+        self, mock_client, args, api_resp, expected_call, expected_exit, expected_sub
+    ):
+        if api_resp is not None:
+            mock_client.execute_job_action.return_value = api_resp
+        res = _invoke(args)
+        assert res.exit_code == expected_exit, res.output
+        assert expected_sub in res.output
+        assert "bad_pair_secret_pw" not in res.output
+        assert "{bad-secret" not in res.output
+        if expected_call is None:
+            mock_client.execute_job_action.assert_not_called()
+        else:
+            mock_client.execute_job_action.assert_called_once_with(
+                "job-1", args[args.index("run-action") + 2], **expected_call
+            )
+
+    def test_admin_custom_actions_list_and_delete(self, mock_client):
+        mock_client.admin_list_custom_actions.return_value = {
+            "actions": [
+                {
+                    "id": "notify",
+                    "label": "Notify",
+                    "scope": "job",
+                    "min_role": "reviewer",
+                    "source": "db",
+                    "has_secret": True,
+                    "url": "https://hook.test/notify",
+                }
+            ]
+        }
+        listed = _invoke("admin custom-actions list")
+        assert listed.exit_code == 0, listed.output
+        assert "notify" in listed.output and "yes" in listed.output
+        mock_client.admin_list_custom_actions.assert_called_once_with()
+
+        mock_client.admin_delete_custom_action.return_value = {
+            "ok": True,
+            "deleted": "notify",
+        }
+        deleted = _invoke("admin custom-actions delete notify")
+        assert (
+            deleted.exit_code == 0
+            and "Deleted custom action 'notify'" in deleted.output
+        )
+        mock_client.admin_delete_custom_action.assert_called_once_with("notify")
+
+    @pytest.mark.parametrize(
+        ("mode", "extra_args", "expected_secret", "expected_exit", "expected_sub"),
+        [
+            ("yaml", ["--secret", "s3cr3t"], "s3cr3t", 0, "has_secret=yes"),
+            ("json_file", ["--clear-secret"], "", 0, "has_secret=no"),
+            ("inline_json", [], None, 0, "Saved custom action 'hook1'"),
+            (
+                "yaml",
+                ["--secret", "a", "--clear-secret"],
+                None,
+                1,
+                "Cannot combine --secret",
+            ),
+            ("both_sources", [], None, 1, "Cannot combine --file and --json-payload"),
+            ("no_source", [], None, 1, "Provide either --file or --json-payload"),
+        ],
+        ids=[
+            "yaml-with-secret",
+            "json-file-clear-secret",
+            "inline-json-preserve-secret",
+            "conflict-secret-flags",
+            "conflict-source-flags",
+            "missing-source",
+        ],
+    )
+    def test_admin_custom_actions_set(
+        self,
+        mock_client,
+        tmp_path,
+        mode,
+        extra_args,
+        expected_secret,
+        expected_exit,
+        expected_sub,
+    ):
+        action_def = {
+            "label": "Hook One",
+            "scope": "job",
+            "url": "https://hook.test/one",
+        }
+        args = ["admin", "custom-actions", "set", "hook1"]
+        if mode == "yaml":
+            f = tmp_path / "action.yaml"
+            f.write_text(
+                "label: Hook One\nscope: job\nurl: https://hook.test/one\n",
+                encoding="utf-8",
+            )
+            args.extend(["--file", str(f)])
+        elif mode == "json_file":
+            f = tmp_path / "action.json"
+            f.write_text(json.dumps(action_def), encoding="utf-8")
+            args.extend(["-f", str(f)])
+        elif mode == "inline_json":
+            args.extend(["--json-payload", json.dumps(action_def)])
+        elif mode == "both_sources":
+            f = tmp_path / "action.json"
+            f.write_text(json.dumps(action_def), encoding="utf-8")
+            args.extend(["--file", str(f), "--json-payload", json.dumps(action_def)])
+        args.extend(extra_args)
+
+        mock_client.admin_upsert_custom_action.return_value = {
+            "id": "hook1",
+            "scope": "job",
+            "has_secret": bool(expected_secret),
+        }
+        res = _invoke(args)
+        assert res.exit_code == expected_exit, res.output
+        assert expected_sub in res.output
+        if expected_exit != 0:
+            mock_client.admin_upsert_custom_action.assert_not_called()
+        else:
+            called_id, called_payload = (
+                mock_client.admin_upsert_custom_action.call_args.args
+            )
+            assert called_id == "hook1"
+            assert called_payload["id"] == "hook1"
+            assert called_payload["url"] == "https://hook.test/one"
+            if expected_secret is None:
+                assert "secret" not in called_payload
+            else:
+                assert called_payload["secret"] == expected_secret
+            if expected_secret:
+                assert expected_secret not in res.output

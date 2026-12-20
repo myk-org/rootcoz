@@ -76,6 +76,7 @@ from rootcoz import (
     ai_catalog,
     analysis_slots,
     backups,
+    custom_actions,
     db_backup,
     get_child_logger,
     issue_attachments,
@@ -307,6 +308,7 @@ from rootcoz.models import (
     CreateFilterPresetRequest,
     CreateIssueRequest,
     CrossFailurePattern,
+    CustomActionExecuteRequest,
     ExporterInfo,
     FailedTest,
     FailureAnalysis,
@@ -1082,6 +1084,12 @@ _AUDIT_SAFE_DETAIL_KEYS: frozenset[str] = frozenset(
         # Likewise a yes/no fact: whether a delegated SSO session token was
         # refreshed during a push (the token value itself is never recorded).
         "sso_token_refreshed",
+        # Custom HTTP actions (#821): boolean secret flags and token-type names
+        # (never secret or token values).
+        "has_secret",
+        "secret_updated",
+        "forward_caller_tokens",
+        "forwarded_token_types",
     }
 )
 
@@ -4153,30 +4161,40 @@ _DB_BACKUP_DENIED_THROTTLE_REASONS: tuple[str, ...] = (
 )
 
 
+_TOOL_BLOCKED_RESULT_ACTIONS_RE = re.compile(r"/api/results/[^/]+/actions(?:/[^/]+)?")
+
+
 def _is_tool_session_blocked_path(app_path_key: str) -> bool:
     """Return True if *app_path_key* must be denied to internal AI/tool sessions."""
-    return app_path_key in {
-        "/api/auth/rotate-key",
-        "/api/admin/users",
-        "/api/admin/settings",
-        "/api/admin/server-providers",
-        "/api/admin/free-models",
-        "/api/admin/support-chat",
-        "/api/user/tokens",
-        "/api/user/ai-credentials",
-        "/api/user/identities",
-    } or app_path_key.startswith(
-        (
-            "/api/auth/sso/",
-            "/api/admin/users/",
-            "/api/admin/settings/",
-            "/api/admin/db-backup/",
-            "/api/admin/server-providers/",
-            "/api/admin/support-chat/",
-            "/api/user/tokens/",
-            "/api/user/ai-credentials/",
-            "/api/user/identities/",
+    return (
+        app_path_key
+        in {
+            "/api/auth/rotate-key",
+            "/api/admin/users",
+            "/api/admin/settings",
+            "/api/admin/server-providers",
+            "/api/admin/free-models",
+            "/api/admin/support-chat",
+            "/api/admin/custom-actions",
+            "/api/user/tokens",
+            "/api/user/ai-credentials",
+            "/api/user/identities",
+        }
+        or app_path_key.startswith(
+            (
+                "/api/auth/sso/",
+                "/api/admin/users/",
+                "/api/admin/settings/",
+                "/api/admin/db-backup/",
+                "/api/admin/server-providers/",
+                "/api/admin/support-chat/",
+                "/api/admin/custom-actions/",
+                "/api/user/tokens/",
+                "/api/user/ai-credentials/",
+                "/api/user/identities/",
+            )
         )
+        or bool(_TOOL_BLOCKED_RESULT_ACTIONS_RE.fullmatch(app_path_key))
     )
 
 
@@ -9593,6 +9611,501 @@ def _attach_slot_queue(result: dict[str, Any], job_id: str) -> None:
             "waiting for a free analysis slot "
             f"({snapshot['running']} running, limit {snapshot['limit']})"
         ),
+    }
+
+
+async def _load_effective_custom_actions(
+    settings: Settings,
+) -> list[custom_actions.ResolvedCustomAction]:
+    """Load and merge file-backed and DB-backed custom actions safely."""
+    file_actions: list[custom_actions.ResolvedCustomAction] = []
+    if settings.custom_actions_file:
+        try:
+            file_actions = custom_actions.load_custom_actions_file(
+                settings.custom_actions_file
+            )
+        except (OSError, custom_actions.CustomActionError, ValueError) as exc:
+            logger.warning(
+                "Failed to load custom actions file '%s': %s",
+                Path(settings.custom_actions_file).name,
+                type(exc).__name__,
+            )
+
+    db_actions: list[custom_actions.ResolvedCustomAction] = []
+    for row in await storage.list_db_custom_actions():
+        try:
+            config = custom_actions.CustomActionConfig.model_validate(
+                row.get("config") or {}
+            )
+        except ValidationError as exc:
+            logger.warning(
+                "Skipping invalid DB custom action '%s': %s",
+                row.get("id", "<unknown>"),
+                type(exc).__name__,
+            )
+            continue
+        db_actions.append(
+            custom_actions.ResolvedCustomAction(
+                config=config,
+                secret=str(row.get("secret") or ""),
+                source="db",
+            )
+        )
+
+    return custom_actions.merge_custom_actions(file_actions, db_actions)
+
+
+async def _resolve_job_custom_action_context(
+    job_id: str, settings: Settings | None = None
+) -> dict[str, Any]:
+    """Resolve normalized job/failure context for matching and executing custom actions."""
+    result = await storage.get_result(job_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    result_data = result.get("result")
+    if not isinstance(result_data, dict):
+        result_data = {}
+    if result_data:
+        await _apply_effective_classifications(job_id, result_data)
+
+    raw_job_name = result_data.get("job_name")
+    job_name = raw_job_name if isinstance(raw_job_name, str) else ""
+
+    meta = await storage.get_effective_result_metadata(job_id, job_name or None) or {}
+    job_tier = str(meta.get("tier") or "")
+    job_team = str(meta.get("team") or "")
+    job_version = str(meta.get("version") or "")
+    job_labels = [
+        str(lbl) for lbl in (meta.get("labels") or []) if isinstance(lbl, str) and lbl
+    ]
+
+    active_settings = settings if settings is not None else get_settings()
+    child_metadata: dict[str, dict[str, Any]] = {}
+    child_names = [
+        n
+        for n in _collect_child_job_names(result_data.get("child_job_analyses"))
+        if n != job_name
+    ]
+    if child_names:
+        rows_by_name: dict[str, dict[str, Any]] = {}
+        try:
+            rows_by_name = await storage.get_job_metadata_bulk(child_names)
+        except Exception:
+            logger.debug(
+                "Failed to fetch child job metadata for job '%s'",
+                job_id,
+                exc_info=True,
+            )
+        rules = _load_configured_metadata_rules(active_settings)
+        child_metadata = {
+            name: resolved
+            for name in child_names
+            if (
+                resolved := _resolve_declared_metadata_for_job(
+                    name, rows_by_name.get(name), rules
+                )
+            )
+            is not None
+        }
+
+    request_params = result_data.get("request_params")
+    raw_analysis_type = (
+        request_params.get("analysis_type")
+        if isinstance(request_params, dict)
+        else None
+    )
+    if isinstance(raw_analysis_type, str) and raw_analysis_type.strip():
+        analysis_type = raw_analysis_type.strip()
+    elif (
+        result.get("build_url")
+        or result_data.get("build_url")
+        or result_data.get("jenkins_url")
+    ):
+        analysis_type = "jenkins"
+    else:
+        analysis_type = ""
+
+    base_url = _extract_base_url()
+    report_url = f"{base_url}/results/{job_id}" if base_url else ""
+
+    build_url = str(
+        result.get("build_url")
+        or result_data.get("build_url")
+        or result_data.get("jenkins_url")
+        or ""
+    )
+
+    failures: list[dict[str, Any]] = []
+    failures_by_key: dict[str, dict[str, Any]] = {}
+    classifications: list[str] = []
+
+    for failure, child_job_name, child_build_number in _iter_scoped_failures(
+        result_data
+    ):
+        test_name = str(failure.get("test_name") or "")
+        if not test_name:
+            continue
+        child_job_str = str(child_job_name or "")
+        if child_job_str:
+            try:
+                child_build_num = int(child_build_number or 0)
+            except TypeError, ValueError:
+                child_build_num = 0
+        else:
+            child_build_num = 0
+
+        key = storage._tracked_in_key(test_name, child_job_str, child_build_num)
+        raw_analysis = failure.get("analysis")
+        if isinstance(raw_analysis, dict):
+            classification = str(raw_analysis.get("classification") or "")
+            pattern = str(raw_analysis.get("pattern") or "")
+            details = str(raw_analysis.get("details") or "")
+        elif isinstance(raw_analysis, str):
+            classification = ""
+            pattern = ""
+            details = raw_analysis
+        else:
+            classification = ""
+            pattern = ""
+            details = ""
+
+        if classification:
+            classifications.append(classification)
+
+        c_meta = child_metadata.get(child_job_str) if child_job_str else None
+        c_labels = (
+            [
+                str(lbl)
+                for lbl in (c_meta.get("labels") or [])
+                if isinstance(lbl, str) and lbl
+            ]
+            if c_meta
+            else []
+        )
+        entry = {
+            "key": key,
+            "tier": (str(c_meta.get("tier") or "") if c_meta else "") or job_tier,
+            "team": (str(c_meta.get("team") or "") if c_meta else "") or job_team,
+            "labels": c_labels or job_labels,
+            "classification": classification,
+            "payload": {
+                "test_name": test_name,
+                "error": str(failure.get("error") or ""),
+                "stack_trace": str(failure.get("stack_trace") or ""),
+                "classification": classification,
+                "pattern": pattern,
+                "details": details,
+                "error_signature": str(failure.get("error_signature") or ""),
+                "child_job_name": child_job_str,
+                "child_build_number": child_build_num,
+            },
+        }
+        if key not in failures_by_key:
+            failures_by_key[key] = entry
+            failures.append(entry)
+
+    job_payload: dict[str, Any] = {
+        "job_id": job_id,
+        "job_name": job_name,
+        "build_number": result_data.get("build_number", 0),
+        "build_url": build_url,
+        "status": str(result.get("status") or result_data.get("status") or ""),
+        "summary": str(result_data.get("summary") or ""),
+        "report_url": report_url,
+        "analysis_type": analysis_type,
+        "tier": job_tier,
+        "team": job_team,
+        "version": job_version,
+        "labels": job_labels,
+    }
+
+    return {
+        "job_id": job_id,
+        "tier": job_tier,
+        "team": job_team,
+        "version": job_version,
+        "labels": job_labels,
+        "analysis_type": analysis_type,
+        "report_url": report_url,
+        "classifications": classifications,
+        "failures": failures,
+        "failures_by_key": failures_by_key,
+        "job_payload": job_payload,
+    }
+
+
+@app.get(
+    "/api/results/{job_id}/actions",
+    operation_id="listJobCustomActions",
+)
+async def list_job_custom_actions_endpoint(
+    request: Request,
+    job_id: str,
+    _: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """List matching custom HTTP actions and attached links for a job (viewer+)."""
+    _require_authenticated(request)
+    principal = auth_principal.get_principal(request)
+    settings = get_settings()
+    ctx = await _resolve_job_custom_action_context(job_id, settings)
+    effective_actions = await _load_effective_custom_actions(settings)
+
+    job_actions = [
+        custom_actions.action_to_client_dict(resolved, include_admin_fields=False)
+        for resolved in effective_actions
+        if resolved.config.scope == "job"
+        and custom_actions.role_satisfies(principal.role, resolved.config.min_role)
+        and custom_actions.matches_when(
+            resolved.config.when,
+            tier=ctx["tier"],
+            team=ctx["team"],
+            labels=ctx["labels"],
+            classifications=ctx["classifications"],
+            analysis_type=ctx["analysis_type"],
+        )
+    ]
+
+    failure_candidates = [
+        resolved
+        for resolved in effective_actions
+        if resolved.config.scope == "failure"
+        and custom_actions.role_satisfies(principal.role, resolved.config.min_role)
+    ]
+    failure_actions: dict[str, list[dict[str, Any]]] = {}
+    for entry in ctx["failures"]:
+        matched = [
+            custom_actions.action_to_client_dict(resolved, include_admin_fields=False)
+            for resolved in failure_candidates
+            if custom_actions.matches_when(
+                resolved.config.when,
+                tier=entry["tier"],
+                team=entry["team"],
+                labels=entry["labels"],
+                classifications=(
+                    [entry["classification"]] if entry["classification"] else []
+                ),
+                analysis_type=ctx["analysis_type"],
+            )
+        ]
+        if matched:
+            failure_actions[entry["key"]] = matched
+
+    links = await storage.get_custom_action_links_for_job(job_id)
+    return {
+        "job_id": job_id,
+        "job_actions": job_actions,
+        "failure_actions": failure_actions,
+        "links": links,
+    }
+
+
+@app.post(
+    "/api/results/{job_id}/actions/{action_id}",
+    operation_id="executeJobCustomAction",
+)
+async def execute_job_custom_action_endpoint(
+    request: Request,
+    job_id: str,
+    action_id: str,
+    body: CustomActionExecuteRequest,
+    _: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Execute an admin-defined custom HTTP action against a job or failure."""
+    principal = auth_principal.get_principal(request)
+    username = principal.username
+    test_name = body.test_name.strip()
+    child_job_name = body.child_job_name.strip()
+    child_build_number = body.child_build_number if child_job_name else 0
+    message = (
+        f"User '{username}' executed custom action '{action_id}' on job '{job_id}'"
+    )
+    audit_details: dict[str, Any] = {
+        "action_id": action_id,
+        "test_name": test_name or None,
+        "child_job_name": child_job_name or None,
+        "child_build_number": child_build_number if child_job_name else None,
+    }
+    try:
+        _require_reviewer(request)
+        _check_allow_list(request)
+        settings = get_settings()
+        ctx = await _resolve_job_custom_action_context(job_id, settings)
+        effective_actions = await _load_effective_custom_actions(settings)
+        resolved = next(
+            (item for item in effective_actions if item.config.id == action_id),
+            None,
+        )
+        if resolved is None:
+            raise HTTPException(
+                status_code=404, detail=f"Custom action '{action_id}' not found"
+            )
+        action = resolved.config
+        audit_details["scope"] = action.scope
+        audit_details["forwarded_token_types"] = list(action.forward_caller_tokens)
+
+        if not custom_actions.role_satisfies(principal.role, action.min_role):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Custom action '{action_id}' requires role "
+                    f"'{action.min_role}' or higher"
+                ),
+            )
+
+        failure_payload: dict[str, Any] | None = None
+        if action.scope == "failure":
+            if not test_name:
+                raise HTTPException(
+                    status_code=400,
+                    detail="test_name is required for failure-scoped custom actions",
+                )
+            failure_key = storage._tracked_in_key(
+                test_name, child_job_name, child_build_number
+            )
+            entry = ctx["failures_by_key"].get(failure_key)
+            if entry is None:
+                raise HTTPException(
+                    status_code=404, detail="Target failure not found in job"
+                )
+            if not custom_actions.matches_when(
+                action.when,
+                tier=entry["tier"],
+                team=entry["team"],
+                labels=entry["labels"],
+                classifications=(
+                    [entry["classification"]] if entry["classification"] else []
+                ),
+                analysis_type=ctx["analysis_type"],
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Custom action '{action_id}' does not apply to this failure",
+                )
+            failure_payload = entry["payload"]
+        elif not custom_actions.matches_when(
+            action.when,
+            tier=ctx["tier"],
+            team=ctx["team"],
+            labels=ctx["labels"],
+            classifications=ctx["classifications"],
+            analysis_type=ctx["analysis_type"],
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Custom action '{action_id}' does not apply to this job",
+            )
+
+        try:
+            validated_inputs = custom_actions.validate_action_inputs(
+                action, body.inputs
+            )
+            custom_actions.validate_action_target_url(
+                action.url,
+                http_allowlist=settings.custom_actions_http_allowlist,
+                forward_caller_tokens=action.forward_caller_tokens,
+            )
+        except custom_actions.CustomActionValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if action.forward_caller_tokens:
+            user = await storage.get_user_by_username(username)
+            has_profile = user is not None
+            user_tokens = await storage.get_user_tokens(username) if has_profile else {}
+            try:
+                caller_credentials = custom_actions.build_caller_credentials(
+                    action,
+                    user_tokens=user_tokens,
+                    has_profile=has_profile,
+                    settings=settings,
+                )
+            except custom_actions.MissingCallerCredentialError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            caller_credentials = {}
+
+        try:
+            exec_result = await custom_actions.execute_custom_action(
+                resolved,
+                actor=username,
+                job_payload=ctx["job_payload"],
+                failure_payload=failure_payload,
+                inputs=validated_inputs,
+                caller_credentials=caller_credentials,
+                http_allowlist=settings.custom_actions_http_allowlist,
+            )
+        except custom_actions.CustomActionValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except custom_actions.CustomActionTransportError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        if exec_result.ok and exec_result.links:
+            returned_links = await storage.add_custom_action_links(
+                job_id,
+                action_id=action_id,
+                action_label=action.label,
+                scope=action.scope,
+                links=[
+                    {"label": lnk.label, "url": lnk.url} for lnk in exec_result.links
+                ],
+                created_by=username,
+                test_name=test_name if action.scope == "failure" else "",
+                child_job_name=child_job_name if action.scope == "failure" else "",
+                child_build_number=(
+                    child_build_number if action.scope == "failure" else 0
+                ),
+            )
+        else:
+            returned_links = [
+                {"label": lnk.label, "url": lnk.url} for lnk in exec_result.links
+            ]
+    except HTTPException as exc:
+        await _record_refused_attempt(
+            action="custom_action.execute",
+            request=request,
+            message=message,
+            target_type="job",
+            target_id=job_id,
+            exc=exc,
+            details=audit_details,
+        )
+        raise
+    except Exception:
+        await _record_failed_attempt(
+            action="custom_action.execute",
+            request=request,
+            message=message,
+            target_type="job",
+            target_id=job_id,
+            reason="execution_error",
+            details=audit_details,
+        )
+        raise
+
+    await record_audit(
+        action="custom_action.execute",
+        actor=username,
+        message=message,
+        outcome="success" if exec_result.ok else "failure",
+        target_type="job",
+        target_id=job_id,
+        details={
+            "action_id": action_id,
+            "scope": action.scope,
+            "test_name": test_name or None,
+            "child_job_name": child_job_name or None,
+            "child_build_number": child_build_number if child_job_name else None,
+            "ok": exec_result.ok,
+            "link_urls": [lnk.url for lnk in exec_result.links],
+            "forwarded_token_types": list(action.forward_caller_tokens),
+        },
+        request=request,
+    )
+    return {
+        "ok": exec_result.ok,
+        "action_id": action_id,
+        "message": exec_result.message,
+        "links": returned_links,
     }
 
 
@@ -21848,6 +22361,7 @@ async def delete_filter_preset_endpoint(preset_id: int, request: Request) -> Non
 # so the audit row names the field. The value is never recorded.
 _TRACKER_TOKEN_FIELDS: tuple[str, ...] = (
     "github_token",
+    "gitlab_token",
     "jira_email",
     "jira_token",
     "jira_sa_token",
@@ -21856,7 +22370,7 @@ _TRACKER_TOKEN_FIELDS: tuple[str, ...] = (
 
 @app.get("/api/user/tokens", operation_id="getUserTokensEndpoint")
 async def get_user_tokens_endpoint(request: Request) -> JSONResponse:
-    """Get the current user's saved tokens."""
+    """Get the current user's saved tokens (never returns raw gitlab_token)."""
     username = auth_principal.get_principal(request).username
     if not username:
         raise HTTPException(status_code=401, detail="Username required")
@@ -21869,12 +22383,20 @@ async def get_user_tokens_endpoint(request: Request) -> JSONResponse:
                 "jira_email": "",
                 "jira_token": "",
                 "jira_sa_token": "",
+                "gitlab_token_set": False,
             },
             headers={"Cache-Control": "no-store"},
         )
     tokens = await storage.get_user_tokens(username)
+    gitlab_token = tokens.pop("gitlab_token", "")
     return JSONResponse(
-        content=tokens,
+        content={
+            "github_token": tokens["github_token"],
+            "jira_email": tokens["jira_email"],
+            "jira_token": tokens["jira_token"],
+            "jira_sa_token": tokens["jira_sa_token"],
+            "gitlab_token_set": bool(gitlab_token),
+        },
         headers={"Cache-Control": "no-store"},
     )
 
@@ -21951,7 +22473,9 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
         # "matches".
         stored = await storage.get_user_tokens(username)
         changed = {
-            field: value for field, value in kwargs.items() if value != stored[field]
+            field: value
+            for field, value in kwargs.items()
+            if value != stored.get(field, "")
         }
         await storage.save_user_tokens(username, **kwargs)
     except HTTPException as exc:
@@ -23145,6 +23669,178 @@ async def set_user_can_use_server_providers(
             "can_use_server_providers": body.can_use_server_providers,
         }
     )
+
+
+# --- Admin custom HTTP actions (#821) ---
+
+
+@app.get("/api/admin/custom-actions", operation_id="listAdminCustomActions")
+async def list_admin_custom_actions_endpoint(request: Request) -> dict[str, Any]:
+    """List effective custom HTTP actions (file + DB merged) for admins."""
+    _require_admin(request)
+    settings = get_settings()
+    effective_actions = await _load_effective_custom_actions(settings)
+    return {
+        "actions": [
+            custom_actions.action_to_client_dict(resolved, include_admin_fields=True)
+            for resolved in effective_actions
+        ],
+        "custom_actions_file": (
+            Path(settings.custom_actions_file).name
+            if settings.custom_actions_file
+            else None
+        ),
+        "http_allowlist": settings.custom_actions_http_allowlist,
+    }
+
+
+@app.put(
+    "/api/admin/custom-actions/{action_id}",
+    operation_id="upsertAdminCustomAction",
+)
+async def upsert_admin_custom_action_endpoint(
+    request: Request, action_id: str
+) -> dict[str, Any]:
+    """Create or update a DB-backed custom HTTP action (admin only)."""
+    username = auth_principal.get_principal(request).username
+    message = f"Admin '{username}' saved custom action '{action_id}'"
+    try:
+        _require_admin(request)
+        raw_body = await _read_json_object(request)
+        raw_id = raw_body.get("id")
+        if raw_id is not None and raw_id != action_id:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Body id '{raw_id}' must match path action_id '{action_id}'",
+            )
+        payload_data = {**raw_body, "id": action_id}
+        try:
+            payload = custom_actions.CustomActionUpsertPayload.model_validate(
+                payload_data
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=jsonable_encoder(exc.errors(include_input=False)),
+            ) from exc
+
+        config = payload.to_config()
+        settings = get_settings()
+        try:
+            custom_actions.validate_action_target_url(
+                config.url,
+                http_allowlist=settings.custom_actions_http_allowlist,
+                forward_caller_tokens=config.forward_caller_tokens,
+            )
+        except custom_actions.CustomActionValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        saved_row = await storage.upsert_db_custom_action(
+            action_id,
+            config.model_dump(mode="json"),
+            secret=payload.secret,
+            actor=username,
+        )
+        saved_resolved = custom_actions.ResolvedCustomAction(
+            config=config,
+            secret=str(saved_row.get("secret") or ""),
+            source="db",
+        )
+    except HTTPException as exc:
+        await _record_refused_attempt(
+            action="admin.custom_action_set",
+            request=request,
+            message=message,
+            target_type="custom_action",
+            target_id=action_id,
+            exc=exc,
+            details={"action_id": action_id},
+        )
+        raise
+    except Exception:
+        await _record_failed_attempt(
+            action="admin.custom_action_set",
+            request=request,
+            message=message,
+            target_type="custom_action",
+            target_id=action_id,
+            reason="storage_error",
+            details={"action_id": action_id},
+        )
+        raise
+
+    await record_audit(
+        action="admin.custom_action_set",
+        actor=username,
+        message=message,
+        target_type="custom_action",
+        target_id=action_id,
+        details={
+            "action_id": action_id,
+            "scope": config.scope,
+            "min_role": config.min_role,
+            "has_secret": bool(saved_resolved.secret),
+            "secret_updated": payload.secret is not None,
+            "forward_caller_tokens": list(config.forward_caller_tokens),
+        },
+        request=request,
+    )
+    return custom_actions.action_to_client_dict(
+        saved_resolved, include_admin_fields=True
+    )
+
+
+@app.delete(
+    "/api/admin/custom-actions/{action_id}",
+    operation_id="deleteAdminCustomAction",
+)
+async def delete_admin_custom_action_endpoint(
+    request: Request, action_id: str
+) -> dict[str, Any]:
+    """Delete a DB-backed custom HTTP action (admin only)."""
+    username = auth_principal.get_principal(request).username
+    message = f"Admin '{username}' deleted custom action '{action_id}'"
+    try:
+        _require_admin(request)
+        deleted = await storage.delete_db_custom_action(action_id)
+        if not deleted:
+            raise HTTPException(
+                status_code=404,
+                detail=f"DB custom action '{action_id}' not found",
+            )
+    except HTTPException as exc:
+        await _record_refused_attempt(
+            action="admin.custom_action_delete",
+            request=request,
+            message=message,
+            target_type="custom_action",
+            target_id=action_id,
+            exc=exc,
+            details={"action_id": action_id},
+        )
+        raise
+    except Exception:
+        await _record_failed_attempt(
+            action="admin.custom_action_delete",
+            request=request,
+            message=message,
+            target_type="custom_action",
+            target_id=action_id,
+            reason="storage_error",
+            details={"action_id": action_id},
+        )
+        raise
+
+    await record_audit(
+        action="admin.custom_action_delete",
+        actor=username,
+        message=message,
+        target_type="custom_action",
+        target_id=action_id,
+        details={"action_id": action_id},
+        request=request,
+    )
+    return {"ok": True, "deleted": action_id}
 
 
 @app.get("/api/admin/free-models", operation_id="listFreeAiModelsEndpoint")

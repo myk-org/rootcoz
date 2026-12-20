@@ -46,6 +46,7 @@ export function RegistrationForm({
   onSwitchToLogin: () => void
 }) {
   const [loading, setLoading] = useState(false)
+  const [gitlabToken, setGitlabToken] = useState('')
 
   async function handleRegister(e: FormEvent) {
     e.preventDefault()
@@ -62,7 +63,8 @@ export function RegistrationForm({
       const je = jiraEmail.trim()
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
-      if (gh || je || jt || jst) await persistTokensToServer(gh, je, jt, jst)
+      const gl = gitlabToken.trim()
+      if (gh || je || jt || jst || gl) await persistTokensToServer(gh, je, jt, jst, gl || undefined)
 
       onRegistered(result.api_key, isPending)
     } catch (err) {
@@ -107,6 +109,8 @@ export function RegistrationForm({
           onJiraTokenChange={onJiraTokenChange}
           jiraSaToken={jiraSaToken}
           onJiraSaTokenChange={onJiraSaTokenChange}
+          gitlabToken={gitlabToken}
+          onGitlabTokenChange={setGitlabToken}
           idPrefix="reg"
         />
 

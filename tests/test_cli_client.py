@@ -493,6 +493,56 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         body={"settings": {"tag_facets": '[{"id":"p","name":"P","options":[]}]'}},
     ),
     _c("admin_reset_tag_facets", "DELETE", "/api/admin/settings/tag_facets"),
+    _c("admin_list_custom_actions", "GET", "/api/admin/custom-actions"),
+    _c(
+        "admin_upsert_custom_action",
+        "PUT",
+        "/api/admin/custom-actions/act-1",
+        ("act-1", {"label": "Run", "scope": "job", "url": "https://a.test/hook"}),
+        body={"label": "Run", "scope": "job", "url": "https://a.test/hook"},
+    ),
+    _c(
+        "admin_delete_custom_action",
+        "DELETE",
+        "/api/admin/custom-actions/act-1",
+        ("act-1",),
+    ),
+    _c(
+        "list_job_actions",
+        "GET",
+        "/api/results/job-1/actions",
+        ("job-1",),
+    ),
+    _c(
+        "execute_job_action",
+        "POST",
+        "/api/results/job-1/actions/act-1",
+        ("job-1", "act-1"),
+        kw={
+            "inputs": {"dry_run": True, "env": "stage"},
+            "test_name": "test_a",
+            "child_job_name": "child-1",
+            "child_build_number": 7,
+        },
+        body={
+            "inputs": {"dry_run": True, "env": "stage"},
+            "test_name": "test_a",
+            "child_job_name": "child-1",
+            "child_build_number": 7,
+        },
+    ),
+    _c(
+        "execute_job_action",
+        "POST",
+        "/api/results/job-1/actions/notify",
+        ("job-1", "notify"),
+        body={
+            "inputs": {},
+            "test_name": "",
+            "child_job_name": "",
+            "child_build_number": 0,
+        },
+    ),
     _c("admin_audit_actions", "GET", "/api/admin/audit/actions"),
     _c("admin_verify_audit", "GET", "/api/admin/audit/verify"),
     _c(
@@ -1426,11 +1476,11 @@ _OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
         q=[("parent_job_name", "p")],
     ),
     _opt("list_ai_models", "/api/ai-models", {"provider": ""}),
-    # save_user_tokens SA sentinel: None omits, "" clears, non-empty sets
+    # save_user_tokens SA & gitlab_token sentinels: None omits, "" clears, non-empty sets
     _opt(
         "save_user_tokens",
         "/api/user/tokens",
-        {"jira_token": "tok"},
+        {"jira_token": "tok", "gitlab_token": None},
         body={"jira_token": "tok"},
     ),
     _opt(
@@ -1444,6 +1494,18 @@ _OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
         "/api/user/tokens",
         {"jira_sa_token": "ATST-tok"},
         body={"jira_sa_token": "ATST-tok"},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": ""},
+        body={"gitlab_token": ""},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": "glpat-tok"},
+        body={"gitlab_token": "glpat-tok"},
     ),
     # Reports filter forwarding & omission (tags/exclude_tags CSV, test_name_mode, test_result)
     _opt(

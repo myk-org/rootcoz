@@ -1,6 +1,7 @@
 import { createContext, useContext, useMemo, type Dispatch } from 'react'
 import { reviewKey } from '@/lib/reviewKey'
 import { collectProviderIds, extractOriginalProviderIds, useProviderLabels } from '@/lib/providerCatalog'
+import type { CustomActionLink, JobCustomActionsResponse } from '@/lib/api'
 import type { SelectedGroup } from './failureUpdates'
 import { reconcileSelection, scopeKey } from './failureUpdates'
 import type { AnalysisResult, Capabilities, ChildJobAnalysis, ExporterInfo, FailureAnalysis, Comment, ReviewState, CommentsAndReviews, CommentEnrichment, AiModel, TrackedInEntry, PreviousAnalysis, JobMetadata, WaiverConfig } from '@/types'
@@ -20,6 +21,8 @@ export interface ReportState {
   classifications: Record<string, string>
   /** Tracked-in links keyed by composite key (reviewKey format). */
   trackedIn: Record<string, TrackedInEntry[]>
+  /** Matching admin-defined custom actions and attached links for this job. */
+  customActions: JobCustomActionsResponse | null
   /** Selected failure groups for bulk updates, keyed by `scopeKey(group, group.id)`
    *  — scope-qualified, because two scopes can hold the same group id. */
   selection: Record<string, SelectedGroup>
@@ -73,6 +76,11 @@ export type ReportAction =
   | { type: 'SET_ENRICHMENTS'; payload: Record<string, CommentEnrichment[]> }
   | { type: 'SET_TRACKED_IN'; payload: Record<string, TrackedInEntry[]> }
   | { type: 'SET_TRACKED_IN_ENTRY'; payload: { testName: string; entry: TrackedInEntry } }
+  | { type: 'SET_CUSTOM_ACTIONS'; payload: JobCustomActionsResponse | null }
+  | {
+      type: 'MERGE_CUSTOM_ACTION_LINKS'
+      payload: { scope: 'job' | 'failure'; key?: string; links: CustomActionLink[] }
+    }
   | { type: 'TOGGLE_GROUP_SELECTION'; payload: SelectedGroup }
   | { type: 'SET_GROUP_SELECTION'; payload: { groups: SelectedGroup[]; selected: boolean } }
   | { type: 'CLEAR_SELECTION' }
@@ -118,6 +126,7 @@ export const initialState: ReportState = {
   enrichments: {},
   classifications: {},
   trackedIn: {},
+  customActions: null,
   selection: {},
   capabilities: null,
   capabilitiesLoaded: false,
@@ -179,7 +188,7 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       // regrouped failures cannot linger in the bulk bar or feed dead test names
       // to a mutation. Switching to a different job_id resets selection.
       const sameJob = !state.result?.job_id || !action.payload.result.job_id || state.result.job_id === action.payload.result.job_id
-      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, childMetadata: action.payload.childMetadata ?? {}, waiver: action.payload.waiver ?? action.payload.result.waiver ?? null, selection: sameJob ? reconcileSelection(action.payload.result, state.selection) : {}, graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
+      return { ...state, result: action.payload.result, metadata: action.payload.metadata ?? null, childMetadata: action.payload.childMetadata ?? {}, waiver: action.payload.waiver ?? action.payload.result.waiver ?? null, selection: sameJob ? reconcileSelection(action.payload.result, state.selection) : {}, customActions: sameJob ? state.customActions : null, graftEstimatedTokensSaved: action.payload.graftEstimatedTokensSaved ?? 0, createdAt: action.payload.createdAt, completedAt: action.payload.completedAt, analysisStartedAt: action.payload.analysisStartedAt, reanalyzedFromJobId: action.payload.reanalyzedFromJobId ?? '', originJobName: action.payload.originJobName ?? '', reanalyzedToJobId: action.payload.reanalyzedToJobIds?.at(-1) ?? '', loading: false, error: '' }
     }
     case 'SET_COMMENTS_AND_REVIEWS':
       return { ...state, comments: action.payload.comments, reviews: action.payload.reviews }
@@ -215,6 +224,51 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       return { ...state, trackedIn: action.payload }
     case 'SET_TRACKED_IN_ENTRY':
       return { ...state, trackedIn: { ...state.trackedIn, [action.payload.testName]: [...(state.trackedIn[action.payload.testName] || []), action.payload.entry] } }
+    case 'SET_CUSTOM_ACTIONS':
+      return { ...state, customActions: action.payload }
+    case 'MERGE_CUSTOM_ACTION_LINKS': {
+      if (!state.customActions || action.payload.links.length === 0) return state
+      const mergeList = (existing: CustomActionLink[], incoming: CustomActionLink[]): CustomActionLink[] => {
+        const next = [...existing]
+        for (const item of incoming) {
+          const idx = next.findIndex(
+            (e) =>
+              (item.id != null && e.id === item.id) ||
+              (e.action_id === item.action_id && e.url === item.url),
+          )
+          if (idx >= 0) next[idx] = item
+          else next.push(item)
+        }
+        return next
+      }
+      if (action.payload.scope === 'job') {
+        return {
+          ...state,
+          customActions: {
+            ...state.customActions,
+            links: {
+              ...state.customActions.links,
+              job: mergeList(state.customActions.links.job, action.payload.links),
+            },
+          },
+        }
+      }
+      const key = action.payload.key
+      if (!key) return state
+      return {
+        ...state,
+        customActions: {
+          ...state.customActions,
+          links: {
+            ...state.customActions.links,
+            failures: {
+              ...state.customActions.links.failures,
+              [key]: mergeList(state.customActions.links.failures[key] ?? [], action.payload.links),
+            },
+          },
+        },
+      }
+    }
     case 'TOGGLE_GROUP_SELECTION': {
       // Keyed the way every other site keys a record — the card, the section
       // header and `reconcileSelection` all derive it from the same helper, so a

@@ -35,6 +35,7 @@ import { ReAnalyzeDialog } from './report/ReAnalyzeDialog'
 import { ReportPortalButton } from './report/ReportPortalButton'
 import { DatadogButton } from './report/DatadogButton'
 import { GreenwaveButton } from './report/GreenwaveButton'
+import { CustomActionButtons, CustomActionLinks } from './report/CustomActionButtons'
 import { TokenUsageBadge } from '@/components/shared/TokenUsageBadge'
 import { OriginJobBanner, ReanalyzedForwardBanner } from '@/components/shared/ReanalysisBanner'
 import { formatProviderLabel, formatProviderModelLabel } from '@/lib/providerCatalog'
@@ -224,15 +225,19 @@ function ReportContent() {
         // Initial comment fetch via the shared single-flight helper
         fetchComments(id)
 
-        // AI configs and classifications are best-effort
-        const [aiModelsResult, classificationsResult] = await Promise.allSettled([
+        // AI configs, classifications, and custom actions are best-effort
+        const [aiModelsResult, classificationsResult, customActionsResult] = await Promise.allSettled([
           api.get<AiModelsResponse>('/api/ai-models'),
           api.get<{ classifications: Array<{ test_name: string; classification: string; job_name: string; parent_job_name: string; reason: string; references_info: string; created_by: string; job_id: string; child_build_number: number; created_at: string | null | undefined }> }>(
             `/history/classifications?job_id=${id}`,
           ),
+          Promise.resolve().then(() => api.getJobCustomActions(id)),
         ])
         if (cancelled) return
 
+        if (customActionsResult.status === 'fulfilled' && customActionsResult.value) {
+          dispatch({ type: 'SET_CUSTOM_ACTIONS', payload: customActionsResult.value })
+        }
         if (aiModelsResult.status === 'fulfilled') {
           dispatch({ type: 'SET_AI_MODELS', payload: aiModelsResult.value.providers ?? {} })
         }
@@ -304,12 +309,18 @@ function ReportContent() {
         const resultRes = await api.get<ResultResponse>(`/results/${jobId}`)
         if (resultRes.result) {
           applyResultResponse(resultRes)
+          Promise.resolve()
+            .then(() => api.getJobCustomActions(jobId!))
+            .then((data) => {
+              if (data) dispatch({ type: 'SET_CUSTOM_ACTIONS', payload: data })
+            })
+            .catch(() => {})
         }
       } catch {
         // best-effort refresh
       }
     },
-  }), [jobId, applyResultResponse])
+  }), [jobId, applyResultResponse, dispatch])
 
   useSSE(jobId ? `results:${jobId}` : null, resultEvents)
 
@@ -557,6 +568,14 @@ function ReportContent() {
           testId="job-metadata-tags"
         />
 
+        {/* ---- Job-scoped custom action attached links ---- */}
+        {(state.customActions?.links?.job?.length ?? 0) > 0 && (
+          <CustomActionLinks
+            links={state.customActions!.links.job}
+            className="mt-2"
+          />
+        )}
+
         {/* ---- Model + token summary + actions ---- */}
         <div className="mt-2 flex flex-wrap items-center gap-3">
           {result.ai_provider && (
@@ -569,7 +588,13 @@ function ReportContent() {
           ) : state.graftEstimatedTokensSaved > 0 ? (
             <TokenUsageBadge graftEstimatedTokensSaved={state.graftEstimatedTokensSaved} />
           ) : null}
-          <div className="ml-auto flex items-center gap-3">
+          <div className="ml-auto flex flex-wrap items-center gap-3">
+            <CustomActionButtons
+              jobId={result.job_id}
+              actions={state.customActions?.job_actions ?? []}
+              variant="outline"
+              className="text-xs"
+            />
             {isOperator && state.reportportalAvailable && showRootPushActions && (
               <ReportPortalButton jobId={result.job_id} jobName={result.job_name ?? result.job_id} buildNumber={resolveBuildDisplayId(result) ?? result.build_number} hasFailures={hasRootFailures} />
             )}

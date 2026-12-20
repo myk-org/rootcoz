@@ -11,8 +11,9 @@ Control surface rules:
 * ``POST /__meta/fail`` and ``GET /__meta/requests`` require an existing namespace (404).
 * Credential headers are never stored in clear text — only ``sha256(value)[:12]``.
 * Inbound payloads are recorded only for Datadog series/events, Jira issue creation,
-  Greenwave waiver creation, and Slack webhooks (all non-credential payloads needed by
-  assertions).
+  Greenwave waiver creation, Slack webhooks, and custom HTTP action executions (all
+  non-credential payloads needed by assertions; forwarded credentials are redacted to
+  ``sha256(value)[:12]``).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from email.policy import HTTP as EMAIL_HTTP_POLICY
 from email.policy import default as EMAIL_DEFAULT_POLICY
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
 import spnego
 import spnego.exceptions
@@ -3208,6 +3209,133 @@ async def gw_oidc_token(request: Request) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Custom HTTP Actions (/custom-action)
+# ---------------------------------------------------------------------------
+
+custom_action = APIRouter(tags=["mount:custom-action"])
+
+_NON_SECRET_CRED_FIELDS = frozenset(
+    {"auth_type", "email", "url", "site_url", "project_key", "cloud_id", "client_id"}
+)
+
+
+def _redact_caller_credentials(value: Any) -> Any:
+    """Hash secret leaf strings in ``caller_credentials`` so tokens are never stored in clear text."""
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(item, dict):
+                redacted[key] = _redact_caller_credentials(item)
+            elif (
+                isinstance(item, str)
+                and item
+                and key.lower() not in _NON_SECRET_CRED_FIELDS
+            ):
+                redacted[key] = (
+                    f"sha256:{hashlib.sha256(item.encode()).hexdigest()[:12]}"
+                )
+            else:
+                redacted[key] = item
+        return redacted
+    return value
+
+
+async def _handle_custom_action_execute(
+    request: Request, ns: str | None
+) -> dict[str, Any]:
+    secret = request.headers.get("x-rootcoz-action-secret")
+    if secret is not None and (
+        secret == "invalid-secret"  # pragma: allowlist secret
+        or secret.endswith("-denied")
+    ):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if ns is None and secret and NS_PATTERN.match(secret):
+        ns = secret
+
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body)
+    except ValueError, UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="invalid JSON body") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+    action_id = str(payload.get("action_id") or "").strip()
+    if not action_id:
+        raise HTTPException(status_code=400, detail="'action_id' is required")
+    actor = str(payload.get("actor") or "")
+    raw_job = payload.get("job")
+    job = raw_job if isinstance(raw_job, dict) else {}
+    raw_failure = payload.get("failure")
+    failure = raw_failure if isinstance(raw_failure, dict) else None
+    raw_inputs = payload.get("inputs")
+    inputs = raw_inputs if isinstance(raw_inputs, dict) else {}
+    raw_creds = payload.get("caller_credentials")
+    caller_credentials = raw_creds if isinstance(raw_creds, dict) else {}
+    job_id = str(job.get("job_id") or job.get("id") or "unknown")
+
+    sanitized_payload = dict(payload)
+    if "caller_credentials" in sanitized_payload:
+        sanitized_payload["caller_credentials"] = _redact_caller_credentials(
+            sanitized_payload["caller_credentials"]
+        )
+
+    _record(
+        ns,
+        "/custom-action/execute",
+        request,
+        payload=json.dumps(sanitized_payload).encode("utf-8"),
+        extra={
+            "action_id": action_id,
+            "actor": actor,
+            "job_id": job_id,
+            "has_failure": failure is not None,
+            "action_secret_present": bool(secret),
+            "caller_credential_providers": sorted(caller_credentials.keys()),
+        },
+    )
+    _apply_fail(ns, "/custom-action/execute", "custom_action_execute")
+    LOG.info(
+        "custom-action: executed action_id=%s job_id=%s (ns=%s, secret=%s)",
+        action_id,
+        job_id,
+        ns or "anonymous",
+        bool(secret),
+    )
+
+    if inputs.get("simulate_error") is True or inputs.get("simulate_ok") is False:
+        return {
+            "ok": False,
+            "message": "Simulated action rejection",
+            "links": [],
+        }
+
+    return {
+        "ok": True,
+        "message": f"Custom action '{action_id}' executed for {job_id}",
+        "links": [
+            {
+                "label": f"Action ticket ({action_id})",
+                "url": f"https://example.invalid/actions/{quote(action_id, safe='')}/{quote(job_id, safe='')}",
+            }
+        ],
+    }
+
+
+@custom_action.post("/execute")
+async def custom_action_execute_default(
+    request: Request, ns: str | None = Depends(path_ns)
+) -> dict[str, Any]:
+    return await _handle_custom_action_execute(request, ns)
+
+
+@custom_action.post("/execute/{ns}")
+async def custom_action_execute_ns(ns: str, request: Request) -> dict[str, Any]:
+    _check_ns(ns)
+    return await _handle_custom_action_execute(request, ns)
+
+
+# ---------------------------------------------------------------------------
 # Control plane and router wiring
 # ---------------------------------------------------------------------------
 
@@ -3229,6 +3357,7 @@ ROUTERS: dict[str, APIRouter] = {
     "datadog-events": datadog_events,
     "github": github,
     "sidecar-fault": sidecar,
+    "custom-action": custom_action,
 }
 
 

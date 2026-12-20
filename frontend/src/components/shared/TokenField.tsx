@@ -8,7 +8,7 @@ interface TokenValidationResult {
   message: string
 }
 
-export function TokenField({ id, label, value, onChange, show, onToggleShow, validation, error, placeholder, helpContent, optionalLabel = true, autoFocus, inputType = 'password', newPasswordAutoComplete = false }: {
+export function TokenField({ id, label, value, onChange, show, onToggleShow, validation, error, placeholder, helpContent, labelEnd, optionalLabel = true, autoFocus, inputType = 'password', newPasswordAutoComplete = false }: {
   id: string
   label: string
   value: string
@@ -19,6 +19,8 @@ export function TokenField({ id, label, value, onChange, show, onToggleShow, val
   error?: string | null
   placeholder: string
   helpContent?: ReactNode
+  /** Optional status badge / inline action rendered beside the field label (outside `<label>`). */
+  labelEnd?: ReactNode
   optionalLabel?: boolean
   autoFocus?: boolean
   inputType?: 'password' | 'email' | 'text'
@@ -28,9 +30,12 @@ export function TokenField({ id, label, value, onChange, show, onToggleShow, val
 }) {
   return (
     <div className="space-y-1.5">
-      <label htmlFor={id} className="block font-display text-xs font-medium uppercase tracking-widest text-text-secondary">
-        {label} {optionalLabel && <span className="text-text-tertiary font-normal normal-case tracking-normal">(optional)</span>}
-      </label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label htmlFor={id} className="block font-display text-xs font-medium uppercase tracking-widest text-text-secondary">
+          {label} {optionalLabel && <span className="text-text-tertiary font-normal normal-case tracking-normal">(optional)</span>}
+        </label>
+        {labelEnd}
+      </div>
       <div className="relative">
         <Input id={id} type={inputType !== 'password' ? inputType : show ? 'text' : 'password'} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} autoComplete={inputType === 'email' ? 'email' : newPasswordAutoComplete ? 'new-password' : 'off'} autoFocus={autoFocus} className={`font-mono${inputType === 'password' ? ' pr-10' : ''}`} />
         {inputType === 'password' && onToggleShow && (

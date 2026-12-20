@@ -2019,6 +2019,42 @@ class RootCozClient:
             f"/api/results/{encoded_job_id}/greenwave-status",
         )
 
+    def list_job_actions(self, job_id: str) -> dict[str, Any]:
+        """List matching custom HTTP actions and attached links for a job.
+
+        GET /api/results/{job_id}/actions
+        """
+        encoded_job_id = quote(job_id, safe="")
+        return self._request("GET", f"/api/results/{encoded_job_id}/actions")
+
+    def execute_job_action(
+        self,
+        job_id: str,
+        action_id: str,
+        *,
+        inputs: dict[str, Any] | None = None,
+        test_name: str = "",
+        child_job_name: str = "",
+        child_build_number: int = 0,
+    ) -> dict[str, Any]:
+        """Execute a custom HTTP action on a job or failure.
+
+        POST /api/results/{job_id}/actions/{action_id}
+        """
+        encoded_job_id = quote(job_id, safe="")
+        encoded_action_id = quote(action_id, safe="")
+        body: dict[str, Any] = {
+            "inputs": inputs or {},
+            "test_name": test_name,
+            "child_job_name": child_job_name,
+            "child_build_number": child_build_number,
+        }
+        return self._request(
+            "POST",
+            f"/api/results/{encoded_job_id}/actions/{encoded_action_id}",
+            json=body,
+        )
+
     def get_full_result(
         self,
         job_id: str,
@@ -2452,26 +2488,29 @@ class RootCozClient:
 
     def save_user_tokens(
         self,
-        github_token: str = "",
-        jira_email: str = "",
-        jira_token: str = "",
+        github_token: str | None = None,
+        jira_email: str | None = None,
+        jira_token: str | None = None,
         jira_sa_token: str | None = None,
+        gitlab_token: str | None = None,
     ) -> dict[str, Any]:
         """Save user tokens. PUT /api/user/tokens
 
-        ``jira_sa_token`` uses ``None`` as the omission sentinel so callers
-        can explicitly clear the stored service account token with an empty
-        string — the API preserves omitted fields and clears empty ones.
+        All fields use ``None`` as the omission sentinel so callers can
+        explicitly clear a stored field with an empty string — the API
+        preserves omitted fields and clears empty ones.
         """
         body: dict[str, Any] = {}
-        if github_token:
+        if github_token is not None:
             body["github_token"] = github_token
-        if jira_email:
+        if jira_email is not None:
             body["jira_email"] = jira_email
-        if jira_token:
+        if jira_token is not None:
             body["jira_token"] = jira_token
         if jira_sa_token is not None:
             body["jira_sa_token"] = jira_sa_token
+        if gitlab_token is not None:
+            body["gitlab_token"] = gitlab_token
         return self._request("PUT", "/api/user/tokens", json=body)
 
     def test_user_token(self, integration: str) -> dict[str, Any]:
@@ -2793,6 +2832,40 @@ class RootCozClient:
     def admin_reset_tag_facets(self) -> dict[str, Any]:
         """Reset tag_facets DB override to env/default. DELETE /api/admin/settings/tag_facets"""
         return self.admin_reset_setting("tag_facets")
+
+    # -- Admin Custom Actions --------------------------------------------------
+
+    def admin_list_custom_actions(self) -> dict[str, Any]:
+        """List configured custom HTTP actions (DB + file).
+
+        GET /api/admin/custom-actions
+        """
+        return self._request("GET", "/api/admin/custom-actions")
+
+    def admin_upsert_custom_action(
+        self, action_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Create or update a DB-managed custom HTTP action.
+
+        PUT /api/admin/custom-actions/{action_id}
+        """
+        encoded_action_id = quote(action_id, safe="")
+        return self._request(
+            "PUT",
+            f"/api/admin/custom-actions/{encoded_action_id}",
+            json=payload,
+        )
+
+    def admin_delete_custom_action(self, action_id: str) -> dict[str, Any]:
+        """Delete a DB-managed custom HTTP action.
+
+        DELETE /api/admin/custom-actions/{action_id}
+        """
+        encoded_action_id = quote(action_id, safe="")
+        return self._request(
+            "DELETE",
+            f"/api/admin/custom-actions/{encoded_action_id}",
+        )
 
     # -- Filter presets --------------------------------------------------------
 

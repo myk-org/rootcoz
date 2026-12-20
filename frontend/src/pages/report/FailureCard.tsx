@@ -28,6 +28,7 @@ import { PatternSelect } from './PatternSelect'
 import { BugCreationDialog } from './BugCreationDialog'
 import { IssueMatchList } from './IssueMatchList'
 import { TrackInDialog, TrackerIcon } from './TrackedInBadge'
+import { CustomActionButtons, CustomActionLinks } from './CustomActionButtons'
 import { ReAnalyzeDialog } from './ReAnalyzeDialog'
 import { useReviewSuggestion } from './useReviewSuggestion'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -197,7 +198,7 @@ interface FailureCardProps {
 export function FailureCard({ group, jobId, childJobName, childBuildNumber, index, activeHash }: FailureCardProps) {
   const scopedChildJobName = childJobName ?? ''
   const scopedChildBuildNumber = childBuildNumber ?? 0
-  const { githubIssuesEnabled, jiraIssuesEnabled, serverJiraProjectKey, comments, reviews, result, classifications, trackedIn, selection } = useReportState()
+  const { githubIssuesEnabled, jiraIssuesEnabled, serverJiraProjectKey, comments, reviews, result, classifications, trackedIn, customActions, selection } = useReportState()
   const { originalProviderIds, catalogProviderIds, providerLabels } = useReportProviderLabels(group.tests)
   const dispatch = useReportDispatch()
   const { role, isOperator, isAdmin, username } = useAuth()
@@ -251,6 +252,8 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
     reviewKey(testName, scopedChildJobName, scopedChildBuildNumber)
 
   const repKey = scopedReviewKey(rep.test_name)
+  const failureCustomActions = customActions?.failure_actions?.[repKey] ?? []
+  const failureCustomLinks = customActions?.links?.failures?.[repKey] ?? []
   // Can be empty: a legacy plain-text analysis carries no classification, and
   // both consumers below take a plain string (#397).
   const classification = classifications[repKey] ?? analysis.classification ?? ''
@@ -701,7 +704,18 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
                   Include links
                 </label>
               )}
+              <CustomActionButtons
+                jobId={jobId}
+                actions={failureCustomActions}
+                testName={rep.test_name}
+                childJobName={scopedChildJobName}
+                childBuildNumber={scopedChildBuildNumber}
+              />
             </div>
+
+            {failureCustomLinks.length > 0 && (
+              <CustomActionLinks links={failureCustomLinks} className="pl-16" />
+            )}
 
             {/* CLASSIFY line: classification, pattern, track button */}
             <div className="flex flex-wrap items-center gap-3">

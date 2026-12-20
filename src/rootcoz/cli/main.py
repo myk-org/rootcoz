@@ -83,13 +83,16 @@ auth_app = typer.Typer(help="Authentication commands.", no_args_is_help=True)
 ai_keys_app = typer.Typer(help="Manage your AI provider keys.", no_args_is_help=True)
 user_app = typer.Typer(help="Manage your own account.", no_args_is_help=True)
 user_tokens_app = typer.Typer(
-    help="Test the tracker tokens saved in your account.", no_args_is_help=True
+    help="Manage and test tracker tokens saved in your account.", no_args_is_help=True
 )
 admin_app = typer.Typer(help="Admin management commands.", no_args_is_help=True)
 admin_users_app = typer.Typer(help="Manage admin users.", no_args_is_help=True)
 admin_settings_app = typer.Typer(help="Manage server settings.", no_args_is_help=True)
 admin_tag_facets_app = typer.Typer(
     help="Manage admin-defined tag facets.", no_args_is_help=True
+)
+admin_custom_actions_app = typer.Typer(
+    help="Manage admin custom HTTP actions.", no_args_is_help=True
 )
 filters_app = typer.Typer(
     help="Inspect filter dimensions and tag facets.", no_args_is_help=True
@@ -128,6 +131,7 @@ app.add_typer(admin_app, name="admin")
 admin_app.add_typer(admin_users_app, name="users")
 admin_app.add_typer(admin_settings_app, name="settings")
 admin_app.add_typer(admin_tag_facets_app, name="tag-facets")
+admin_app.add_typer(admin_custom_actions_app, name="custom-actions")
 admin_app.add_typer(admin_models_app, name="models")
 admin_app.add_typer(admin_server_providers_app, name="server-providers")
 
@@ -1780,6 +1784,200 @@ def results_greenwave_status(
             typer.echo(f"  [waived] {tc} ({', '.join(details)})")
         else:
             typer.echo(f"  [unwaived] {tc}")
+
+
+def _parse_action_inputs(
+    input_pairs: list[str] | None,
+    input_json: str | None,
+) -> dict[str, Any]:
+    """Parse ``--input-json`` and repeatable ``--input KEY=VALUE`` options."""
+    parsed: dict[str, Any] = {}
+    if input_json is not None:
+        try:
+            obj = json_mod.loads(input_json)
+        except json_mod.JSONDecodeError as exc:
+            # Never echo raw input_json; it may contain password-type inputs.
+            typer.echo(f"Error: Invalid --input-json: {exc.msg}", err=True)
+            raise typer.Exit(code=1) from exc
+        if not isinstance(obj, dict):
+            typer.echo("Error: --input-json must be a JSON object.", err=True)
+            raise typer.Exit(code=1)
+        parsed.update(obj)
+
+    for raw_pair in input_pairs or ():
+        if "=" not in raw_pair:
+            # Never echo raw_pair; it may contain secret input values.
+            typer.echo("Error: --input must be in KEY=VALUE format.", err=True)
+            raise typer.Exit(code=1)
+        key, val = raw_pair.split("=", 1)
+        key = key.strip()
+        if not key:
+            typer.echo("Error: --input key must not be empty.", err=True)
+            raise typer.Exit(code=1)
+        parsed[key] = val
+    return parsed
+
+
+def _format_action_line(action: dict[str, Any]) -> str:
+    """Format one custom action summary line safely for terminal output."""
+    action_id = sanitize_terminal_text(action.get("id") or "")
+    label = sanitize_terminal_text(action.get("label") or "")
+    min_role = sanitize_terminal_text(action.get("min_role") or "")
+    desc = sanitize_terminal_text(action.get("description") or "")
+    line = f"{action_id}: {label}"
+    if min_role:
+        line += f" [min_role={min_role}]"
+    if desc:
+        line += f" — {desc}"
+    return line
+
+
+def _print_action_list(title: str, actions: list[dict[str, Any]]) -> None:
+    """Render a section of matching custom actions in human-readable mode."""
+    typer.echo(f"{title} ({len(actions)}):")
+    for action in actions:
+        typer.echo(f"  {_format_action_line(action)}")
+
+
+def _format_action_link(link: dict[str, Any]) -> str:
+    """Format a single custom action link safely for terminal output."""
+    action_label = sanitize_terminal_text(
+        link.get("action_label") or link.get("action_id") or ""
+    )
+    label = sanitize_terminal_text(link.get("label") or "")
+    url = sanitize_terminal_text(link.get("url") or "")
+    prefix = f"[{action_label}] " if action_label else ""
+    return f"{prefix}{label}: {url}" if label else f"{prefix}{url}"
+
+
+@results_app.command("actions")
+def results_actions(
+    job_id: Annotated[str, typer.Argument(help="Job ID.")],
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """List matching custom HTTP actions and attached links for a job."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.list_job_actions(job_id),
+        emit_output=False,
+    )
+    if _state.get("json", False):
+        return
+
+    job_actions = list(data.get("job_actions") or [])
+    raw_failure_actions = data.get("failure_actions")
+    failure_actions_by_key: dict[str, list[dict[str, Any]]] = (
+        dict(raw_failure_actions) if isinstance(raw_failure_actions, dict) else {}
+    )
+    failure_actions: list[dict[str, Any]] = (
+        list(raw_failure_actions) if isinstance(raw_failure_actions, list) else []
+    )
+    if (
+        not job_actions
+        and not failure_actions
+        and not failure_actions_by_key
+        and isinstance(data.get("actions"), list)
+    ):
+        for action in data["actions"]:
+            if action.get("scope") == "failure":
+                failure_actions.append(action)
+            else:
+                job_actions.append(action)
+
+    links = data.get("links") or {}
+    job_links = list(links.get("job") or []) if isinstance(links, dict) else []
+    failure_links = dict(links.get("failures") or {}) if isinstance(links, dict) else {}
+
+    if (
+        not job_actions
+        and not failure_actions
+        and not failure_actions_by_key
+        and not job_links
+        and not failure_links
+    ):
+        typer.echo("No custom actions or links available for this job.")
+        return
+
+    if job_actions:
+        _print_action_list("Job actions", job_actions)
+    if failure_actions:
+        _print_action_list("Failure actions", failure_actions)
+    if failure_actions_by_key:
+        typer.echo("Failure actions:")
+        for key, items in failure_actions_by_key.items():
+            typer.echo(f"  {sanitize_terminal_text(key)}:")
+            for action in items or []:
+                typer.echo(f"    {_format_action_line(action)}")
+    if job_links:
+        typer.echo(f"Job links ({len(job_links)}):")
+        for link in job_links:
+            typer.echo(f"  {_format_action_link(link)}")
+    if failure_links:
+        typer.echo("Failure links:")
+        for key, items in failure_links.items():
+            typer.echo(f"  {sanitize_terminal_text(key)}:")
+            for link in items or []:
+                typer.echo(f"    {_format_action_link(link)}")
+
+
+@results_app.command("run-action")
+def results_run_action(
+    job_id: Annotated[str, typer.Argument(help="Job ID.")],
+    action_id: Annotated[str, typer.Argument(help="Custom action ID.")],
+    test_name: Annotated[
+        str,
+        typer.Option(
+            "--test-name", help="Failure test name (for failure-scoped actions)."
+        ),
+    ] = "",
+    child_job_name: Annotated[
+        str, typer.Option("--child-job", help="Child job name.")
+    ] = "",
+    child_build_number: Annotated[
+        int, typer.Option("--child-build", help="Child build number.")
+    ] = 0,
+    inputs: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--input",
+            help="Action input as KEY=VALUE (repeatable; overrides --input-json keys).",
+        ),
+    ] = None,
+    input_json: Annotated[
+        str | None,
+        typer.Option(
+            "--input-json",
+            help="JSON object of typed action inputs (e.g. '{\"dry_run\": true}').",
+        ),
+    ] = None,
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Execute a custom HTTP action on a job or test failure."""
+    _validate_child_scope(child_job_name, child_build_number)
+    parsed_inputs = _parse_action_inputs(inputs, input_json)
+
+    data = _run_client_command(
+        json_output,
+        lambda c: c.execute_job_action(
+            job_id,
+            action_id,
+            inputs=parsed_inputs,
+            test_name=test_name,
+            child_job_name=child_job_name,
+            child_build_number=child_build_number,
+        ),
+        emit_output=False,
+    )
+    ok = bool(data.get("ok"))
+    if not _state.get("json", False):
+        status = "OK" if ok else "FAILED"
+        msg = sanitize_terminal_text(data.get("message") or "")
+        safe_action_id = sanitize_terminal_text(action_id)
+        typer.echo(f"{safe_action_id}: {status}" + (f" - {msg}" if msg else ""))
+        for link in data.get("links") or []:
+            typer.echo(f"  {_format_action_link(link)}")
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 @results_app.command("full")
@@ -4591,6 +4789,128 @@ def ai_keys_delete(
     )
 
 
+@user_tokens_app.command("show")
+def user_tokens_show(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Show configured status of tracker tokens saved in your account."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_user_tokens(),
+        emit_output=False,
+    )
+    if _state.get("json", False):
+        return
+
+    jira_email = sanitize_terminal_text(data.get("jira_email") or "")
+    rows = [
+        {
+            "token": "github_token",
+            "status": "set"
+            if (data.get("github_token_set") or data.get("github_token"))
+            else "unset",
+        },
+        {
+            "token": "gitlab_token",
+            "status": "set"
+            if (data.get("gitlab_token_set") or data.get("gitlab_token"))
+            else "unset",
+        },
+        {
+            "token": "jira_email",
+            "status": jira_email or "unset",
+        },
+        {
+            "token": "jira_token",
+            "status": "set"
+            if (data.get("jira_token_set") or data.get("jira_token"))
+            else "unset",
+        },
+        {
+            "token": "jira_sa_token",
+            "status": "set"
+            if (data.get("jira_sa_token_set") or data.get("jira_sa_token"))
+            else "unset",
+        },
+    ]
+    print_output(rows, columns=["token", "status"], as_json=False)
+
+
+@user_tokens_app.command("set")
+def user_tokens_set(
+    github_token: Annotated[
+        str | None, typer.Option("--github-token", help="Set GitHub personal token.")
+    ] = None,
+    clear_github_token: Annotated[
+        bool, typer.Option("--clear-github-token", help="Clear saved GitHub token.")
+    ] = False,
+    gitlab_token: Annotated[
+        str | None, typer.Option("--gitlab-token", help="Set GitLab personal token.")
+    ] = None,
+    clear_gitlab_token: Annotated[
+        bool, typer.Option("--clear-gitlab-token", help="Clear saved GitLab token.")
+    ] = False,
+    jira_email: Annotated[
+        str | None, typer.Option("--jira-email", help="Set Jira account email.")
+    ] = None,
+    clear_jira_email: Annotated[
+        bool, typer.Option("--clear-jira-email", help="Clear saved Jira email.")
+    ] = False,
+    jira_token: Annotated[
+        str | None, typer.Option("--jira-token", help="Set Jira API token.")
+    ] = None,
+    clear_jira_token: Annotated[
+        bool, typer.Option("--clear-jira-token", help="Clear saved Jira token.")
+    ] = False,
+    jira_sa_token: Annotated[
+        str | None,
+        typer.Option("--jira-sa-token", help="Set Jira service-account token."),
+    ] = None,
+    clear_jira_sa_token: Annotated[
+        bool,
+        typer.Option(
+            "--clear-jira-sa-token", help="Clear saved Jira service-account token."
+        ),
+    ] = False,
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Set or clear tracker tokens saved in your account."""
+    specs = (
+        ("github_token", "github-token", github_token, clear_github_token),
+        ("gitlab_token", "gitlab-token", gitlab_token, clear_gitlab_token),
+        ("jira_email", "jira-email", jira_email, clear_jira_email),
+        ("jira_token", "jira-token", jira_token, clear_jira_token),
+        ("jira_sa_token", "jira-sa-token", jira_sa_token, clear_jira_sa_token),
+    )
+    kwargs: dict[str, str] = {}
+    for field, flag, value, clear_flag in specs:
+        if value is not None and clear_flag:
+            typer.echo(f"Error: Cannot combine --{flag} and --clear-{flag}.", err=True)
+            raise typer.Exit(code=1)
+        if clear_flag:
+            kwargs[field] = ""
+        elif value is not None:
+            kwargs[field] = value
+
+    if not kwargs:
+        typer.echo(
+            "Error: Specify at least one token option to set or clear.", err=True
+        )
+        raise typer.Exit(code=1)
+
+    _run_client_command(
+        json_output,
+        lambda c: c.save_user_tokens(**kwargs),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        changes = [
+            f"{field} ({'cleared' if val == '' else 'set'})"
+            for field, val in kwargs.items()
+        ]
+        typer.echo(f"Updated user tokens: {', '.join(changes)}")
+
+
 @user_tokens_app.command("test")
 def user_tokens_test(
     integration: str = typer.Argument(help="Integration to test (github, jira)."),
@@ -5653,6 +5973,169 @@ def admin_tag_facets_reset(
     )
     if not _state.get("json", False):
         typer.echo("Reset: tag_facets")
+
+
+# -- Custom Actions (Admin) ---------------------------------------------------
+
+
+@admin_custom_actions_app.command("list")
+def admin_custom_actions_list(
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """List configured custom HTTP actions (DB and file-backed)."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.admin_list_custom_actions(),
+        emit_output=False,
+    )
+    if _state.get("json", False):
+        return
+
+    raw_actions = (
+        data
+        if isinstance(data, list)
+        else (data.get("actions") or data.get("custom_actions") or [])
+    )
+    rows = [
+        {
+            "id": sanitize_terminal_text(action.get("id") or ""),
+            "label": sanitize_terminal_text(action.get("label") or ""),
+            "scope": sanitize_terminal_text(action.get("scope") or ""),
+            "min_role": sanitize_terminal_text(action.get("min_role") or ""),
+            "source": sanitize_terminal_text(action.get("source") or ""),
+            "has_secret": "yes"  # pragma: allowlist secret
+            if action.get("has_secret")
+            else "no",
+            "url": sanitize_terminal_text(action.get("url") or ""),
+        }
+        for action in raw_actions
+    ]
+    print_output(
+        rows,
+        columns=["id", "label", "scope", "min_role", "source", "has_secret", "url"],
+        as_json=False,
+    )
+
+
+@admin_custom_actions_app.command("set")
+def admin_custom_actions_set(
+    action_id: Annotated[str, typer.Argument(help="Custom action ID.")],
+    file_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--file",
+            "-f",
+            help="Path to YAML or JSON file containing the action definition.",
+        ),
+    ] = None,
+    json_payload: Annotated[
+        str | None,
+        typer.Option(
+            "--json-payload",
+            help="Inline JSON object containing the action definition.",
+        ),
+    ] = None,
+    secret: Annotated[
+        str | None,
+        typer.Option("--secret", help="Set or replace the action secret."),
+    ] = None,
+    clear_secret: Annotated[
+        bool,
+        typer.Option("--clear-secret", help="Clear any stored action secret."),
+    ] = False,
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Create or update a DB-managed custom HTTP action."""
+    if file_path is not None and json_payload is not None:
+        typer.echo("Error: Cannot combine --file and --json-payload.", err=True)
+        raise typer.Exit(code=1)
+    if file_path is None and json_payload is None:
+        typer.echo("Error: Provide either --file or --json-payload.", err=True)
+        raise typer.Exit(code=1)
+    if secret is not None and clear_secret:
+        typer.echo("Error: Cannot combine --secret and --clear-secret.", err=True)
+        raise typer.Exit(code=1)
+
+    if file_path is not None:
+        try:
+            raw_text = file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            typer.echo(
+                f"Error reading {sanitize_terminal_text(file_path)}: {exc}", err=True
+            )
+            raise typer.Exit(code=1) from exc
+        try:
+            parsed = yaml.safe_load(raw_text)
+        except yaml.YAMLError as exc:
+            # Never echo raw file content; it may include an action secret.
+            typer.echo("Error: Invalid YAML/JSON in custom action file.", err=True)
+            raise typer.Exit(code=1) from exc
+    elif json_payload is not None:
+        try:
+            parsed = json_mod.loads(json_payload)
+        except json_mod.JSONDecodeError as exc:
+            # Never echo raw json_payload; it may include an action secret.
+            typer.echo(f"Error: Invalid --json-payload: {exc.msg}", err=True)
+            raise typer.Exit(code=1) from exc
+    else:
+        raise typer.Exit(code=1)
+
+    if not isinstance(parsed, dict):
+        typer.echo(
+            "Error: Custom action definition must be a mapping/object.", err=True
+        )
+        raise typer.Exit(code=1)
+
+    payload: dict[str, Any] = dict(parsed)
+    payload.setdefault("id", action_id)
+    if clear_secret:
+        payload["secret"] = ""
+    elif secret is not None:
+        payload["secret"] = secret
+
+    data = _run_client_command(
+        json_output,
+        lambda c: c.admin_upsert_custom_action(action_id, payload),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        action_obj = (
+            data.get("action")
+            if isinstance(data, dict) and isinstance(data.get("action"), dict)
+            else data
+        )
+        saved_id = sanitize_terminal_text(
+            (action_obj.get("id") or action_id)
+            if isinstance(action_obj, dict)
+            else action_id
+        )
+        scope = sanitize_terminal_text(
+            (action_obj.get("scope") or "") if isinstance(action_obj, dict) else ""
+        )
+        has_secret = (
+            bool(action_obj.get("has_secret"))
+            if isinstance(action_obj, dict)
+            else False
+        )
+        details = [f"has_secret={'yes' if has_secret else 'no'}"]
+        if scope:
+            details.insert(0, f"scope={scope}")
+        typer.echo(f"Saved custom action '{saved_id}' ({', '.join(details)}).")
+
+
+@admin_custom_actions_app.command("delete")
+def admin_custom_actions_delete(
+    action_id: Annotated[str, typer.Argument(help="Custom action ID to delete.")],
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Delete a DB-managed custom HTTP action."""
+    _run_client_command(
+        json_output,
+        lambda c: c.admin_delete_custom_action(action_id),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        typer.echo(f"Deleted custom action '{sanitize_terminal_text(action_id)}'.")
 
 
 # -- AI Models (Admin) --------------------------------------------------------

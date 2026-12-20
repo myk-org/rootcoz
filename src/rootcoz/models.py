@@ -2465,6 +2465,15 @@ class FilterPresetResponse(BaseModel):
     updated_at: str
 
 
+class CustomActionExecuteRequest(BaseModel):
+    """Request body for executing a custom HTTP action on a job or failure."""
+
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    test_name: str = ""
+    child_job_name: str = ""
+    child_build_number: int = 0
+
+
 # Resolve forward references (AnalysisResult → CrossFailurePattern; CodeFix → SimilarIssue)
 AnalysisResult.model_rebuild()
 CodeFix.model_rebuild()

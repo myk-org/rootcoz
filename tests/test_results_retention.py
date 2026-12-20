@@ -131,6 +131,18 @@ def _seed_children(db_path: Path, job_id: str) -> None:
                 (job_id, "t1", "https://tracker.example.com/1"),
             ),
             (
+                "INSERT INTO custom_action_links (job_id, action_id, action_label, scope, label, url, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    "notify",
+                    "Notify",
+                    "job",
+                    "Ticket #1",
+                    "https://actions.example.com/1",
+                    "alice",
+                ),
+            ),
+            (
                 "INSERT INTO issue_attachments (id, submission_id, job_id, owner_id, media_type, display_name, size_bytes, tracker, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     f"att-{job_id}",
@@ -946,7 +958,13 @@ async def test_preview_matches_prune_respects_guards_cap_and_mutates_nothing(
     assert preview["jobs"] == len(result["deleted_ids"]) == 1 and result[
         "deleted_ids"
     ] == ["old-1"]
-    for table in ("results", "test_entries", "comments", "mention_reads"):
+    for table in (
+        "results",
+        "test_entries",
+        "comments",
+        "mention_reads",
+        "custom_action_links",
+    ):
         assert preview["rows"][table] == 1
 
 

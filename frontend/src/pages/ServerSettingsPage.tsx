@@ -70,6 +70,7 @@ import {
 } from '@/lib/providerCatalog'
 import { ServerProvidersCard } from '@/components/shared/ServerProvidersCard'
 import { DbBackupPanel } from '@/components/shared/DbBackupPanel'
+import { CustomActionsCard } from '@/components/shared/CustomActionsCard'
 import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
 import { TagFacetsEditor } from '@/components/shared/TagFacetsEditor'
@@ -1109,6 +1110,7 @@ export function ServerSettingsPage() {
   // Save-response warnings (e.g. the non-loopback sidecar_host trust warning).
   const [saveWarning, setSaveWarning] = useState<string | null>(null)
   const [backupRefreshToken, setBackupRefreshToken] = useState(0)
+  const [customActionsRefreshToken, setCustomActionsRefreshToken] = useState(0)
 
   // "Save to DB" in-flight key (persisting an env-sourced setting into the DB).
   const [persistingKey, setPersistingKey] = useState<string | null>(null)
@@ -1271,6 +1273,9 @@ export function ServerSettingsPage() {
       if (Object.keys(updates).some(k => k.startsWith('db_backup_'))) {
         setBackupRefreshToken(n => n + 1)
       }
+      if (Object.keys(updates).some(k => k.startsWith('custom_actions_'))) {
+        setCustomActionsRefreshToken(n => n + 1)
+      }
       return null
     } catch (err) {
       let msg = 'Failed to save'
@@ -1376,6 +1381,7 @@ export function ServerSettingsPage() {
       if (key === 'peer_ai_configs') clearPeerDraft()
       if (key === 'additional_repos') setReposDraft(null)
       if (key.startsWith('db_backup_')) setBackupRefreshToken(n => n + 1)
+      if (key.startsWith('custom_actions_')) setCustomActionsRefreshToken(n => n + 1)
       if (key === 'tag_facets') setTagFacetsDraft(null)
       if (key === 'enable_support_chat') {
         setSupportChatEnabling(false)
@@ -2680,6 +2686,9 @@ export function ServerSettingsPage() {
                       <div className="divide-y divide-border-default">
                         {remainingRows.map(renderSettingRowInRow)}
                       </div>
+                    )}
+                    {id === 'custom_actions' && (
+                      <CustomActionsCard refreshToken={customActionsRefreshToken} />
                     )}
                   </>
                 )}

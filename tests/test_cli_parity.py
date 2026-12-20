@@ -139,3 +139,28 @@ def test_db_backup_routes_have_cli_methods() -> None:
         assert any(candidate.startswith(prefix) for candidate in wanted), (
             f"{path} has no RootCozClient method"
         )
+
+
+def test_custom_actions_routes_have_cli_methods() -> None:
+    """Job and admin custom HTTP action routes must have CLI client methods."""
+    wanted = _client_paths()
+    all_route_paths = {getattr(route, "path", "") for route in app.routes}
+    expected_routes = {
+        "/api/results/{job_id}/actions",
+        "/api/results/{job_id}/actions/{action_id}",
+        "/api/admin/custom-actions",
+        "/api/admin/custom-actions/{action_id}",
+    }
+    assert expected_routes.issubset(all_route_paths)
+    assert any("/api/results/" in c and c.endswith("/actions") for c in wanted), (
+        "/api/results/{job_id}/actions has no RootCozClient method"
+    )
+    assert any("/api/results/" in c and "/actions/" in c for c in wanted), (
+        "/api/results/{job_id}/actions/{action_id} has no RootCozClient method"
+    )
+    assert "/api/admin/custom-actions" in wanted, (
+        "/api/admin/custom-actions has no RootCozClient method"
+    )
+    assert any(c.startswith("/api/admin/custom-actions/") for c in wanted), (
+        "/api/admin/custom-actions/{action_id} has no RootCozClient method"
+    )

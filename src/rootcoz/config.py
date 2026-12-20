@@ -1998,6 +1998,19 @@ class Settings(BaseSettings):
         description="Path to a YAML/JSON file defining name-based metadata rules for auto-assignment",
     )
 
+    custom_actions_file: str = Field(
+        default="",
+        description="Path to a YAML/JSON file defining admin custom HTTP actions",
+    )
+    custom_actions_http_allowlist: str = Field(
+        default="",
+        description=(
+            "Comma-separated hostnames, host:port pairs, or .domain suffixes "
+            "allowed for plaintext http:// custom action endpoints "
+            "(empty requires https://)"
+        ),
+    )
+
     # Admin-defined tag facets (#658): JSON list grouping job tags into named
     # filter dropdowns on Dashboard and Reports. Tag-existence checks run on
     # PUT/import saves — never at startup so an env default boots cleanly on

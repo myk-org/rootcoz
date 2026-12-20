@@ -119,7 +119,7 @@ That creates an active operator who can submit analyses, and one server setting 
 
    | Tab | Settings it holds |
    | --- | --- |
-   | `Server` | `public_base_url`, `auto_push_exporters`, plus the Support Chat section: `enable_support_chat`, `support_chat_provider`, `support_chat_model`, `support_chat_thinking_level`, `support_chat_allow_writes` |
+   | `Server` | `public_base_url`, `auto_push_exporters`, the Support Chat section: `enable_support_chat`, `support_chat_provider`, `support_chat_model`, `support_chat_thinking_level`, `support_chat_allow_writes`, and the Custom Actions section: `custom_actions_file`, `custom_actions_http_allowlist` |
    | `Dashboard` | `metadata_rules_file` |
    | `CI Sources` | Jenkins section: `jenkins_url`, `jenkins_user`, `jenkins_password`, `jenkins_ssl_verify`, `jenkins_timeout`, `jenkins_artifacts_max_size_mb`, `wait_for_completion`, `poll_interval_minutes`, `max_wait_minutes`; Prow section: `prow_url`, `gcs_bucket`, `prow_artifacts_max_size_mb`, `prow_artifact_max_file_size_mb`, `prow_artifacts_max_objects` |
    | `Analysis` | `ai_provider`, `ai_model`, `ai_thinking_level`, `ai_call_timeout`, `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`, `enable_free_models`, `free_models_max_thinking_level`, `ambient_auth_providers`, `active_server_providers`, `record_transcripts`, `enable_auto_review`, `max_concurrent_analyses`, `tag_facets`, `get_job_artifacts` |
@@ -225,6 +225,7 @@ That creates an active operator who can submit analyses, and one server setting 
    | User and grant administration | `admin.user_create`, `admin.user_delete`, `admin.user_role_change`, `admin.user_key_rotate`, `admin.user_approve`, `admin.user_reject`, `admin.user_can_view_reports`, `admin.user_can_use_server_providers`, `user.tracker_token_set`, `user.tracker_token_delete` |
    | Server settings and AI providers | `settings.update`, `settings.reset`, `settings.import`, `admin.setting_persist`, `provider.key.store`, `provider.key.promote`, `provider.key.rotate`, `provider.remove`, `provider.models_set`, `provider.models_refresh`, `provider.deployment_refresh`, `provider.selection_seed`, `provider.free_selection_auto_include`, `free_models.set` |
    | Jobs, results, and trackers | `admin.job_delete`, `user.job_delete`, `user.abort_job`, `analysis.submit`, `analysis.rerun`, `review.marked`, `review.delete`, `classification.override`, `pattern.override`, `comment.add`, `comment.enrich`, `comment.delete`, `issue.create`, `issue_attachment.download`, `issue_attachment.delete`, `export.push`, `job.tags_set`, `job.metadata_set`, `job.metadata_delete`, `tracked_in.set`, `tracked_in.delete`, `result.enriched_xml_omitted` |
+   | Custom HTTP actions | `custom_action.execute`, `admin.custom_action_set`, `admin.custom_action_delete` |
    | Admin tooling and exports | `transcript.list`, `transcript.download`, `admin.db_schema`, `admin.db_query` (enforces a fail-closed SQLite authorizer blocking writes, `ATTACH`/`VACUUM`/`PRAGMA`, and sensitive tables/columns, auditing authorizer blocks as `denied` with `reason: not_authorized`; credential columns and nested `request_params`/`progress_log` payloads are masked while other cells keep exact text, and the row records the count and a query hash, never the rows), `admin.db_backup`, `admin.settings_export`, `audit.export`, `feedback.create` |
    | Server background actions | `startup.workspace_reclaim`, `storage.results_retention` |
 
@@ -310,6 +311,100 @@ That creates an active operator who can submit analyses, and one server setting 
     **Read / Write mode is proposal-based.** Turn on `support_chat_allow_writes` and the badge flips to an amber `Read / Write`. The assistant still never writes a setting directly: each suggested change renders an inline card showing the setting's label and key, the current and proposed value (or `Reset to default/env`), a restart-required notice and a value-trap warning when relevant, and the reason. Only `Apply` or `Cancel` on the card decides. Sensitive settings, server-only settings, derived settings, everything under Auth & Security, the four Support Chat governance keys, `additional_repos`, and the Greenwave auth/TLS/credential-path settings (`greenwave_auth_mode`, `greenwave_keytab_path`, `greenwave_keytab_principal`, `greenwave_client_cert`, `greenwave_client_key`, `greenwave_ca_bundle`, `greenwave_verify_ssl`) are refused both when proposed and when applied. Applying re-checks that the value has not changed since the proposal was created; a stale snapshot is refused with `409` and the card goes back to pending. Every apply and cancel writes an audit row.
 
     The CLI mirrors all of it: `rootcoz admin support-chat config | init | send | history | abort | clear | proposals | apply | cancel`. See [API Reference](api-reference.html#support-chat-admin-only) and [CLI Command Reference](cli-reference.html).
+
+### Custom HTTP Actions
+
+A custom action is an admin-defined button that POSTs a job's — or one failure's — context to an external HTTP endpoint and shows the endpoint's reply and returned links on the report. Users see the buttons on a job report; execution is `reviewer`+ (each action's `min_role` can raise that to `operator` or `admin`). The full endpoint and CLI surface is in [API Reference](api-reference.html#custom-actions) and [CLI Reference](cli-reference.html).
+
+Definitions merge from two sources, keyed by `id`: a deployment file and the database. A DB action with the same `id` replaces the file action in place; remaining DB actions append in order.
+
+| Source | Where it lives | How to change it |
+| --- | --- | --- |
+| File | A YAML or JSON file pointed at by `custom_actions_file` (Server Settings → Server → Custom Actions, or `CUSTOM_ACTIONS_FILE` in the environment) | Edit the file. It is re-read on every request — save the setting and the next call sees the new content, no restart. A missing or invalid file logs a warning and yields no file-backed actions |
+| Database | The `custom_actions` table | The **Custom Actions** card on the Server Settings page (Server → Custom Actions), `PUT /api/admin/custom-actions/{action_id}`, or `rootcoz admin custom-actions set`. Admin only. The card lists the merged set with each action's `source` (`db`/`file`) and `has_secret`, and edits only DB rows — a file action is overridden, never edited in place |
+
+`custom_actions_http_allowlist` (`CUSTOM_ACTIONS_HTTP_ALLOWLIST`) on the same section is the transport policy: action URLs must be `https://`, and plain `http://` is refused unless the target host matches one of its comma-separated `host`, `host:port`, or `.suffix` entries (e.g. `localhost,action-sidecar:8080,.svc.cluster.local`). Leave it empty to require `https://` everywhere. The rule is enforced when an admin saves an action and re-checked immediately before every dispatch.
+
+#### Action definition
+
+The file holds either `custom_actions: [...]` or a bare list; `.yaml`/`.yml` files parse as YAML, anything else as JSON. DB actions use the same schema via the API (plus a `secret` write field — see below).
+
+```yaml
+custom_actions:
+  - id: retrigger-job          # ^[a-z0-9][a-z0-9_-]{0,63}$, unique across both sources
+    label: Re-trigger job
+    description: Ask the pipeline service to re-run this job
+    scope: job                  # job | failure
+    min_role: operator          # reviewer | operator | admin (never viewer)
+    confirm: Re-trigger this job on the pipeline service?   # optional confirmation text
+    when:                       # optional visibility predicates, all AND-ed
+      tier: [tier-1]            #   OR within a field, case-insensitive
+      team: [mtv]
+      labels: [nightly]
+      classification: [PRODUCT BUG]     # matched against the failure's classification (failure scope) or any of the job's
+      analysis_type: [jenkins]
+    inputs:                     # optional user-supplied fields, validated before dispatch
+      - name: dry_run           # ^[A-Za-z_][A-Za-z0-9_-]{0,63}$, unique per action
+        label: Dry run
+        type: checkbox          # text | select | checkbox | password
+        default: true
+      - name: reason
+        label: Reason
+        type: text
+        required: true
+        placeholder: Why re-trigger?
+      - name: channel
+        label: Channel
+        type: select            # select requires options; default must match one
+        options: [eng, qa]
+    url: https://actions.example.com/retrigger    # http(s) only, no embedded credentials
+    timeout: 15                 # 1–120 seconds, default 15
+    secret: shared-endpoint-secret                # optional; sent as X-Rootcoz-Action-Secret
+    forward_caller_tokens: [gitlab]               # jira | github | gitlab; default []
+```
+
+Input rules the server enforces: unknown submitted input names are rejected; a `required` input must be non-empty; a `select` value must come from its `options` (and its default too); a `checkbox` value is a boolean; a `password` input cannot declare a default and its value is never logged or echoed back.
+
+#### The secret
+
+The optional `secret` authenticates the call to your endpoint: rootcoz sends it as the `X-Rootcoz-Action-Secret` request header on every dispatch. It is never part of the public action config — DB actions store it Fernet-encrypted, file actions read it from the YAML `secret` key, and no response ever returns it (admins only see `has_secret`). Omit `secret` in a `PUT` body to keep the stored one, send `""` to clear it, send a string to replace it. A secret must not contain newline characters.
+
+#### Forwarded credentials (`forward_caller_tokens`)
+
+`forward_caller_tokens` — `jira`, `github`, `gitlab` — makes rootcoz forward the **requesting user's own stored tokens** (Profile Settings → Tracker Tokens) to the endpoint in the request body's `caller_credentials` object. This is the same write rule that governs [issue creation](create-follow-up-issues-and-push-results.html): server settings supply configuration only (Jira site URL, project key, cloud ID), never identity. There is no fallback to the deployment's `GITHUB_TOKEN` or Jira credentials, and no exception for the bootstrap `admin`, which has no profile to store a token in — a caller missing any requested token is refused with `400` before any HTTP call is made. Because caller credentials travel in the body, the HTTPS/allowlist rule above applies to these actions with no exception.
+
+#### HTTP contract
+
+Rootcoz POSTs a JSON body to the action's `url`:
+
+```json
+{
+  "action_id": "retrigger-job",
+  "actor": "jdoe",
+  "job": { "...": "job payload: job_id, job_name, build_number, status, report_url, metadata" },
+  "inputs": { "dry_run": true, "reason": "flaky infra" },
+  "failure": { "...": "failure payload — present only for failure-scoped actions" },
+  "caller_credentials": { "gitlab": { "token": "..." } }
+}
+```
+
+Headers are `Content-Type: application/json`, `Accept: application/json`, and `X-Rootcoz-Action-Secret` when a secret is configured. Redirects (3xx) are refused, the response body is capped at 1 MiB, and the timeout is the action's `timeout` (1–120 s). A non-2xx answer — or a timeout, redirect, or connection failure — is reported to the caller as `502` with the endpoint's sanitized `message`/`detail` when it sent one.
+
+The endpoint answers with a JSON object:
+
+```json
+{
+  "ok": true,
+  "message": "Re-trigger queued as build 4211",
+  "links": [ { "label": "Build 4211", "url": "https://ci.example.com/job/4211" } ]
+}
+```
+
+`ok` defaults to `true` when omitted. `message` is shown to the caller as the result; `links` (optional) are sanitized http(s) URLs — when `ok` is true they are persisted in the `custom_action_links` table and appear on the report (failure-scoped links attach to their failure), so a later visit still shows them. Invalid JSON, or a response that is not an object, is a `502`.
+
+#### Audit
+
+Every attempt writes one row: `custom_action.execute` records `action_id`, `scope`, the failure scope when applicable, `forwarded_token_types`, the returned `link_urls`, and the outcome — never input values, secrets, or caller credentials. Admin writes record `admin.custom_action_set` (with `has_secret` and `secret_updated`) and `admin.custom_action_delete`.
 
 ### Database Backups
 

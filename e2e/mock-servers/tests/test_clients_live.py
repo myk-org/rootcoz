@@ -115,7 +115,7 @@ async def test_control_plane_health_routes_and_guards(ns: str) -> None:
         assert health.status_code == 200
         hdata = health.json()
         assert hdata["status"] == "ok"
-        assert hdata["mounts"] == 17
+        assert hdata["mounts"] == 18
 
         routes = await client.get(f"{MOCK_SERVERS}/__meta/routes")
         assert routes.status_code == 200
@@ -139,6 +139,7 @@ async def test_control_plane_health_routes_and_guards(ns: str) -> None:
             "datadog-events",
             "github",
             "sidecar-fault",
+            "custom-action",
         }.issubset(mounts)
 
         bad_ns = await client.post(
@@ -1991,3 +1992,143 @@ async def test_alerting_slack_webhook_and_smtp_sink(ns: str) -> None:
             )
         finally:
             await client.delete(f"{MOCK_SERVERS}/__meta/ns", params={"ns": other_ns})
+
+
+# ---------------------------------------------------------------------------
+# 20. Custom HTTP Actions (/custom-action/execute)
+# ---------------------------------------------------------------------------
+
+
+async def test_custom_action_mount(ns: str) -> None:
+    action_secret = f"shared-secret-{ns}"
+    gitlab_token = f"glpat-synthetic-{ns}"
+    expected_secret_hash = (
+        f"sha256:{hashlib.sha256(action_secret.encode()).hexdigest()[:12]}"
+    )
+    expected_gitlab_hash = (
+        f"sha256:{hashlib.sha256(gitlab_token.encode()).hexdigest()[:12]}"
+    )
+
+    async with httpx.AsyncClient(verify=CA_CONTEXT, timeout=15.0) as client:
+        # Happy path: X-Rootcoz-Action-Secret + caller_credentials + returned links
+        resp = await client.post(
+            f"{MOCK_SERVERS}/custom-action/execute",
+            params={"ns": ns},
+            headers={"X-Rootcoz-Action-Secret": action_secret},
+            json={
+                "action_id": "file-ticket",
+                "actor": "alice",
+                "job": {"job_id": "job-42", "name": "demo-app-e2e-failed"},
+                "failure": {"test_name": "test_storage_sync"},
+                "inputs": {"priority": "high"},
+                "caller_credentials": {
+                    "gitlab": {"token": gitlab_token},
+                },
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["message"] == "Custom action 'file-ticket' executed for job-42"
+        assert data["links"] == [
+            {
+                "label": "Action ticket (file-ticket)",
+                "url": "https://example.invalid/actions/file-ticket/job-42",
+            }
+        ]
+
+        # Request recording: secret header hashed, caller_credentials token redacted
+        req_log = await _requests(client, ns)
+        matching_reqs = [
+            r for r in req_log["requests"] if r["route"] == "/custom-action/execute"
+        ]
+        assert len(matching_reqs) == 1
+        rec = matching_reqs[0]
+        assert rec["action_id"] == "file-ticket"
+        assert rec["actor"] == "alice"
+        assert rec["job_id"] == "job-42"
+        assert rec["has_failure"] is True
+        assert rec["action_secret_present"] is True
+        assert rec["caller_credential_providers"] == ["gitlab"]
+        assert rec["credentials"]["x-rootcoz-action-secret"] == expected_secret_hash
+
+        matching_payloads = [
+            p for p in req_log["payloads"] if p["route"] == "/custom-action/execute"
+        ]
+        assert len(matching_payloads) == 1
+        recorded_payload = matching_payloads[0]["payload"]
+        assert (
+            recorded_payload["caller_credentials"]["gitlab"]["token"]
+            == expected_gitlab_hash
+        )
+        assert gitlab_token not in json.dumps(req_log)
+        assert action_secret not in json.dumps(req_log)
+
+        # Path-namespace variant without optional secret header
+        no_secret = await client.post(
+            f"{MOCK_SERVERS}/custom-action/execute/{ns}",
+            json={
+                "action_id": "notify-hook",
+                "actor": "bob",
+                "job": {"id": "job-99"},
+                "inputs": {},
+            },
+        )
+        assert no_secret.status_code == 200, no_secret.text
+        assert no_secret.json()["ok"] is True
+
+        # Invalid secret -> 401
+        bad_secret = await client.post(
+            f"{MOCK_SERVERS}/custom-action/execute",
+            params={"ns": ns},
+            headers={
+                "X-Rootcoz-Action-Secret": "invalid-secret"  # pragma: allowlist secret
+            },
+            json={"action_id": "file-ticket", "job": {"job_id": "job-42"}},
+        )
+        assert bad_secret.status_code == 401
+
+        # Missing action_id -> 400
+        bad_body = await client.post(
+            f"{MOCK_SERVERS}/custom-action/execute",
+            params={"ns": ns},
+            json={"job": {"job_id": "job-42"}},
+        )
+        assert bad_body.status_code == 400
+
+        # Simulated rejection via simulate_ok: false and simulate_error: true
+        for sim_inputs in ({"simulate_ok": False}, {"simulate_error": True}):
+            rejected = await client.post(
+                f"{MOCK_SERVERS}/custom-action/execute",
+                params={"ns": ns},
+                json={
+                    "action_id": "file-ticket",
+                    "actor": "alice",
+                    "job": {"job_id": "job-42"},
+                    "inputs": sim_inputs,
+                },
+            )
+            assert rejected.status_code == 200, rejected.text
+            assert rejected.json() == {
+                "ok": False,
+                "message": "Simulated action rejection",
+                "links": [],
+            }
+
+        # Fault injection (both canonical route key and custom_action_execute alias)
+        await _fail(client, ns, "/custom-action/execute", mode="502")
+        faulted = await client.post(
+            f"{MOCK_SERVERS}/custom-action/execute",
+            params={"ns": ns},
+            json={"action_id": "file-ticket", "job": {"job_id": "job-42"}},
+        )
+        assert faulted.status_code == 502
+        await _fail(client, ns, "/custom-action/execute", mode="")
+
+        await _fail(client, ns, "custom_action_execute", mode="503")
+        faulted_alias = await client.post(
+            f"{MOCK_SERVERS}/custom-action/execute",
+            params={"ns": ns},
+            json={"action_id": "file-ticket", "job": {"job_id": "job-42"}},
+        )
+        assert faulted_alias.status_code == 503

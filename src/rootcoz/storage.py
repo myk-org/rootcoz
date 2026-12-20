@@ -2713,6 +2713,7 @@ async def init_db() -> None:
         # Migration: add encrypted token columns to users table
         for col in (
             "github_token_enc",
+            "gitlab_token_enc",
             "jira_email_enc",
             "jira_token_enc",
             "jira_sa_token_enc",
@@ -3615,6 +3616,45 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_db_backup_runs_started_at "
             "ON db_backup_runs (started_at DESC, id DESC)"
+        )
+
+        # Admin-configured custom HTTP actions (#821)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS custom_actions (
+                id TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL,
+                secret_enc TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+
+        # Attached links returned by custom HTTP action executions (#821)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS custom_action_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                action_id TEXT NOT NULL,
+                action_label TEXT NOT NULL DEFAULT '',
+                scope TEXT NOT NULL,
+                test_name TEXT NOT NULL DEFAULT '',
+                child_job_name TEXT NOT NULL DEFAULT '',
+                child_build_number INTEGER NOT NULL DEFAULT 0,
+                label TEXT NOT NULL,
+                url TEXT NOT NULL,
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cal_job ON custom_action_links (job_id)"
+        )
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_cal_unique "
+            "ON custom_action_links "
+            "(job_id, scope, test_name, child_job_name, child_build_number, action_id, url)"
         )
 
         # Migration: case-insensitive username uniqueness.
@@ -9616,6 +9656,7 @@ _JOB_SCOPED_DELETES: tuple[tuple[str, str], ...] = (
     ("result_metadata_labels", "job_id IN ({jobs})"),
     ("result_metadata", "job_id IN ({jobs})"),
     ("tracked_in_links", "job_id IN ({jobs})"),
+    ("custom_action_links", "job_id IN ({jobs})"),
     ("issue_attachments", "job_id != '' AND job_id IN ({jobs})"),
 )
 # ``results`` is deleted last, separately: its rowcount is the caller's "did this
@@ -12874,6 +12915,7 @@ async def save_user_tokens(
     username: str,
     *,
     github_token: str | None = None,
+    gitlab_token: str | None = None,
     jira_email: str | None = None,
     jira_token: str | None = None,
     jira_sa_token: str | None = None,
@@ -12887,6 +12929,9 @@ async def save_user_tokens(
     if github_token is not None:
         updates.append("github_token_enc = ?")
         params.append(encrypt_value(github_token))
+    if gitlab_token is not None:
+        updates.append("gitlab_token_enc = ?")
+        params.append(encrypt_value(gitlab_token))
     if jira_email is not None:
         updates.append("jira_email_enc = ?")
         params.append(encrypt_value(jira_email))
@@ -12912,18 +12957,19 @@ async def save_user_tokens(
 async def get_user_tokens(username: str) -> dict[str, str]:
     """Get decrypted user tokens.
 
-    Returns dict with github_token, jira_email, jira_token, jira_sa_token.
+    Returns dict with github_token, gitlab_token, jira_email, jira_token, jira_sa_token.
     """
     async with _connect_db() as db:
         cursor = await db.execute(
             "SELECT github_token_enc, jira_email_enc, jira_token_enc, "
-            "jira_sa_token_enc FROM users WHERE username = ?",
+            "jira_sa_token_enc, gitlab_token_enc FROM users WHERE username = ?",
             (username,),
         )
         row = await cursor.fetchone()
         if not row:
             return {
                 "github_token": "",
+                "gitlab_token": "",
                 "jira_email": "",
                 "jira_token": "",
                 "jira_sa_token": "",
@@ -12933,6 +12979,7 @@ async def get_user_tokens(username: str) -> dict[str, str]:
             "jira_email": decrypt_value(row[1] or ""),
             "jira_token": decrypt_value(row[2] or ""),
             "jira_sa_token": decrypt_value(row[3] or ""),
+            "gitlab_token": decrypt_value(row[4] or ""),
         }
 
 
@@ -19556,6 +19603,212 @@ async def list_admin_usernames() -> list[str]:
     if "admin" not in usernames:
         usernames.append("admin")
     return usernames
+
+
+def _row_to_db_custom_action(row: aiosqlite.Row) -> dict[str, Any]:
+    """Decode one ``custom_actions`` row into a dict with decrypted secret."""
+    secret_enc = row["secret_enc"] or ""
+    secret = decrypt_value(secret_enc)
+    config = json.loads(row["config_json"])
+    return {
+        "id": row["id"],
+        "config": config if isinstance(config, dict) else {},
+        "secret": secret,
+        "has_secret": bool(secret_enc),
+        "created_by": row["created_by"],
+        "updated_by": row["updated_by"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+async def list_db_custom_actions() -> list[dict[str, Any]]:
+    """Return all admin DB-backed custom HTTP actions ordered by creation time."""
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT id, config_json, secret_enc, created_by, updated_by, "
+            "created_at, updated_at FROM custom_actions "
+            "ORDER BY created_at ASC, id ASC"
+        )
+        rows = await cursor.fetchall()
+    return [_row_to_db_custom_action(row) for row in rows]
+
+
+async def get_db_custom_action(action_id: str) -> dict[str, Any] | None:
+    """Return one admin DB-backed custom HTTP action by ID, or None if missing."""
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT id, config_json, secret_enc, created_by, updated_by, "
+            "created_at, updated_at FROM custom_actions WHERE id = ?",
+            (action_id,),
+        )
+        row = await cursor.fetchone()
+    return _row_to_db_custom_action(row) if row is not None else None
+
+
+async def upsert_db_custom_action(
+    action_id: str,
+    config: dict[str, Any],
+    *,
+    secret: str | None = None,
+    actor: str = "",
+) -> dict[str, Any]:
+    """Create or update an admin DB-backed custom HTTP action.
+
+    When *secret* is ``None``, any existing encrypted secret is preserved.
+    Passing ``""`` clears the stored secret.
+    """
+    config_json = json.dumps(config)
+    async with _connect_db() as db:
+        if secret is None:
+            cursor = await db.execute(
+                """
+                INSERT INTO custom_actions (id, config_json, secret_enc, created_by, updated_by)
+                VALUES (?, ?, '', ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    updated_by = excluded.updated_by,
+                    updated_at = datetime('now')
+                RETURNING id, config_json, secret_enc, created_by, updated_by, created_at, updated_at
+                """,
+                (action_id, config_json, actor, actor),
+            )
+        else:
+            secret_enc = encrypt_value(secret) if secret else ""
+            cursor = await db.execute(
+                """
+                INSERT INTO custom_actions (id, config_json, secret_enc, created_by, updated_by)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    secret_enc = excluded.secret_enc,
+                    updated_by = excluded.updated_by,
+                    updated_at = datetime('now')
+                RETURNING id, config_json, secret_enc, created_by, updated_by, created_at, updated_at
+                """,
+                (action_id, config_json, secret_enc, actor, actor),
+            )
+        row = await cursor.fetchone()
+        await db.commit()
+    assert row is not None  # INSERT ... RETURNING always yields the row
+    return _row_to_db_custom_action(row)
+
+
+async def delete_db_custom_action(action_id: str) -> bool:
+    """Delete an admin DB-backed custom HTTP action. Returns True if deleted."""
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "DELETE FROM custom_actions WHERE id = ?",
+            (action_id,),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+def _row_to_custom_action_link(row: aiosqlite.Row, safe_url: str) -> dict[str, Any]:
+    """Build the public link dict for a ``custom_action_links`` row."""
+    return {
+        "id": row["id"],
+        "action_id": row["action_id"],
+        "action_label": row["action_label"],
+        "label": row["label"],
+        "url": safe_url,
+        "created_by": row["created_by"],
+        "created_at": row["created_at"],
+    }
+
+
+async def add_custom_action_links(
+    job_id: str,
+    *,
+    action_id: str,
+    action_label: str,
+    scope: str,
+    links: list[dict[str, str]],
+    created_by: str,
+    test_name: str = "",
+    child_job_name: str = "",
+    child_build_number: int = 0,
+) -> list[dict[str, Any]]:
+    """Insert or update attached custom action links for a job or failure."""
+    prepared: list[tuple[str, str]] = []
+    for item in links:
+        safe_url = sanitize_http_href(str(item.get("url") or ""))
+        if not safe_url:
+            continue
+        label = str(item.get("label") or "").strip() or action_label or safe_url
+        prepared.append((label, safe_url))
+    if not prepared:
+        return []
+
+    saved_by_id: dict[int, dict[str, Any]] = {}
+    async with _connect_db() as db:
+        for label, safe_url in prepared:
+            cursor = await db.execute(
+                """
+                INSERT INTO custom_action_links (
+                    job_id, action_id, action_label, scope,
+                    test_name, child_job_name, child_build_number,
+                    label, url, created_by
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, scope, test_name, child_job_name, child_build_number, action_id, url)
+                DO UPDATE SET
+                    label = excluded.label,
+                    action_label = excluded.action_label,
+                    created_by = excluded.created_by,
+                    created_at = datetime('now')
+                RETURNING id, action_id, action_label, label, url, created_by, created_at
+                """,
+                (
+                    job_id,
+                    action_id,
+                    action_label,
+                    scope,
+                    test_name,
+                    child_job_name,
+                    child_build_number,
+                    label,
+                    safe_url,
+                    created_by,
+                ),
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                saved_by_id[int(row["id"])] = _row_to_custom_action_link(row, safe_url)
+        await db.commit()
+    return list(saved_by_id.values())
+
+
+async def get_custom_action_links_for_job(job_id: str) -> dict[str, Any]:
+    """Return attached custom action links for *job_id*, split into job and failures."""
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT id, action_id, action_label, scope, test_name, "
+            "child_job_name, child_build_number, label, url, created_by, created_at "
+            "FROM custom_action_links WHERE job_id = ? "
+            "ORDER BY created_at ASC, id ASC",
+            (job_id,),
+        )
+        rows = await cursor.fetchall()
+
+    job_links: list[dict[str, Any]] = []
+    failure_links: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        safe_url = sanitize_http_href(row["url"])
+        if not safe_url:
+            continue
+        link = _row_to_custom_action_link(row, safe_url)
+        if row["scope"] == "job":
+            job_links.append(link)
+        else:
+            key = _tracked_in_key(
+                row["test_name"],
+                row["child_job_name"],
+                row["child_build_number"],
+            )
+            failure_links.setdefault(key, []).append(link)
+    return {"job": job_links, "failures": failure_links}
 
 
 # Re-export SSO persistence boundary from ``rootcoz.sso_store`` after this

@@ -326,6 +326,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
     | `SUPPORT_CHAT_PROVIDER` | empty | string | no | no | yes |
     | `SUPPORT_CHAT_MODEL` | empty | string | no | no | yes |
     | `SUPPORT_CHAT_ALLOW_WRITES` | `false` | boolean | no | no | yes |
+    | `CUSTOM_ACTIONS_FILE` | empty | string (path) | no | no | yes |
+    | `CUSTOM_ACTIONS_HTTP_ALLOWLIST` | empty | string | no | no | yes |
 
    `MAX_WORKSPACE_GRAPH_MB` is the **only** size limit on the code-graph indexes and lives on the **Repos & workspace** tab. It caps the total bytes of all graphs in one analysis workspace; a graph that would push the workspace over the budget is dropped and retried after a backoff, so the workspace never ends above the limit. The budget covers the graphs **and** the source snapshots they are built from: `kubev2v/forklift` alone indexes 27,257 files in ~28s and occupies ~608 MB (a 557 MB source snapshot plus a 48 MB graph), which is why the default is 1 GB. The former per-repository (40 MB) and per-snapshot (2,000 files / 20 MB) caps were removed deliberately: they silently excluded the largest and most relevant clones — `kubev2v/forklift` alone is 27,257 tracked files occupying ~608 MB of workspace. Raise this value for very large repositories. Run the analysis from the container and the indexer (`trail`) ships with it; a host install must provide it itself.
 
@@ -355,6 +357,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    The four Support Chat variables configure the admin-only assistant described in [Managing Users and Server Settings](manage-users-and-server-settings.html). `ENABLE_SUPPORT_CHAT` is opt-in and defaults to `false`, and turning it on does not finish the setup: `SUPPORT_CHAT_PROVIDER` and `SUPPORT_CHAT_MODEL` must be selected explicitly, with no fallback to `AI_PROVIDER` / `AI_MODEL` — a missing pair is refused with `400` naming Server Settings → Server → Support Chat. The three dependent rows are shown only while `ENABLE_SUPPORT_CHAT` is on; hiding them never clears a stored value. `SUPPORT_CHAT_ALLOW_WRITES` (default `false`) keeps the chat in Read-Only mode; `true` lets it propose setting changes that an admin applies through an explicit Apply / Cancel card, never through a direct write. All four apply at runtime without a restart.
    
+   The two Custom Actions variables configure the admin-defined HTTP action buttons described in [Managing Users and Server Settings](manage-users-and-server-settings.html). `CUSTOM_ACTIONS_FILE` points at a YAML or JSON file of action definitions and is re-read on every request, so saving the setting takes effect with no restart — a missing or invalid file logs a warning and yields no file-backed actions. `CUSTOM_ACTIONS_HTTP_ALLOWLIST` is the transport-policy escape hatch: custom action URLs must be `https://`, and plain `http://` is refused unless the target host matches one of its comma-separated `host`, `host:port`, or `.suffix` entries (e.g. `localhost,action-sidecar:8080,.svc.cluster.local`). Leave it empty to require `https://` everywhere; actions that forward caller tokens are subject to the same rule.
+
    `ENABLE_FREE_MODELS` lets every user run the admin-declared free provider+model pairs (Users page → *Free AI models*) on server credentials; the free-providers grant is not needed for admins or users who already have `can_use_server_providers`.
 
    `AMBIENT_AUTH_PROVIDERS` lists provider IDs that authenticate via ambient credentials (ADC, OAuth, CLI login) and never consume a per-session user API key. They are excluded from the user credential flow even when the sidecar reports them as key-capable — without this, users can store a key the provider ignores (and any garbage key passes verification, because the provider authenticates via ADC regardless). Their models remain available with server credentials. Set it to an empty string to trust the sidecar's capability reporting entirely.
@@ -600,6 +604,8 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `SUPPORT_CHAT_MODEL` | `support_chat_model` | Server | runtime |
 | `SUPPORT_CHAT_THINKING_LEVEL` | `support_chat_thinking_level` | Server | runtime |
 | `SUPPORT_CHAT_ALLOW_WRITES` | `support_chat_allow_writes` | Server | runtime |
+| `CUSTOM_ACTIONS_FILE` | `custom_actions_file` | Server | runtime |
+| `CUSTOM_ACTIONS_HTTP_ALLOWLIST` | `custom_actions_http_allowlist` | Server | runtime |
 | `VAPID_PUBLIC_KEY` | `vapid_public_key` | Web Push | restart |
 | `VAPID_PRIVATE_KEY` | `vapid_private_key` | Web Push | restart (sensitive) |
 | `VAPID_CLAIM_EMAIL` | `vapid_claim_email` | Web Push | restart |
