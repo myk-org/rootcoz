@@ -1,7 +1,8 @@
 """Greenwave WaiverDB exporter plugin.
 
-Submits human-reviewed waivers to `WaiverDB`_ (API v1.0) using the waiver
-metadata attached to the analysis job at submission time.
+Submits reviewed waivers (human-reviewed or auto-reviewed) to `WaiverDB`_
+(API v1.0) using the waiver metadata attached to the analysis job at submission
+time.
 
 Push flow:
 
@@ -10,7 +11,7 @@ Push flow:
    selection before any HTTP call.
 2. Verify the scope has failures and that reviewer data is available.
 3. Verify whole-push eligibility across every failure in scope: zero malformed
-   entries and every failure reviewed by a human (never
+   entries and every failure reviewed (by a human or auto-reviewed via
    ``storage.AI_SYSTEM_USERNAME``).
 4. Render the waiver comment (admin-configured template, with any optional
    user comment appended on a new line).
@@ -85,7 +86,30 @@ _MISSING_WAIVER_METADATA_ERROR = "This job has no waiver metadata. Send a waiver
 #: Clear prerequisite error when a job's waiver metadata fails validation.
 _INVALID_WAIVER_METADATA_ERROR = "This job's waiver metadata is invalid."
 
+#: Label rendered in ``{reviewed_by}`` when any waived failure was auto-reviewed.
+AUTO_REVIEWED_BY_LABEL = "Auto-reviewed by RootCoz"
+
 _WAIVER_COMMENT_VAR_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+
+
+def _format_waiver_reviewers(reviewers: Sequence[str]) -> str:
+    """Format sanitized reviewers for ``{reviewed_by}`` in waiver comments."""
+    human_reviewers: list[str] = []
+    seen: set[str] = set()
+    has_auto_reviewed = False
+    for item in reviewers:
+        cleaned = strip_gating_text(item).strip()
+        if not cleaned:
+            continue
+        if cleaned in (AI_SYSTEM_USERNAME, AUTO_REVIEWED_BY_LABEL):
+            has_auto_reviewed = True
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            human_reviewers.append(cleaned)
+    return ", ".join(
+        [*human_reviewers, *([AUTO_REVIEWED_BY_LABEL] if has_auto_reviewed else [])]
+    )
 
 
 def _resolve_scope_identity(context: ExportContext) -> tuple[str, str]:
@@ -128,11 +152,7 @@ def render_waiver_comment(
     replaces or suppresses the admin-generated comment.
     """
     actor = strip_gating_text(context.pushed_by or "").strip() or "rootcoz"
-    reviewers_str = ", ".join(
-        dict.fromkeys(
-            r for r in (strip_gating_text(item).strip() for item in reviewers) if r
-        )
-    )
+    reviewers_str = _format_waiver_reviewers(reviewers)
     classifications_str = (
         ", ".join(
             dict.fromkeys(
@@ -218,6 +238,7 @@ def _build_result_details(
     waived_testcases: Sequence[str] | None = None,
     failed_testcases: Sequence[str] | None = None,
     waiver_attempted: bool | None = None,
+    auto_reviewed_failures: int | None = None,
 ) -> dict[str, Any]:
     """Build the ``ExporterResult.details`` payload shared by every return."""
     inner: dict[str, Any] = {"waiver_ids": list(waiver_ids)}
@@ -242,6 +263,8 @@ def _build_result_details(
         inner["failed_testcases"] = list(failed_testcases)
     if waiver_attempted is not None:
         inner["waiver_attempted"] = waiver_attempted
+    if auto_reviewed_failures is not None and auto_reviewed_failures > 0:
+        inner["auto_reviewed_failures"] = auto_reviewed_failures
     return {
         "pushed": pushed,
         "skipped": skipped,
@@ -385,7 +408,7 @@ def _record_sort_key(record: dict[str, Any]) -> tuple[str, int]:
 
 
 class GreenwaveExporter(Exporter):
-    """Exporter submitting human-reviewed waivers to WaiverDB.
+    """Exporter submitting reviewed waivers (human or auto-reviewed) to WaiverDB.
 
     Args:
         settings: Application settings. Construction validates ``GREENWAVE_URL``
@@ -398,8 +421,9 @@ class GreenwaveExporter(Exporter):
     NAME = "greenwave"
     DISPLAY_NAME = "Greenwave"
 
-    #: Waivers require explicit human review/confirmation, so auto-push skips
-    #: this exporter.
+    #: Waivers require per-job waiver/subject metadata; auto-push is opt-in and
+    #: runs only when valid waiver metadata and a non-``sso`` auth mode are
+    #: configured.
     requires_subject_identifier = True
 
     #: Reads ``ExportContext.effective_classifications`` — human overrides are
@@ -746,18 +770,18 @@ class GreenwaveExporter(Exporter):
                 ),
             )
 
-        # 3. Refuse when reviewer lookup failed — cannot verify human reviews.
+        # 3. Refuse when reviewer lookup failed — cannot verify reviewed failures.
         if context.reviews_unavailable:
             raise ReviewersUnavailable(
                 "Greenwave refused the push: reviewer lookup failed, so "
-                "human-reviewed failures cannot be identified. No waiver was "
+                "reviewed failures cannot be verified. No waiver was "
                 "submitted; retry once the review data is readable."
             )
 
         # 4. Validate whole-push eligibility across ALL failures in scope.
         malformed_count = 0
         unreviewed_count = 0
-        ai_reviewed_count = 0
+        auto_reviewed_count = 0
         classifications: list[str] = []
         reviewers: list[str] = []
 
@@ -782,7 +806,8 @@ class GreenwaveExporter(Exporter):
             if not reviewer:
                 unreviewed_count += 1
             elif reviewer == AI_SYSTEM_USERNAME:
-                ai_reviewed_count += 1
+                auto_reviewed_count += 1
+                reviewers.append(AI_SYSTEM_USERNAME)
             else:
                 reviewers.append(reviewer)
 
@@ -791,10 +816,6 @@ class GreenwaveExporter(Exporter):
             block_reasons.append(f"{malformed_count} malformed/uncoercible failure(s)")
         if unreviewed_count:
             block_reasons.append(f"{unreviewed_count} unreviewed failure(s)")
-        if ai_reviewed_count:
-            block_reasons.append(
-                f"{ai_reviewed_count} {AI_SYSTEM_USERNAME}-reviewed failure(s)"
-            )
 
         if block_reasons:
             return ExporterResult(
@@ -844,6 +865,7 @@ class GreenwaveExporter(Exporter):
                     waived_testcases=[],
                     failed_testcases=testcases,
                     waiver_attempted=True,
+                    auto_reviewed_failures=auto_reviewed_count or None,
                 ),
             )
 
@@ -970,6 +992,7 @@ class GreenwaveExporter(Exporter):
                     waived_testcases=waived_testcases,
                     failed_testcases=failed_testcases,
                     waiver_attempted=True,
+                    auto_reviewed_failures=auto_reviewed_count or None,
                 ),
             )
         if waived_testcases:
@@ -988,6 +1011,7 @@ class GreenwaveExporter(Exporter):
                     waived_testcases=waived_testcases,
                     failed_testcases=failed_testcases,
                     waiver_attempted=True,
+                    auto_reviewed_failures=auto_reviewed_count or None,
                 ),
             )
         return ExporterResult(
@@ -1006,5 +1030,6 @@ class GreenwaveExporter(Exporter):
                 waived_testcases=waived_testcases,
                 failed_testcases=failed_testcases,
                 waiver_attempted=True,
+                auto_reviewed_failures=auto_reviewed_count or None,
             ),
         )

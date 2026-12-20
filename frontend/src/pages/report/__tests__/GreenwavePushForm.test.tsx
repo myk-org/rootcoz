@@ -73,6 +73,7 @@ function makeCapabilities(overrides: Partial<Capabilities> = {}): Capabilities {
   return {
     github_issues_enabled: false,
     jira_issues_enabled: false,
+    ai_system_username: 'rootcoz-ai',
     issue_attachments: {
       max_files: 3,
       max_file_bytes: 5242880,
@@ -821,4 +822,122 @@ describe('GreenwavePushForm', () => {
     expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
   })
+
+  it.each<{
+    label: string
+    failures: FailureAnalysis[]
+    reviews: Record<string, ReviewState>
+    allWaived: boolean
+    expectNotice: boolean
+    expectedCountPattern: RegExp | null
+    expectedCommentPrefix: string | null
+  }>([
+    {
+      label: 'pure single auto-reviewed failure',
+      failures: [makeFailure('test-a')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: false,
+      expectNotice: true,
+      expectedCountPattern: null,
+      expectedCommentPrefix: 'Reviewed by: Auto-reviewed by RootCoz.',
+    },
+    {
+      label: 'pure multiple auto-reviewed failures',
+      failures: [makeFailure('test-a'), makeFailure('test-b')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+        'test-b': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: false,
+      expectNotice: true,
+      expectedCountPattern: /\b2\b/,
+      expectedCommentPrefix: 'Reviewed by: Auto-reviewed by RootCoz.',
+    },
+    {
+      label: 'mixed human and auto-reviewed failures',
+      failures: [makeFailure('test-a'), makeFailure('test-b')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+        'test-b': { reviewed: true, username: 'bob', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: false,
+      expectNotice: true,
+      expectedCountPattern: /\b1\b.*\b2\b/,
+      expectedCommentPrefix: 'Reviewed by: bob, Auto-reviewed by RootCoz.',
+    },
+    {
+      label: 'pure human reviews omit auto-reviewed notice',
+      failures: [makeFailure('test-a')],
+      reviews: DEFAULT_REVIEWS,
+      allWaived: false,
+      expectNotice: false,
+      expectedCountPattern: null,
+      expectedCommentPrefix: 'Reviewed by: bob.',
+    },
+    {
+      label: 'all testcases already waived omits auto-reviewed notice',
+      failures: [makeFailure('test-a')],
+      reviews: {
+        'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
+      },
+      allWaived: true,
+      expectNotice: false,
+      expectedCountPattern: null,
+      expectedCommentPrefix: null,
+    },
+  ])(
+    'handles auto-reviewed status notice and comment preview: $label',
+    async ({
+      failures,
+      reviews,
+      allWaived,
+      expectNotice,
+      expectedCountPattern,
+      expectedCommentPrefix,
+    }) => {
+      if (allWaived) {
+        getSpy.mockResolvedValueOnce(
+          makeStatusResponse(
+            DEFAULT_WAIVER.testcases.map((tc, i) => ({
+              testcase: tc,
+              waived: true,
+              waiver_id: i + 1,
+              username: 'alice',
+              timestamp: '2026-01-01T00:00:00Z',
+              comment: 'already waived',
+            })),
+          ) as never,
+        )
+      }
+
+      renderForm({
+        result: makeResult({ failures }),
+        reviews,
+        capabilities: makeCapabilities(),
+      })
+
+      await waitFor(() => {
+        expect(screen.queryByText('Checking existing waivers...')).toBeNull()
+      })
+
+      if (expectNotice) {
+        const notice = screen.getByTestId('greenwave-auto-reviewed-notice')
+        expect(notice).toHaveAttribute('role', 'status')
+        expect(notice).toHaveTextContent(/auto-reviewed/i)
+        if (expectedCountPattern) {
+          expect(notice).toHaveTextContent(expectedCountPattern)
+        }
+      } else {
+        expect(screen.queryByTestId('greenwave-auto-reviewed-notice')).toBeNull()
+      }
+
+      if (expectedCommentPrefix) {
+        expect(screen.getByTestId('greenwave-admin-comment').textContent).toContain(
+          expectedCommentPrefix,
+        )
+      }
+    },
+  )
 })

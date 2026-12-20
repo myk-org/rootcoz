@@ -534,6 +534,13 @@ async def test_validate_settings_updates_uses_dynamic_hooks_for_exporters_and_pr
     )
     assert any("unknown exporter plugin" in e for e in bad_errors)
 
+    # Default runtime hooks include greenwave alongside reportportal and datadog.
+    names, err = settings_registry.normalize_auto_push_exporters(
+        "Greenwave, ReportPortal"
+    )
+    assert err is None
+    assert names == ["greenwave", "reportportal"]
+
 
 @pytest.mark.asyncio
 async def test_list_admin_settings_uses_provider_options(
