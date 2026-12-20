@@ -169,8 +169,15 @@ export function GreenwavePushForm({
   )
 
   const reviewSummary = useMemo(
-    () => summarizeGreenwaveScopeReviews(reportResult, reviews, childJobName, childBuildNumber),
-    [reportResult, reviews, childJobName, childBuildNumber],
+    () =>
+      summarizeGreenwaveScopeReviews(
+        reportResult,
+        reviews,
+        childJobName,
+        childBuildNumber,
+        capabilities,
+      ),
+    [reportResult, reviews, childJobName, childBuildNumber, capabilities],
   )
 
   // Scope-keyed selection, comment edits, and expanded waived comments reset cleanly across jobs.

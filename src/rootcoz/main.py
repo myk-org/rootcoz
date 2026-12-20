@@ -5854,6 +5854,38 @@ def _greenwave_audit_details(
     return details
 
 
+async def _audit_auto_push_suppression(
+    job_id: str,
+    *,
+    plugin: str,
+    reason: str,
+    detail: str,
+    suppressed_exporters: str = "",
+    scope: str | None = None,
+) -> None:
+    """Record an ``export.push`` audit row for a suppressed auto-push."""
+    details: dict[str, Any] = {
+        "plugin": plugin,
+        "trigger": "auto",
+        "reason": reason,
+    }
+    if scope is not None:
+        details["scope"] = scope
+        message = f"Auto-push suppressed for job {job_id} (scope {scope}): {detail}"
+    else:
+        details["suppressed_exporters"] = suppressed_exporters
+        message = f"Auto-push suppressed for job {job_id}: {detail}"
+    await record_audit(
+        action="export.push",
+        actor=AI_SYSTEM_USERNAME,
+        message=message,
+        target_type="job",
+        target_id=job_id,
+        outcome="failure",
+        details=details,
+    )
+
+
 async def _auto_review_matching_failures(
     job_id: str,
     job_name: str,
@@ -5964,23 +5996,24 @@ async def _auto_review_matching_failures(
                     gw_detail,
                     gw_reason,
                 )
+                await _audit_auto_push_suppression(
+                    job_id,
+                    plugin=GreenwaveExporter.NAME,
+                    reason=gw_reason,
+                    detail=gw_detail,
+                    suppressed_exporters=GreenwaveExporter.NAME,
+                )
 
         # A configured auto-push that does not run must say why — in the log
         # and in the trail: "nothing was pushed" otherwise looks like a bug to
-        # the operator reading the job afterwards. The job-level gates evaluated
-        # here are named in one place; the per-scope overrides-unavailable
-        # refusal is audited where it is caught, below.
-        suppressed_names = [
-            *excluded_exporters,
-            *([GreenwaveExporter.NAME] if gw_skip is not None else []),
-        ]
+        # the operator reading the job afterwards. Greenwave's own skip reason
+        # is already audited above so it is never lost or duplicated into
+        # ``suppressed_exporters`` of the remaining exporters' audit row.
         suppression_reason: str | None = None
-        suppression_detail: str | None = None
+        reviews: dict[str, dict[str, Any]] = {}
         unscopable_children = _unscopable_failure_children(result_data)
         if not auto_push_names and total_failures > 0:
-            if gw_skip is not None and not excluded_exporters:
-                suppression_reason, suppression_detail = gw_skip
-            elif suppressed_names:
+            if excluded_exporters:
                 suppression_reason = "gating_exporter_only"
         elif auto_push_names and total_failures > 0:
             if unscopable_children:
@@ -6019,130 +6052,127 @@ async def _auto_review_matching_failures(
             elif suppression_reason == "reviews_unavailable":
                 detail = "review data is unavailable"
                 logger.warning(f"Auto-push skipped for job_id={job_id}: {detail}")
-            elif suppression_detail is not None:
-                detail = suppression_detail
-                logger.info(f"Auto-push skipped for job_id={job_id}: {detail}")
             else:
                 detail = f"reason={suppression_reason}"
                 logger.info(f"Auto-push skipped for job_id={job_id}: {detail}")
-            await record_audit(
-                action="export.push",
-                actor=AI_SYSTEM_USERNAME,
-                message=(f"Auto-push suppressed for job {job_id}: {detail}"),
-                target_type="job",
-                target_id=job_id,
-                outcome="failure",
-                details={
-                    "plugin": ",".join(auto_push_names or suppressed_names),
-                    "trigger": "auto",
-                    "reason": suppression_reason,
-                    "suppressed_exporters": ",".join(suppressed_names),
-                },
+            await _audit_auto_push_suppression(
+                job_id,
+                plugin=",".join(auto_push_names or excluded_exporters),
+                reason=suppression_reason,
+                detail=detail,
+                suppressed_exporters=",".join(excluded_exporters),
             )
         elif auto_push_names and total_failures > 0:
-            if gw_skip is not None:
-                gw_reason, gw_detail = gw_skip
-                await record_audit(
-                    action="export.push",
-                    actor=AI_SYSTEM_USERNAME,
-                    message=f"Auto-push suppressed for job {job_id}: {gw_detail}",
-                    target_type="job",
-                    target_id=job_id,
-                    outcome="failure",
-                    details={
-                        "plugin": GreenwaveExporter.NAME,
-                        "trigger": "auto",
-                        "reason": gw_reason,
-                        "suppressed_exporters": GreenwaveExporter.NAME,
-                    },
-                )
             # Auto-push must emit the same event timestamp as the manual
             # push endpoint: reuse the stored analysis timestamp instead
             # of push time.
             if not stored_fetched:
                 stored = await get_result(job_id)
             analysis_timestamp = _stored_analysis_timestamp(stored) if stored else None
-            greenwave_pushed = False
-            # One context per scope: a whole-job context carries only the
-            # top-level failures, so a child-only pipeline would push nothing.
-            for scope_job, scope_build in _push_scopes(result_data):
-                scope_plugins = [
-                    p
-                    for p in auto_push_names
-                    if p != GreenwaveExporter.NAME or not greenwave_pushed
-                ]
-                if not scope_plugins:
-                    continue
+            stored_build_url = str((stored or {}).get("build_url") or "")
+
+            non_greenwave_names = [
+                p for p in auto_push_names if p != GreenwaveExporter.NAME
+            ]
+            if non_greenwave_names:
+                # One context per scope: a whole-job context carries only the
+                # top-level failures, so a child-only pipeline would push nothing.
+                for scope_job, scope_build in _push_scopes(result_data):
+                    try:
+                        context = await _build_export_context(
+                            job_id=job_id,
+                            result_data=result_data,
+                            settings=settings,
+                            child_job_name=scope_job,
+                            child_build_number=scope_build,
+                            pushed_by=AI_SYSTEM_USERNAME,
+                            waiver=None,
+                            fetch_history=_exporter_needs_history_classifications(
+                                non_greenwave_names
+                            ),
+                            fetch_tracked_in_links=_exporter_needs_tracked_in_links(
+                                non_greenwave_names, settings
+                            ),
+                            analysis_timestamp=analysis_timestamp,
+                            fetch_effective_classifications=(
+                                _exporter_needs_effective_classifications(
+                                    non_greenwave_names
+                                )
+                            ),
+                            build_url=stored_build_url,
+                        )
+                    except EffectiveClassificationsUnavailable:
+                        # The pipeline already succeeded; an exporter that cannot
+                        # be given safe inputs is skipped for this scope rather
+                        # than failing the analysis — but it is a refusal like the
+                        # gates above, so it leaves a row too.
+                        scope_label = f"{scope_job or 'root'}#{scope_build or 0}"
+                        logger.warning(
+                            "Auto-push skipped for job_id=%s scope %s: "
+                            "classification overrides are unavailable",
+                            job_id,
+                            scope_label,
+                        )
+                        await _audit_auto_push_suppression(
+                            job_id,
+                            plugin=",".join(non_greenwave_names),
+                            reason="overrides_unavailable",
+                            detail="classification overrides are unavailable",
+                            scope=scope_label,
+                        )
+                        continue
+                    for plugin_name in non_greenwave_names:
+                        logger.info(
+                            "All failures auto-reviewed for job %s%s, pushing to "
+                            "'%s' (pushed_by=%s)",
+                            job_id,
+                            f" scope {scope_job}#{scope_build}" if scope_job else "",
+                            plugin_name,
+                            AI_SYSTEM_USERNAME,
+                        )
+                        await _auto_push_context(
+                            job_id, plugin_name, context, settings=settings
+                        )
+
+            if GreenwaveExporter.NAME in auto_push_names:
                 try:
-                    context = await _build_export_context(
+                    gw_context = await _build_greenwave_job_export_context(
                         job_id=job_id,
                         result_data=result_data,
                         settings=settings,
-                        child_job_name=scope_job,
-                        child_build_number=scope_build,
+                        reviews=reviews,
+                        waiver=stored_waiver,
                         pushed_by=AI_SYSTEM_USERNAME,
-                        waiver=(
-                            stored_waiver
-                            if GreenwaveExporter.NAME in scope_plugins
-                            else None
-                        ),
-                        fetch_history=_exporter_needs_history_classifications(
-                            scope_plugins
-                        ),
-                        fetch_tracked_in_links=_exporter_needs_tracked_in_links(
-                            scope_plugins, settings
-                        ),
                         analysis_timestamp=analysis_timestamp,
-                        fetch_effective_classifications=(
-                            _exporter_needs_effective_classifications(scope_plugins)
-                        ),
-                        build_url=str((stored or {}).get("build_url") or ""),
+                        build_url=stored_build_url,
                     )
                 except EffectiveClassificationsUnavailable:
-                    # The pipeline already succeeded; an exporter that cannot
-                    # be given safe inputs is skipped for this scope rather
-                    # than failing the analysis — but it is a refusal like the
-                    # gates above, so it leaves a row too.
                     logger.warning(
-                        "Auto-push skipped for job_id=%s scope %s#%s: "
+                        "Auto-push skipped for job_id=%s scope job: "
                         "classification overrides are unavailable",
                         job_id,
-                        scope_job or "root",
-                        scope_build or 0,
                     )
-                    await record_audit(
-                        action="export.push",
-                        actor=AI_SYSTEM_USERNAME,
-                        message=(
-                            f"Auto-push suppressed for job {job_id} "
-                            f"(scope {scope_job or 'root'}#{scope_build or 0}): "
-                            f"classification overrides are unavailable"
-                        ),
-                        target_type="job",
-                        target_id=job_id,
-                        outcome="failure",
-                        details={
-                            "plugin": ",".join(scope_plugins),
-                            "trigger": "auto",
-                            "reason": "overrides_unavailable",
-                            "scope": f"{scope_job or 'root'}#{scope_build or 0}",
-                        },
+                    await _audit_auto_push_suppression(
+                        job_id,
+                        plugin=GreenwaveExporter.NAME,
+                        reason="overrides_unavailable",
+                        detail="classification overrides are unavailable",
+                        scope="job",
                     )
-                    continue
-                for plugin_name in scope_plugins:
+                else:
                     logger.info(
-                        "All failures auto-reviewed for job %s%s, pushing to "
+                        "All failures auto-reviewed for job %s, pushing to "
                         "'%s' (pushed_by=%s)",
                         job_id,
-                        f" scope {scope_job}#{scope_build}" if scope_job else "",
-                        plugin_name,
+                        GreenwaveExporter.NAME,
                         AI_SYSTEM_USERNAME,
                     )
                     await _auto_push_context(
-                        job_id, plugin_name, context, settings=settings
+                        job_id,
+                        GreenwaveExporter.NAME,
+                        gw_context,
+                        settings=settings,
                     )
-                    if plugin_name == GreenwaveExporter.NAME:
-                        greenwave_pushed = True
 
 
 async def _auto_push_context(
@@ -12717,6 +12747,7 @@ def _build_capabilities(settings: Settings) -> dict[str, Any]:
             sanitize_gating_free_text(settings.greenwave_default_waiver_comment)
             or DEFAULT_GREENWAVE_WAIVER_COMMENT
         ),
+        "ai_system_username": AI_SYSTEM_USERNAME,
         "feedback_enabled": settings.feedback_enabled
         and bool(settings.ai_provider)
         and bool(settings.ai_model),
@@ -16716,6 +16747,115 @@ def _extract_user_export_tags(result_data: dict[str, Any]) -> list[str]:
     return user_tags
 
 
+async def _fetch_effective_classifications_or_raise(
+    job_id: str,
+) -> dict[tuple[str, str, int], str]:
+    """Read human classification overrides, failing closed on storage errors."""
+    try:
+        return await storage.get_all_effective_classifications(job_id)
+    except Exception as exc:
+        # Fail closed: the target exporter writes gating records, and
+        # the result JSON is only a best-effort mirror of the override
+        # table — pushing either could publish an overruled outcome or
+        # file a waiver for a rejected classification. The caller maps
+        # this to 503 so the operator can retry once the DB recovers.
+        logger.warning(
+            "Refusing export push for job_id=%s: classification "
+            "overrides are unavailable and the target exporter writes "
+            "gating records",
+            job_id,
+            exc_info=True,
+        )
+        raise EffectiveClassificationsUnavailable(
+            "Classification overrides are unavailable, so this push "
+            "could write an out-of-date classification to a gating "
+            "system. Retry once the database is reachable."
+        ) from exc
+
+
+async def _build_greenwave_job_export_context(
+    *,
+    job_id: str,
+    result_data: dict[str, Any],
+    settings: Settings,
+    reviews: dict[str, dict[str, Any]],
+    waiver: dict[str, Any] | None,
+    pushed_by: str = AI_SYSTEM_USERNAME,
+    analysis_timestamp: int | None = None,
+    build_url: str = "",
+) -> ExportContext:
+    """Build a job-wide ExportContext for Greenwave auto-push across the tree."""
+    base_url = sanitize_http_href(_extract_base_url()).rstrip("/")
+    report_url = f"{base_url}/results/{job_id}" if base_url else ""
+    parent_job_name = result_data.get("job_name", "")
+    user_tags = _extract_user_export_tags(result_data)
+    job_metadata = await _resolve_effective_job_metadata(
+        None, parent_job_name, job_id=job_id, settings=settings
+    )
+
+    scoped_failures = list(_iter_scoped_failures(result_data))
+    effective_classifications = (
+        await _fetch_effective_classifications_or_raise(job_id)
+        if scoped_failures
+        else {}
+    )
+
+    all_failures: list[dict[str, Any]] = []
+    reviewed_by: dict[str, str] = {}
+    unreviewed_tests: set[str] = set()
+    for failure, scope_job, scope_build in scoped_failures:
+        raw_test_name = failure.get("test_name")
+        test_name = raw_test_name if isinstance(raw_test_name, str) else ""
+        override = (
+            storage.effective_override(
+                effective_classifications, test_name, scope_job, scope_build
+            )
+            if test_name
+            else None
+        )
+        analysis = failure.get("analysis")
+        if override and isinstance(analysis, dict):
+            all_failures.append(
+                {**failure, "analysis": {**analysis, "classification": override}}
+            )
+        else:
+            all_failures.append(failure)
+
+        if test_name:
+            entry = resolve_failure_review(reviews, test_name, scope_job, scope_build)
+            safe = strip_gating_text(entry["username"]) if entry else ""
+            if not safe:
+                reviewed_by.pop(test_name, None)
+                unreviewed_tests.add(test_name)
+            elif test_name not in unreviewed_tests and test_name not in reviewed_by:
+                reviewed_by[test_name] = safe
+
+    return ExportContext(
+        job_id=job_id,
+        job_name=parent_job_name,
+        build_number=str(resolve_display_build_id(result_data)),
+        jenkins_url=sanitize_http_href(
+            str(
+                result_data.get("build_url")
+                or result_data.get("jenkins_url")
+                or build_url
+                or ""
+            )
+        ),
+        failures=all_failures,
+        report_url=report_url,
+        child_job_name=None,
+        child_build_number=None,
+        pushed_by=strip_gating_text(pushed_by),
+        reviewed_by=reviewed_by,
+        analysis_timestamp=analysis_timestamp,
+        job_metadata=job_metadata,
+        tags=user_tags,
+        waiver=waiver,
+        effective_classifications={},
+    )
+
+
 async def _build_export_context(
     *,
     job_id: str,
@@ -16830,28 +16970,9 @@ async def _build_export_context(
 
     if failures_data:
         if fetch_effective_classifications:
-            try:
-                effective_classifications = (
-                    await storage.get_all_effective_classifications(job_id)
-                )
-            except Exception as exc:
-                # Fail closed: the target exporter writes gating records, and
-                # the result JSON is only a best-effort mirror of the override
-                # table — pushing either could publish an overruled outcome or
-                # file a waiver for a rejected classification. The caller maps
-                # this to 503 so the operator can retry once the DB recovers.
-                logger.warning(
-                    "Refusing export push for job_id=%s: classification "
-                    "overrides are unavailable and the target exporter writes "
-                    "gating records",
-                    job_id,
-                    exc_info=True,
-                )
-                raise EffectiveClassificationsUnavailable(
-                    "Classification overrides are unavailable, so this push "
-                    "could write an out-of-date classification to a gating "
-                    "system. Retry once the database is reachable."
-                ) from exc
+            effective_classifications = await _fetch_effective_classifications_or_raise(
+                job_id
+            )
 
         if fetch_history:
             seen: set[str] = set()

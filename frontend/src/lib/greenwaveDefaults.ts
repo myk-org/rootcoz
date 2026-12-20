@@ -11,7 +11,6 @@ import type {
   WaiverConfig,
 } from '@/types'
 
-export const AI_SYSTEM_USERNAME = 'rootcoz-ai'
 export const AUTO_REVIEWED_BY_LABEL = 'Auto-reviewed by RootCoz'
 
 export const DEFAULT_GREENWAVE_WAIVER_COMMENT =
@@ -316,7 +315,7 @@ function failureScopeKeys(
 }
 
 /**
- * Summarize human and auto-reviewed (`rootcoz-ai`) failures in the target
+ * Summarize human and AI auto-reviewed failures in the target
  * Greenwave push scope using exact-then-wildcard review lookup.
  */
 export function summarizeGreenwaveScopeReviews(
@@ -324,8 +323,10 @@ export function summarizeGreenwaveScopeReviews(
   reviews: Record<string, ReviewState> | null | undefined,
   childJobName?: string,
   childBuildNumber?: number,
+  capabilities?: Capabilities | null,
 ): GreenwaveScopeReviewSummary {
   const scopedChildJob = sanitizeGatingIdentifier(childJobName)
+  const aiSystemUsername = sanitizeGatingIdentifier(capabilities?.ai_system_username)
   const failures = resolveScopeFailures(result, scopedChildJob, childBuildNumber)
   const humanReviewers: string[] = []
   const seenReviewers = new Set<string>()
@@ -346,7 +347,7 @@ export function summarizeGreenwaveScopeReviews(
       : ''
     const reviewer = exactReviewer || wildcardReviewer
     if (!reviewer) continue
-    if (reviewer === AI_SYSTEM_USERNAME) {
+    if (aiSystemUsername && reviewer === aiSystemUsername) {
       autoReviewedCount += 1
     } else if (!seenReviewers.has(reviewer)) {
       seenReviewers.add(reviewer)
@@ -422,6 +423,7 @@ export function composeGreenwaveCommentPreview({
     reviews,
     childJobName,
     childBuildNumber,
+    capabilities,
   )
   const reviewedByParts = reviewSummary.hasAutoReviewed
     ? dedupeStrings([...reviewSummary.humanReviewers, AUTO_REVIEWED_BY_LABEL])

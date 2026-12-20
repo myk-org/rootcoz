@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -33,7 +34,6 @@ from rootcoz.engine.core import (
     normalize_for_signature,
     normalize_pre_slash_for_signature,
 )
-from rootcoz.exporters.base import ExporterResult
 from rootcoz.main import _push_scopes
 from rootcoz.models import AnalysisDetail, FailedTest
 from rootcoz.sources.base import CISourceResult
@@ -2661,48 +2661,162 @@ class TestAutoPushAiReviewGate:
             for c in mock_ctx.call_args_list
         )
 
+    @pytest.mark.parametrize(
+        (
+            "result_data",
+            "history_seeds",
+            "child_override",
+            "expected_classifications",
+            "forbidden_substrings",
+        ),
+        [
+            pytest.param(
+                {
+                    "job_name": "my-job",
+                    "build_number": 101,
+                    "failures": [
+                        {
+                            "test_name": "test_a",
+                            "error": "err",
+                            "error_signature": "sig-a",
+                            "analysis": {"classification": "INFRASTRUCTURE"},
+                        }
+                    ],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-job",
+                            "build_number": 7,
+                            "failures": [
+                                {
+                                    "test_name": "test_b",
+                                    "error": "err",
+                                    "error_signature": "sig-b",
+                                    "analysis": {"classification": "PRODUCT BUG"},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                [
+                    ("prev-job", "test_a", "sig-a", ""),
+                    ("prev-job2", "test_b", "sig-b", "child-job"),
+                ],
+                ("test_b", "child-job", 7, "CODE ISSUE"),
+                ("INFRASTRUCTURE", "CODE ISSUE"),
+                ("PRODUCT BUG", "child-job", "#7", "results/current-job#"),
+                id="root-and-child-with-child-override",
+            ),
+            pytest.param(
+                {
+                    "job_name": "my-job",
+                    "build_number": 101,
+                    "failures": [],
+                    "child_job_analyses": [
+                        {
+                            "job_name": "child-alpha",
+                            "build_number": 7,
+                            "failures": [
+                                {
+                                    "test_name": "test_c1",
+                                    "error": "err",
+                                    "error_signature": "sig-c1",
+                                    "analysis": {"classification": "INFRASTRUCTURE"},
+                                }
+                            ],
+                        },
+                        {
+                            "job_name": "child-beta",
+                            "build_number": 8,
+                            "failures": [
+                                {
+                                    "test_name": "test_c2",
+                                    "error": "err",
+                                    "error_signature": "sig-c2",
+                                    "analysis": {"classification": "PRODUCT BUG"},
+                                }
+                            ],
+                        },
+                    ],
+                },
+                [
+                    ("prev-c1", "test_c1", "sig-c1", "child-alpha"),
+                    ("prev-c2", "test_c2", "sig-c2", "child-beta"),
+                ],
+                None,
+                ("INFRASTRUCTURE", "PRODUCT BUG"),
+                (
+                    "child-alpha",
+                    "child-beta",
+                    "#7",
+                    "#8",
+                    "results/current-job#",
+                ),
+                id="child-only-pipeline-two-children",
+            ),
+        ],
+    )
     async def test_greenwave_auto_push_succeeds_once_across_multi_scope_pipeline(
-        self, setup_test_db
+        self,
+        setup_test_db,
+        result_data: dict,
+        history_seeds: list[tuple[str, str, str, str]],
+        child_override: tuple[str, str, int, str] | None,
+        expected_classifications: tuple[str, ...],
+        forbidden_substrings: tuple[str, ...],
     ):
-        """Opt-in Greenwave auto-push runs once per job, passes waiver, and audits."""
+        """Opt-in Greenwave auto-push aggregates the whole job tree into one waiver push."""
         from rootcoz.exporters.greenwave_exporter import GreenwaveExporter
         from rootcoz.main import _auto_review_matching_failures
 
         assert GreenwaveExporter.requires_subject_identifier is True
 
-        await self._seed_human_reviewed_history(setup_test_db)
-        result_data = _root_and_child_result()
-        settings = _greenwave_auto_push_settings(
+        for prev_job_id, test_name, sig, child_job_name in history_seeds:
+            await _seed_history(
+                setup_test_db,
+                prev_job_id,
+                test_name,
+                error_signature=sig,
+                child_job_name=child_job_name,
+            )
+
+        base_settings = _greenwave_auto_push_settings(
             "greenwave", enabled=True, auth_mode="bearer"
+        )
+        settings = base_settings.model_copy(
+            update={
+                "public_base_url": "https://rootcoz.example.com",
+                "greenwave_default_waiver_comment": (
+                    "{job_name} #{build_number} | {classification} | "
+                    "{report_url} | {reviewed_by} | {waived_by}"
+                ),
+            }
         )
         assert settings.greenwave_enabled is True
 
-        mock_exporter = _mock_exporter()
-        mock_exporter.push.return_value = ExporterResult(
-            success=True,
-            message="Submitted 1 waiver to Greenwave",
-            details={
-                "pushed": 1,
-                "skipped": 0,
-                "waived": 1,
-                "errors": [],
-                "details": {
-                    "subject_type": _VALID_GREENWAVE_WAIVER["subject_type"],
-                    "subject_identifier": _VALID_GREENWAVE_WAIVER["subject_identifier"],
-                    "product_version": _VALID_GREENWAVE_WAIVER["product_version"],
-                    "testcase": _VALID_GREENWAVE_WAIVER["testcases"][0],
-                    "testcases": list(_VALID_GREENWAVE_WAIVER["testcases"]),
-                    "waived_testcases": list(_VALID_GREENWAVE_WAIVER["testcases"]),
-                    "waiver_ids": [42],
-                    "auto_reviewed_failures": 1,
-                },
-            },
-        )
+        posted_payloads: list[dict] = []
+
+        def _waiverdb_handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            assert request.url.path.endswith("/waivers/")
+            posted_payloads.append(json.loads(request.content))
+            return httpx.Response(201, json={"id": 42})
+
+        mock_transport = httpx.MockTransport(_waiverdb_handler)
+        orig_client_kwargs = GreenwaveExporter._client_kwargs
+
+        def _client_kwargs_with_transport(self_exp):
+            kwargs = orig_client_kwargs(self_exp)
+            kwargs["transport"] = mock_transport
+            return kwargs
+
         with (
             patch.object(storage, "DB_PATH", setup_test_db),
-            patch(
-                "rootcoz.main._create_exporter", return_value=mock_exporter
-            ) as mock_create,
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patch.object(
+                GreenwaveExporter,
+                "_client_kwargs",
+                _client_kwargs_with_transport,
+            ),
         ):
             await storage.save_result(
                 "current-job",
@@ -2711,17 +2825,41 @@ class TestAutoPushAiReviewGate:
                 result_data,
                 waiver=_VALID_GREENWAVE_WAIVER,
             )
+            if child_override is not None:
+                o_test, o_child_job, o_child_build, o_cls = child_override
+                await storage.override_classification(
+                    "current-job",
+                    o_test,
+                    o_cls,
+                    child_job_name=o_child_job,
+                    child_build_number=o_child_build,
+                    username="alice",
+                    parent_job_name="my-job",
+                )
             await _auto_review_matching_failures(
                 "current-job", "my-job", 101, result_data, settings
             )
             page = await storage.list_audit_events(action="export.push", limit=20)
 
-        # Even though root + child has 2 scopes, Greenwave pushes ONCE to avoid duplicate waivers.
-        mock_create.assert_called_once_with("greenwave", settings)
-        assert mock_exporter.push.await_count == 1
-        pushed_ctx = mock_exporter.push.call_args.args[0]
-        assert pushed_ctx.waiver == _VALID_GREENWAVE_WAIVER
-        assert pushed_ctx.pushed_by == AI_SYSTEM_USERNAME
+        # Even across multi-scope or child-only pipelines, Greenwave pushes ONCE
+        # with top-level job identity, top-level report URL, and whole-tree data.
+        assert len(posted_payloads) == 1
+        payload = posted_payloads[0]
+        assert payload["subject_type"] == _VALID_GREENWAVE_WAIVER["subject_type"]
+        assert (
+            payload["subject_identifier"]
+            == _VALID_GREENWAVE_WAIVER["subject_identifier"]
+        )
+        assert payload["product_version"] == _VALID_GREENWAVE_WAIVER["product_version"]
+        assert payload["testcase"] == _VALID_GREENWAVE_WAIVER["testcases"][0]
+
+        waiver_comment = payload["comment"]
+        assert "my-job #101" in waiver_comment
+        assert "https://rootcoz.example.com/results/current-job" in waiver_comment
+        for expected_cls in expected_classifications:
+            assert expected_cls in waiver_comment
+        for forbidden in forbidden_substrings:
+            assert forbidden not in waiver_comment
 
         rows = _audit_rows(page)
         assert len(rows) == 1
@@ -2738,7 +2876,7 @@ class TestAutoPushAiReviewGate:
             details["subject_identifier"]
             == _VALID_GREENWAVE_WAIVER["subject_identifier"]
         )
-        assert details["auto_reviewed_failures"] == 1
+        assert details["auto_reviewed_failures"] == 2
         assert "waiver_comment" not in details
 
     async def test_reportportal_auto_push_still_pushes(self, setup_test_db):
@@ -3073,3 +3211,120 @@ class TestGatingOnlyAutoPushAudit:
         assert row["details"]["plugin"] == "greenwave"
         assert row["details"]["trigger"] == "auto"
         assert row["details"]["reason"] == expected_reason
+
+    @pytest.mark.parametrize(
+        (
+            "exporters",
+            "seed_second_failure",
+            "register_other_gating",
+            "expected_other_plugin",
+            "expected_other_reason",
+        ),
+        [
+            pytest.param(
+                "reportportal,greenwave",
+                False,
+                False,
+                "reportportal",
+                "unreviewed",
+                id="rp-suppressed-by-unreviewed-gate",
+            ),
+            pytest.param(
+                "other_gating,greenwave",
+                True,
+                True,
+                "other_gating",
+                "gating_exporter_only",
+                id="other-gating-exporter-excluded",
+            ),
+        ],
+    )
+    async def test_greenwave_skip_audit_preserved_alongside_other_suppressions(
+        self,
+        setup_test_db,
+        exporters: str,
+        seed_second_failure: bool,
+        register_other_gating: bool,
+        expected_other_plugin: str,
+        expected_other_reason: str,
+    ):
+        """Greenwave's missing_waiver_metadata audit row is preserved alongside other suppressions."""
+        from rootcoz.main import _auto_review_matching_failures
+
+        class _OtherGatingExporter:
+            NAME = "other_gating"
+            requires_subject_identifier = True
+
+        result_data = {
+            "job_name": "my-job",
+            "build_number": 101,
+            "failures": [
+                {
+                    "test_name": "test_a",
+                    "error": "err",
+                    "error_signature": "sig-a",
+                    "analysis": {"classification": "INFRASTRUCTURE"},
+                },
+                {
+                    "test_name": "test_b",
+                    "error": "err",
+                    "error_signature": "sig-b",
+                    "analysis": {"classification": "INFRASTRUCTURE"},
+                },
+            ],
+        }
+        settings = _greenwave_auto_push_settings(
+            exporters, enabled=True, auth_mode="bearer"
+        )
+        assert settings.greenwave_enabled is True
+
+        exporter_map = (
+            {**main_mod._EXPORTER_CLASSES, "other_gating": _OtherGatingExporter}
+            if register_other_gating
+            else main_mod._EXPORTER_CLASSES
+        )
+        with (
+            patch.object(storage, "DB_PATH", setup_test_db),
+            patch.object(main_mod, "_EXPORTER_CLASSES", exporter_map),
+            patch("rootcoz.main._create_exporter") as mock_create,
+        ):
+            await _seed_history(setup_test_db, "prev-job", "test_a")
+            if seed_second_failure:
+                await _seed_history(
+                    setup_test_db, "prev-job2", "test_b", error_signature="sig-b"
+                )
+            await storage.save_result(
+                "current-job",
+                "https://jenkins.example.com/job/my-job/101/",
+                "completed",
+                result_data,
+                waiver=None,
+            )
+
+            await _auto_review_matching_failures(
+                "current-job", "my-job", 101, result_data, settings
+            )
+            mock_create.assert_not_called()
+            page = await storage.list_audit_events(action="export.push", limit=20)
+
+        rows = _audit_rows(page)
+        assert len(rows) == 2
+        by_plugin = {r["details"]["plugin"]: r for r in rows}
+        assert set(by_plugin) == {"greenwave", expected_other_plugin}
+
+        gw_row = by_plugin["greenwave"]
+        assert gw_row["actor"] == AI_SYSTEM_USERNAME
+        assert gw_row["outcome"] == "failure"
+        assert gw_row["target_id"] == "current-job"
+        assert gw_row["details"]["trigger"] == "auto"
+        assert gw_row["details"]["reason"] == "missing_waiver_metadata"
+        assert gw_row["details"]["suppressed_exporters"] == "greenwave"
+
+        other_row = by_plugin[expected_other_plugin]
+        assert other_row["actor"] == AI_SYSTEM_USERNAME
+        assert other_row["outcome"] == "failure"
+        assert other_row["target_id"] == "current-job"
+        assert other_row["details"]["trigger"] == "auto"
+        assert other_row["details"]["reason"] == expected_other_reason
+        if register_other_gating:
+            assert other_row["details"]["suppressed_exporters"] == "other_gating"

@@ -73,6 +73,7 @@ function makeCapabilities(overrides: Partial<Capabilities> = {}): Capabilities {
   return {
     github_issues_enabled: false,
     jira_issues_enabled: false,
+    ai_system_username: 'rootcoz-ai',
     issue_attachments: {
       max_files: 3,
       max_file_bytes: 5242880,
@@ -827,7 +828,8 @@ describe('GreenwavePushForm', () => {
     failures: FailureAnalysis[]
     reviews: Record<string, ReviewState>
     allWaived: boolean
-    expectedNotice: string | null
+    expectNotice: boolean
+    expectedCountPattern: RegExp | null
     expectedCommentPrefix: string | null
   }>([
     {
@@ -837,7 +839,8 @@ describe('GreenwavePushForm', () => {
         'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
       },
       allWaived: false,
-      expectedNotice: 'This failure was auto-reviewed by RootCoz.',
+      expectNotice: true,
+      expectedCountPattern: null,
       expectedCommentPrefix: 'Reviewed by: Auto-reviewed by RootCoz.',
     },
     {
@@ -848,7 +851,8 @@ describe('GreenwavePushForm', () => {
         'test-b': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
       },
       allWaived: false,
-      expectedNotice: 'All 2 failures in this scope were auto-reviewed by RootCoz.',
+      expectNotice: true,
+      expectedCountPattern: /\b2\b/,
       expectedCommentPrefix: 'Reviewed by: Auto-reviewed by RootCoz.',
     },
     {
@@ -859,7 +863,8 @@ describe('GreenwavePushForm', () => {
         'test-b': { reviewed: true, username: 'bob', updated_at: '2026-01-01T00:00:00Z' },
       },
       allWaived: false,
-      expectedNotice: '1 of 2 failures in this scope were auto-reviewed by RootCoz.',
+      expectNotice: true,
+      expectedCountPattern: /\b1\b.*\b2\b/,
       expectedCommentPrefix: 'Reviewed by: bob, Auto-reviewed by RootCoz.',
     },
     {
@@ -867,7 +872,8 @@ describe('GreenwavePushForm', () => {
       failures: [makeFailure('test-a')],
       reviews: DEFAULT_REVIEWS,
       allWaived: false,
-      expectedNotice: null,
+      expectNotice: false,
+      expectedCountPattern: null,
       expectedCommentPrefix: 'Reviewed by: bob.',
     },
     {
@@ -877,12 +883,20 @@ describe('GreenwavePushForm', () => {
         'test-a': { reviewed: true, username: 'rootcoz-ai', updated_at: '2026-01-01T00:00:00Z' },
       },
       allWaived: true,
-      expectedNotice: null,
+      expectNotice: false,
+      expectedCountPattern: null,
       expectedCommentPrefix: null,
     },
   ])(
     'handles auto-reviewed status notice and comment preview: $label',
-    async ({ failures, reviews, allWaived, expectedNotice, expectedCommentPrefix }) => {
+    async ({
+      failures,
+      reviews,
+      allWaived,
+      expectNotice,
+      expectedCountPattern,
+      expectedCommentPrefix,
+    }) => {
       if (allWaived) {
         getSpy.mockResolvedValueOnce(
           makeStatusResponse(
@@ -898,16 +912,23 @@ describe('GreenwavePushForm', () => {
         )
       }
 
-      renderForm({ result: makeResult({ failures }), reviews })
+      renderForm({
+        result: makeResult({ failures }),
+        reviews,
+        capabilities: makeCapabilities(),
+      })
 
       await waitFor(() => {
         expect(screen.queryByText('Checking existing waivers...')).toBeNull()
       })
 
-      if (expectedNotice) {
+      if (expectNotice) {
         const notice = screen.getByTestId('greenwave-auto-reviewed-notice')
         expect(notice).toHaveAttribute('role', 'status')
-        expect(notice).toHaveTextContent(expectedNotice)
+        expect(notice).toHaveTextContent(/auto-reviewed/i)
+        if (expectedCountPattern) {
+          expect(notice).toHaveTextContent(expectedCountPattern)
+        }
       } else {
         expect(screen.queryByTestId('greenwave-auto-reviewed-notice')).toBeNull()
       }

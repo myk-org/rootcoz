@@ -54,6 +54,7 @@ function makeCapabilities(overrides: Partial<Capabilities> = {}): Capabilities {
   return {
     github_issues_enabled: false,
     jira_issues_enabled: false,
+    ai_system_username: 'rootcoz-ai',
     issue_attachments: {
       max_files: 3,
       max_file_bytes: 5242880,
@@ -192,6 +193,7 @@ describe('composeGreenwaveCommentPreview', () => {
     const preview = composeGreenwaveCommentPreview({
       username: 'alice',
       result,
+      capabilities: makeCapabilities(),
       reviews: {
         'test-a': makeReview('rootcoz-ai', true),
         'test-b': makeReview('bob', true),
@@ -206,6 +208,7 @@ describe('composeGreenwaveCommentPreview', () => {
     label: string
     result: AnalysisResult
     reviews: Record<string, ReviewState>
+    capabilities?: Capabilities
     childJobName?: string
     childBuildNumber?: number
     expectedReviewedBy: string
@@ -309,6 +312,25 @@ describe('composeGreenwaveCommentPreview', () => {
       },
     },
     {
+      label: 'custom capabilities.ai_system_username classifies that identity without hardcoding rootcoz-ai',
+      result: makeResult({ failures: [makeFailure('test-a'), makeFailure('test-b')] }),
+      reviews: {
+        'test-a': makeReview('custom-ai-bot', true),
+        'test-b': makeReview('rootcoz-ai', true),
+      },
+      capabilities: makeCapabilities({ ai_system_username: 'custom-ai-bot' }),
+      childJobName: undefined,
+      childBuildNumber: undefined,
+      expectedReviewedBy: 'rootcoz-ai, Auto-reviewed by RootCoz',
+      expectedSummary: {
+        humanReviewers: ['rootcoz-ai'],
+        autoReviewedCount: 1,
+        totalFailures: 2,
+        hasAutoReviewed: true,
+        allAutoReviewed: false,
+      },
+    },
+    {
       label: 'pure human reviews remain unchanged',
       result: makeResult({ failures: [makeFailure('test-a'), makeFailure('test-b')] }),
       reviews: {
@@ -343,13 +365,29 @@ describe('composeGreenwaveCommentPreview', () => {
     },
   ])(
     'summarizes scope reviews and composes comment preview: $label',
-    ({ result, reviews, childJobName, childBuildNumber, expectedReviewedBy, expectedSummary }) => {
-      const summary = summarizeGreenwaveScopeReviews(result, reviews, childJobName, childBuildNumber)
+    ({
+      result,
+      reviews,
+      capabilities,
+      childJobName,
+      childBuildNumber,
+      expectedReviewedBy,
+      expectedSummary,
+    }) => {
+      const effectiveCapabilities = capabilities ?? makeCapabilities()
+      const summary = summarizeGreenwaveScopeReviews(
+        result,
+        reviews,
+        childJobName,
+        childBuildNumber,
+        effectiveCapabilities,
+      )
       expect(summary).toEqual(expectedSummary)
 
       const preview = composeGreenwaveCommentPreview({
         username: 'alice',
         result,
+        capabilities: effectiveCapabilities,
         reviews,
         childJobName,
         childBuildNumber,
