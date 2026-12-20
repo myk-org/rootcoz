@@ -854,7 +854,7 @@ def _extract_error_message(raw_bytes: bytes) -> str:
         return ""
     try:
         parsed = json.loads(raw_bytes)
-    except ValueError, UnicodeDecodeError:
+    except ValueError:
         return ""
     if not isinstance(parsed, dict):
         return ""
