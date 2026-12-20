@@ -144,12 +144,12 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       return
     }
 
-    async function commitProfile(trimmedUsername: string) {
+    async function commitProfile(trimmedUsername: string): Promise<{ ok: boolean; error?: string }> {
       setUsername(trimmedUsername)
       // Nothing is written until the server's own values are known: the fields
       // are empty after a failed read, and sending them would clear every
       // stored credential (#294 clears deliberately, this is not one).
-      if (isViewer || !tokensHydrated) return
+      if (isViewer || !tokensHydrated) return { ok: true }
       // Every field is sent, including empty ones: the server reads an empty
       // field as a clear for that credential (#294).
       const gh = githubToken.trim()
@@ -159,7 +159,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       const gl = gitlabToken.trim()
       // Omit gitlab_token when untouched so saving GitHub/Jira tokens never wipes a saved GitLab token.
       const gitlabPayload = gl ? gl : clearGitlabToken ? '' : undefined
-      await persistTokensToServer(gh, je, jt, jst, gitlabPayload)
+      return persistTokensToServer(gh, je, jt, jst, gitlabPayload)
     }
 
     // Validate only what this save introduces. A stored token the user never
@@ -197,7 +197,12 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     }
 
     try {
-      await commitProfile(trimmed)
+      const saved = await commitProfile(trimmed)
+      if (!saved.ok) {
+        setTokensError(saved.error ?? 'Could not save tracker tokens.')
+        return
+      }
+      setTokensError(null)
       setGitlabTokenValue('')
       setClearGitlabToken(false)
       // Re-fetch tokens from server before navigating away (onSaved unmounts the component)
@@ -358,11 +363,16 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
           />}
 
           {!isViewer && tokensError && (
-            <div className="flex items-center justify-between gap-2 rounded-md border border-signal-red/30 bg-signal-red/10 px-3 py-2">
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-md border border-signal-red/30 bg-signal-red/10 px-3 py-2"
+            >
               <p className="text-xs text-signal-red">{tokensError}</p>
-              <Button type="button" variant="outline" size="sm" onClick={refreshTokensFromServer}>
-                Retry
-              </Button>
+              {!tokensHydrated && (
+                <Button type="button" variant="outline" size="sm" onClick={refreshTokensFromServer}>
+                  Retry
+                </Button>
+              )}
             </div>
           )}
 

@@ -39,6 +39,7 @@ from rootcoz.config import (
     parse_additional_repos,
     parse_peer_configs,
 )
+from rootcoz.custom_actions import INPUT_NAME_RE
 from rootcoz.job_filters import FILTER_PRESET_PAGES, TEST_NAME_MODES
 from rootcoz.storage import (
     MAX_INCOMPLETE_LIST_LIMIT,
@@ -1786,12 +1787,81 @@ def results_greenwave_status(
             typer.echo(f"  [unwaived] {tc}")
 
 
+_CLI_BOOL_VALUES: dict[str, bool] = {
+    "true": True,
+    "1": True,
+    "yes": True,
+    "false": False,
+    "0": False,
+    "no": False,
+}
+
+
 def _parse_action_inputs(
     input_pairs: list[str] | None,
     input_json: str | None,
+    *,
+    bool_input_pairs: list[str] | None = None,
+    secret_inputs: list[str] | None = None,
+    input_file: str | None = None,
 ) -> dict[str, Any]:
-    """Parse ``--input-json`` and repeatable ``--input KEY=VALUE`` options."""
+    """Parse ``--input-file``, ``--input-json``, ``--input``, ``--bool-input``, and ``--secret-input``."""
     parsed: dict[str, Any] = {}
+
+    # Validate secret input names up front before reading files or prompting.
+    validated_secret_names: list[str] = []
+    for raw_name in secret_inputs or ():
+        if "=" in raw_name:
+            # Never echo raw_name; the caller may have put a secret value after '='.
+            typer.echo(
+                "Error: --secret-input takes only the input NAME (not NAME=VALUE).",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        name = raw_name.strip()
+        if not name or not INPUT_NAME_RE.fullmatch(name):
+            typer.echo(
+                "Error: Invalid --secret-input name; must start with a letter or "
+                "underscore and contain only letters, digits, hyphens, or underscores.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        validated_secret_names.append(name)
+
+    if input_file is not None:
+        file_spec = input_file.strip()
+        if not file_spec:
+            typer.echo("Error: --input-file path must not be empty.", err=True)
+            raise typer.Exit(code=1)
+        if file_spec == "-":
+            if validated_secret_names:
+                typer.echo(
+                    "Error: Cannot combine --input-file - with --secret-input "
+                    "(both read from stdin).",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            raw_text = sys.stdin.read()
+        else:
+            try:
+                raw_text = Path(file_spec).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                typer.echo(
+                    f"Error reading --input-file {sanitize_terminal_text(file_spec)}: {exc}",
+                    err=True,
+                )
+                raise typer.Exit(code=1) from exc
+        try:
+            file_obj = json_mod.loads(raw_text)
+        except json_mod.JSONDecodeError as exc:
+            # Never echo raw file content; it may contain password-type inputs.
+            typer.echo(f"Error: Invalid --input-file JSON: {exc.msg}", err=True)
+            raise typer.Exit(code=1) from exc
+        if not isinstance(file_obj, dict):
+            typer.echo("Error: --input-file must contain a JSON object.", err=True)
+            raise typer.Exit(code=1)
+        parsed.update(file_obj)
+
     if input_json is not None:
         try:
             obj = json_mod.loads(input_json)
@@ -1815,6 +1885,42 @@ def _parse_action_inputs(
             typer.echo("Error: --input key must not be empty.", err=True)
             raise typer.Exit(code=1)
         parsed[key] = val
+
+    for raw_pair in bool_input_pairs or ():
+        if "=" not in raw_pair:
+            typer.echo("Error: --bool-input must be in KEY=VALUE format.", err=True)
+            raise typer.Exit(code=1)
+        key, raw_val = raw_pair.split("=", 1)
+        key = key.strip()
+        if not key:
+            typer.echo("Error: --bool-input key must not be empty.", err=True)
+            raise typer.Exit(code=1)
+        bool_val = _CLI_BOOL_VALUES.get(raw_val.strip().lower())
+        if bool_val is None:
+            typer.echo(
+                f"Error: Invalid --bool-input value for '{sanitize_terminal_text(key)}': "
+                "expected true/false/1/0/yes/no.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        parsed[key] = bool_val
+
+    if validated_secret_names:
+        is_tty = sys.stdin.isatty()
+        for name in validated_secret_names:
+            if is_tty:
+                val = typer.prompt(f"{name}", hide_input=True)
+            else:
+                line = sys.stdin.readline()
+                if line == "":
+                    typer.echo(
+                        f"Error: Missing stdin value for --secret-input '{name}'.",
+                        err=True,
+                    )
+                    raise typer.Exit(code=1)
+                val = line.rstrip("\r\n")
+            parsed[name] = val
+
     return parsed
 
 
@@ -1940,7 +2046,28 @@ def results_run_action(
         list[str] | None,
         typer.Option(
             "--input",
-            help="Action input as KEY=VALUE (repeatable; overrides --input-json keys).",
+            help="Action input as KEY=VALUE (repeatable; overrides --input-file/--input-json).",
+        ),
+    ] = None,
+    bool_inputs: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--bool-input",
+            help="Boolean action input as KEY=VALUE (true/false/1/0/yes/no; repeatable).",
+        ),
+    ] = None,
+    secret_inputs: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--secret-input",
+            help="Sensitive input NAME read via hidden TTY prompt or piped stdin (repeatable).",
+        ),
+    ] = None,
+    input_file: Annotated[
+        str | None,
+        typer.Option(
+            "--input-file",
+            help="Path to JSON object of action inputs (or '-' for stdin).",
         ),
     ] = None,
     input_json: Annotated[
@@ -1954,7 +2081,13 @@ def results_run_action(
 ) -> None:
     """Execute a custom HTTP action on a job or test failure."""
     _validate_child_scope(child_job_name, child_build_number)
-    parsed_inputs = _parse_action_inputs(inputs, input_json)
+    parsed_inputs = _parse_action_inputs(
+        inputs,
+        input_json,
+        bool_input_pairs=bool_inputs,
+        secret_inputs=secret_inputs,
+        input_file=input_file,
+    )
 
     data = _run_client_command(
         json_output,
@@ -6087,7 +6220,7 @@ def admin_custom_actions_set(
         raise typer.Exit(code=1)
 
     payload: dict[str, Any] = dict(parsed)
-    payload.setdefault("id", action_id)
+    payload["id"] = action_id
     if clear_secret:
         payload["secret"] = ""
     elif secret is not None:

@@ -1,16 +1,19 @@
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { CustomMessageBanner } from '@/components/shared/CustomMessageBanner'
+import { WarningBanner } from './AuthFormPrimitives'
 
 export function ApiKeyReveal({
   apiKey,
   pending,
   pendingCustomMessage,
+  tokenSyncError = '',
   onAcknowledge,
 }: {
   apiKey: string
   pending: boolean
   pendingCustomMessage: string
+  tokenSyncError?: string
   onAcknowledge: () => void
 }) {
   const [copied, setCopied] = useState(false)
@@ -19,6 +22,12 @@ export function ApiKeyReveal({
     <>
       <h2 className="mb-4 font-display text-base font-semibold text-text-primary">Registration Complete</h2>
       <div className="space-y-4">
+        {tokenSyncError && (
+          <WarningBanner
+            message={`Account created, but your tracker tokens could not be saved: ${tokenSyncError} You can add them again in Profile Settings.`}
+            tone="red"
+          />
+        )}
         <div className="rounded-lg border border-signal-orange/30 bg-signal-orange/10 p-4">
           <p className="text-sm font-medium text-signal-orange">⚠️ Save this API key — you won't see it again!</p>
           <p className="mt-1 text-xs text-text-tertiary">You'll need this key to log in. If you lose it, ask an admin to generate a new one.</p>

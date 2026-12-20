@@ -9614,22 +9614,28 @@ def _attach_slot_queue(result: dict[str, Any], job_id: str) -> None:
     }
 
 
+def _load_file_custom_actions(
+    settings: Settings,
+) -> list[custom_actions.ResolvedCustomAction]:
+    """Load file-backed custom actions safely, returning an empty list on error."""
+    if not settings.custom_actions_file:
+        return []
+    try:
+        return custom_actions.load_custom_actions_file(settings.custom_actions_file)
+    except (OSError, custom_actions.CustomActionError, ValueError) as exc:
+        logger.warning(
+            "Failed to load custom actions file '%s': %s",
+            Path(settings.custom_actions_file).name,
+            type(exc).__name__,
+        )
+        return []
+
+
 async def _load_effective_custom_actions(
     settings: Settings,
 ) -> list[custom_actions.ResolvedCustomAction]:
     """Load and merge file-backed and DB-backed custom actions safely."""
-    file_actions: list[custom_actions.ResolvedCustomAction] = []
-    if settings.custom_actions_file:
-        try:
-            file_actions = custom_actions.load_custom_actions_file(
-                settings.custom_actions_file
-            )
-        except (OSError, custom_actions.CustomActionError, ValueError) as exc:
-            logger.warning(
-                "Failed to load custom actions file '%s': %s",
-                Path(settings.custom_actions_file).name,
-                type(exc).__name__,
-            )
+    file_actions = _load_file_custom_actions(settings)
 
     db_actions: list[custom_actions.ResolvedCustomAction] = []
     for row in await storage.list_db_custom_actions():
@@ -9839,7 +9845,7 @@ async def _resolve_job_custom_action_context(
     "/api/results/{job_id}/actions",
     operation_id="listJobCustomActions",
 )
-async def list_job_custom_actions_endpoint(
+async def list_job_custom_actions(
     request: Request,
     job_id: str,
     _: None = Depends(_bind_job_id),
@@ -9904,7 +9910,7 @@ async def list_job_custom_actions_endpoint(
     "/api/results/{job_id}/actions/{action_id}",
     operation_id="executeJobCustomAction",
 )
-async def execute_job_custom_action_endpoint(
+async def execute_job_custom_action(
     request: Request,
     job_id: str,
     action_id: str,
@@ -23675,7 +23681,7 @@ async def set_user_can_use_server_providers(
 
 
 @app.get("/api/admin/custom-actions", operation_id="listAdminCustomActions")
-async def list_admin_custom_actions_endpoint(request: Request) -> dict[str, Any]:
+async def list_admin_custom_actions(request: Request) -> dict[str, Any]:
     """List effective custom HTTP actions (file + DB merged) for admins."""
     _require_admin(request)
     settings = get_settings()
@@ -23698,7 +23704,7 @@ async def list_admin_custom_actions_endpoint(request: Request) -> dict[str, Any]
     "/api/admin/custom-actions/{action_id}",
     operation_id="upsertAdminCustomAction",
 )
-async def upsert_admin_custom_action_endpoint(
+async def upsert_admin_custom_action(
     request: Request, action_id: str
 ) -> dict[str, Any]:
     """Create or update a DB-backed custom HTTP action (admin only)."""
@@ -23735,10 +23741,25 @@ async def upsert_admin_custom_action_endpoint(
         except custom_actions.CustomActionValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        effective_secret = payload.secret
+        if effective_secret is None:
+            existing_db = await storage.get_db_custom_action(action_id)
+            if existing_db is None:
+                file_action = next(
+                    (
+                        item
+                        for item in _load_file_custom_actions(settings)
+                        if item.config.id == action_id
+                    ),
+                    None,
+                )
+                if file_action is not None and file_action.secret:
+                    effective_secret = file_action.secret
+
         saved_row = await storage.upsert_db_custom_action(
             action_id,
             config.model_dump(mode="json"),
-            secret=payload.secret,
+            secret=effective_secret,
             actor=username,
         )
         saved_resolved = custom_actions.ResolvedCustomAction(
@@ -23794,7 +23815,7 @@ async def upsert_admin_custom_action_endpoint(
     "/api/admin/custom-actions/{action_id}",
     operation_id="deleteAdminCustomAction",
 )
-async def delete_admin_custom_action_endpoint(
+async def delete_admin_custom_action(
     request: Request, action_id: str
 ) -> dict[str, Any]:
     """Delete a DB-backed custom HTTP action (admin only)."""

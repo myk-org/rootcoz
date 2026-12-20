@@ -5,7 +5,7 @@ import type { GroupedFailure, PreviousAnalysis } from '@/types'
 import { buildFileUrl, buildRepoUrls, isSafeHref, matchRepo, type RepoUrl } from '@/lib/autoLink'
 import { isCommentInScope } from '@/lib/grouping'
 import { expandKey } from '@/lib/childJobHash'
-import { api, extractApiDetail } from '@/lib/api'
+import { api, extractApiDetail, type CustomAction, type CustomActionLink } from '@/lib/api'
 import { useSessionState } from '@/lib/useSessionState'
 import { unescapeCodeContent } from '@/lib/format'
 import { formatRelativeTime } from '@/lib/utils'
@@ -252,8 +252,37 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
     reviewKey(testName, scopedChildJobName, scopedChildBuildNumber)
 
   const repKey = scopedReviewKey(rep.test_name)
-  const failureCustomActions = customActions?.failure_actions?.[repKey] ?? []
-  const failureCustomLinks = customActions?.links?.failures?.[repKey] ?? []
+  const { failureCustomActions, targetTestByActionId, failureCustomLinks } = useMemo(() => {
+    const actions: CustomAction[] = []
+    const seenActionIds = new Set<string>()
+    const targets: Record<string, string> = {}
+    const links: CustomActionLink[] = []
+    const seenLinks = new Set<string>()
+
+    for (const test of group.tests) {
+      const key = reviewKey(test.test_name, scopedChildJobName, scopedChildBuildNumber)
+      for (const action of customActions?.failure_actions?.[key] ?? []) {
+        if (!seenActionIds.has(action.id)) {
+          seenActionIds.add(action.id)
+          actions.push(action)
+          targets[action.id] = test.test_name
+        }
+      }
+      for (const link of customActions?.links?.failures?.[key] ?? []) {
+        const dedupKey = link.id != null ? `id:${link.id}` : `ref:${link.action_id}::${link.url}`
+        if (!seenLinks.has(dedupKey)) {
+          seenLinks.add(dedupKey)
+          links.push(link)
+        }
+      }
+    }
+
+    return {
+      failureCustomActions: actions,
+      targetTestByActionId: targets,
+      failureCustomLinks: links,
+    }
+  }, [group.tests, scopedChildJobName, scopedChildBuildNumber, customActions])
   // Can be empty: a legacy plain-text analysis carries no classification, and
   // both consumers below take a plain string (#397).
   const classification = classifications[repKey] ?? analysis.classification ?? ''
@@ -708,6 +737,7 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
                 jobId={jobId}
                 actions={failureCustomActions}
                 testName={rep.test_name}
+                targetTestByActionId={targetTestByActionId}
                 childJobName={scopedChildJobName}
                 childBuildNumber={scopedChildBuildNumber}
               />

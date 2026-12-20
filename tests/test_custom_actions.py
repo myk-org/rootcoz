@@ -904,6 +904,120 @@ class TestCustomActionsApi:
         finally:
             gen.close()
 
+    def test_put_override_over_file_action_preserves_and_clears_secret(
+        self, temp_db_path: Path, tmp_path: Path
+    ) -> None:
+        """First DB PUT over a file action omitting secret preserves the file secret encrypted; secret='' clears it."""
+        file_secret = "file-preserved-secret-123"  # pragma: allowlist secret
+        actions_file = tmp_path / "custom_actions.yaml"
+        actions_file.write_text(
+            (
+                "custom_actions:\n"
+                "  - id: file-hook\n"
+                "    label: File Hook\n"
+                "    scope: job\n"
+                "    url: https://hooks.example.com/file\n"
+                f"    secret: {file_secret}\n"
+            ),
+            encoding="utf-8",
+        )
+
+        gen = make_app_client(
+            temp_db_path,
+            env_overrides={"CUSTOM_ACTIONS_FILE": str(actions_file)},
+        )
+        client = next(gen)
+        try:
+            _seed_job(temp_db_path, "job-file-sec")
+
+            # 1. First DB PUT omits secret: file secret is carried over encrypted in DB.
+            put_preserve = client.put(
+                "/api/admin/custom-actions/file-hook",
+                headers=_ADMIN_HEADERS,
+                json=_action_dict(
+                    id="file-hook",
+                    label="Edited File Hook",
+                    url="https://hooks.example.com/file-v2",
+                ),
+            )
+            assert put_preserve.status_code == 200
+            assert put_preserve.json()["source"] == "db"
+            assert put_preserve.json()["has_secret"] is True
+            assert "secret" not in put_preserve.json()
+            assert file_secret not in put_preserve.text
+
+            with sqlite3.connect(temp_db_path) as conn:
+                enc = conn.execute(
+                    "SELECT secret_enc FROM custom_actions WHERE id = 'file-hook'"
+                ).fetchone()[0]
+            assert enc.startswith("enc:") and enc != file_secret
+
+            set_rows = _audit_rows(temp_db_path, "admin.custom_action_set")
+            first_details = set_rows[-1]["details"]
+            assert first_details["has_secret"] is True
+            assert first_details["secret_updated"] is False
+
+            with _mock_outbound_http(
+                lambda _req: httpx.Response(200, json={"ok": True, "message": "sent"})
+            ) as calls:
+                exec_resp = client.post(
+                    "/api/results/job-file-sec/actions/file-hook",
+                    headers=_ADMIN_HEADERS,
+                    json={},
+                )
+            assert exec_resp.status_code == 200
+            assert len(calls) == 1
+            assert (
+                calls[0].headers.get(custom_actions.ACTION_SECRET_HEADER) == file_secret
+            )
+
+            # 2. Explicit secret="" clears it and stops sending the header.
+            put_clear = client.put(
+                "/api/admin/custom-actions/file-hook",
+                headers=_ADMIN_HEADERS,
+                json=_action_dict(
+                    id="file-hook",
+                    label="Cleared File Hook",
+                    url="https://hooks.example.com/file-v2",
+                    secret="",
+                ),
+            )
+            assert put_clear.status_code == 200
+            assert put_clear.json()["has_secret"] is False
+
+            set_rows = _audit_rows(temp_db_path, "admin.custom_action_set")
+            clear_details = set_rows[-1]["details"]
+            assert clear_details["has_secret"] is False
+            assert clear_details["secret_updated"] is True
+
+            with _mock_outbound_http(
+                lambda _req: httpx.Response(200, json={"ok": True, "message": "sent"})
+            ) as calls:
+                exec_cleared = client.post(
+                    "/api/results/job-file-sec/actions/file-hook",
+                    headers=_ADMIN_HEADERS,
+                    json={},
+                )
+            assert exec_cleared.status_code == 200
+            assert len(calls) == 1
+            assert custom_actions.ACTION_SECRET_HEADER not in calls[0].headers
+
+            # 3. Subsequent DB PUT omitting secret keeps it cleared (does not resurrect file secret).
+            put_after_clear = client.put(
+                "/api/admin/custom-actions/file-hook",
+                headers=_ADMIN_HEADERS,
+                json=_action_dict(
+                    id="file-hook",
+                    label="Still Cleared",
+                    url="https://hooks.example.com/file-v2",
+                ),
+            )
+            assert put_after_clear.status_code == 200
+            assert put_after_clear.json()["has_secret"] is False
+            assert file_secret not in json.dumps(_audit_rows(temp_db_path))
+        finally:
+            gen.close()
+
     @pytest.mark.parametrize(
         ("role", "expected_visible_ids", "expected_post_status"),
         [

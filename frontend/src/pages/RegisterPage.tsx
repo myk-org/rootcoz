@@ -57,6 +57,7 @@ export function RegisterPage() {
   const [ssoCreated, setSsoCreated] = useState<{ next: string } | null>(null)
   const [registrationStatus, setRegistrationStatus] = useState<RegistrationStatus>('active')
   const [error, setError] = useState('')
+  const [tokenSyncError, setTokenSyncError] = useState('')
   const [pendingCustomMessage, setPendingCustomMessage] = useState('')
 
   // The callback redirects here as /login#sso_ticket=… — rootcoz, not the IdP.
@@ -191,6 +192,7 @@ export function RegisterPage() {
   function switchMode(next: 'login' | 'register') {
     setMode(next)
     setError('')
+    setTokenSyncError('')
   }
 
   function dismissSso() {
@@ -303,6 +305,7 @@ export function RegisterPage() {
                   apiKey={newApiKey}
                   pending={registrationStatus === 'pending'}
                   pendingCustomMessage={pendingCustomMessage}
+                  tokenSyncError={tokenSyncError}
                   onAcknowledge={handleKeyAcknowledged}
                 />
               ) : mode === 'register' ? (
@@ -321,9 +324,10 @@ export function RegisterPage() {
                   onErrorChange={setError}
                   ssoProviders={ssoProviders}
                   returnTo={returnTo}
-                  onRegistered={(createdKey, isPending) => {
+                  onRegistered={(createdKey, isPending, syncError) => {
                     setNewApiKey(createdKey)
                     setRegistrationStatus(isPending ? 'pending' : 'active')
+                    setTokenSyncError(syncError ?? '')
                     if (isPending) fetchPendingCustomMessage()
                     setMode('key-reveal')
                   }}

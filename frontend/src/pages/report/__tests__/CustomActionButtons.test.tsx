@@ -1,12 +1,13 @@
 import { useEffect } from 'react'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ReportProvider } from '../ReportContext'
-import { useReportDispatch, useReportState } from '../reportState'
+import { reportReducer, initialState, useReportDispatch, useReportState } from '../reportState'
 import { CustomActionButtons, CustomActionLinks } from '../CustomActionButtons'
 import type { JobCustomActionsResponse } from '@/lib/api'
+import type { AnalysisResult } from '@/types'
 
 const apiMock = vi.hoisted(() => ({
   getJobCustomActions: vi.fn(),
@@ -147,5 +148,144 @@ describe('CustomActionButtons & CustomActionLinks', () => {
     )
     const textEl = screen.getByText('Unsafe')
     expect(textEl.closest('a')).toBeNull()
+  })
+
+  it('ignores out-of-order refetch responses so older data never overwrites newer state', async () => {
+    let resolveFirst!: (value: JobCustomActionsResponse) => void
+    let resolveSecond!: (value: JobCustomActionsResponse) => void
+    const firstFetch = new Promise<JobCustomActionsResponse>((r) => {
+      resolveFirst = r
+    })
+    const secondFetch = new Promise<JobCustomActionsResponse>((r) => {
+      resolveSecond = r
+    })
+
+    const oldLink = {
+      id: 1,
+      action_id: 'file-gl',
+      action_label: 'File GitLab Issue',
+      label: 'Stale #1',
+      url: 'https://gitlab.example.com/org/repo/-/issues/1',
+      created_by: 'alice',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const newLink = {
+      id: 2,
+      action_id: 'file-gl',
+      action_label: 'File GitLab Issue',
+      label: 'Fresh #2',
+      url: 'https://gitlab.example.com/org/repo/-/issues/2',
+      created_by: 'alice',
+      created_at: '2026-01-01T00:00:01Z',
+    }
+
+    apiMock.executeJobCustomAction
+      .mockResolvedValueOnce({ ok: true, action_id: 'file-gl', message: 'ok', links: [] })
+      .mockResolvedValueOnce({ ok: true, action_id: 'file-gl', message: 'ok', links: [] })
+    apiMock.getJobCustomActions
+      .mockReturnValueOnce(firstFetch)
+      .mockReturnValueOnce(secondFetch)
+
+    render(
+      <TooltipProvider delayDuration={0}>
+        <ReportProvider>
+          <Harness />
+        </ReportProvider>
+      </TooltipProvider>,
+    )
+
+    // First execution starts firstFetch
+    await userEvent.click(screen.getByRole('button', { name: 'File GitLab Issue' }))
+    let buttons = screen.getAllByRole('button', { name: 'File GitLab Issue' })
+    await userEvent.click(buttons[buttons.length - 1])
+    await userEvent.click(await screen.findByRole('button', { name: 'Done' }))
+
+    // Second execution starts secondFetch before firstFetch settles
+    await userEvent.click(screen.getByRole('button', { name: 'File GitLab Issue' }))
+    buttons = screen.getAllByRole('button', { name: 'File GitLab Issue' })
+    await userEvent.click(buttons[buttons.length - 1])
+    await userEvent.click(await screen.findByRole('button', { name: 'Done' }))
+
+    await waitFor(() => expect(apiMock.getJobCustomActions).toHaveBeenCalledTimes(2))
+
+    // Newer response resolves first
+    await act(async () => {
+      resolveSecond({
+        ...INITIAL_ACTIONS,
+        links: { job: [], failures: { 'child-a#5::test.alpha': [newLink] } },
+      })
+    })
+    expect(await screen.findByRole('link', { name: /Fresh #2/i })).toBeInTheDocument()
+
+    // Older response resolves late — must NOT overwrite Fresh #2
+    await act(async () => {
+      resolveFirst({
+        ...INITIAL_ACTIONS,
+        links: { job: [], failures: { 'child-a#5::test.alpha': [oldLink] } },
+      })
+    })
+    expect(screen.getByRole('link', { name: /Fresh #2/i })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /Stale #1/i })).not.toBeInTheDocument()
+  })
+
+  it('drops SET_CUSTOM_ACTIONS payloads belonging to a different job_id', () => {
+    const withJob = reportReducer(initialState, {
+      type: 'SET_RESULT',
+      payload: {
+        result: { job_id: 'job-current', failures: [] } as unknown as AnalysisResult,
+        createdAt: '',
+        completedAt: '',
+        analysisStartedAt: '',
+      },
+    })
+    const stale = reportReducer(withJob, {
+      type: 'SET_CUSTOM_ACTIONS',
+      payload: { ...INITIAL_ACTIONS, job_id: 'job-other' },
+    })
+    expect(stale.customActions).toBeNull()
+
+    const matching = reportReducer(withJob, {
+      type: 'SET_CUSTOM_ACTIONS',
+      payload: { ...INITIAL_ACTIONS, job_id: 'job-current' },
+    })
+    expect(matching.customActions?.job_id).toBe('job-current')
+  })
+
+  it('uses targetTestByActionId override when executing a failure-scoped action', async () => {
+    apiMock.executeJobCustomAction.mockResolvedValueOnce({
+      ok: true,
+      action_id: 'file-gl',
+      message: 'ok',
+      links: [],
+    })
+    apiMock.getJobCustomActions.mockResolvedValueOnce(INITIAL_ACTIONS)
+
+    render(
+      <TooltipProvider delayDuration={0}>
+        <ReportProvider>
+          <CustomActionButtons
+            jobId="job-9"
+            actions={INITIAL_ACTIONS.failure_actions['child-a#5::test.alpha']}
+            testName="test.representative"
+            targetTestByActionId={{ 'file-gl': 'test.member-two' }}
+            childJobName="child-a"
+            childBuildNumber={5}
+          />
+        </ReportProvider>
+      </TooltipProvider>,
+    )
+
+    await userEvent.click(screen.getByRole('button', { name: 'File GitLab Issue' }))
+    const buttons = screen.getAllByRole('button', { name: 'File GitLab Issue' })
+    await userEvent.click(buttons[buttons.length - 1])
+
+    await waitFor(() =>
+      expect(apiMock.executeJobCustomAction).toHaveBeenCalledWith('job-9', 'file-gl', {
+        inputs: {},
+        test_name: 'test.member-two',
+        child_job_name: 'child-a',
+        child_build_number: 5,
+      }),
+    )
   })
 })

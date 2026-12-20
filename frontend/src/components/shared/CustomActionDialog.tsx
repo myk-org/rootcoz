@@ -355,7 +355,11 @@ export function CustomActionDialog({
                           }
                           disabled={submitting}
                         >
-                          <SelectTrigger id={fieldId} aria-required={inp.required}>
+                          <SelectTrigger
+                            id={fieldId}
+                            aria-required={inp.required}
+                            aria-invalid={Boolean(fieldError) || undefined}
+                          >
                             <SelectValue placeholder={inp.placeholder || 'Select an option'} />
                           </SelectTrigger>
                           <SelectContent>
@@ -379,6 +383,7 @@ export function CustomActionDialog({
                           onChange={(e) => updateField(inp.name, e.target.value)}
                           placeholder={inp.placeholder}
                           required={inp.required}
+                          aria-invalid={Boolean(fieldError) || undefined}
                           autoComplete={inp.type === 'password' ? 'off' : undefined}
                           disabled={submitting}
                           className={inp.type === 'password' ? 'font-mono' : undefined}

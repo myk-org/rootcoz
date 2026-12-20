@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ExternalLink, Zap } from 'lucide-react'
 import {
   api,
@@ -11,13 +11,15 @@ import { reviewKey } from '@/lib/reviewKey'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { CustomActionDialog } from '@/components/shared/CustomActionDialog'
-import { useReportDispatch } from '@/pages/report/reportState'
+import { useRefreshCustomActions, useReportDispatch } from '@/pages/report/reportState'
 
 export interface CustomActionButtonsProps {
   jobId: string
   actions: CustomAction[]
   /** Failure-scope targeting (omitted for job-scoped actions). */
   testName?: string
+  /** Optional per-action test name override (e.g. grouped failures where a non-representative member matched). */
+  targetTestByActionId?: Record<string, string>
   childJobName?: string
   childBuildNumber?: number
   /** Visual button style matching surrounding controls (default: outline). */
@@ -33,36 +35,78 @@ export function CustomActionButtons({
   jobId,
   actions,
   testName,
+  targetTestByActionId,
   childJobName,
   childBuildNumber,
   variant = 'outline',
   className,
 }: CustomActionButtonsProps) {
   const dispatch = useReportDispatch()
+  const refreshCustomActionsCtx = useRefreshCustomActions()
   const [activeAction, setActiveAction] = useState<CustomAction | null>(null)
+  const mountedRef = useRef(true)
+  const activeJobIdRef = useRef(jobId)
+  const localRefreshGenRef = useRef(0)
+
+  useEffect(() => {
+    activeJobIdRef.current = jobId
+  }, [jobId])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   if (!actions || actions.length === 0) return null
 
+  const activeTestName = activeAction
+    ? (targetTestByActionId?.[activeAction.id] ?? testName)
+    : testName
+
   function handleExecuted(res: CustomActionExecuteResponse) {
     if (!activeAction) return
+    const targetTestName =
+      activeAction.scope === 'failure'
+        ? (targetTestByActionId?.[activeAction.id] ?? testName)
+        : undefined
     if (res.links.length > 0) {
       dispatch({
         type: 'MERGE_CUSTOM_ACTION_LINKS',
         payload: {
           scope: activeAction.scope,
           key:
-            activeAction.scope === 'failure' && testName
-              ? reviewKey(testName, childJobName, childBuildNumber)
+            activeAction.scope === 'failure' && targetTestName
+              ? reviewKey(targetTestName, childJobName, childBuildNumber)
               : undefined,
           links: res.links,
         },
       })
     }
-    // Refetch authoritative actions/links from server so attached links stay
-    // synchronized with persisted DB rows across reloads.
+    // Refetch authoritative actions/links from server through the shared
+    // monotonic refresher so attached links stay synchronized without stale
+    // or out-of-order overwrites.
+    if (refreshCustomActionsCtx) {
+      void refreshCustomActionsCtx(jobId)
+      return
+    }
+    const targetJobId = jobId
+    const gen = ++localRefreshGenRef.current
     void Promise.resolve()
-      .then(() => api.getJobCustomActions(jobId))
-      .then((data) => dispatch({ type: 'SET_CUSTOM_ACTIONS', payload: data }))
+      .then(() => api.getJobCustomActions(targetJobId))
+      .then((data) => {
+        if (
+          !mountedRef.current ||
+          activeJobIdRef.current !== targetJobId ||
+          gen !== localRefreshGenRef.current ||
+          !data
+        ) {
+          return
+        }
+        if (data.job_id && data.job_id !== targetJobId) return
+        dispatch({ type: 'SET_CUSTOM_ACTIONS', payload: data })
+      })
       .catch(() => {})
   }
 
@@ -97,7 +141,7 @@ export function CustomActionButtons({
         }}
         jobId={jobId}
         action={activeAction}
-        testName={testName}
+        testName={activeTestName}
         childJobName={childJobName}
         childBuildNumber={childBuildNumber}
         onExecuted={handleExecuted}

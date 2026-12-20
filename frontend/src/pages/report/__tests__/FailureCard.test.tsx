@@ -1,10 +1,13 @@
+import { useEffect } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ReportProvider } from '../ReportContext'
+import { useReportDispatch } from '../reportState'
 import { FailureCard, CodeFixLiteralBlock } from '../FailureCard'
+import { api, type JobCustomActionsResponse } from '@/lib/api'
 import type { FailureAnalysis, GroupedFailure, PeerDebate, TokenUsageSummary } from '@/types'
 
 const auth = { role: 'reviewer', isOperator: false, isAdmin: false, username: 'tester' }
@@ -218,5 +221,124 @@ describe('CodeFixLiteralBlock', () => {
     await waitFor(() => {
       expect(navigator.clipboard.writeText).toHaveBeenCalledWith('def fix():\n    return 1')
     })
+  })
+})
+
+describe('FailureCard grouped custom actions (#821)', () => {
+  beforeEach(() => {
+    sessionStorage.clear()
+    auth.role = 'reviewer'
+  })
+
+  it('aggregates actions and deduplicated links across non-representative members and targets the matching test_name', async () => {
+    const execSpy = vi.spyOn(api, 'executeJobCustomAction').mockResolvedValueOnce({
+      ok: true,
+      action_id: 'member-only',
+      message: 'ok',
+      links: [],
+    })
+    const getSpy = vi.spyOn(api, 'getJobCustomActions').mockResolvedValueOnce({
+      job_id: 'job-1',
+      job_actions: [],
+      failure_actions: {},
+      links: { job: [], failures: {} },
+    })
+
+    const sharedLink = {
+      id: 7,
+      action_id: 'member-only',
+      action_label: 'Member Action',
+      label: 'Shared Ticket',
+      url: 'https://tracker.example.com/7',
+      created_by: 'alice',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const memberOnlyLink = {
+      id: 8,
+      action_id: 'member-only',
+      action_label: 'Member Action',
+      label: 'Member Ticket',
+      url: 'https://tracker.example.com/8',
+      created_by: 'bob',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    const payload: JobCustomActionsResponse = {
+      job_id: 'job-1',
+      job_actions: [],
+      failure_actions: {
+        'test-1': [
+          {
+            id: 'member-only',
+            label: 'Run Member Action',
+            description: '',
+            scope: 'failure',
+            min_role: 'reviewer',
+            confirm: '',
+            inputs: [],
+            url: 'https://hooks.example.com/member',
+            timeout: 15,
+            forward_caller_tokens: [],
+          },
+        ],
+      },
+      links: {
+        job: [],
+        failures: {
+          'test-0': [sharedLink],
+          'test-1': [sharedLink, memberOnlyLink],
+        },
+      },
+    }
+
+    function Seeder() {
+      const dispatch = useReportDispatch()
+      useEffect(() => {
+        dispatch({ type: 'SET_CUSTOM_ACTIONS', payload })
+      }, [dispatch])
+      return null
+    }
+
+    const group: GroupedFailure = {
+      id: 'group-id-0',
+      signature: 'shared',
+      tests: [member('test-0', realAnalysis), member('test-1', realAnalysis)],
+      count: 2,
+    }
+
+    try {
+      render(
+        <MemoryRouter>
+          <TooltipProvider delayDuration={0}>
+            <ReportProvider>
+              <Seeder />
+              <FailureCard group={group} jobId="job-1" index={0} />
+            </ReportProvider>
+          </TooltipProvider>
+        </MemoryRouter>,
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: /test-0/i }))
+
+      // Deduplicated links across both members are rendered
+      expect(await screen.findAllByRole('link', { name: /Shared Ticket/i })).toHaveLength(1)
+      expect(screen.getByRole('link', { name: /Member Ticket/i })).toBeInTheDocument()
+
+      // Clicking the action matched only on test-1 sends test-1 (not rep test-0)
+      await userEvent.click(screen.getByRole('button', { name: 'Run Member Action' }))
+      const buttons = screen.getAllByRole('button', { name: 'Run Member Action' })
+      await userEvent.click(buttons[buttons.length - 1])
+
+      await waitFor(() =>
+        expect(execSpy).toHaveBeenCalledWith('job-1', 'member-only', {
+          inputs: {},
+          test_name: 'test-1',
+          child_job_name: '',
+          child_build_number: 0,
+        }),
+      )
+    } finally {
+      execSpy.mockRestore()
+      getSpy.mockRestore()
+    }
   })
 })

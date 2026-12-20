@@ -520,7 +520,7 @@ describe('ProfileForm GitLab write-only token (#821)', () => {
     role.value = 'reviewer'
   })
 
-  it('shows Saved badge with an empty input and omits gitlab_token when saving untouched', async () => {
+  it('shows clear control with an empty input and omits gitlab_token when saving untouched', async () => {
     apiMock.get.mockResolvedValue({
       github_token: '',
       jira_email: '',
@@ -530,7 +530,7 @@ describe('ProfileForm GitLab write-only token (#821)', () => {
     })
     const onSaved = renderForm()
     const gitlab = await screen.findByLabelText(/GitLab Token/i)
-    await waitFor(() => expect(screen.getByText('Saved')).toBeInTheDocument())
+    await screen.findByRole('button', { name: /clear saved token/i })
     expect(gitlab).toHaveValue('')
     expect(gitlab).toHaveAttribute('autocomplete', 'new-password')
 
@@ -554,7 +554,7 @@ describe('ProfileForm GitLab write-only token (#821)', () => {
     })
     const onSaved = renderForm()
     await userEvent.click(await screen.findByRole('button', { name: /clear saved token/i }))
-    expect(screen.getByText('Will clear on save')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /keep saved token/i })).toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
     await waitFor(() => expect(onSaved).toHaveBeenCalled())
@@ -579,7 +579,7 @@ describe('ProfileForm GitLab write-only token (#821)', () => {
     await userEvent.click(await screen.findByRole('button', { name: /clear saved token/i }))
     const gitlab = screen.getByLabelText(/GitLab Token/i)
     await userEvent.type(gitlab, 'glpat-abc')
-    expect(screen.queryByText('Will clear on save')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /keep saved token|clear saved token/i })).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
     await waitFor(() => expect(onSaved).toHaveBeenCalled())
@@ -591,5 +591,31 @@ describe('ProfileForm GitLab write-only token (#821)', () => {
       gitlab_token: 'glpat-abc',
     })
     expect(gitlab).toHaveValue('')
+  })
+
+  it('preserves entered GitLab token, surfaces alert, and does not invoke onSaved when PUT fails', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      apiMock.get.mockResolvedValue({
+        github_token: '',
+        jira_email: '',
+        jira_token: '',
+        jira_sa_token: '',
+        gitlab_token_set: false,
+      })
+      apiMock.put.mockRejectedValueOnce(
+        new ApiError(500, 'Internal Server Error', { detail: 'Vault unavailable' }),
+      )
+      const onSaved = renderForm()
+      const gitlab = await screen.findByLabelText(/GitLab Token/i)
+      await userEvent.type(gitlab, 'glpat-keep-me')
+      await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+
+      expect(await screen.findByRole('alert')).toHaveTextContent('Vault unavailable')
+      expect(gitlab).toHaveValue('glpat-keep-me')
+      expect(onSaved).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 })

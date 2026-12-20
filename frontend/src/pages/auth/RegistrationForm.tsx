@@ -41,7 +41,7 @@ export function RegistrationForm({
   onErrorChange: (value: string) => void
   ssoProviders: SsoProvider[]
   returnTo: string
-  onRegistered: (apiKey: string, isPending: boolean) => void
+  onRegistered: (apiKey: string, isPending: boolean, tokenSyncError?: string) => void
   onAlreadyRegistered: () => void
   onSwitchToLogin: () => void
 }) {
@@ -64,9 +64,16 @@ export function RegistrationForm({
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
       const gl = gitlabToken.trim()
-      if (gh || je || jt || jst || gl) await persistTokensToServer(gh, je, jt, jst, gl || undefined)
+      let tokenSyncError: string | undefined
+      if (gh || je || jt || jst || gl) {
+        const res = await persistTokensToServer(gh, je, jt, jst, gl || undefined)
+        if (!res.ok) {
+          tokenSyncError = res.error ?? 'Could not save tracker tokens.'
+          onErrorChange(tokenSyncError)
+        }
+      }
 
-      onRegistered(result.api_key, isPending)
+      onRegistered(result.api_key, isPending, tokenSyncError)
     } catch (err) {
       if (err instanceof ApiError && err.status === 400) {
         const bodyMsg = typeof err.body === 'object' && err.body !== null && 'detail' in err.body

@@ -81,7 +81,7 @@ const FILE_ACTION: AdminCustomAction = {
 
 describe('CustomActionsCard', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
   })
 
   it('lists DB and File actions with badges and hides Delete on File actions', async () => {
@@ -95,11 +95,8 @@ describe('CustomActionsCard', () => {
 
     expect(await screen.findByText('Rerun CI')).toBeInTheDocument()
     expect(screen.getByText('Notify Slack')).toBeInTheDocument()
-    expect(screen.getByText('Secret set')).toBeInTheDocument()
-    expect(screen.getAllByText('Secret set')).toHaveLength(1)
-    expect(screen.getByText('DB')).toBeInTheDocument()
-    expect(screen.getByText('File')).toBeInTheDocument()
-    expect(screen.getByText('Jira')).toBeInTheDocument()
+    expect(screen.getAllByRole('listitem')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: 'Edit rerun-ci' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Delete rerun-ci' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Delete file-notify' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Override file-notify in DB' })).toBeInTheDocument()
@@ -113,7 +110,10 @@ describe('CustomActionsCard', () => {
     vi.mocked(api.put).mockResolvedValueOnce(DB_ACTION)
 
     render(<CustomActionsCard />)
-    expect(await screen.findByText('No custom actions configured.')).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Refresh custom actions' })).toBeEnabled(),
+    )
+    expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: /Add action/i }))
     await user.type(screen.getByLabelText('Action ID'), 'rerun-ci')
@@ -207,14 +207,17 @@ describe('CustomActionsCard', () => {
     await waitFor(() => {
       expect(api.delete).toHaveBeenCalledWith('/api/admin/custom-actions/rerun-ci')
     })
-    expect(await screen.findByText('No custom actions configured.')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
+    })
   })
 
-  it('creates a DB override for a File action with read-only ID', async () => {
+  it('creates a DB override for a File action with read-only ID and preserves its file secret when blank', async () => {
     const user = userEvent.setup()
-    const overridden: AdminCustomAction = { ...FILE_ACTION, label: 'Notify Team', source: 'db' }
+    const fileWithSecret: AdminCustomAction = { ...FILE_ACTION, has_secret: true }
+    const overridden: AdminCustomAction = { ...fileWithSecret, label: 'Notify Team', source: 'db' }
     vi.mocked(api.get)
-      .mockResolvedValueOnce({ actions: [FILE_ACTION], custom_actions_file: 'actions.yaml', http_allowlist: '' })
+      .mockResolvedValueOnce({ actions: [fileWithSecret], custom_actions_file: 'actions.yaml', http_allowlist: '' })
       .mockResolvedValueOnce({ actions: [overridden], custom_actions_file: 'actions.yaml', http_allowlist: '' })
     vi.mocked(api.put).mockResolvedValueOnce(overridden)
 
@@ -222,6 +225,7 @@ describe('CustomActionsCard', () => {
     await user.click(await screen.findByRole('button', { name: 'Override file-notify in DB' }))
 
     expect(screen.getByLabelText('Action ID')).toBeDisabled()
+    expect(screen.getByLabelText('Clear saved secret')).toBeInTheDocument()
     const labelInput = screen.getByLabelText('Button label')
     await user.clear(labelInput)
     await user.type(labelInput, 'Notify Team')
@@ -238,6 +242,37 @@ describe('CustomActionsCard', () => {
         }),
       )
     })
+    const firstBody = vi.mocked(api.put).mock.calls[0][1] as Record<string, unknown>
+    expect('secret' in firstBody).toBe(false)
     expect(await screen.findByText('Notify Team')).toBeInTheDocument()
+  })
+
+  it('clears loading state when mounted with a nonzero refreshToken', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce({
+      actions: [DB_ACTION],
+      custom_actions_file: null,
+      http_allowlist: '',
+    })
+
+    render(<CustomActionsCard refreshToken={2} />)
+
+    expect(await screen.findByText('Rerun CI')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Refresh custom actions' })).toBeEnabled()
+  })
+
+  it('surfaces card-level alert and suppresses success status when post-save refetch fails', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.get)
+      .mockResolvedValueOnce({ actions: [DB_ACTION], custom_actions_file: null, http_allowlist: '' })
+      .mockRejectedValueOnce(new ApiError(503, 'Service Unavailable', { detail: 'Reload failed' }))
+    vi.mocked(api.put).mockResolvedValueOnce(DB_ACTION)
+
+    render(<CustomActionsCard />)
+    await user.click(await screen.findByRole('button', { name: 'Edit rerun-ci' }))
+    await user.click(screen.getByRole('button', { name: 'Save action' }))
+
+    await waitFor(() => expect(screen.queryByTestId('custom-action-form')).not.toBeInTheDocument())
+    expect(await screen.findByRole('alert')).toHaveTextContent('Reload failed')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 })

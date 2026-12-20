@@ -7,7 +7,8 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 from typing import Any, ClassVar, Self
 from unittest.mock import MagicMock, patch
 
@@ -6777,6 +6778,296 @@ class TestUserTokensAndCustomActionsCli:
                 "job-1", args[args.index("run-action") + 2], **expected_call
             )
 
+    @pytest.mark.parametrize(
+        (
+            "case",
+            "extra_args",
+            "stdin_text",
+            "is_tty",
+            "prompt_values",
+            "expected_inputs",
+            "expected_exit",
+            "expected_sub",
+            "forbidden_sub",
+        ),
+        [
+            (
+                "bool-inputs-and-string-inputs",
+                [
+                    "--bool-input",
+                    "a=true",
+                    "--bool-input",
+                    "b=FALSE",
+                    "--bool-input",
+                    "c=1",
+                    "--bool-input",
+                    "d=0",
+                    "--bool-input",
+                    "e=Yes",
+                    "--bool-input",
+                    "f=no",
+                    "--input",
+                    "text_flag=true",
+                ],
+                None,
+                False,
+                None,
+                {
+                    "a": True,
+                    "b": False,
+                    "c": True,
+                    "d": False,
+                    "e": True,
+                    "f": False,
+                    "text_flag": "true",
+                },
+                0,
+                "retrigger: OK",
+                None,
+            ),
+            (
+                "bool-input-invalid-value",
+                ["--bool-input", "dry_run=maybe"],
+                None,
+                False,
+                None,
+                None,
+                1,
+                "Invalid --bool-input value",
+                "maybe",
+            ),
+            (
+                "bool-input-missing-equals",
+                ["--bool-input", "dry_run"],
+                None,
+                False,
+                None,
+                None,
+                1,
+                "KEY=VALUE",
+                None,
+            ),
+            (
+                "secret-input-piped-stdin",
+                ["--secret-input", "api_token", "--secret-input", "pin"],
+                "super-secret-token\r\n1234\n",
+                False,
+                None,
+                {"api_token": "super-secret-token", "pin": "1234"},
+                0,
+                "retrigger: OK",
+                "super-secret-token",
+            ),
+            (
+                "secret-input-tty-prompt",
+                ["--secret-input", "api_token"],
+                None,
+                True,
+                ["tty-secret-pw"],
+                {"api_token": "tty-secret-pw"},
+                0,
+                "retrigger: OK",
+                "tty-secret-pw",
+            ),
+            (
+                "secret-input-rejects-key-value",
+                ["--secret-input", "api_token=leaked-pw"],
+                None,
+                False,
+                None,
+                None,
+                1,
+                "only the input NAME",
+                "leaked-pw",
+            ),
+            (
+                "secret-input-invalid-name",
+                ["--secret-input", "   "],
+                None,
+                False,
+                None,
+                None,
+                1,
+                "Invalid --secret-input name",
+                None,
+            ),
+            (
+                "secret-input-eof-on-stdin",
+                ["--secret-input", "api_token"],
+                "",
+                False,
+                None,
+                None,
+                1,
+                "Missing stdin value",
+                None,
+            ),
+            (
+                "input-file-merge-precedence",
+                [
+                    "--input-file",
+                    "{INPUT_FILE}",
+                    "--input-json",
+                    '{"from_json": "j", "override_me": "json", "bool_key": "str"}',
+                    "--input",
+                    "override_me=cli",
+                    "--bool-input",
+                    "bool_key=yes",
+                    "--secret-input",
+                    "secret_key",
+                ],
+                "top-secret-win\n",
+                False,
+                None,
+                {
+                    "base": 42,
+                    "from_json": "j",
+                    "override_me": "cli",
+                    "bool_key": True,
+                    "secret_key": "top-secret-win",  # pragma: allowlist secret
+                },
+                0,
+                "retrigger: OK",
+                "top-secret-win",
+            ),
+            (
+                "input-file-stdin-dash",
+                ["--input-file", "-"],
+                '{"dry_run": true, "password": "stdin-json-secret"}',  # pragma: allowlist secret
+                False,
+                None,
+                {
+                    "dry_run": True,
+                    "password": "stdin-json-secret",  # pragma: allowlist secret
+                },
+                0,
+                "retrigger: OK",
+                "stdin-json-secret",
+            ),
+            (
+                "input-file-stdin-conflicts-with-secret-input",
+                ["--input-file", "-", "--secret-input", "api_token"],
+                "{}",
+                False,
+                None,
+                None,
+                1,
+                "Cannot combine --input-file - with --secret-input",
+                None,
+            ),
+            (
+                "input-file-bad-json-no-leak",
+                ["--input-file", "-"],
+                "{bad-file-secret",
+                False,
+                None,
+                None,
+                1,
+                "Invalid --input-file JSON",
+                "bad-file-secret",
+            ),
+            (
+                "input-file-non-object",
+                ["--input-file", "-"],
+                '["list-not-dict"]',
+                False,
+                None,
+                None,
+                1,
+                "--input-file must contain a JSON object",
+                None,
+            ),
+        ],
+        ids=[
+            "bool-inputs-and-string-inputs",
+            "bool-input-invalid-value",
+            "bool-input-missing-equals",
+            "secret-input-piped-stdin",
+            "secret-input-tty-prompt",
+            "secret-input-rejects-key-value",
+            "secret-input-invalid-name",
+            "secret-input-eof-on-stdin",
+            "input-file-merge-precedence",
+            "input-file-stdin-dash",
+            "input-file-stdin-conflicts-with-secret-input",
+            "input-file-bad-json-no-leak",
+            "input-file-non-object",
+        ],
+    )
+    def test_results_run_action_typed_and_secret_inputs(
+        self,
+        mock_client,
+        tmp_path,
+        case,
+        extra_args,
+        stdin_text,
+        is_tty,
+        prompt_values,
+        expected_inputs,
+        expected_exit,
+        expected_sub,
+        forbidden_sub,
+    ):
+        del case
+        mock_client.execute_job_action.return_value = {
+            "ok": True,
+            "action_id": "retrigger",
+            "message": "Done",
+            "links": [],
+        }
+        resolved_args = ["results", "run-action", "job-1", "retrigger"]
+        for arg in extra_args:
+            if arg == "{INPUT_FILE}":
+                input_path = tmp_path / "inputs.json"
+                input_path.write_text(
+                    json.dumps(
+                        {
+                            "base": 42,
+                            "override_me": "file",
+                            "secret_key": "file-secret",  # pragma: allowlist secret
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                resolved_args.append(str(input_path))
+            else:
+                resolved_args.append(arg)
+
+        tty_patch = (
+            patch(
+                "rootcoz.cli.main.sys",
+                SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True)),
+            )
+            if is_tty
+            else nullcontext()
+        )
+        with (
+            tty_patch,
+            patch(
+                "rootcoz.cli.main.typer.prompt",
+                side_effect=prompt_values or [],
+            ) as mock_prompt,
+        ):
+            res = _invoke(resolved_args, input=stdin_text)
+
+        assert res.exit_code == expected_exit, res.output
+        assert expected_sub in res.output
+        if forbidden_sub:
+            assert forbidden_sub not in res.output
+        if expected_inputs is None:
+            mock_client.execute_job_action.assert_not_called()
+        else:
+            mock_client.execute_job_action.assert_called_once_with(
+                "job-1",
+                "retrigger",
+                inputs=expected_inputs,
+                test_name="",
+                child_job_name="",
+                child_build_number=0,
+            )
+            if is_tty:
+                mock_prompt.assert_called_once_with("api_token", hide_input=True)
+
     def test_admin_custom_actions_list_and_delete(self, mock_client):
         mock_client.admin_list_custom_actions.return_value = {
             "actions": [
@@ -6812,6 +7103,7 @@ class TestUserTokensAndCustomActionsCli:
         [
             ("yaml", ["--secret", "s3cr3t"], "s3cr3t", 0, "has_secret=yes"),
             ("json_file", ["--clear-secret"], "", 0, "has_secret=no"),
+            ("json_file_mismatched_id", [], None, 0, "Saved custom action 'hook1'"),
             ("inline_json", [], None, 0, "Saved custom action 'hook1'"),
             (
                 "yaml",
@@ -6826,6 +7118,7 @@ class TestUserTokensAndCustomActionsCli:
         ids=[
             "yaml-with-secret",
             "json-file-clear-secret",
+            "json-file-overrides-mismatched-id",
             "inline-json-preserve-secret",
             "conflict-secret-flags",
             "conflict-source-flags",
@@ -6859,6 +7152,13 @@ class TestUserTokensAndCustomActionsCli:
             f = tmp_path / "action.json"
             f.write_text(json.dumps(action_def), encoding="utf-8")
             args.extend(["-f", str(f)])
+        elif mode == "json_file_mismatched_id":
+            f = tmp_path / "action_other_id.json"
+            f.write_text(
+                json.dumps({"id": "different-action-id", **action_def}),
+                encoding="utf-8",
+            )
+            args.extend(["--file", str(f)])
         elif mode == "inline_json":
             args.extend(["--json-payload", json.dumps(action_def)])
         elif mode == "both_sources":

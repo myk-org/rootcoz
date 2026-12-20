@@ -224,8 +224,16 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       return { ...state, trackedIn: action.payload }
     case 'SET_TRACKED_IN_ENTRY':
       return { ...state, trackedIn: { ...state.trackedIn, [action.payload.testName]: [...(state.trackedIn[action.payload.testName] || []), action.payload.entry] } }
-    case 'SET_CUSTOM_ACTIONS':
+    case 'SET_CUSTOM_ACTIONS': {
+      if (
+        action.payload !== null &&
+        state.result?.job_id &&
+        action.payload.job_id !== state.result.job_id
+      ) {
+        return state
+      }
       return { ...state, customActions: action.payload }
+    }
     case 'MERGE_CUSTOM_ACTION_LINKS': {
       if (!state.customActions || action.payload.links.length === 0) return state
       const mergeList = (existing: CustomActionLink[], incoming: CustomActionLink[]): CustomActionLink[] => {
@@ -383,10 +391,12 @@ export function exporterEnabled(exporters: ExporterInfo[], name: string): boolea
 export const StateCtx = createContext<ReportState>(initialState)
 export const DispatchCtx = createContext<Dispatch<ReportAction>>(() => {})
 export const RefreshEnrichmentsCtx = createContext<(jobId: string) => void>(() => {})
+export const RefreshCustomActionsCtx = createContext<((jobId: string) => Promise<void>) | null>(null)
 
 export const useReportState = () => useContext(StateCtx)
 export const useReportDispatch = () => useContext(DispatchCtx)
 export const useRefreshEnrichments = () => useContext(RefreshEnrichmentsCtx)
+export const useRefreshCustomActions = () => useContext(RefreshCustomActionsCtx)
 
 function collectFailureProviderIds(failures: readonly FailureAnalysis[] | undefined, out: string[]): void {
   for (const f of failures ?? []) {

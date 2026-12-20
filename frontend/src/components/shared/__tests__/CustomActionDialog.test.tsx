@@ -91,8 +91,9 @@ describe('CustomActionDialog', () => {
       />,
     )
     await userEvent.click(screen.getByRole('button', { name: 'Rerun Pipeline' }))
-    expect(screen.getByText('Target Branch is required')).toBeInTheDocument()
-    expect(screen.getByText('One-time Secret is required')).toBeInTheDocument()
+    expect(screen.getByLabelText(/Target Branch/i)).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByLabelText(/One-time Secret/i)).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getAllByRole('alert')).toHaveLength(2)
     expect(executeMock).not.toHaveBeenCalled()
   })
 
@@ -179,7 +180,7 @@ describe('CustomActionDialog', () => {
     await userEvent.type(secretInput, 'ephemeral-pass')
     await userEvent.click(screen.getByRole('button', { name: 'Rerun Pipeline' }))
 
-    expect(await screen.findByText('Missing GitLab token in profile settings.')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Missing GitLab token in profile settings.')
     // Password was wiped immediately on submit
     expect(secretInput).toHaveValue('')
 
@@ -191,7 +192,7 @@ describe('CustomActionDialog', () => {
     })
     await userEvent.type(secretInput, 'retry-pass')
     await userEvent.click(screen.getByRole('button', { name: 'Rerun Pipeline' }))
-    expect(await screen.findByText('Remote webhook rejected payload')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Remote webhook rejected payload')
     expect(secretInput).toHaveValue('')
   })
 })

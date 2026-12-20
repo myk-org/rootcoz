@@ -8,7 +8,7 @@ import { buildRepoUrls, type RepoUrl } from '@/lib/autoLink'
 import { groupFailures } from '@/lib/grouping'
 import { useExpandCollapseAll } from '@/lib/useExpandCollapseAll'
 import type { ResultResponse, CommentsAndReviews, AiModelsResponse } from '@/types'
-import { useReportState, useReportDispatch, useRefreshEnrichments, useReportProviderLabels } from '@/pages/report/reportState'
+import { useReportState, useReportDispatch, useRefreshEnrichments, useRefreshCustomActions, useReportProviderLabels } from '@/pages/report/reportState'
 import { reviewKey } from '@/lib/reviewKey'
 import { ReportProvider } from './report/ReportContext'
 import { FailureCard } from './report/FailureCard'
@@ -85,8 +85,21 @@ function ReportContent() {
   const state = useReportState()
   const dispatch = useReportDispatch()
   const refreshEnrichments = useRefreshEnrichments()
+  const refreshCustomActionsCtx = useRefreshCustomActions()
   const { role, isOperator } = useAuth()
   const isViewer = role === 'viewer'
+
+  const mountedRef = useRef(true)
+  const activeJobIdRef = useRef(jobId)
+  useEffect(() => {
+    activeJobIdRef.current = jobId
+  }, [jobId])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // Capture hash fragment on mount and listen for changes (child-job deep linking)
   const [activeHash, setActiveHash] = useState(() => window.location.hash.replace(/^#/, ''))
@@ -226,18 +239,15 @@ function ReportContent() {
         fetchComments(id)
 
         // AI configs, classifications, and custom actions are best-effort
-        const [aiModelsResult, classificationsResult, customActionsResult] = await Promise.allSettled([
+        const [aiModelsResult, classificationsResult] = await Promise.allSettled([
           api.get<AiModelsResponse>('/api/ai-models'),
           api.get<{ classifications: Array<{ test_name: string; classification: string; job_name: string; parent_job_name: string; reason: string; references_info: string; created_by: string; job_id: string; child_build_number: number; created_at: string | null | undefined }> }>(
             `/history/classifications?job_id=${id}`,
           ),
-          Promise.resolve().then(() => api.getJobCustomActions(id)),
+          refreshCustomActionsCtx ? refreshCustomActionsCtx(id) : Promise.resolve(),
         ])
         if (cancelled) return
 
-        if (customActionsResult.status === 'fulfilled' && customActionsResult.value) {
-          dispatch({ type: 'SET_CUSTOM_ACTIONS', payload: customActionsResult.value })
-        }
         if (aiModelsResult.status === 'fulfilled') {
           dispatch({ type: 'SET_AI_MODELS', payload: aiModelsResult.value.providers ?? {} })
         }
@@ -273,7 +283,7 @@ function ReportContent() {
 
     load()
     return () => { cancelled = true }
-  }, [jobId, navigate, dispatch, refreshEnrichments, fetchComments, applyResultResponse])
+  }, [jobId, navigate, dispatch, refreshEnrichments, refreshCustomActionsCtx, fetchComments, applyResultResponse])
 
   // Ref to track draft count without re-running SSE effect
   const commentDraftCountRef = useRef(state.commentDraftCount)
@@ -305,22 +315,22 @@ function ReportContent() {
   // Multiplexed SSE stream for real-time result updates (e.g., per-failure re-analysis completion)
   const resultEvents = useMemo(() => ({
     'status-changed': async () => {
+      const targetJobId = jobId
+      if (!targetJobId) return
       try {
-        const resultRes = await api.get<ResultResponse>(`/results/${jobId}`)
+        const resultRes = await api.get<ResultResponse>(`/results/${targetJobId}`)
+        if (!mountedRef.current || activeJobIdRef.current !== targetJobId) return
         if (resultRes.result) {
           applyResultResponse(resultRes)
-          Promise.resolve()
-            .then(() => api.getJobCustomActions(jobId!))
-            .then((data) => {
-              if (data) dispatch({ type: 'SET_CUSTOM_ACTIONS', payload: data })
-            })
-            .catch(() => {})
+          if (refreshCustomActionsCtx) {
+            void refreshCustomActionsCtx(targetJobId)
+          }
         }
       } catch {
         // best-effort refresh
       }
     },
-  }), [jobId, applyResultResponse, dispatch])
+  }), [jobId, applyResultResponse, refreshCustomActionsCtx])
 
   useSSE(jobId ? `results:${jobId}` : null, resultEvents)
 

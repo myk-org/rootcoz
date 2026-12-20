@@ -727,4 +727,21 @@ describe('RegisterPage forms and token persistence', () => {
     await userEvent.click(screen.getByRole('button', { name: /^register$/i }))
     expect((await screen.findByLabelText(/github token/i) as HTMLInputElement).value).toBe('ghp_preserved')
   })
+
+  it('surfaces an alert while still revealing the API key when saving registration tokens fails', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      apiMock.api.put.mockRejectedValueOnce(apiError(500, 'Token vault unreachable'))
+      renderRegister()
+      const username = await openRegisterForm()
+      await userEvent.type(username, 'jdoe')
+      await userEvent.type(screen.getByLabelText(/gitlab token/i), 'glpat-fail')
+      await userEvent.click(screen.getByRole('button', { name: /^register$/i }))
+
+      expect(await screen.findByRole('alert')).toHaveTextContent('Token vault unreachable')
+      expect(screen.getByText('key')).toBeInTheDocument()
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
 })

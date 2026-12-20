@@ -313,8 +313,8 @@ function buildPayload(draft: ActionDraft): {
     forward_caller_tokens: draft.forward_caller_tokens,
   }
 
-  // Secret semantics: omit to preserve existing DB secret, "" to clear, non-empty to set.
-  if (draft.mode === 'edit' && draft.clearSecret) {
+  // Secret semantics: omit to preserve existing secret (DB or file override), "" to clear, non-empty to set.
+  if (draft.mode !== 'create' && draft.clearSecret) {
     body.secret = ''
   } else if (draft.secret !== '') {
     body.secret = draft.secret
@@ -344,6 +344,7 @@ export function CustomActionsCard({ refreshToken = 0 }: CustomActionsCardProps) 
 
   const mountedRef = useRef(true)
   const refreshGenRef = useRef(0)
+  const hasLoadedRef = useRef(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -352,28 +353,32 @@ export function CustomActionsCard({ refreshToken = 0 }: CustomActionsCardProps) 
     }
   }, [])
 
-  const fetchActions = useCallback(async (silent = false) => {
+  const fetchActions = useCallback(async (silent = false): Promise<boolean> => {
     const gen = ++refreshGenRef.current
     if (!silent) setLoading(true)
     setLoadError(null)
     try {
       const data = await api.get<AdminCustomActionsResponse>('/api/admin/custom-actions')
-      if (!mountedRef.current || gen !== refreshGenRef.current) return
+      if (!mountedRef.current || gen !== refreshGenRef.current) return false
       setActions(data.actions)
       setActionsFile(data.custom_actions_file)
       setHttpAllowlist(data.http_allowlist)
+      return true
     } catch (err) {
-      if (!mountedRef.current || gen !== refreshGenRef.current) return
+      if (!mountedRef.current || gen !== refreshGenRef.current) return false
       setLoadError(extractApiDetail(err) ?? 'Could not load custom actions.')
+      return false
     } finally {
-      if (mountedRef.current && gen === refreshGenRef.current && !silent) {
+      if (mountedRef.current && gen === refreshGenRef.current) {
+        hasLoadedRef.current = true
         setLoading(false)
       }
     }
   }, [])
 
   useEffect(() => {
-    void fetchActions(refreshToken > 0)
+    const silent = refreshToken > 0 && hasLoadedRef.current
+    void fetchActions(silent)
   }, [fetchActions, refreshToken])
 
   function openCreate() {
@@ -444,15 +449,17 @@ export function CustomActionsCard({ refreshToken = 0 }: CustomActionsCardProps) 
       if (!mountedRef.current) return
       const savedMode = draft.mode
       setDraft(null)
-      await fetchActions(true)
+      const refreshed = await fetchActions(true)
       if (!mountedRef.current) return
-      setNotice(
-        savedMode === 'create'
-          ? `Custom action "${built.actionId}" created.`
-          : savedMode === 'override'
-            ? `DB override saved for "${built.actionId}".`
-            : `Custom action "${built.actionId}" updated.`,
-      )
+      if (refreshed) {
+        setNotice(
+          savedMode === 'create'
+            ? `Custom action "${built.actionId}" created.`
+            : savedMode === 'override'
+              ? `DB override saved for "${built.actionId}".`
+              : `Custom action "${built.actionId}" updated.`,
+        )
+      }
     } catch (err) {
       if (!mountedRef.current) return
       setSaveError(extractApiDetail(err) ?? 'Could not save custom action.')
@@ -474,15 +481,17 @@ export function CustomActionsCard({ refreshToken = 0 }: CustomActionsCardProps) 
       if (!mountedRef.current) return
       setDeleteTarget(null)
       if (draft && draft.id === targetId) setDraft(null)
-      await fetchActions(true)
+      const refreshed = await fetchActions(true)
       if (!mountedRef.current) return
-      setNotice(`Custom action "${targetId}" deleted.`)
+      if (refreshed) {
+        setNotice(`Custom action "${targetId}" deleted.`)
+      }
     } catch (err) {
       if (!mountedRef.current) return
       if (err instanceof ApiError && err.status === 404) {
         setDeleteTarget(null)
-        await fetchActions(true)
-        if (mountedRef.current) setNotice(`Custom action "${targetId}" was already removed.`)
+        const refreshed = await fetchActions(true)
+        if (mountedRef.current && refreshed) setNotice(`Custom action "${targetId}" was already removed.`)
       } else {
         setDeleteError(extractApiDetail(err) ?? 'Could not delete custom action.')
       }
@@ -1112,7 +1121,7 @@ export function CustomActionsCard({ refreshToken = 0 }: CustomActionsCardProps) 
                 >
                   Shared secret (<span className="font-mono">X-Rootcoz-Action-Secret</span>)
                 </label>
-                {draft.mode === 'edit' && draft.originalHasSecret && (
+                {draft.mode !== 'create' && draft.originalHasSecret && (
                   <label
                     htmlFor="custom-action-clear-secret"
                     className="flex cursor-pointer items-center gap-1.5 text-xs text-text-secondary"
@@ -1142,15 +1151,15 @@ export function CustomActionsCard({ refreshToken = 0 }: CustomActionsCardProps) 
                 onChange={(e) => updateDraft((p) => ({ ...p, secret: e.target.value }))}
                 disabled={saving || draft.clearSecret}
                 placeholder={
-                  draft.mode === 'edit' && draft.originalHasSecret
+                  draft.mode !== 'create' && draft.originalHasSecret
                     ? 'Leave blank to keep saved secret'
                     : 'Optional shared secret'
                 }
               />
               {draft.mode === 'override' && draft.originalHasSecret && (
                 <p className="text-[11px] text-text-tertiary">
-                  File secrets are not copied to DB overrides — enter a secret if this override
-                  requires one.
+                  Leave blank to keep the file action&apos;s secret, or check &quot;Clear saved
+                  secret&quot; to remove it.
                 </p>
               )}
             </div>

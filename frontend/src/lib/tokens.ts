@@ -1,6 +1,11 @@
-import { api, isExpectedTokenSyncError } from './api'
+import { api, extractApiDetail, isExpectedTokenSyncError } from './api'
 
-/** Persist tracker tokens to the server. Best-effort — errors are logged, not thrown.
+export interface PersistTokensResult {
+  ok: boolean
+  error?: string
+}
+
+/** Persist tracker tokens to the server.
  *
  * Sends GitHub/Jira fields every time: the server clears a field it receives as an
  * empty string and keeps one it never receives (#294).
@@ -14,7 +19,7 @@ export async function persistTokensToServer(
   jt: string,
   jst: string,
   gitlabToken?: string,
-): Promise<void> {
+): Promise<PersistTokensResult> {
   try {
     const body: Record<string, string> = {
       github_token: gh,
@@ -26,9 +31,14 @@ export async function persistTokensToServer(
       body.gitlab_token = gitlabToken
     }
     await api.put('/api/user/tokens', body)
+    return { ok: true }
   } catch (err) {
     if (!isExpectedTokenSyncError(err)) {
       console.error('Failed to sync tokens to server:', err)
+    }
+    return {
+      ok: false,
+      error: extractApiDetail(err) ?? 'Could not save tracker tokens.',
     }
   }
 }
