@@ -143,21 +143,37 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    **Upgrade note (env selection removed):** older releases selected the auth method via the `JIRA_AUTH_MODE` environment variable (and, before that, inferred it from the configured credentials). Neither exists anymore — a `JIRA_AUTH_MODE` env var is ignored. Deployments that previously relied on it must select the method in the Server Settings UI (`Jira → Auth method`) or via `PUT /api/admin/settings`, or Jira will be disabled.
 
-6. **GitHub category.**
+6. **Git providers category** (UI: one `Git providers` tab with collapsible `GitHub` and `GitLab` sections, collapsed by default).
+
+   GitHub section:
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
    | `GITHUB_TOKEN` | unset | string | yes | no | yes |
-   | `TESTS_REPO_URL` | unset | string | no | no | yes |
-   | `TESTS_REPO_TOKEN` | unset | string | yes | no | yes |
    | `FEEDBACK_REPO_URL` | `https://github.com/myk-org/rootcoz` | string | no | no | yes |
    | `ENABLE_GITHUB_ISSUES` | unset | boolean | no | no | yes |
+
+   `TESTS_REPO_URL` and `TESTS_REPO_TOKEN` are not part of this section — they live under the **Repos & workspace** tab.
 
    With `ENABLE_GITHUB_ISSUES` unset, GitHub issue creation auto-enables when both `TESTS_REPO_URL` and `GITHUB_TOKEN` are configured. The user-facing feedback dialog stays available whenever the toggle is not explicitly `false`. `FEEDBACK_REPO_URL` sets the GitHub repository URL where user feedback issues from `POST /api/feedback/create` and `rootcoz feedback-create` are filed. A blank or whitespace-only value coerces back to `https://github.com/myk-org/rootcoz` and never falls through to `TESTS_REPO_URL`. Embedded URL userinfo is stripped in `GET /api/default-server-settings`, and an invalid URL fails feedback creation with `400` naming `FEEDBACK_REPO_URL` without echoing its value.
 
    When `GITHUB_TOKEN` is set on the server, RootCoz also sends it on read-only release-metadata lookups (`GET /api/releases/latest`, independent of `ENABLE_GITHUB_ISSUES`) to avoid unauthenticated GitHub rate limits; when unset, release lookups stay unauthenticated, and failed upstream lookups are cached for 60 seconds (cleared immediately if `GITHUB_TOKEN` changes).
 
    The toggle also governs the read-only GitHub duplicate search that runs during analysis, and there it means only *creation*: an explicit `false` disables the duplicate search too, but leaving it unset keeps that search available on a deployment that cannot file issues (no `TESTS_REPO_URL`) as long as `GITHUB_TOKEN` is set and the run has a GitHub repository in scope. The search uses the deployment token only — never a user's.
+
+   GitLab section:
+
+   | Variable | Default | Type | Secret | Restart | After login |
+   | --- | --- | --- | --- | --- | --- |
+   | `GITLAB_URL` | empty | string | no | no | yes |
+   | `GITLAB_TOKEN` | unset | string | yes | no | yes |
+   | `GITLAB_SSL_VERIFY` | `true` | boolean | no | no | yes |
+
+   `GITLAB_URL` is the base URL of the GitLab instance (for example `https://gitlab.com` or a self-hosted `https://gitlab.example.com`); an empty value disables the GitLab integration. The URL is normalised (a trailing slash is stripped, anything that is not a valid `http://` or `https://` URL is rejected, and any embedded username/password userinfo is stripped and discarded — it is never used for auth) and `GITLAB_SSL_VERIFY` turns TLS verification off for instances with self-signed certificates. `GITLAB_TOKEN` is the server's GitLab personal access token for server-scoped GitLab API access. The GitLab section carries its own `Test connection` button, which probes `GET <GITLAB_URL>/api/v4/user` with the configured token and never follows redirects.
+
+   Per-user GitLab tokens saved in Profile Settings are a separate credential: they are validated and tested against the server's `GITLAB_URL` and `GITLAB_SSL_VERIFY`, but never fall back to the server's `GITLAB_TOKEN` — a caller without a saved token of their own gets a no-credential result, never a probe with the deployment token.
+
+   **Upgrade note (tab rename):** the tab was previously named `GitHub issues`; the GitHub rows above are unchanged, and a saved `GitHub issues` tab selection opens the `Git providers` tab with the `GitHub` section expanded.
 
 7. **Report Portal category.**
 
@@ -499,11 +515,14 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `JIRA_MAX_RESULTS` | `jira_max_results` | Jira | runtime |
 | `ENABLE_JIRA` | `enable_jira` | Jira | runtime |
 | `ENABLE_JIRA_ISSUES` | `enable_jira_issues` | Jira | runtime |
-| `GITHUB_TOKEN` | `github_token` | GitHub | runtime (sensitive) |
-| `TESTS_REPO_URL` | `tests_repo_url` | GitHub | runtime |
-| `TESTS_REPO_TOKEN` | `tests_repo_token` | GitHub | runtime (sensitive) |
-| `FEEDBACK_REPO_URL` | `feedback_repo_url` | GitHub | runtime |
-| `ENABLE_GITHUB_ISSUES` | `enable_github_issues` | GitHub | runtime |
+| `GITHUB_TOKEN` | `github_token` | Git providers | runtime (sensitive) |
+| `FEEDBACK_REPO_URL` | `feedback_repo_url` | Git providers | runtime |
+| `ENABLE_GITHUB_ISSUES` | `enable_github_issues` | Git providers | runtime |
+| `GITLAB_URL` | `gitlab_url` | Git providers | runtime |
+| `GITLAB_TOKEN` | `gitlab_token` | Git providers | runtime (sensitive) |
+| `GITLAB_SSL_VERIFY` | `gitlab_ssl_verify` | Git providers | runtime |
+| `TESTS_REPO_URL` | `tests_repo_url` | Repos & workspace | runtime |
+| `TESTS_REPO_TOKEN` | `tests_repo_token` | Repos & workspace | runtime (sensitive) |
 | `ENABLE_REPORTPORTAL` | `enable_reportportal` | Report Portal | runtime |
 | `REPORTPORTAL_URL` | `reportportal_url` | Report Portal | runtime |
 | `REPORTPORTAL_API_TOKEN` | `reportportal_api_token` | Report Portal | runtime (sensitive) |
@@ -892,9 +911,9 @@ Change settings after login without touching a restart. Open Server Settings, ed
 
 Sensitive values are returned masked as `••••••••`. `GET /api/admin/settings?reveal_key=ADMIN_KEY` unmasks one key, and `reveal_key=__all__` unmasks everything. Responses also report whether the value came from the database, the environment, or the code default, and flag when an environment variable of the same name also exists. See [API Endpoint Reference](api-reference.html).
 
-Encryption uses Fernet (AES-128-CBC plus HMAC-SHA256). Sensitive fields are `JENKINS_USER`, `JENKINS_PASSWORD`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, `GREENWAVE_BASIC_PASSWORD`, `SMTP_PASSWORD`, `SLACK_WEBHOOK_URL`, `ADMIN_KEY`, and `VAPID_PRIVATE_KEY`. They are encrypted before storage and never logged at any level. They are stripped from ordinary API responses, with one exception an administrator should know about: `GET /api/admin/settings` decrypts them and masks them by default, but returns them in full when called with `reveal_key`. Treat that response as secret-bearing.
+Encryption uses Fernet (AES-128-CBC plus HMAC-SHA256). Sensitive fields are `JENKINS_USER`, `JENKINS_PASSWORD`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `TESTS_REPO_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, `GREENWAVE_BASIC_PASSWORD`, `SMTP_PASSWORD`, `SLACK_WEBHOOK_URL`, `ADMIN_KEY`, and `VAPID_PRIVATE_KEY`. They are encrypted before storage and never logged at any level. They are stripped from ordinary API responses, with one exception an administrator should know about: `GET /api/admin/settings` decrypts them and masks them by default, but returns them in full when called with `reveal_key`. Treat that response as secret-bearing.
 
-Blank strings normalise consistently: optional strings become unset, `AI_PROVIDER` is lowercased and normalised, `DEFAULT_USER_ROLE` is validated against the three allowed roles, and secret strings lose surrounding whitespace — but only twelve of them: `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, and `GREENWAVE_BASIC_PASSWORD`. `ADMIN_KEY`, `VAPID_PRIVATE_KEY`, `SMTP_PASSWORD`, and `SLACK_WEBHOOK_URL` are **not** trimmed, so a value pasted with surrounding whitespace keeps it, and a trailing newline — easy to pick up from a mounted Kubernetes Secret or `echo` — stays part of the value and will not match on comparison. Pass those without surrounding whitespace.
+Blank strings normalise consistently: optional strings become unset, `AI_PROVIDER` is lowercased and normalised, `DEFAULT_USER_ROLE` is validated against the three allowed roles, and secret strings lose surrounding whitespace — but only thirteen of them: `GITHUB_TOKEN`, `GITLAB_TOKEN`, `TESTS_REPO_TOKEN`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, and `GREENWAVE_BASIC_PASSWORD`. `ADMIN_KEY`, `VAPID_PRIVATE_KEY`, `SMTP_PASSWORD`, and `SLACK_WEBHOOK_URL` are **not** trimmed, so a value pasted with surrounding whitespace keeps it, and a trailing newline — easy to pick up from a mounted Kubernetes Secret or `echo` — stays part of the value and will not match on comparison. Pass those without surrounding whitespace.
 
 ## Troubleshooting
 - `AI_PROVIDER is required` at startup.  

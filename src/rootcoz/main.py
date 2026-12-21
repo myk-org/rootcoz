@@ -261,6 +261,7 @@ from rootcoz.github_issues import (
     is_github_rate_limited,
     run_repo_urls,
 )
+from rootcoz.gitlab import probe_gitlab_token
 from rootcoz.health_monitor import run_health_monitor
 from rootcoz.issue_matching import TrackerSearch
 from rootcoz.jenkins import JenkinsClient
@@ -18697,7 +18698,7 @@ async def list_jira_security_levels(
 class ValidateTokenRequest(BaseModel):
     """Request body for validating a tracker token."""
 
-    token_type: Literal["github", "jira"] = Field(description="Token type")
+    token_type: Literal["github", "gitlab", "jira"] = Field(description="Token type")
     token: str = Field(description="Token value to validate")
     email: str = Field(default="", description="Email for Jira Cloud auth")
 
@@ -18707,9 +18708,10 @@ async def validate_token(
     body: ValidateTokenRequest,
     settings: Settings = _SETTINGS_DEP,
 ) -> dict[str, Any]:
-    """Validate a GitHub or Jira token by making a lightweight API call.
+    """Validate a GitHub, GitLab, or Jira token by making a lightweight API call.
 
     GitHub: GET /user (returns authenticated user info)
+    GitLab: GET <gitlab_url>/api/v4/user (returns authenticated user info)
     Jira: GET /rest/api/2/myself (Cloud basic / Server Bearer), or project
     visibility for OAuth 2.0 credential secrets (read:jira-work scope only)
     """
@@ -18749,6 +18751,13 @@ async def validate_token(
             return _invalid(_status_message(exc.response.status_code))
         except httpx.RequestError:
             return _invalid("Could not reach GitHub API")
+
+    elif body.token_type == "gitlab":
+        return await probe_gitlab_token(
+            settings.gitlab_url,
+            token,
+            verify_ssl=settings.gitlab_ssl_verify,
+        )
 
     elif body.token_type == "jira":
         # ATOA-prefixed values are OAuth 2.0 credential client secrets —
@@ -22143,6 +22152,7 @@ async def delete_filter_preset_endpoint(preset_id: int, request: Request) -> Non
 # so the audit row names the field. The value is never recorded.
 _TRACKER_TOKEN_FIELDS: tuple[str, ...] = (
     "github_token",
+    "gitlab_token",
     "jira_email",
     "jira_token",
     "jira_sa_token",
@@ -22159,12 +22169,7 @@ async def get_user_tokens_endpoint(request: Request) -> JSONResponse:
     user = await storage.get_user_by_username(username)
     if not user:
         return JSONResponse(
-            content={
-                "github_token": "",
-                "jira_email": "",
-                "jira_token": "",
-                "jira_sa_token": "",
-            },
+            content={field: "" for field in _TRACKER_TOKEN_FIELDS},
             headers={"Cache-Control": "no-store"},
         )
     tokens = await storage.get_user_tokens(username)
@@ -26294,6 +26299,27 @@ async def _test_github_connection(token: str) -> dict[str, Any]:
     )
 
 
+async def _test_gitlab_connection(
+    gitlab_url: str, token: str, *, verify_ssl: bool = True
+) -> dict[str, Any]:
+    """Current-user ping against ``<gitlab_url>/api/v4/user`` with *token*.
+
+    Takes the token itself so the admin route can pass the server's own and
+    the user route the caller's saved one — one probe, two callers.
+    """
+    result = await probe_gitlab_token(
+        gitlab_url,
+        token,
+        verify_ssl=verify_ssl,
+        timeout=_INTEGRATION_TEST_TIMEOUT,
+    )
+    if not result["valid"]:
+        return _test_result(False, result["message"])
+    return _test_result(
+        True, "GitLab connection successful", username=result["username"]
+    )
+
+
 async def _test_reportportal_connection(settings: Settings) -> dict[str, Any]:
     """Project-visibility ping against the effective Report Portal settings."""
     token = settings.reportportal_api_token
@@ -26550,10 +26576,19 @@ async def _test_github_settings_connection(settings: Settings) -> dict[str, Any]
     return await _test_github_connection(token)
 
 
+async def _test_gitlab_settings_connection(settings: Settings) -> dict[str, Any]:
+    """Admin entry for GitLab: the server's own configured URL, token, and SSL verify."""
+    token = settings.gitlab_token.get_secret_value() if settings.gitlab_token else ""
+    return await _test_gitlab_connection(
+        settings.gitlab_url, token, verify_ssl=settings.gitlab_ssl_verify
+    )
+
+
 _INTEGRATION_TESTERS: dict[str, Callable[[Settings], Awaitable[dict[str, Any]]]] = {
     "jenkins": _test_jenkins_connection,
     "jira": _test_jira_settings_connection,
     "github": _test_github_settings_connection,
+    "gitlab": _test_gitlab_settings_connection,
     "reportportal": _test_reportportal_connection,
     "datadog": _test_datadog_connection,
     "greenwave": _test_greenwave_connection,
@@ -26634,7 +26669,7 @@ async def test_integration_connection(
 #: Integrations a caller may test against their OWN saved credential row.
 #: Restricted on purpose: the other testers probe server-side transports
 #: (Jenkins, Prow, Datadog…) that a user's row says nothing about.
-_USER_TOKEN_TEST_INTEGRATIONS: tuple[str, ...] = ("github", "jira")
+_USER_TOKEN_TEST_INTEGRATIONS: tuple[str, ...] = ("github", "gitlab", "jira")
 
 
 async def _rejected_jira_sa_token() -> dict[str, Any]:
@@ -26680,6 +26715,17 @@ async def test_user_token_connection(
             if token
             else _no_saved_credential(username, "GitHub")
         )
+    elif key == "gitlab":
+        token = (tokens.get("gitlab_token") or "").strip()
+        if not token:
+            probe = _no_saved_credential(username, "GitLab")
+        else:
+            settings = get_settings()
+            probe = _test_gitlab_connection(
+                settings.gitlab_url,
+                token,
+                verify_ssl=settings.gitlab_ssl_verify,
+            )
     else:
         jira_token = (tokens.get("jira_token") or "").strip()
         sa_token = (tokens.get("jira_sa_token") or "").strip()

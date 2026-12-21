@@ -204,7 +204,7 @@ export const api = {
     ),
 
   /** Test the caller's own SAVED tracker tokens — the server reads its row, never a body. */
-  testUserTokens: (integration: string) =>
+  testUserTokens: (integration: 'github' | 'gitlab' | 'jira') =>
     requestWithJsonBody<TestIntegrationResult>(
       'POST',
       `/api/user/tokens/test/${encodeURIComponent(integration)}`,

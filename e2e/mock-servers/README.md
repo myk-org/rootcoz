@@ -1,10 +1,10 @@
 # `rootcoz-mock-servers`
 
-Self-contained HTTPS mock servers for all 17 external integration mounts RootCoz talks to
+Self-contained HTTPS mock servers for all 18 external integration mounts RootCoz talks to
 (plus an in-memory SMTP sink on `:1025`): Jenkins (including pipeline + child-job
 fixtures), Prow, GCS, Jira (Basic/PAT, Atlassian OAuth token mint, scoped gateway,
 attachments, and project security levels), Report Portal, Datadog (series + events),
-GitHub (opt-in REST + `/github-oauth` OAuth2 SSO), OpenShift OAuth SSO (bare-origin
+GitHub (opt-in REST + `/github-oauth` OAuth2 SSO), GitLab (`/gitlab/api/v4/user`), OpenShift OAuth SSO (bare-origin
 `/.well-known/oauth-authorization-server`, `/oauth/*`, `/apis/user.openshift.io/v1/*`),
 offline Git Smart-HTTP (`/git/demo-repo.git` and `/git/private-demo-repo.git`), Slack
 webhook (`/slack/webhook`), Sidecar SSE streaming + admin/fault stub (`/sidecar-fault`),

@@ -2697,12 +2697,21 @@ class TestCoreResources:
         mock_client.validate_token.assert_called_once_with(
             token_type="jira", token=_FAKE_JIRA_CLI_TOKEN, email="user@example.com"
         )
+        mock_client.validate_token.reset_mock()
+        gl_ok = _invoke("validate-token GITLAB --token gitlab-cli-tok")
+        assert gl_ok.exit_code == 0 and "Valid" in gl_ok.output
+        mock_client.validate_token.assert_called_once_with(
+            token_type="gitlab", token="gitlab-cli-tok", email=""
+        )
+        bad_type = _invoke("validate-token bitbucket --token tok")
+        assert bad_type.exit_code == 1 and "gitlab" in bad_type.output
         mock_client.validate_token.return_value = {
             "valid": False,
             "username": "",
             "message": "HTTP 401",
         }
         assert _invoke("validate-token github --token bad").exit_code == 1
+        assert _invoke("validate-token gitlab --token bad").exit_code == 1
 
         mock_client.jira_projects.return_value = [{"key": "PROJ", "name": "P"}]
         assert "PROJ" in _invoke("jira-projects").output
@@ -4656,8 +4665,18 @@ class TestAdminCommands:
         t_ok = _invoke("admin settings test JENKINS")
         assert t_ok.exit_code == 0 and "authenticated_user: u" in t_ok.output
         mock_client.test_integration.assert_called_once_with("jenkins")
+        mock_client.test_integration.reset_mock()
+        mock_client.test_integration.return_value = {
+            "ok": True,
+            "message": "GitLab ok",
+            "details": {"username": "gl-bot"},
+        }
+        t_gl = _invoke("admin settings test GITLAB")
+        assert t_gl.exit_code == 0 and "username: gl-bot" in t_gl.output
+        mock_client.test_integration.assert_called_once_with("gitlab")
         mock_client.test_integration.return_value = {"ok": False, "message": "refused"}
         assert _invoke("admin settings test jenkins").exit_code == 1
+        assert _invoke("admin settings test gitlab").exit_code == 1
 
         mock_client.test_user_token.return_value = {
             "ok": True,
@@ -4666,8 +4685,18 @@ class TestAdminCommands:
         }
         assert "login: octocat" in _invoke("user tokens test GITHUB").output
         mock_client.test_user_token.assert_called_once_with("github")
+        mock_client.test_user_token.reset_mock()
+        mock_client.test_user_token.return_value = {
+            "ok": True,
+            "message": "ok",
+            "details": {"username": "gl-user"},
+        }
+        u_gl = _invoke("user tokens test GITLAB")
+        assert u_gl.exit_code == 0 and "username: gl-user" in u_gl.output
+        mock_client.test_user_token.assert_called_once_with("gitlab")
         mock_client.test_user_token.return_value = {"ok": False, "message": "HTTP 401"}
         assert _invoke("user tokens test github").exit_code == 1
+        assert _invoke("user tokens test gitlab").exit_code == 1
 
     def test_admin_settings_export_security_symlink_and_atomic_write(
         self, mock_client, tmp_path, monkeypatch

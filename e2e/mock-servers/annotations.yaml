@@ -106,6 +106,13 @@ mounts:
     alias_var: null
     credentials: []
 
+  - mount: gitlab
+    routing: path_prefix
+    prefix: /gitlab
+    host: rootcoz-mock-servers
+    alias_var: null
+    credentials: [GITLAB_TOKEN]
+
   - mount: jira-gateway
     routing: host
     host: api.atlassian.com
@@ -447,3 +454,9 @@ routes:
     key: /oidc/logout
     served: GET /oidc/logout
     fixture: end_session_endpoint with http/https post_logout_redirect_uri
+
+  # -- GitLab --
+  - mount: gitlab
+    key: gitlab
+    served: GET /gitlab/api/v4/user
+    fixture: synthetic user (validates PRIVATE-TOKEN header; also accepts /gitlab/user fault key)

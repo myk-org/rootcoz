@@ -485,6 +485,7 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         body={"version": 1, "settings": {"a": "b"}, "dry_run": True},
     ),
     _c("test_integration", "POST", "/api/admin/settings/test/jenkins", ("jenkins",)),
+    _c("test_integration", "POST", "/api/admin/settings/test/gitlab", ("gitlab",)),
     _c(
         "admin_set_tag_facets",
         "PUT",
@@ -880,6 +881,7 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
     # -- User tokens, validation, Jira metadata, exporters --
     _c("get_user_tokens", "GET", "/api/user/tokens"),
     _c("test_user_token", "POST", "/api/user/tokens/test/github", ("github",)),
+    _c("test_user_token", "POST", "/api/user/tokens/test/gitlab", ("gitlab",)),
     _c("test_user_token", "POST", "/api/user/tokens/test/jira", ("jira",)),
     _c(
         "validate_token",
@@ -887,6 +889,13 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         "/api/validate-token",
         ("github", "tok"),
         body={"token_type": "github", "token": "tok"},
+    ),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
+        ("gitlab", "tok"),
+        body={"token_type": "gitlab", "token": "tok"},
     ),
     _c(
         "validate_token",
@@ -1444,6 +1453,25 @@ _OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
         "/api/user/tokens",
         {"jira_sa_token": "ATST-tok"},
         body={"jira_sa_token": "ATST-tok"},
+    ),
+    # save_user_tokens gitlab_token sentinel: None omits, "" clears, non-empty sets
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": None},
+        body={},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": ""},
+        body={"gitlab_token": ""},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
+        body={"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
     ),
     # Reports filter forwarding & omission (tags/exclude_tags CSV, test_name_mode, test_result)
     _opt(

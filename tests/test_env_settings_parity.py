@@ -200,6 +200,7 @@ async def test_stale_removed_db_setting_rows_do_not_crash_startup_or_settings_ap
         ("poll_interval_minutes", "Poll interval (minutes)"),
         ("jenkins_artifacts_max_size_mb", "Jenkins artifacts max size (MB)"),
         ("enable_github_issues", "Enable GitHub issues"),
+        ("gitlab_url", "GitLab URL"),
         ("ai_model", "AI model"),
         ("mcp_sso_rbac_url_id", "MCP SSO RBAC URL ID"),
     ],
@@ -224,7 +225,12 @@ def test_settings_labels_descriptions_and_restart_metadata(client):
     assert set(by_key) == set(Settings.model_fields)
     assert by_key["jira_auth_mode"]["env_var"] == ""
     assert by_key["admin_key"]["env_var"] == "ADMIN_KEY"
-    for secret_key in ("smtp_password", "slack_webhook_url", "jira_atst_token"):
+    for secret_key in (
+        "smtp_password",
+        "slack_webhook_url",
+        "jira_atst_token",
+        "gitlab_token",
+    ):
         assert by_key[secret_key]["sensitive"] is True, secret_key
     for key in (
         *settings_registry.SIDECAR_BRIDGE_SETTINGS,
@@ -264,6 +270,21 @@ def test_sso_sections_and_conditional_visibility(client):
         ("jenkins_url", "jenkins", "Jenkins"),
         ("prow_url", "prow", "Prow"),
     ):
+        assert by_key[key]["section"] == sec, key
+        assert by_key[key]["section_label"] == label, key
+        assert by_key[key]["section_collapsible"] is True, key
+        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    # Collapsible Git providers sub-sections (#824) — never treated as SSO providers.
+    for key, sec, label in (
+        ("github_token", "github", "GitHub"),
+        ("feedback_repo_url", "github", "GitHub"),
+        ("enable_github_issues", "github", "GitHub"),
+        ("gitlab_url", "gitlab", "GitLab"),
+        ("gitlab_token", "gitlab", "GitLab"),
+        ("gitlab_ssl_verify", "gitlab", "GitLab"),
+    ):
+        assert by_key[key]["category"] == "Git providers", key
         assert by_key[key]["section"] == sec, key
         assert by_key[key]["section_label"] == label, key
         assert by_key[key]["section_collapsible"] is True, key
@@ -1259,7 +1280,7 @@ def test_queue_is_an_advertised_sparse_field(client):
 def test_feedback_repo_url_blank_coercion_and_userinfo_strip(client, monkeypatch):
     row = _settings_by_key(client)["feedback_repo_url"]
     assert (row["category"], row["default"], row["env_var"]) == (
-        "GitHub issues",
+        "Git providers",
         "https://github.com/myk-org/rootcoz",
         "FEEDBACK_REPO_URL",
     )
@@ -1295,7 +1316,7 @@ def test_feedback_repo_url_blank_coercion_and_userinfo_strip(client, monkeypatch
 def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
     """One "Results exporters" tab, three exporter sections (#183).
 
-    The tab sits right after "GitHub issues" (the other push target) and its
+    The tab sits right after "Git providers" (the other push target) and its
     sections are alphabetical so the page order is predictable: Datadog,
     Greenwave, Report Portal. Every exporter row is collapsible section
     content, never an SSO provider section.
@@ -1307,7 +1328,7 @@ def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
     ]
     category_order = list(settings_registry.CATEGORY_ORDER)
     assert category_order.index("Results exporters") == (
-        category_order.index("GitHub issues") + 1
+        category_order.index("Git providers") + 1
     )
     assert category_order.index("Auth & Security") == (
         category_order.index("Results exporters") + 1

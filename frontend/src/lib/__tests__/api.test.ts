@@ -277,4 +277,25 @@ describe('api', () => {
     expect(apiErr.status).toBe(status)
     expect(apiErr.body).toEqual(expectedBody)
   })
+
+  it.each([
+    { label: 'admin github test', invoke: () => api.testIntegration('github'), expectedUrl: '/api/admin/settings/test/github' },
+    { label: 'admin gitlab test', invoke: () => api.testIntegration('gitlab'), expectedUrl: '/api/admin/settings/test/gitlab' },
+    { label: 'user gitlab token test', invoke: () => api.testUserTokens('gitlab'), expectedUrl: '/api/user/tokens/test/gitlab' },
+  ])('POSTs $expectedUrl for $label without a JSON body', async ({ invoke, expectedUrl }) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, message: 'ok' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    const result = await invoke()
+
+    expect(result).toEqual({ ok: true, message: 'ok' })
+    const [url, options] = fetchSpy.mock.calls[0]
+    expect(url).toBe(expectedUrl)
+    expect(options?.method).toBe('POST')
+    expect(options?.body).toBeUndefined()
+  })
 })

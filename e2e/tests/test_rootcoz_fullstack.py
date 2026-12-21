@@ -401,6 +401,23 @@ def test_admin_integration_probes(ctx: E2EContext) -> None:
             assert dd_probe.status_code == 200
             assert dd_probe.json()["ok"] is True, dd_probe.json()
 
+            gl_settings = {
+                "gitlab_url": f"{MOCK_SERVERS}/gitlab",
+                "gitlab_token": ctx.run_id,
+                "gitlab_ssl_verify": True,
+            }
+            ctx.update_settings(client, gl_settings)
+            modified.extend(gl_settings.keys())
+
+            gl_probe = client.post(
+                f"{ctx.base_url}/api/admin/settings/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert gl_probe.status_code == 200
+            gl_body = gl_probe.json()
+            assert gl_body["ok"] is True, gl_body
+            assert gl_body["details"]["username"] == "mock-gitlab-user"
+
             if ctx.github_aliased:
                 gh_settings = {"github_token": ctx.run_id}
                 ctx.update_settings(client, gh_settings)
@@ -419,6 +436,7 @@ def test_admin_integration_probes(ctx: E2EContext) -> None:
             recorded_routes = {r["route"] for r in req_log["requests"]}
             assert "/prow/api/jobs" in recorded_routes, recorded_routes
             assert "/storage/v1/b/{bucket}/o" in recorded_routes, recorded_routes
+            assert "/gitlab/api/v4/user" in recorded_routes, recorded_routes
         finally:
             if modified:
                 ctx.reset_settings(client, modified)

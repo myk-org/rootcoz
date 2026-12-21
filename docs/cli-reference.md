@@ -60,6 +60,7 @@ That single command resolves the server, authenticates, and returns machine-read
 | `rootcoz auth ai-keys set PROVIDER --model MODEL [--stdin]` | Store a provider key, verified against `MODEL`. |
 | `rootcoz auth ai-keys delete PROVIDER` | Remove your stored key for one provider. |
 | `rootcoz user token-usage` | View your own non-server AI token usage and cost (`--period`, `--start-date`, `--end-date`, `--provider`, `--model`, `--call-type`, `--search`, `--group-by`, `--job-id`, `--format table\|json\|csv`). |
+| `rootcoz user tokens test INTEGRATION` | Test the tracker credential saved in your account (`github`, `gitlab`, or `jira`) — it tests what is **saved**, not what you type. Prints `INTEGRATION: OK/FAILED - <message>` plus detail lines and exits `1` on failure. The GitLab test probes the server-configured `GITLAB_URL` and never falls back to the server's own token |
 
 Roles reported by `auth whoami` are `viewer`, `reviewer`, `operator`, and `admin`.
 
@@ -216,7 +217,7 @@ Sparse field paths include `result.summary`, `result.failed_count`, `result.fail
 | `rootcoz feedback-create` | `--title`, `--body`, repeatable `--label`, repeatable `--attach PATH`, `--json` | Create a feedback GitHub issue in `FEEDBACK_REPO_URL`. Direct text carries no preview token so the server records `ai_used=false`; an unmodified preview body retains its signed AI provenance. Exposes **no** token flags. |
 | `rootcoz download-attachment ID` | `--output`/`-o PATH`, `--json` | Download an authorized issue attachment by UUID to `PATH` via atomic `.part` staging, or pass `-o -` to stream raw binary bytes to stdout with no status line. |
 | `rootcoz delete-attachment ATTACHMENT_ID` | `--force`/`-f`, `--json` | Delete a stored issue attachment by UUID as the uploader or `admin`, freeing per-run and per-owner quota. Prompts for confirmation unless you pass `--force`. |
-| `rootcoz validate-token github\|jira` | `--token` hidden prompt, `--email` | Check a tracker token before using it. An ATOA-prefixed Jira value is validated as a service account against the scoped Atlassian gateway using the server's `atlassian_oauth_client_id`; an ATST-prefixed value is sent as Bearer to the same gateway with no exchange. |
+| `rootcoz validate-token github\|gitlab\|jira` | `--token` hidden prompt, `--email` | Check a tracker token before using it. A `gitlab` value is checked against the server's `GITLAB_URL` (honouring `GITLAB_SSL_VERIFY`); a server without a `GITLAB_URL` reports the token as invalid. An ATOA-prefixed Jira value is validated as a service account against the scoped Atlassian gateway using the server's `atlassian_oauth_client_id`; an ATST-prefixed value is sent as Bearer to the same gateway with no exchange. |
 | `rootcoz ai-models` | `--provider`/`-p` | Model IDs per provider, with credential sources and a `session` column `yes`, `no`, or `unknown` that says whether the sidecar can open a chat session with that ID. |
 
 `jira-projects`, `jira-security-levels`, `preview-issue`, `create-issue`, `propose-chat-issue`, `create-chat-issue`, and `feedback-create` expose **no tracker token flags**. Every write uses the caller's saved account token from `Settings` -> `Tracker Tokens`. A `jira_token`, `jira_email`, or `jira_sa_token` key left in an old `config.toml` profile is ignored, and passing removed token flags fails at argument parsing instead of being dropped silently.
@@ -310,7 +311,7 @@ See [Use Server Chat for Cross-Job Analysis](use-server-chat-for-cross-job-analy
 | `settings set KEY VALUE` | — | Persist a server setting, e.g. `rootcoz admin settings set max_concurrent_analyses 5`. |
 | `settings history` | `--key`/`-k`, `--limit`/`-l` (50) | Change log. |
 | `settings reset KEY` | — | Drop the DB override and fall back to env or default. |
-| `settings test INTEGRATION` | — | Test a connection (`jenkins`, `jira`, `github`, `reportportal`, `datadog`, `greenwave`, `prow`) with the current effective settings; prints `OK`/`FAILED` plus per-detail lines and exits `1` on failure. The `greenwave` test exercises the selected auth mode and reports it. Admin only. |
+| `settings test INTEGRATION` | — | Test a connection (`jenkins`, `jira`, `github`, `gitlab`, `reportportal`, `datadog`, `greenwave`, `prow`) with the current effective settings; prints `OK`/`FAILED` plus per-detail lines and exits `1` on failure. The `greenwave` test exercises the selected auth mode and reports it. Admin only. |
 | `settings export` | `--include-sensitive`, `--output`/`-o` | Write the DB-stored settings to a JSON document (stdout without `--output`). Secrets are excluded unless `--include-sensitive`; without it, embedded credentials (repo `@token`s, URL userinfo) are stripped from the export. An `--output` file is written with owner-only `0600` permissions. |
 | `settings import` | `--input`/`-i` (required), `--dry-run` | Apply an export document. Validated and atomic (single transaction); prints a per-setting diff with credentials masked. `--dry-run` validates and shows the diff without applying. |
 | `support-chat config` | — | Support Chat availability: enabled state, provider, model, and write mode. Admin only. |

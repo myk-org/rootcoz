@@ -2713,6 +2713,7 @@ async def init_db() -> None:
         # Migration: add encrypted token columns to users table
         for col in (
             "github_token_enc",
+            "gitlab_token_enc",
             "jira_email_enc",
             "jira_token_enc",
             "jira_sa_token_enc",
@@ -12874,6 +12875,7 @@ async def save_user_tokens(
     username: str,
     *,
     github_token: str | None = None,
+    gitlab_token: str | None = None,
     jira_email: str | None = None,
     jira_token: str | None = None,
     jira_sa_token: str | None = None,
@@ -12887,6 +12889,9 @@ async def save_user_tokens(
     if github_token is not None:
         updates.append("github_token_enc = ?")
         params.append(encrypt_value(github_token))
+    if gitlab_token is not None:
+        updates.append("gitlab_token_enc = ?")
+        params.append(encrypt_value(gitlab_token))
     if jira_email is not None:
         updates.append("jira_email_enc = ?")
         params.append(encrypt_value(jira_email))
@@ -12912,27 +12917,29 @@ async def save_user_tokens(
 async def get_user_tokens(username: str) -> dict[str, str]:
     """Get decrypted user tokens.
 
-    Returns dict with github_token, jira_email, jira_token, jira_sa_token.
+    Returns dict with github_token, gitlab_token, jira_email, jira_token, jira_sa_token.
     """
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT github_token_enc, jira_email_enc, jira_token_enc, "
-            "jira_sa_token_enc FROM users WHERE username = ?",
+            "SELECT github_token_enc, gitlab_token_enc, jira_email_enc, "
+            "jira_token_enc, jira_sa_token_enc FROM users WHERE username = ?",
             (username,),
         )
         row = await cursor.fetchone()
         if not row:
             return {
                 "github_token": "",
+                "gitlab_token": "",
                 "jira_email": "",
                 "jira_token": "",
                 "jira_sa_token": "",
             }
         return {
             "github_token": decrypt_value(row[0] or ""),
-            "jira_email": decrypt_value(row[1] or ""),
-            "jira_token": decrypt_value(row[2] or ""),
-            "jira_sa_token": decrypt_value(row[3] or ""),
+            "gitlab_token": decrypt_value(row[1] or ""),
+            "jira_email": decrypt_value(row[2] or ""),
+            "jira_token": decrypt_value(row[3] or ""),
+            "jira_sa_token": decrypt_value(row[4] or ""),
         }
 
 

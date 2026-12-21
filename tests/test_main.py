@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -11803,6 +11804,152 @@ class TestValidateToken:
             jira_module._sa_token_cache.clear()
             jira_module._cloud_id_cache.clear()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "case",
+            "gitlab_url",
+            "submitted_token",
+            "http_result",
+            "expected_valid",
+            "expected_snippet",
+        ),
+        [
+            (
+                "valid_200",
+                "https://gitlab.example.com",
+                "gitlab-val-token-01",  # pragma: allowlist secret
+                httpx.Response(200, json={"username": "gl-alice"}),
+                True,
+                "gl-alice",
+            ),
+            (
+                "invalid_401",
+                "https://gitlab.example.com",
+                "gitlab-val-token-02",  # pragma: allowlist secret
+                httpx.Response(401, json={"message": "401 Unauthorized"}),
+                False,
+                "HTTP 401",
+            ),
+            (
+                "invalid_403",
+                "https://gitlab.example.com",
+                "gitlab-val-token-03",  # pragma: allowlist secret
+                httpx.Response(403, json={"message": "403 Forbidden"}),
+                False,
+                "HTTP 403",
+            ),
+            (
+                "missing_url",
+                "",
+                "gitlab-val-token-04",  # pragma: allowlist secret
+                None,
+                False,
+                "not configured",
+            ),
+            (
+                "empty_token_no_server_fallback",
+                "https://gitlab.example.com",
+                "   ",
+                None,
+                False,
+                "Token is required",
+            ),
+            (
+                "connect_error_no_leak",
+                "https://gitlab.example.com",
+                "gitlab-val-token-05",  # pragma: allowlist secret
+                httpx.ConnectError("refused gitlab-val-token-05"),
+                False,
+                "Could not reach GitLab API",
+            ),
+            (
+                "non_ascii_token",
+                "https://gitlab.example.com",
+                "glpat-café",  # pragma: allowlist secret
+                None,
+                False,
+                "Invalid GitLab token format",
+            ),
+            (
+                "invalid_url_exc",
+                "https://gitlab.example.com",
+                "gitlab-val-token-06",  # pragma: allowlist secret
+                httpx.InvalidURL(
+                    "Invalid port: https://user:secret-url-leak@gitlab.bad:99999"  # pragma: allowlist secret
+                ),
+                False,
+                "GitLab URL is invalid",
+            ),
+        ],
+    )
+    async def test_gitlab_token_validation(
+        self,
+        test_client,
+        caplog,
+        case: str,
+        gitlab_url: str,
+        submitted_token: str,
+        http_result: httpx.Response | BaseException | None,
+        expected_valid: bool,
+        expected_snippet: str,
+    ):
+        """GitLab token validation probes <gitlab_url>/api/v4/user, never falls back to server token, and never leaks secrets."""
+        from rootcoz.main import app, get_settings
+
+        server_token = "gitlab-server-token-99"  # pragma: allowlist secret
+        scoped = _build_wait_settings(
+            gitlab_url=gitlab_url,
+            gitlab_token=SecretStr(server_token),
+            gitlab_ssl_verify=False,
+        )
+        app.dependency_overrides[get_settings] = lambda: scoped
+        patcher, mock_cls = TestIntegrationConnectionEndpoints._mock_async_client(
+            http_result, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        try:
+            with capture_main_logs(caplog, logging.DEBUG), patcher:
+                resp = test_client.post(
+                    "/api/validate-token",
+                    json={"token_type": "gitlab", "token": submitted_token},
+                    headers=_ADMIN_AUTH_HEADERS,
+                )
+        finally:
+            app.dependency_overrides.pop(get_settings, None)
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["valid"] is expected_valid
+        assert expected_snippet in data["message"]
+        if expected_valid:
+            assert data["username"] == "gl-alice"
+
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        for secret in (
+            server_token,
+            submitted_token.strip(),
+            "secret-url-leak",
+            "gitlab.bad",
+        ):
+            if secret:
+                assert secret not in resp.text and secret not in logged
+        if case == "invalid_url_exc":
+            assert gitlab_url not in resp.text
+
+        inst = mock_cls.return_value.__aenter__.return_value
+        if http_result is None:
+            mock_cls.assert_not_called()
+            inst.get.assert_not_called()
+        else:
+            assert mock_cls.call_args.kwargs["verify"] is False
+            assert mock_cls.call_args.kwargs["follow_redirects"] is False
+            assert (
+                inst.get.call_args.args[0] == "https://gitlab.example.com/api/v4/user"
+            )
+            assert inst.get.call_args.kwargs["headers"] == {
+                "PRIVATE-TOKEN": submitted_token
+            }
+
 
 class TestJiraPickerEndpoints:
     """Tests for POST /api/jira-projects and POST /api/jira-security-levels."""
@@ -14045,16 +14192,18 @@ class TestIntegrationConnectionEndpoints:
         return patch("rootcoz.main.httpx.AsyncClient", factory)
 
     @staticmethod
-    def _mock_async_client(get_responses):
+    def _mock_async_client(
+        get_responses, *, target: str = "rootcoz.main.httpx.AsyncClient"
+    ):
         mock_instance = AsyncMock()
-        if isinstance(get_responses, list):
+        if isinstance(get_responses, (list, BaseException)):
             mock_instance.get.side_effect = get_responses
         else:
             mock_instance.get.return_value = get_responses
         mock_client_cls = MagicMock()
         mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_instance)
         mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-        return patch("rootcoz.main.httpx.AsyncClient", mock_client_cls), mock_client_cls
+        return patch(target, mock_client_cls), mock_client_cls
 
     @staticmethod
     def _http_response(status: int, payload: Any, url: str) -> httpx.Response:
@@ -14666,6 +14815,212 @@ class TestIntegrationConnectionEndpoints:
                 "https://api.datadoghq.com/api/v1/validate"
             ]
 
+    @pytest.mark.parametrize(
+        (
+            "case",
+            "gitlab_url",
+            "token_value",
+            "ssl_verify",
+            "http_result",
+            "expected_ok",
+            "expected_snippet",
+        ),
+        [
+            (
+                "ok",
+                "https://gitlab.example.com/",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(200, json={"username": "gl-bot"}),
+                True,
+                "GitLab connection successful",
+            ),
+            (
+                "ok_ssl_verify_false",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                False,
+                httpx.Response(200, json={"username": "gl-bot"}),
+                True,
+                "GitLab connection successful",
+            ),
+            (
+                "missing_url",
+                "",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                None,
+                False,
+                "not configured",
+            ),
+            (
+                "missing_token",
+                "https://gitlab.example.com",
+                None,
+                True,
+                None,
+                False,
+                "not configured",
+            ),
+            (
+                "non_ascii_token",
+                "https://gitlab.example.com",
+                "glpat-café",  # pragma: allowlist secret
+                True,
+                None,
+                False,
+                "Invalid GitLab token format",
+            ),
+            (
+                "http_401",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(401, json={"message": "Unauthorized"}),
+                False,
+                "HTTP 401",
+            ),
+            (
+                "http_403",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(403, json={"message": "Forbidden"}),
+                False,
+                "HTTP 403",
+            ),
+            (
+                "redirect_302",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(
+                    302, headers={"Location": "https://login.example.com/sign_in"}
+                ),
+                False,
+                "redirect (HTTP 302)",
+            ),
+            (
+                "invalid_json",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(200, text="<html>login</html>"),
+                False,
+                "unexpected response",
+            ),
+            (
+                "missing_username",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(200, json={"id": 1}),
+                False,
+                "unexpected response",
+            ),
+            (
+                "ssl_error",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                "ssl_error",
+                False,
+                "SSL certificate verification failed",
+            ),
+            (
+                "connect_error",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.ConnectError("connection refused"),
+                False,
+                "Could not reach GitLab API",
+            ),
+            (
+                "timeout",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.TimeoutException("timed out"),
+                False,
+                "timed out",
+            ),
+            (
+                "invalid_url_exc",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.InvalidURL(
+                    "Invalid port: https://user:secret-url-leak@gitlab.bad:99999"  # pragma: allowlist secret
+                ),
+                False,
+                "GitLab URL is invalid",
+            ),
+        ],
+    )
+    def test_gitlab_connection_cases(
+        self,
+        test_client,
+        caplog,
+        case: str,
+        gitlab_url: str,
+        token_value: str | None,
+        ssl_verify: bool,
+        http_result: httpx.Response | BaseException | str | None,
+        expected_ok: bool,
+        expected_snippet: str,
+    ) -> None:
+        settings = Settings(
+            _env_file=None,
+            gitlab_url=gitlab_url,
+            gitlab_token=SecretStr(token_value) if token_value is not None else None,
+            gitlab_ssl_verify=ssl_verify,
+        )
+        effective_result: httpx.Response | BaseException | None
+        if http_result == "ssl_error":
+            ssl_exc = httpx.ConnectError("tls handshake failed")
+            ssl_exc.__cause__ = ssl.SSLError("CERTIFICATE_VERIFY_FAILED")
+            effective_result = ssl_exc
+        else:
+            effective_result = http_result
+
+        patcher, mock_cls = self._mock_async_client(
+            effective_result, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        with (
+            capture_main_logs(caplog, logging.DEBUG),
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patcher,
+        ):
+            resp = test_client.post("/api/admin/settings/test/gitlab")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is expected_ok
+        assert expected_snippet in data["message"]
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        for secret in (token_value, "secret-url-leak", "gitlab.bad"):
+            if secret:
+                assert secret not in resp.text and secret not in logged
+        if case == "invalid_url_exc":
+            assert gitlab_url not in resp.text
+
+        inst = mock_cls.return_value.__aenter__.return_value
+        if effective_result is None:
+            mock_cls.assert_not_called()
+            inst.get.assert_not_called()
+        else:
+            assert mock_cls.call_args.kwargs["verify"] is ssl_verify
+            assert mock_cls.call_args.kwargs["follow_redirects"] is False
+            assert (
+                inst.get.call_args.args[0] == "https://gitlab.example.com/api/v4/user"
+            )
+            assert inst.get.call_args.kwargs["headers"] == {
+                "PRIVATE-TOKEN": token_value
+            }
+            if expected_ok:
+                assert data["details"] == {"username": "gl-bot"}
+
     def test_error_redaction_and_overall_route_deadline(
         self, test_client, caplog
     ) -> None:
@@ -14733,13 +15088,18 @@ class TestUserTokenTestEndpoint:
     """Tests for POST /api/user/tokens/test/{integration} (#537)."""
 
     _FAKE_GITHUB_TOKEN = "ghp_own_saved_token_4731"  # pragma: allowlist secret
+    _FAKE_GITLAB_TOKEN = "gitlab-own-saved-token-8812"  # pragma: allowlist secret
     _FAKE_JIRA_TOKEN = "jira_own_saved_token_9182"  # pragma: allowlist secret
 
     async def test_saved_tokens_probe_and_row_isolation(self, test_client) -> None:
         """Probes caller's own row (ignoring username params), returns 200 on failure, never writes jira_verified_method."""
         from rootcoz.main import _IntegrationTestError
 
-        await _tracker_user("other-user", github_token="ghp_other_users_token")
+        await _tracker_user(
+            "other-user",
+            github_token="ghp_other_users_token",
+            gitlab_token="gitlab-other-users-token",  # pragma: allowlist secret
+        )
         gh_headers = await _tracker_user("own-gh", github_token=self._FAKE_GITHUB_TOKEN)
         probe = AsyncMock(return_value={"login": "octocat"})
         with patch("rootcoz.main._integration_test_get_json", probe):
@@ -14764,6 +15124,51 @@ class TestUserTokenTestEndpoint:
             )
         assert bad_gh.status_code == 200 and bad_gh.json()["ok"] is False
         assert "GitHub connection failed" in bad_gh.json()["message"]
+
+        gl_headers = await _tracker_user("own-gl", gitlab_token=self._FAKE_GITLAB_TOKEN)
+        gl_settings = Settings(
+            _env_file=None,
+            gitlab_url="https://gitlab.example.com",
+            gitlab_token=SecretStr("gitlab-server-never-used"),
+            gitlab_ssl_verify=False,
+        )
+        gl_ok_patcher, gl_ok_cls = (
+            TestIntegrationConnectionEndpoints._mock_async_client(
+                httpx.Response(200, json={"username": "gl-own"}),
+                target="rootcoz.gitlab.httpx.AsyncClient",
+            )
+        )
+        with (
+            patch("rootcoz.main.get_settings", return_value=gl_settings),
+            gl_ok_patcher,
+        ):
+            ok_gl = test_client.post(
+                "/api/user/tokens/test/gitlab?username=other-user",
+                headers=gl_headers,
+                json={"username": "other-user"},
+            )
+        assert ok_gl.status_code == 200 and ok_gl.json()["ok"] is True
+        assert ok_gl.json()["details"] == {"username": "gl-own"}
+        assert gl_ok_cls.call_args.kwargs["verify"] is False
+        assert gl_ok_cls.call_args.kwargs["follow_redirects"] is False
+        gl_inst = gl_ok_cls.return_value.__aenter__.return_value
+        assert gl_inst.get.call_args.kwargs["headers"] == {
+            "PRIVATE-TOKEN": self._FAKE_GITLAB_TOKEN
+        }
+
+        gl_fail_patcher, _ = TestIntegrationConnectionEndpoints._mock_async_client(
+            httpx.Response(401, json={"message": "Unauthorized"}),
+            target="rootcoz.gitlab.httpx.AsyncClient",
+        )
+        with (
+            patch("rootcoz.main.get_settings", return_value=gl_settings),
+            gl_fail_patcher,
+        ):
+            bad_gl = test_client.post(
+                "/api/user/tokens/test/gitlab", headers=gl_headers
+            )
+        assert bad_gl.status_code == 200 and bad_gl.json()["ok"] is False
+        assert "HTTP 401" in bad_gl.json()["message"]
 
         jira_headers = await _tracker_user(
             "own-jira", jira_email="own@example.com", jira_token=self._FAKE_JIRA_TOKEN
@@ -14791,8 +15196,12 @@ class TestUserTokenTestEndpoint:
         ("case", "integration", "expected_status", "expected_snippet"),
         [
             ("viewer", "github", 403, ""),
+            ("viewer_gitlab", "gitlab", 403, ""),
             ("unknown_integration", "jenkins", 400, "Unknown integration: jenkins"),
             ("bootstrap_admin", "github", 200, "no profile to store one"),
+            ("bootstrap_admin_gitlab", "gitlab", 200, "no profile to store one"),
+            ("no_saved_gitlab", "gitlab", 200, "Profile Settings"),
+            ("unset_gitlab_url", "gitlab", 200, "not configured"),
             ("no_saved_jira", "jira", 200, "Profile Settings"),
             ("legacy_sa_only", "jira", 200, "not a recognized"),
             ("legacy_sa_and_regular", "jira", 200, "service account token"),
@@ -14806,11 +15215,15 @@ class TestUserTokenTestEndpoint:
         expected_status: int,
         expected_snippet: str,
     ) -> None:
-        if case == "viewer":
-            _, key = await storage.create_user("token-viewer", role="viewer")
+        if case in ("viewer", "viewer_gitlab"):
+            _, key = await storage.create_user(f"token-{case}", role="viewer")
             headers: dict[str, str] | None = {"Authorization": f"Bearer {key}"}
-        elif case == "bootstrap_admin":
+        elif case in ("bootstrap_admin", "bootstrap_admin_gitlab"):
             headers = None
+        elif case == "unset_gitlab_url":
+            headers = await _tracker_user(
+                "own-gl-no-url", gitlab_token=self._FAKE_GITLAB_TOKEN
+            )
         elif case == "legacy_sa_only":
             headers = await _tracker_user("own-leg-1", jira_sa_token="legacy-pat")
         elif case == "legacy_sa_and_regular":
@@ -14823,16 +15236,36 @@ class TestUserTokenTestEndpoint:
         else:
             headers = await _tracker_user(f"own-{case}")
 
+        # Configure server gitlab_url + server gitlab_token for all cases except
+        # unset_gitlab_url, proving missing user token NEVER falls back to server token.
+        gl_settings = Settings(
+            _env_file=None,
+            gitlab_url=""
+            if case == "unset_gitlab_url"
+            else "https://gitlab.example.com",
+            gitlab_token=SecretStr("gitlab-server-no-fallback"),
+        )
         probe = AsyncMock(return_value={"displayName": "never"})
+        gl_patcher, gl_cls = TestIntegrationConnectionEndpoints._mock_async_client(
+            httpx.Response(200, json={"username": "never"}),
+            target="rootcoz.gitlab.httpx.AsyncClient",
+        )
+        settings_ctx = (
+            patch("rootcoz.main.get_settings", return_value=gl_settings)
+            if integration == "gitlab"
+            else _enable_feature("jira_enabled")
+        )
         with (
-            _enable_feature("jira_enabled"),
+            settings_ctx,
             patch("rootcoz.main._integration_test_get_json", probe),
+            gl_patcher,
         ):
             resp = test_client.post(
                 f"/api/user/tokens/test/{integration}", headers=headers
             )
         assert resp.status_code == expected_status
         probe.assert_not_called()
+        gl_cls.assert_not_called()
         if expected_status == 200:
             assert resp.json()["ok"] is False
             assert expected_snippet in resp.json()["message"]
@@ -14848,6 +15281,9 @@ class TestUserTokenTestEndpoint:
         gh_headers = await _tracker_user(
             "own-gh-leak", github_token=self._FAKE_GITHUB_TOKEN
         )
+        gl_headers = await _tracker_user(
+            "own-gl-leak", gitlab_token=self._FAKE_GITLAB_TOKEN
+        )
         jira_headers = await _tracker_user(
             "own-jira-leak",
             jira_email="leak@example.com",
@@ -14856,9 +15292,15 @@ class TestUserTokenTestEndpoint:
         probe = AsyncMock(
             side_effect=_IntegrationTestError("authentication failed (HTTP 401)")
         )
+        gl_patcher, _ = TestIntegrationConnectionEndpoints._mock_async_client(
+            httpx.Response(401, json={"message": "Unauthorized"}),
+            target="rootcoz.gitlab.httpx.AsyncClient",
+        )
+        gl_settings = Settings(_env_file=None, gitlab_url="https://gitlab.example.com")
         with (
             capture_main_logs(caplog, logging.DEBUG),
             patch("rootcoz.main._integration_test_get_json", probe),
+            gl_patcher,
         ):
             bodies = [
                 test_client.post(
@@ -14868,10 +15310,21 @@ class TestUserTokenTestEndpoint:
                     "/api/user/tokens/test/jira", headers=jira_headers
                 ).text,
             ]
+            with patch("rootcoz.main.get_settings", return_value=gl_settings):
+                bodies.append(
+                    test_client.post(
+                        "/api/user/tokens/test/gitlab", headers=gl_headers
+                    ).text
+                )
         logged = "\n".join(r.getMessage() for r in caplog.records)
-        for token in (self._FAKE_GITHUB_TOKEN, self._FAKE_JIRA_TOKEN):
+        for token in (
+            self._FAKE_GITHUB_TOKEN,
+            self._FAKE_GITLAB_TOKEN,
+            self._FAKE_JIRA_TOKEN,
+        ):
             assert all(token not in b for b in bodies) and token not in logged
         assert "integration=github ok=False" in logged
+        assert "integration=gitlab ok=False" in logged
         assert "integration=jira ok=False" in logged
 
 

@@ -46,6 +46,7 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         # carry secrets under the old name and must stay encrypted/stripped.
         "jira_oauth_access_token",
         "github_token",
+        "gitlab_token",
         "tests_repo_token",
         "reportportal_api_token",
         "datadog_api_key",

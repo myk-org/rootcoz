@@ -3563,16 +3563,27 @@ def _resolve_tracker_tokens(
     )
 
 
-def _validate_issue_type(issue_type: str, option: str = "--type") -> str:
-    """Validate and normalize issue type, exit on invalid input."""
-    normalized = issue_type.lower()
-    if normalized not in ("github", "jira"):
+def _validate_choice(value: str, allowed: tuple[str, ...], label: str) -> str:
+    """Validate and normalize a case-insensitive choice, exiting on invalid input."""
+    normalized = value.lower()
+    if normalized not in allowed:
+        quoted = [f"'{item}'" for item in allowed]
+        expected = (
+            f"{', '.join(quoted[:-1])}, or {quoted[-1]}"
+            if len(quoted) > 2
+            else " or ".join(quoted)
+        )
         typer.echo(
-            f"Error: {option} must be 'github' or 'jira', got '{issue_type}'",
+            f"Error: {label} must be {expected}, got '{value}'",
             err=True,
         )
         raise typer.Exit(code=1)
     return normalized
+
+
+def _validate_issue_type(issue_type: str, option: str = "--type") -> str:
+    """Validate and normalize issue type, exit on invalid input."""
+    return _validate_choice(issue_type, ("github", "jira"), option)
 
 
 @app.command("preview-issue")
@@ -4202,15 +4213,17 @@ def create_chat_issue(
 
 @app.command("validate-token")
 def validate_token_cmd(
-    token_type: str = typer.Argument(help="Token type: 'github' or 'jira'"),
+    token_type: str = typer.Argument(help="Token type: 'github', 'gitlab', or 'jira'"),
     token: str = typer.Option(
         ..., help="Token value to validate", prompt=True, hide_input=True
     ),
     email: str = typer.Option("", help="Email for Jira Cloud auth"),
     json_output: bool = _JSON_OPTION,
 ) -> None:
-    """Validate a GitHub or Jira token."""
-    token_type = _validate_issue_type(token_type)
+    """Validate a GitHub, GitLab, or Jira token."""
+    token_type = _validate_choice(
+        token_type, ("github", "gitlab", "jira"), "token_type"
+    )
     data = _run_client_command(
         json_output,
         lambda c: c.validate_token(token_type=token_type, token=token, email=email),
@@ -4593,7 +4606,9 @@ def ai_keys_delete(
 
 @user_tokens_app.command("test")
 def user_tokens_test(
-    integration: str = typer.Argument(help="Integration to test (github, jira)."),
+    integration: str = typer.Argument(
+        help="Integration to test (github, gitlab, jira)."
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Test the tracker token saved in your account (tests what is SAVED)."""
@@ -5520,7 +5535,7 @@ def admin_settings_import(
 @admin_settings_app.command("test")
 def admin_settings_test(
     integration: str = typer.Argument(
-        help="Integration to test (jenkins, jira, github, reportportal, datadog, greenwave, prow)."
+        help="Integration to test (jenkins, jira, github, gitlab, reportportal, datadog, greenwave, prow)."
     ),
     json_output: bool = _JSON_OPTION,
 ) -> None:

@@ -1332,7 +1332,11 @@ class RootCozClient:
         )
 
     def test_integration(self, integration: str) -> dict[str, Any]:
-        """Test an integration connection. POST /api/admin/settings/test/{integration}"""
+        """Test an integration connection (jenkins, jira, github, gitlab,
+        reportportal, datadog, greenwave, prow).
+
+        POST /api/admin/settings/test/{integration}
+        """
         return self._request("POST", f"/api/admin/settings/test/{integration}")
 
     def approve_user(
@@ -2456,12 +2460,13 @@ class RootCozClient:
         jira_email: str = "",
         jira_token: str = "",
         jira_sa_token: str | None = None,
+        gitlab_token: str | None = None,
     ) -> dict[str, Any]:
         """Save user tokens. PUT /api/user/tokens
 
-        ``jira_sa_token`` uses ``None`` as the omission sentinel so callers
-        can explicitly clear the stored service account token with an empty
-        string — the API preserves omitted fields and clears empty ones.
+        ``jira_sa_token`` and ``gitlab_token`` use ``None`` as the omission
+        sentinel so callers can explicitly clear the stored token with an
+        empty string — the API preserves omitted fields and clears empty ones.
         """
         body: dict[str, Any] = {}
         if github_token:
@@ -2472,10 +2477,12 @@ class RootCozClient:
             body["jira_token"] = jira_token
         if jira_sa_token is not None:
             body["jira_sa_token"] = jira_sa_token
+        if gitlab_token is not None:
+            body["gitlab_token"] = gitlab_token
         return self._request("PUT", "/api/user/tokens", json=body)
 
     def test_user_token(self, integration: str) -> dict[str, Any]:
-        """Test a token saved in your account.
+        """Test a token saved in your account (github, gitlab, jira).
 
         POST /api/user/tokens/test/{integration} — always HTTP 200 with
         ``{ok, message, details?}``; it tests the SAVED credential only.
@@ -2490,7 +2497,7 @@ class RootCozClient:
         token: str,
         email: str = "",
     ) -> dict[str, Any]:
-        """Validate a tracker token. POST /api/validate-token"""
+        """Validate a GitHub, GitLab, or Jira token. POST /api/validate-token"""
         body: dict[str, Any] = {"token_type": token_type, "token": token}
         if email:
             body["email"] = email

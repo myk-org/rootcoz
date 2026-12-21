@@ -3208,6 +3208,25 @@ async def gw_oidc_token(request: Request) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# GitLab (path-prefix mount on /gitlab)
+# ---------------------------------------------------------------------------
+
+gitlab = APIRouter(tags=["mount:gitlab"])
+
+
+@gitlab.get("/api/v4/user")
+async def gitlab_user(request: Request) -> Response:
+    token = request.headers.get("private-token", "")
+    if not NS_PATTERN.match(token) or token.endswith("-denied"):
+        return JSONResponse(status_code=401, content={"message": "401 Unauthorized"})
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/user", "gitlab")
+    return JSONResponse(
+        {"id": 1, "username": "mock-gitlab-user", "name": "Mock GitLab User"}
+    )
+
+
+# ---------------------------------------------------------------------------
 # Control plane and router wiring
 # ---------------------------------------------------------------------------
 
@@ -3228,6 +3247,7 @@ ROUTERS: dict[str, APIRouter] = {
     "datadog-series": datadog_series,
     "datadog-events": datadog_events,
     "github": github,
+    "gitlab": gitlab,
     "sidecar-fault": sidecar,
 }
 

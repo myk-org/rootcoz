@@ -455,7 +455,7 @@ class TestPrepareFeedbackAndSettings:
 
         assert (
             "feedback_repo_url"
-            in settings_registry.SETTINGS_CATEGORIES["GitHub issues"]
+            in settings_registry.SETTINGS_CATEGORIES["Git providers"]
         )
 
         monkeypatch.setenv("FEEDBACK_REPO_URL", "   ")
@@ -477,7 +477,7 @@ class TestPrepareFeedbackAndSettings:
         admin_settings = client.get("/api/admin/settings", headers=_ADMIN_HEADERS)
         assert admin_settings.status_code == 200
         by_key = {row["key"]: row for row in admin_settings.json()}
-        assert by_key["feedback_repo_url"]["category"] == "GitHub issues"
+        assert by_key["feedback_repo_url"]["category"] == "Git providers"
         assert by_key["feedback_repo_url"]["sensitive"] is False
         assert by_key["feedback_repo_url"]["env_var"] == "FEEDBACK_REPO_URL"
 

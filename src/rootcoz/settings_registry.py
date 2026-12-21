@@ -157,6 +157,7 @@ _DEFAULT_SETTINGS_OPTIONAL_STRINGS: frozenset[str] = frozenset(
         "gcs_bucket",
         "reportportal_url",
         "reportportal_project",
+        "gitlab_url",
     }
 )
 
@@ -217,6 +218,7 @@ _LABEL_ACRONYMS: frozenset[str] = frozenset(
 # Brand casing for acronym words that are not written all-caps.
 _LABEL_PROPER_CASE: dict[str, str] = {
     "GITHUB": "GitHub",
+    "GITLAB": "GitLab",
     "REPORTPORTAL": "ReportPortal",
     "ROOTCOZ": "RootCoz",
     "DATADOG": "Datadog",
@@ -545,12 +547,19 @@ def _mode_visible(key: str, modes: list[str]) -> dict[str, Any]:
     return {"key": key, "in": modes}
 
 
-def _exporter_section(
-    section_id: str, label: str, specs: tuple[SettingSpec, ...]
+def _section(
+    section_id: str,
+    label: str,
+    specs: tuple[SettingSpec, ...],
 ) -> tuple[SettingSpec, ...]:
-    """Stamp one exporter's specs into its own collapsible sub-section (#183)."""
+    """Stamp a group of specs into a named collapsible UI sub-section."""
     return tuple(
-        replace(spec, section=section_id, section_label=label, section_collapsible=True)
+        replace(
+            spec,
+            section=section_id,
+            section_label=label,
+            section_collapsible=True,
+        )
         for spec in specs
     )
 
@@ -870,20 +879,35 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         ),
     ),
     (
-        "GitHub issues",
+        "Git providers",
         (
-            SettingSpec("github_token", sensitive=True),
-            SettingSpec(
-                "feedback_repo_url",
-                label_override="Feedback repository URL",
+            *_section(
+                "github",
+                "GitHub",
+                (
+                    SettingSpec("github_token", sensitive=True),
+                    SettingSpec(
+                        "feedback_repo_url",
+                        label_override="Feedback repository URL",
+                    ),
+                    SettingSpec("enable_github_issues", defaults_hidden=True),
+                ),
             ),
-            SettingSpec("enable_github_issues", defaults_hidden=True),
+            *_section(
+                "gitlab",
+                "GitLab",
+                (
+                    SettingSpec("gitlab_url", pre_validate_model=True),
+                    SettingSpec("gitlab_token", sensitive=True),
+                    SettingSpec("gitlab_ssl_verify"),
+                ),
+            ),
         ),
     ),
     (
         "Results exporters",
         (
-            *_exporter_section(
+            *_section(
                 "datadog",
                 "Datadog",
                 (
@@ -903,7 +927,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     SettingSpec("dd_allow_unreviewed_push", defaults_hidden=True),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "greenwave",
                 "Greenwave",
                 (
@@ -983,7 +1007,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     SettingSpec("greenwave_default_waiver_comment", multiline=True),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "reportportal",
                 "Report Portal",
                 (

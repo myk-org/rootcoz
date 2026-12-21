@@ -682,6 +682,7 @@ describe('RegisterPage forms and token persistence', () => {
 
     await openRegisterForm()
     expect(screen.getByLabelText(/github token/i)).toHaveAttribute('autocomplete', 'off')
+    expect(screen.getByLabelText(/gitlab token/i)).toHaveAttribute('autocomplete', 'off')
     expect(screen.getByLabelText(/jira token/i)).toHaveAttribute('autocomplete', 'off')
     expect(screen.getByLabelText(/jira service account token/i)).toHaveAttribute('autocomplete', 'off')
     expect(screen.getByLabelText(/jira email/i)).toHaveAttribute('autocomplete', 'email')
@@ -699,16 +700,18 @@ describe('RegisterPage forms and token persistence', () => {
     expect(apiMock.api.put).not.toHaveBeenCalledWith('/api/user/tokens', expect.anything())
   })
 
-  it('sends the tokens a reviewer did type', async () => {
+  it.each([
+    { label: 'GitHub', input: /github token/i, value: 'typed_gh_token', payload: { github_token: 'typed_gh_token' } },
+    { label: 'GitLab', input: /gitlab token/i, value: 'glpat_typed', payload: { gitlab_token: 'glpat_typed' } },
+  ])('sends the $label token a reviewer typed', async ({ input, value, payload }) => {
     renderRegister()
     const username = await openRegisterForm()
     await userEvent.type(username, 'jdoe')
-    const github = screen.getByLabelText(/github token/i)
-    await userEvent.type(github, 'typed_token')
+    await userEvent.type(screen.getByLabelText(input), value)
     await userEvent.click(screen.getByRole('button', { name: /^register$/i }))
 
     await waitFor(() =>
-      expect(apiMock.api.put).toHaveBeenCalledWith('/api/user/tokens', expect.objectContaining({ github_token: 'typed_token' })),
+      expect(apiMock.api.put).toHaveBeenCalledWith('/api/user/tokens', expect.objectContaining(payload)),
     )
   })
 
@@ -717,14 +720,15 @@ describe('RegisterPage forms and token persistence', () => {
     const apiKeyInput = await screen.findByLabelText(/api key/i)
     await userEvent.type(apiKeyInput, 'my-typed-key')
 
-    // Switch Login -> Register -> type GitHub token -> switch back to Login
+    // Switch Login -> Register -> type GitHub & GitLab tokens -> switch back to Login
     await userEvent.click(screen.getByRole('button', { name: /^register$/i }))
-    const githubInput = await screen.findByLabelText(/github token/i)
-    await userEvent.type(githubInput, 'ghp_preserved')
+    await userEvent.type(await screen.findByLabelText(/github token/i), 'ghp_preserved')
+    await userEvent.type(screen.getByLabelText(/gitlab token/i), 'glpat_preserved')
     await userEvent.click(screen.getByRole('button', { name: /^log in$/i }))
 
     expect((await screen.findByLabelText(/api key/i) as HTMLInputElement).value).toBe('my-typed-key')
     await userEvent.click(screen.getByRole('button', { name: /^register$/i }))
     expect((await screen.findByLabelText(/github token/i) as HTMLInputElement).value).toBe('ghp_preserved')
+    expect((screen.getByLabelText(/gitlab token/i) as HTMLInputElement).value).toBe('glpat_preserved')
   })
 })

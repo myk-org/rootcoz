@@ -115,7 +115,7 @@ async def test_control_plane_health_routes_and_guards(ns: str) -> None:
         assert health.status_code == 200
         hdata = health.json()
         assert hdata["status"] == "ok"
-        assert hdata["mounts"] == 17
+        assert hdata["mounts"] == 18
 
         routes = await client.get(f"{MOCK_SERVERS}/__meta/routes")
         assert routes.status_code == 200
@@ -138,6 +138,7 @@ async def test_control_plane_health_routes_and_guards(ns: str) -> None:
             "datadog-series",
             "datadog-events",
             "github",
+            "gitlab",
             "sidecar-fault",
         }.issubset(mounts)
 
@@ -1991,3 +1992,46 @@ async def test_alerting_slack_webhook_and_smtp_sink(ns: str) -> None:
             )
         finally:
             await client.delete(f"{MOCK_SERVERS}/__meta/ns", params={"ns": other_ns})
+
+
+# ---------------------------------------------------------------------------
+# 20. GitLab (/gitlab/api/v4/user — PRIVATE-TOKEN auth & fault injection)
+# ---------------------------------------------------------------------------
+
+
+async def test_gitlab_mount(ns: str) -> None:
+    url = f"{MOCK_SERVERS}/gitlab/api/v4/user"
+    headers = {"PRIVATE-TOKEN": ns}
+    async with httpx.AsyncClient(verify=CA_CONTEXT, timeout=15.0) as client:
+        ok = await client.get(url, headers=headers)
+        assert ok.status_code == 200
+        assert ok.json() == {
+            "id": 1,
+            "username": "mock-gitlab-user",
+            "name": "Mock GitLab User",
+        }
+
+        req_log = await _requests(client, ns)
+        matching = [
+            r for r in req_log["requests"] if r["route"] == "/gitlab/api/v4/user"
+        ]
+        assert matching
+        expected_fp = f"sha256:{hashlib.sha256(ns.encode()).hexdigest()[:12]}"
+        assert matching[-1]["credentials"]["private-token"] == expected_fp
+
+        for bad_headers in (
+            {},
+            {"PRIVATE-TOKEN": "invalid-token"},
+            {"PRIVATE-TOKEN": f"{ns}-denied"},
+        ):
+            denied = await client.get(url, headers=bad_headers)
+            assert denied.status_code == 401
+            assert denied.json() == {"message": "401 Unauthorized"}
+
+        await _fail(client, ns, "gitlab", mode="500")
+        faulted = await client.get(url, headers=headers)
+        assert faulted.status_code == 500
+
+        await _fail(client, ns, "gitlab", mode="")
+        recovered = await client.get(url, headers=headers)
+        assert recovered.status_code == 200
