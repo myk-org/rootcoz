@@ -7954,7 +7954,7 @@ def reports_issues(
     test_name_mode: str = _REPORT_TEST_NAME_MODE_OPTION,
     json_output: bool = _JSON_OPTION,
 ) -> None:
-    """Show GitHub/Jira issues created from analyses."""
+    """Show GitHub/GitLab/Jira issues created from analyses."""
     _set_json(json_output)
     tag_list = _split_csv(tags) if tags else None
     exclude_tag_list = _split_csv(exclude_tags) if exclude_tags else None

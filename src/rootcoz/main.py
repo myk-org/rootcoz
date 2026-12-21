@@ -12129,22 +12129,40 @@ def _resolve_gitlab_repo_url(
     result_data: dict[str, Any] | None = None,
     override_url: str = "",
 ) -> str:
-    """Resolve target GitLab repo URL: explicit override -> job repo -> server default.
+    """Resolve target GitLab repo URL: explicit override -> job repo -> additional repos -> server default.
 
-    An explicit *override_url* is returned verbatim so malformed overrides fail
-    validation rather than silently retargeting another repository.
+    An explicit *override_url* is returned verbatim so malformed or non-GitLab
+    overrides fail validation rather than silently retargeting another repo.
+    Implicit candidates are checked against ``settings.gitlab_url`` so a
+    non-GitLab repo (e.g. GitHub ``tests_repo_url``) falls through cleanly.
     """
     explicit = (override_url or "").strip()
     if explicit:
         return explicit
+    gitlab_url = str(getattr(settings, "gitlab_url", "") or "")
+    if not gitlab_url:
+        return ""
     request_params = (result_data or {}).get("request_params") or {}
-    for raw in (
-        str(request_params.get("tests_repo_url", "") or ""),
-        str(getattr(settings, "tests_repo_url", "") or ""),
-    ):
+    if not isinstance(request_params, Mapping):
+        request_params = {}
+    candidates: list[str] = [str(request_params.get("tests_repo_url", "") or "")]
+    raw_additional = request_params.get("additional_repos")
+    if isinstance(raw_additional, list):
+        for entry in raw_additional:
+            if isinstance(entry, Mapping):
+                candidates.append(str(entry.get("url", "") or ""))
+            elif isinstance(entry, str):
+                candidates.append(entry)
+    candidates.append(str(getattr(settings, "tests_repo_url", "") or ""))
+    for raw in candidates:
         url, _ref = safe_parse_repo_ref(raw)
-        if url:
-            return url
+        if not url:
+            continue
+        try:
+            parse_gitlab_repo_url(url, gitlab_url)
+        except ValueError:
+            continue
+        return url
     return ""
 
 
@@ -13082,7 +13100,7 @@ async def _add_tracker_comment(
     """Best-effort auto-add a comment linking to the created tracker issue.
 
     Also sets the tracked-in URL on the failure_history row when
-    *tracked_type* is provided (``"github"`` or ``"jira"``).
+    *tracked_type* is provided (``"github"``, ``"gitlab"``, or ``"jira"``).
 
     Args:
         tracker_label: Human-readable tracker name (e.g. "GitHub Issue", "Jira Bug").
@@ -13090,7 +13108,7 @@ async def _add_tracker_comment(
         body: The create-issue request (carries test_name, child_job_name, etc.).
         result: The tracker API response (must contain ``url`` and optionally ``key``).
         username: Username from the request cookie.
-        tracked_type: Tracker type for failure_history (``"github"`` or ``"jira"``).
+        tracked_type: Tracker type for failure_history (``"github"``, ``"gitlab"``, or ``"jira"``).
 
     Returns:
         The comment ID on success, or ``0`` on failure.
@@ -14646,9 +14664,10 @@ async def _create_issue_from_text(
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "No GitLab repository URL available: provide gitlab_repo_url, "
-                    "analyze the job with tests_repo_url, or configure "
-                    "TESTS_REPO_URL on the server."
+                    "No GitLab repository URL available for the configured "
+                    "GitLab instance. Provide gitlab_repo_url, analyze the job "
+                    "with a GitLab-hosted tests_repo_url or additional_repos "
+                    "entry, or configure TESTS_REPO_URL."
                 ),
             )
     else:
@@ -27457,7 +27476,7 @@ async def reports_issues_created(
     limit: int = Query(default=0, ge=0, le=1000),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    """GitHub/Jira issues created from analysis results.
+    """GitHub/GitLab/Jira issues created from analysis results.
 
     Requires admin or can_view_reports.
     """

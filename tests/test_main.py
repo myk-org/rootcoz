@@ -4878,6 +4878,217 @@ class TestCreateIssueEndpoints:
         assert len(deleted_ids) == 1
         assert await storage.get_issue_attachment(deleted_ids[0]) is None
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("job_repo", "additional_repos", "server_repo", "override_url", "expected"),
+        [
+            pytest.param(
+                "https://github.com/org/tests",
+                [],
+                "https://gitlab.example.com/group/server-default",
+                "",
+                "https://gitlab.example.com/group/server-default",
+                id="github-job-falls-back-to-gitlab-server-default",
+            ),
+            pytest.param(
+                "https://github.com/org/tests",
+                [
+                    {"name": "gh-extra", "url": "https://github.com/org/other"},
+                    {
+                        "name": "gl-extra",
+                        "url": "https://gitlab.example.com/group/extra-repo",
+                    },
+                ],
+                "https://gitlab.example.com/group/server-default",
+                "",
+                "https://gitlab.example.com/group/extra-repo",
+                id="github-job-picks-gitlab-additional-repo",
+            ),
+            pytest.param(
+                "https://github.com/org/tests",
+                [{"name": "gh-extra", "url": "https://github.com/org/other"}],
+                "https://github.com/org/server-tests",
+                "",
+                "",
+                id="no-gitlab-candidate-returns-empty",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/group/job-repo",
+                [],
+                "https://gitlab.example.com/group/server-default",
+                "https://github.com/org/explicit-non-gitlab",
+                "https://github.com/org/explicit-non-gitlab",
+                id="explicit-non-gitlab-override-returned-verbatim",
+            ),
+        ],
+    )
+    async def test_gitlab_repo_url_resolution_and_endpoints(
+        self,
+        test_client,
+        job_repo: str,
+        additional_repos: list[dict[str, str]],
+        server_repo: str,
+        override_url: str,
+        expected: str,
+    ):
+        """Implicit GitLab repo resolution skips non-GitLab hosts; explicit overrides fail with 400."""
+        from urllib.parse import quote
+        from uuid import uuid4
+
+        from rootcoz.config import get_settings
+        from rootcoz.main import _resolve_gitlab_repo_url
+
+        job_id = str(uuid4())
+        result_data = {
+            **_single_failure_result("test_login_success"),
+            "request_params": {
+                "tests_repo_url": job_repo,
+                "additional_repos": additional_repos,
+            },
+        }
+        await storage.save_result(job_id, "http://jenkins", "completed", result_data)
+        caller_token = (
+            "$$GLTOKEN_resolve123$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user(
+            f"gl-resolve-{uuid4().hex[:8]}", gitlab_token=caller_token
+        )
+
+        captured_urls: list[str] = []
+
+        async def _fake_post(
+            url: str, *, json: dict[str, Any], headers: dict[str, str]
+        ):
+            captured_urls.append(url)
+            req = httpx.Request("POST", url)
+            return httpx.Response(
+                201,
+                json={
+                    "web_url": "https://gitlab.example.com/group/project/-/issues/7",
+                    "iid": 7,
+                    "title": json["title"],
+                },
+                request=req,
+            )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.side_effect = _fake_post
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch(
+                "rootcoz.main.generate_github_issue_content",
+                new_callable=AsyncMock,
+                return_value={"title": "Draft title", "body": "Draft body"},
+            ),
+            patch(
+                "rootcoz.main.search_gitlab_duplicates",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_dup_search,
+            _with_gitlab_issue_config(TESTS_REPO_URL=server_repo),
+        ):
+            assert (
+                _resolve_gitlab_repo_url(get_settings(), result_data, override_url)
+                == expected
+            )
+
+            create_body: dict[str, Any] = {
+                "test_name": "test_login_success",
+                "title": "Bug",
+                "body": "Details",
+            }
+            if override_url:
+                create_body["gitlab_repo_url"] = override_url
+
+            create_resp = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json=create_body,
+                headers=headers,
+            )
+
+            if expected.startswith("https://gitlab.example.com/"):
+                assert create_resp.status_code == 201, create_resp.text
+                project_path = expected.removeprefix("https://gitlab.example.com/")
+                assert captured_urls == [
+                    f"https://gitlab.example.com/api/v4/projects/{quote(project_path, safe='')}/issues"
+                ]
+            else:
+                assert create_resp.status_code == 400, create_resp.text
+                assert create_resp.json()["detail"]
+                fake_client.post.assert_not_called()
+
+            if not expected:
+                preview_resp = test_client.post(
+                    f"/results/{job_id}/preview-gitlab-issue",
+                    json={"test_name": "test_login_success"},
+                    headers=headers,
+                )
+                assert preview_resp.status_code == 200, preview_resp.text
+                assert preview_resp.json()["similar_issues"] == []
+                mock_dup_search.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "endpoint",
+        ["preview-gitlab-issue", "create-gitlab-issue"],
+    )
+    async def test_gitlab_issue_endpoints_refuse_user_outside_allowed_users(
+        self, test_client, endpoint: str
+    ):
+        """Authenticated reviewers outside ALLOWED_USERS get 403 on GitLab preview/create, with denied audit on create and no GitLab HTTP call."""
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        caller_token = (
+            "$$GLTOKEN_not_allowed$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user(
+            f"unlisted-reviewer-{uuid4().hex[:8]}", gitlab_token=caller_token
+        )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+
+        payload: dict[str, Any] = {"test_name": "test_login_success"}
+        if endpoint == "create-gitlab-issue":
+            payload.update({"title": "Bug", "body": "Details"})
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch(
+                "rootcoz.main.search_gitlab_duplicates",
+                new_callable=AsyncMock,
+            ) as mock_dup_search,
+            _with_gitlab_issue_config(ALLOWED_USERS="only-permitted-user"),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json=payload,
+                headers=headers,
+            )
+
+        assert response.status_code == 403, response.text
+        fake_client.post.assert_not_called()
+        fake_client.get.assert_not_called()
+        mock_dup_search.assert_not_awaited()
+
+        if endpoint == "create-gitlab-issue":
+            events = (await storage.list_audit_events(action="issue.create"))["events"]
+            matching = [e for e in events if e["target_id"] == job_id]
+            assert len(matching) == 1
+            assert matching[0]["outcome"] == "denied"
+            assert matching[0]["details"].get("tracker") == "gitlab"
+
 
 class TestTrackerCredentialComesFromTheRow:
     """Issue creation and duplicate search read credentials ONLY from the caller's row.

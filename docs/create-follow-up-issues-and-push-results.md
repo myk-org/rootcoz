@@ -46,7 +46,7 @@ This generates and reviews issue content, creates the issue, confirms which expo
 
    GitHub issues need a repository: RootCoz always uses the deployment's `TESTS_REPO_URL`. It deliberately ignores the job's additional repositories, so you cannot retarget issue creation at another repo — a job's `request_params` are never consulted for this. To file against a different repository, change `TESTS_REPO_URL` on the server (the `Repos & workspace` tab in Server Settings) first.
 
-   GitLab issues pick their target differently: the dialog targets the job's GitLab-hosted repository (the smart `GitLab Issue` button appears only on jobs that have one, and the repo picker narrows to the GitLab repos when the job has several), and the server resolves the project from that explicit choice, then the job's own `tests_repo_url`, then the deployment's `TESTS_REPO_URL`. A server with no `GITLAB_URL` configured cannot file GitLab issues at all — an administrator has to set it up in Server Settings.
+   GitLab issues pick their target differently: the dialog targets the job's GitLab-hosted repository (the smart `GitLab Issue` button appears only on jobs that have one, and the repo picker narrows to the GitLab repos when the job has several), and the server resolves the project from that explicit choice, then the job's own `tests_repo_url`, then the job's `additional_repos`, then the deployment's `TESTS_REPO_URL` — taking the first candidate hosted on the server's `GITLAB_URL`. A server with no `GITLAB_URL` configured cannot file GitLab issues at all — an administrator has to set it up in Server Settings.
 
 4. Create the issue and let RootCoz record the link.
 
