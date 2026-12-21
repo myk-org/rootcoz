@@ -1573,8 +1573,12 @@ class _TrackerChoiceMixin(BaseModel):
     jira_security_level: str = Field(
         default="", description="Jira security level name for restricted issues"
     )
+    gitlab_repo_url: str = Field(
+        default="",
+        description="Override GitLab repository URL for issue preview/creation",
+    )
 
-    @field_validator("jira_project_key", "jira_security_level")
+    @field_validator("jira_project_key", "jira_security_level", "gitlab_repo_url")
     @classmethod
     def _strip_tracker_overrides(cls, v: str) -> str:
         return v.strip() if isinstance(v, str) else v
@@ -1839,15 +1843,15 @@ class SetTrackedInRequest(_ChildJobFieldsValidator):
     url: str = Field(default="", description="Tracking issue URL (empty to clear)")
     type: str = Field(
         default="",
-        description="Tracker type: 'jira', 'github', or '' to clear",
+        description="Tracker type: 'jira', 'github', 'gitlab', or '' to clear",
     )
 
     @field_validator("type")
     @classmethod
     def validate_tracked_type(cls, v: str) -> str:
         v = v.strip().lower()
-        if v and v not in ("jira", "github"):
-            raise ValueError("type must be 'jira', 'github', or empty")
+        if v and v not in ("jira", "github", "gitlab"):
+            raise ValueError("type must be 'jira', 'github', 'gitlab', or empty")
         return v
 
     @field_validator("url")

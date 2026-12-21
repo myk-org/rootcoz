@@ -35,7 +35,13 @@ _FAKE_JIRA_CLI_TOKEN = "jira-tok"
 _FAKE_GITHUB_TEST_TOKEN = "ghp_test"
 
 #: Tracker-credential keys no CLI call may send (server reads Profile Settings).
-_CREDENTIAL_KWARGS = ("github_token", "jira_token", "jira_email", "jira_sa_token")
+_CREDENTIAL_KWARGS = (
+    "github_token",
+    "gitlab_token",
+    "jira_token",
+    "jira_email",
+    "jira_sa_token",
+)
 
 
 def _invoke(args: str | list[str], **kwargs: Any):
@@ -955,9 +961,14 @@ _CHILD_SCOPE_COMMANDS: list[tuple[str, str]] = [
     ("classify t --type FLAKY --job-id job-1", "classify_test"),
     ("comments add job-1 --test t --message m", "add_comment"),
     ("preview-issue job-1 --test t --type github", "preview_github_issue"),
+    ("preview-issue job-1 --test t --type gitlab", "preview_gitlab_issue"),
     (
         "create-issue job-1 --test t --type github --title T --body B",
         "create_github_issue",
+    ),
+    (
+        "create-issue job-1 --test t --type gitlab --title T --body B",
+        "create_gitlab_issue",
     ),
     (
         "override-classification job-1 --test t --classification 'CODE ISSUE'",
@@ -2863,6 +2874,12 @@ class TestIssuesAndAttachments:
                 {"github_repo_url": "https://github.com/org/repo"},
             ),
             (
+                "gitlab",
+                "preview_gitlab_issue",
+                "--gitlab-repo-url https://gitlab.example.com/group/repo",
+                {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+            ),
+            (
                 "jira",
                 "preview_jira_bug",
                 "--jira-project-key PROJ --jira-security-level Internal",
@@ -2919,6 +2936,20 @@ class TestIssuesAndAttachments:
                     "comment_id": 42,
                 },
                 "github.com",
+            ),
+            (
+                "gitlab",
+                "create_gitlab_issue",
+                "--gitlab-repo-url https://gitlab.example.com/group/repo",
+                {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+                {
+                    "url": "https://gitlab.example.com/group/repo/-/issues/12",
+                    "number": 12,
+                    "key": "",
+                    "title": "Bug",
+                    "comment_id": 44,
+                },
+                "gitlab.example.com",
             ),
             (
                 "jira",
@@ -3019,11 +3050,17 @@ class TestIssuesAndAttachments:
         )
 
         mock_client.create_chat_issue.reset_mock()
-        bad = _invoke(
-            "create-chat-issue --target invalid --title X --body Y --confirmation-id d --confirmation-code C"
-        )
-        assert bad.exit_code == 1 and "--target" in bad.output
+        for bad_target in ("invalid", "gitlab"):
+            bad = _invoke(
+                f"create-chat-issue --target {bad_target} --title X --body Y --confirmation-id d --confirmation-code C"
+            )
+            assert bad.exit_code == 1 and "--target" in bad.output
+            bad_prop = _invoke(
+                f"propose-chat-issue --target {bad_target} --title X --body Y"
+            )
+            assert bad_prop.exit_code == 1 and "--target" in bad_prop.output
         mock_client.create_chat_issue.assert_not_called()
+        mock_client.propose_chat_issue.assert_not_called()
 
         mock_client.propose_chat_issue.return_value = {
             "confirmation_id": "draft-1",
@@ -3053,6 +3090,11 @@ class TestIssuesAndAttachments:
             "number": 10,
             "title": "Bug",
         }
+        mock_client.create_gitlab_issue.return_value = {
+            "url": "https://gitlab.example.com/g/r/-/issues/10",
+            "number": 10,
+            "title": "Bug",
+        }
         mock_client.create_jira_bug.return_value = {
             "url": "https://jira.example.com/browse/PROJ-10",
             "key": "PROJ-10",
@@ -3068,6 +3110,10 @@ class TestIssuesAndAttachments:
             (
                 "create-issue job-1 --test t --type github --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
                 "create_github_issue",
+            ),
+            (
+                "create-issue job-1 --test t --type gitlab --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
+                "create_gitlab_issue",
             ),
             (
                 "create-issue job-1 --test t --type jira --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",

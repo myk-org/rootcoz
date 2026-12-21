@@ -81,11 +81,24 @@ ALLOW_LIST_EXEMPT_ROUTES = {
 MUTATING_METHODS = {"post", "put", "delete", "patch"}
 
 
-def _mutating_routes() -> list[tuple[str, str, ast.FunctionDef]]:
+def _module_functions(
+    tree: ast.Module,
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    return {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+_MAIN_TREE = ast.parse(MAIN_PY.read_text())
+_MAIN_FUNCTIONS = _module_functions(_MAIN_TREE)
+
+
+def _mutating_routes() -> list[tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef]]:
     """Return (verb, path, handler) for every mutating route in main.py."""
-    tree = ast.parse(MAIN_PY.read_text())
-    routes: list[tuple[str, str, ast.FunctionDef]] = []
-    for node in ast.walk(tree):
+    routes: list[tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+    for node in ast.walk(_MAIN_TREE):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for dec in node.decorator_list:
@@ -112,11 +125,29 @@ def _mutating_routes() -> list[tuple[str, str, ast.FunctionDef]]:
     return routes
 
 
-def _calls(func: ast.FunctionDef, name: str) -> bool:
-    return any(
-        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
-        for n in ast.walk(func)
-    )
+def _calls(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    name: str,
+    *,
+    _seen: set[str] | None = None,
+) -> bool:
+    seen = _seen if _seen is not None else set()
+    if func.name in seen:
+        return False
+    seen.add(func.name)
+    for n in ast.walk(func):
+        if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)):
+            continue
+        callee = n.func.id
+        if callee == name:
+            return True
+        if (
+            callee.startswith("_")
+            and callee in _MAIN_FUNCTIONS
+            and _calls(_MAIN_FUNCTIONS[callee], name, _seen=seen)
+        ):
+            return True
+    return False
 
 
 @pytest.mark.parametrize(

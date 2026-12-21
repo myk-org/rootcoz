@@ -112,8 +112,8 @@ const TEST_INTEGRATIONS: Record<string, string> = {
 const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
   jenkins: 'jenkins',
   prow: 'prow',
-  github: 'github',
-  gitlab: 'gitlab',
+  git_github: 'github',
+  git_gitlab: 'gitlab',
   datadog: 'datadog',
   greenwave: 'greenwave',
   reportportal: 'reportportal',
@@ -124,7 +124,7 @@ const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
 const LEGACY_TAB_ALIASES: Record<string, { tab: string; section: string }> = {
   Jenkins: { tab: 'CI Sources', section: 'jenkins' },
   Prow: { tab: 'CI Sources', section: 'prow' },
-  'GitHub issues': { tab: 'Git providers', section: 'github' },
+  'GitHub issues': { tab: 'Git providers', section: 'git_github' },
 }
 
 // Jira auth methods (exactly one is selected in Server Settings; none = Jira disabled)
@@ -2512,9 +2512,6 @@ export function ServerSettingsPage() {
       const isSsoProviderCategory = category === 'Auth & Security'
 
       const renderSectionTestButton = (id: string, sectionLabel: string) => {
-        // SSO provider sections share ids like 'github' with Git providers, but
-        // have no /api/admin/settings/test/<id> probe of their own.
-        if (isSsoProviderCategory) return null
         const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
         if (!sectionIntegration) return null
         const sectionTarget = `section:${id}`
@@ -2529,7 +2526,6 @@ export function ServerSettingsPage() {
       }
 
       const renderSectionTestBanner = (id: string) => {
-        if (isSsoProviderCategory) return null
         const result = testResults[`section:${id}`]
         return result ? <TestResultBanner result={result} className="mx-0 mb-3" /> : null
       }

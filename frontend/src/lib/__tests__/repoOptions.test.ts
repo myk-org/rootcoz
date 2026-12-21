@@ -1,5 +1,65 @@
 import { describe, expect, it } from 'vitest'
-import { buildRepoOptions, formatRepoRef, normalizeRepoUrl } from '../repoOptions'
+import { buildRepoOptions, formatRepoRef, isGitHubRepoUrl, isGitLabRepoUrl, normalizeRepoUrl } from '../repoOptions'
+
+describe('isGitHubRepoUrl', () => {
+  it.each([
+    ['https standard repo', 'https://github.com/kubevirt/cdi', true],
+    ['http with .git suffix', 'http://github.com/kubevirt/cdi.git', true],
+    ['git scheme mixed case and trailing slash', 'git://GitHub.com/KubeVirt/CDI.GIT/', true],
+    ['embedded credentials stripped', 'https://user:pass@github.com/kubevirt/cdi.git', true], // pragma: allowlist secret
+    ['nested path segments', 'https://github.com/org/team/repo', true],
+    ['custom port rejected', 'https://github.com:8443/kubevirt/cdi', false],
+    ['host mismatch gitlab.com', 'https://gitlab.com/kubevirt/cdi', false],
+    ['host suffix spoof rejected', 'https://evil-github.com/kubevirt/cdi', false],
+    ['missing repo segment', 'https://github.com/kubevirt', false],
+    ['traversal segment rejected', 'https://github.com/kubevirt/..', false],
+    ['unsupported scheme rejected', 'ssh://github.com/kubevirt/cdi', false],
+    ['empty string rejected', '', false],
+    ['whitespace in url rejected', 'https://github.com/kubevirt/c di', false],
+    ['trailing slash before .git rejected', 'https://github.com/group/proj/.git', false],
+    ['double trailing slash accepted', 'https://github.com/group/proj//', true],
+    ['C1 control char rejected', 'https://github.com/group/proj\u0085', false],
+    ['zero-width format char rejected', 'https://github.com/group/\u200bproj', false],
+  ])('%s (%j) -> %s', (_label, url, expected) => {
+    expect(isGitHubRepoUrl(url)).toBe(expected)
+  })
+})
+
+describe('isGitLabRepoUrl', () => {
+  it.each([
+    // Fallback to gitlab.com when gitlabUrl is empty/unset
+    ['fallback https on gitlab.com', 'https://gitlab.com/group/project', undefined, true],
+    ['fallback http nested groups with .git', 'http://gitlab.com/group/sub/project.git', '', true],
+    ['fallback git scheme with whitespace gitlabUrl', 'git://gitlab.com/group/project/', '   ', true],
+    ['fallback embedded credentials stripped', 'https://oauth2:secret@gitlab.com/group/project.git', undefined, true], // pragma: allowlist secret
+    ['fallback rejects custom port on gitlab.com', 'https://gitlab.com:8443/group/project', undefined, false],
+    ['fallback rejects non-gitlab host', 'https://github.com/org/repo', undefined, false],
+    // Configured GitLab instance
+    ['configured host https', 'https://gitlab.example.com/group/project', 'https://gitlab.example.com', true],
+    ['configured host nested groups and .git', 'https://gitlab.example.com/group/sub/deep/project.git', 'https://gitlab.example.com/', true],
+    ['configured host git scheme', 'git://gitlab.example.com/group/project', 'https://gitlab.example.com', true],
+    ['configured host embedded credentials stripped', 'https://user:token@gitlab.example.com/group/project', 'https://gitlab.example.com', true], // pragma: allowlist secret
+    ['configured host custom port match', 'https://gitlab.example.com:8443/group/project', 'https://gitlab.example.com:8443', true],
+    ['configured host custom port mismatch', 'https://gitlab.example.com/group/project', 'https://gitlab.example.com:8443', false],
+    ['configured base subpath match', 'https://git.corp.internal/gitlab/group/sub/project.git', 'https://git.corp.internal/gitlab', true],
+    ['configured base subpath prefix spoof rejected', 'https://git.corp.internal/gitlab-other/group/project', 'https://git.corp.internal/gitlab', false],
+    ['configured base subpath missing prefix rejected', 'https://git.corp.internal/group/project', 'https://git.corp.internal/gitlab', false],
+    ['configured base subpath single segment rejected', 'https://git.corp.internal/gitlab/only-group', 'https://git.corp.internal/gitlab', false],
+    ['host mismatch against configured instance', 'https://gitlab.com/group/project', 'https://gitlab.example.com', false],
+    ['invalid gitlabUrl scheme rejected', 'https://gitlab.example.com/group/project', 'git://gitlab.example.com', false],
+    ['invalid gitlabUrl with credentials rejected', 'https://gitlab.example.com/group/project', 'https://user:pass@gitlab.example.com', false], // pragma: allowlist secret
+    ['invalid gitlabUrl with query rejected', 'https://gitlab.example.com/group/project', 'https://gitlab.example.com?x=1', false],
+    ['invalid repo traversal segment rejected', 'https://gitlab.example.com/group/..', 'https://gitlab.example.com', false],
+    ['trailing slash before .git rejected', 'https://gitlab.example.com/group/proj/.git', 'https://gitlab.example.com', false],
+    ['double trailing slash accepted', 'https://gitlab.example.com/group/proj//', 'https://gitlab.example.com', true],
+    ['uppercase .GIT suffix accepted', 'https://gitlab.example.com/group/proj.GIT', 'https://gitlab.example.com', true],
+    ['C1 control char in url rejected', 'https://gitlab.example.com/group/proj\u009b', 'https://gitlab.example.com', false],
+    ['zero-width format char in url rejected', 'https://gitlab.example.com/group/proj\u200b', 'https://gitlab.example.com', false],
+    ['zero-width format char in gitlabUrl rejected', 'https://gitlab.example.com/group/proj', 'https://gitlab.example.com/\u200f', false],
+  ])('%s (%j, base=%j) -> %s', (_label, url, gitlabUrl, expected) => {
+    expect(isGitLabRepoUrl(url, gitlabUrl)).toBe(expected)
+  })
+})
 
 describe('normalizeRepoUrl', () => {
   it.each([

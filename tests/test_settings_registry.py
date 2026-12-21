@@ -182,17 +182,22 @@ def test_git_providers_sections_and_gitlab_settings_metadata() -> None:
         "gitlab_url",
         "gitlab_token",
         "gitlab_ssl_verify",
+        "enable_gitlab_issues",
     ]
     assert all(spec.section_collapsible is True for spec in specs)
 
     by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
     for section, label, keys in (
         (
-            "github",
+            "git_github",
             "GitHub",
             ("github_token", "feedback_repo_url", "enable_github_issues"),
         ),
-        ("gitlab", "GitLab", ("gitlab_url", "gitlab_token", "gitlab_ssl_verify")),
+        (
+            "git_gitlab",
+            "GitLab",
+            ("gitlab_url", "gitlab_token", "gitlab_ssl_verify", "enable_gitlab_issues"),
+        ),
     ):
         for key in keys:
             row = by_key[key]
@@ -202,9 +207,26 @@ def test_git_providers_sections_and_gitlab_settings_metadata() -> None:
             assert row["section_collapsible"] is True, key
             assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
+    # Git providers section IDs must never collide with Auth & Security SSO sections.
+    auth_sections = {
+        spec.section
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Auth & Security" and spec.section
+    }
+    git_sections = {spec.section for spec in specs if spec.section}
+    assert git_sections.isdisjoint(auth_sections)
+
     specs_by_key = {spec.key: spec for spec in specs}
     assert specs_by_key["gitlab_url"].pre_validate_model is True
     assert specs_by_key["gitlab_url"].defaults_hidden is False
+    assert specs_by_key["gitlab_url"].optional_string_default is True
+    assert "gitlab_url" in settings_registry._DEFAULT_SETTINGS_OPTIONAL_STRINGS
+    assert settings_registry._DEFAULT_SETTINGS_OPTIONAL_STRINGS == frozenset(
+        spec.key
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.optional_string_default
+    )
+    assert specs_by_key["enable_gitlab_issues"].defaults_hidden is True
     assert by_key["gitlab_token"]["sensitive"] is True
     assert "gitlab_token" in SENSITIVE_KEYS
     assert by_key["gitlab_ssl_verify"]["type"] == "boolean"

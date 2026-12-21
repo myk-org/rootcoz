@@ -501,6 +501,8 @@ def test_jira_security_levels_and_releases(ctx: E2EContext) -> None:
 
 def test_jenkins_failed_and_pipeline_child_ingest(ctx: E2EContext) -> None:
     created_jobs: list[str] = []
+    modified: list[str] = []
+    saved_gitlab_token = False
     with httpx.Client(timeout=20.0) as client:
         try:
             sub_failed = client.post(
@@ -534,6 +536,62 @@ def test_jenkins_failed_and_pipeline_child_ingest(ctx: E2EContext) -> None:
             metadata = failed_data.get("metadata") or {}
             assert "e2e" in (metadata.get("labels") or []), metadata
 
+            # Live GitLab issue preview & creation against the mock /gitlab mount
+            gl_settings = {
+                "gitlab_url": f"{MOCK_SERVERS}/gitlab",
+                "gitlab_token": ctx.run_id,
+                "gitlab_ssl_verify": True,
+                "enable_gitlab_issues": True,
+            }
+            ctx.update_settings(client, gl_settings)
+            modified.extend(gl_settings.keys())
+
+            user_gl_token = f"{ctx.run_id}-user"
+            _mock_request(ctx.container, "POST", "/__meta/reset", {"ns": user_gl_token})
+            save_gl = client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={"gitlab_token": user_gl_token},
+            )
+            assert save_gl.status_code == 200, save_gl.text
+            saved_gitlab_token = True
+
+            failed_test = result_obj["failures"][0]["test_name"]
+            repo_url = f"{MOCK_SERVERS}/gitlab/demo-group/demo-repo"
+            prev_gl = client.post(
+                f"{ctx.base_url}/results/{failed_job_id}/preview-gitlab-issue",
+                headers=ctx.admin_headers,
+                json={"test_name": failed_test, "gitlab_repo_url": repo_url},
+            )
+            assert prev_gl.status_code == 200, prev_gl.text
+            prev_body = prev_gl.json()
+            assert prev_body["title"] and prev_body["body"]
+            assert isinstance(prev_body["similar_issues"], list)
+
+            create_gl = client.post(
+                f"{ctx.base_url}/results/{failed_job_id}/create-gitlab-issue",
+                headers=ctx.admin_headers,
+                json={
+                    "test_name": failed_test,
+                    "title": "E2E GitLab failure report",
+                    "body": "Filed against mock GitLab mount.",
+                    "gitlab_repo_url": repo_url,
+                },
+            )
+            assert create_gl.status_code == 201, create_gl.text
+            gl_created = create_gl.json()
+            assert gl_created["number"] >= 2, gl_created
+            assert gl_created["url"].startswith(f"{repo_url}/-/issues/"), gl_created
+            assert gl_created["comment_id"] > 0, gl_created
+
+            req_log = _mock_request(
+                ctx.container, "GET", "/__meta/requests", {"ns": user_gl_token}
+            )
+            recorded_routes = {r["route"] for r in req_log["requests"]}
+            assert (
+                "/gitlab/api/v4/projects/demo-group/demo-repo/issues" in recorded_routes
+            ), recorded_routes
+
             sub_pipe = client.post(
                 f"{ctx.base_url}/submit",
                 headers=ctx.admin_headers,
@@ -558,6 +616,14 @@ def test_jenkins_failed_and_pipeline_child_ingest(ctx: E2EContext) -> None:
             assert child_match[0]["failed_count"] == 2
             assert child_match[0]["passed_count"] == 2
         finally:
+            if saved_gitlab_token:
+                client.put(
+                    f"{ctx.base_url}/api/user/tokens",
+                    headers=ctx.admin_headers,
+                    json={"gitlab_token": ""},
+                )
+            if modified:
+                ctx.reset_settings(client, modified)
             for job_id in created_jobs:
                 client.delete(
                     f"{ctx.base_url}/results/{job_id}",

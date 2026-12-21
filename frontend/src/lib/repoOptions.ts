@@ -20,6 +20,101 @@ export interface RepoOption {
 }
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i
+const SUPPORTED_GIT_SCHEMES = new Set(['http:', 'https:', 'git:'])
+
+const WHITESPACE_OR_CONTROL_RE = /\s|\p{C}/u
+
+function hasWhitespaceOrControl(value: string): boolean {
+  return WHITESPACE_OR_CONTROL_RE.test(value)
+}
+
+function parseGitRepoUrl(url: string): URL | null {
+  const trimmed = url.trim()
+  if (!trimmed || hasWhitespaceOrControl(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (!SUPPORTED_GIT_SCHEMES.has(parsed.protocol) || !parsed.hostname) return null
+    parsed.username = ''
+    parsed.password = ''
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function hasValidRepoSegments(relPath: string): boolean {
+  if (!relPath.startsWith('/')) return false
+  const stripped = relPath.slice(1).replace(/\/+$/, '').replace(/\.git$/i, '')
+  const segments = stripped.split('/')
+  if (segments.length < 2) return false
+  return segments.every(
+    (seg) =>
+      seg.length > 0 &&
+      seg !== '.' &&
+      seg !== '..' &&
+      !seg.includes('..') &&
+      !seg.includes('@') &&
+      !hasWhitespaceOrControl(seg),
+  )
+}
+
+/** Return true when `url` points to a repository hosted on github.com. */
+export function isGitHubRepoUrl(url: string): boolean {
+  const parsed = parseGitRepoUrl(url)
+  if (!parsed) return false
+  if (parsed.hostname.toLowerCase() !== 'github.com' || parsed.port !== '') return false
+  return hasValidRepoSegments(parsed.pathname)
+}
+
+/**
+ * Return true when `url` points to a repository on the configured GitLab instance
+ * (matching host, port, and optional base subpath prefix — parity with backend
+ * `parse_gitlab_repo_url`), or on `gitlab.com` when `gitlabUrl` is empty.
+ */
+export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
+  const parsed = parseGitRepoUrl(url)
+  if (!parsed) return false
+
+  const rawBase = (gitlabUrl ?? '').trim()
+  let relPath: string
+  if (rawBase) {
+    if (hasWhitespaceOrControl(rawBase)) return false
+    let base: URL
+    try {
+      base = new URL(rawBase)
+    } catch {
+      return false
+    }
+    if (
+      (base.protocol !== 'http:' && base.protocol !== 'https:') ||
+      !base.hostname ||
+      base.username ||
+      base.password ||
+      base.search ||
+      base.hash
+    ) {
+      return false
+    }
+    if (
+      parsed.hostname.toLowerCase() !== base.hostname.toLowerCase() ||
+      parsed.port !== base.port
+    ) {
+      return false
+    }
+    const basePath = base.pathname.replace(/\/+$/, '')
+    if (basePath) {
+      if (!parsed.pathname.startsWith(`${basePath}/`)) return false
+      relPath = parsed.pathname.slice(basePath.length)
+    } else {
+      relPath = parsed.pathname
+    }
+  } else {
+    if (parsed.hostname.toLowerCase() !== 'gitlab.com' || parsed.port !== '') return false
+    relPath = parsed.pathname
+  }
+
+  return hasValidRepoSegments(relPath)
+}
 
 /** Normalize a repository URL for identity comparison while preserving case of repo path. */
 export function normalizeRepoUrl(url: string): string {

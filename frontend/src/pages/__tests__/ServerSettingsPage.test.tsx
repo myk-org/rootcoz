@@ -116,8 +116,8 @@ const FIXTURE_CATEGORY_ORDER = [
 // Consolidated Git providers tab: one collapsible section per provider,
 // matching CI Sources and Results exporters.
 const GIT_PROVIDERS_CATEGORY = 'Git providers'
-const GITHUB_SECTION = { section: 'github', section_label: 'GitHub', section_collapsible: true }
-const GITLAB_SECTION = { section: 'gitlab', section_label: 'GitLab', section_collapsible: true }
+const GITHUB_SECTION = { section: 'git_github', section_label: 'GitHub', section_collapsible: true }
+const GITLAB_SECTION = { section: 'git_gitlab', section_label: 'GitLab', section_collapsible: true }
 
 // The consolidated Results exporters tab: one collapsible section per exporter,
 // shipped alphabetically. The frontend never enumerates them — the server sends
@@ -238,6 +238,7 @@ const baseSettings = (): TestSetting[] => [
   mk('gitlab_url', GIT_PROVIDERS_CATEGORY, 'https://gitlab.example.com', GITLAB_SECTION),
   mk('gitlab_token', GIT_PROVIDERS_CATEGORY, 'gl_tok', { sensitive: true, ...GITLAB_SECTION }),
   mk('gitlab_ssl_verify', GIT_PROVIDERS_CATEGORY, 'true', { type: 'boolean', ...GITLAB_SECTION }),
+  mk('enable_gitlab_issues', GIT_PROVIDERS_CATEGORY, 'false', { type: 'boolean', ...GITLAB_SECTION }),
   // Results exporters — Datadog first, alphabetically.
   mk('datadog_api_key', EXPORTERS_CATEGORY, '', { sensitive: true, ...DATADOG_SECTION }),
   mk('enable_datadog', EXPORTERS_CATEGORY, 'false', { type: 'boolean', ...DATADOG_SECTION }),
@@ -682,10 +683,10 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     // Git providers renders collapsible sections with section-scoped test buttons
     fireEvent.click(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY }))
-    await waitForSection('github')
+    await waitForSection('git_github')
     for (const [integration, secId, label] of [
-      ['github', 'github', 'GitHub'],
-      ['gitlab', 'gitlab', 'GitLab'],
+      ['github', 'git_github', 'GitHub'],
+      ['gitlab', 'git_gitlab', 'GitLab'],
     ] as const) {
       const btn = screen.getByRole('button', { name: `Test connection (${label})` })
       expect(btn).toHaveTextContent('Test connection')
@@ -4751,33 +4752,44 @@ describe('ServerSettingsPage multiline string settings', () => {
 // ---------------------------------------------------------------------------
 
 describe('ServerSettingsPage Git providers collapsible sections (#824)', () => {
+  const withGitHubSso = () => [
+    ...baseSettings(),
+    mk('sso_github_client_id', 'Auth & Security', 'hid', {
+      section: 'github',
+      section_label: 'GitHub',
+      section_collapsible: true,
+    }),
+  ]
+
   it('renders GitHub and GitLab collapsed by default, toggles them independently, and tests each provider', async () => {
     renderRouted('/admin/settings?tab=Git+providers')
-    await waitForSection('github')
+    await waitForSection('git_github')
 
     expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
     expect(screen.queryByRole('tablist', { name: GIT_PROVIDERS_CATEGORY })).toBeNull()
 
-    const githubToggle = within(section('github')!).getByRole('button', { name: /^GitHub\b/i })
-    const gitlabToggle = within(section('gitlab')!).getByRole('button', { name: /^GitLab\b/i })
+    const githubToggle = within(section('git_github')!).getByRole('button', { name: /^GitHub\b/i })
+    const gitlabToggle = within(section('git_gitlab')!).getByRole('button', { name: /^GitLab\b/i })
     expect(githubToggle).toHaveAttribute('aria-expanded', 'false')
     expect(gitlabToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('github_token')).toBe(false)
     expect(shown('gitlab_url')).toBe(false)
     expect(shown('gitlab_token')).toBe(false)
     expect(shown('gitlab_ssl_verify')).toBe(false)
+    expect(shown('enable_gitlab_issues')).toBe(false)
 
     // Expanding GitHub shows only GitHub settings
     fireEvent.click(githubToggle)
     expect(githubToggle).toHaveAttribute('aria-expanded', 'true')
     expect(shown('github_token')).toBe(true)
     expect(shown('gitlab_url')).toBe(false)
+    expect(shown('enable_gitlab_issues')).toBe(false)
 
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (GitHub)' }))
     await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith('github'))
-    expect(await within(section('github')!).findByRole('status')).toHaveTextContent('Connection successful')
+    expect(await within(section('git_github')!).findByRole('status')).toHaveTextContent('Connection successful')
 
-    // Collapsing GitHub and expanding GitLab shows GitLab settings
+    // Collapsing GitHub and expanding GitLab shows all 4 GitLab settings
     fireEvent.click(githubToggle)
     expect(githubToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('github_token')).toBe(false)
@@ -4787,14 +4799,16 @@ describe('ServerSettingsPage Git providers collapsible sections (#824)', () => {
     expect(shown('gitlab_url')).toBe(true)
     expect(shown('gitlab_token')).toBe(true)
     expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
 
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (GitLab)' }))
     await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith('gitlab'))
-    expect(await within(section('gitlab')!).findByRole('status')).toHaveTextContent('Connection successful')
+    expect(await within(section('git_gitlab')!).findByRole('status')).toHaveTextContent('Connection successful')
 
     fireEvent.click(gitlabToggle)
     expect(gitlabToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('gitlab_url')).toBe(false)
+    expect(shown('enable_gitlab_issues')).toBe(false)
   })
 
   it.each([
@@ -4806,8 +4820,8 @@ describe('ServerSettingsPage Git providers collapsible sections (#824)', () => {
     await waitForRow('github_token')
 
     expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
-    const githubToggle = within(section('github')!).getByRole('button', { name: /^GitHub\b/i })
-    const gitlabToggle = within(section('gitlab')!).getByRole('button', { name: /^GitLab\b/i })
+    const githubToggle = within(section('git_github')!).getByRole('button', { name: /^GitHub\b/i })
+    const gitlabToggle = within(section('git_gitlab')!).getByRole('button', { name: /^GitLab\b/i })
     expect(githubToggle).toHaveAttribute('aria-expanded', 'true')
     expect(gitlabToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('github_token')).toBe(true)
@@ -4826,9 +4840,10 @@ describe('ServerSettingsPage Git providers collapsible sections (#824)', () => {
     expect(shown('gitlab_url')).toBe(true)
     expect(shown('gitlab_token')).toBe(true)
     expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
     expect(shown('github_token')).toBe(false)
 
-    const gitlabToggle = within(section('gitlab')!).getByRole('button', { name: /^GitLab\b/i })
+    const gitlabToggle = within(section('git_gitlab')!).getByRole('button', { name: /^GitLab\b/i })
     fireEvent.click(gitlabToggle)
     expect(gitlabToggle).toHaveAttribute('aria-expanded', 'false')
     expect(shown('gitlab_url')).toBe(false)
@@ -4836,7 +4851,7 @@ describe('ServerSettingsPage Git providers collapsible sections (#824)', () => {
 
   it('surfaces matching settings across both GitHub and GitLab when searching', async () => {
     renderRouted('/admin/settings?tab=Git+providers')
-    await waitForSection('github')
+    await waitForSection('git_github')
 
     fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'git' } })
     await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
@@ -4845,17 +4860,11 @@ describe('ServerSettingsPage Git providers collapsible sections (#824)', () => {
     expect(shown('gitlab_url')).toBe(true)
     expect(shown('gitlab_token')).toBe(true)
     expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
   })
 
   it('does not render a Test connection button for Auth & Security -> GitHub SSO', async () => {
-    get.mockResolvedValue([
-      ...baseSettings(),
-      mk('sso_github_client_id', 'Auth & Security', 'hid', {
-        section: 'github',
-        section_label: 'GitHub',
-        section_collapsible: true,
-      }),
-    ] as never)
+    get.mockResolvedValue(withGitHubSso() as never)
     renderRouted('/admin/settings?tab=Auth+%26+Security')
     await waitForRow('admin_key')
 
@@ -4866,5 +4875,85 @@ describe('ServerSettingsPage Git providers collapsible sections (#824)', () => {
     fireEvent.click(within(githubSso).getByRole('button', { name: /^GitHub/i }))
     await waitForRow('sso_github_client_id')
     expect(within(githubSso).queryByRole('button', { name: /Test connection/i })).toBeNull()
+  })
+
+  it('keeps Git providers GitHub (git_github) and Auth & Security GitHub SSO (github) expansion independent', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    // Expanding GitHub under Git providers must not expand GitHub SSO under Auth & Security.
+    const gitHubToggle = within(section('git_github')!).getByRole('button', { name: /^GitHub\b/i })
+    fireEvent.click(gitHubToggle)
+    expect(gitHubToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(shown('github_token')).toBe(true)
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Auth & Security' }))
+    await waitForRow('admin_key')
+    const ssoGitHubToggle = within(section('github')!).getByRole('button', { name: /^GitHub/i })
+    expect(ssoGitHubToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('sso_github_client_id')).toBe(false)
+
+    // Collapse git_github, then expand GitHub SSO and verify git_github stays collapsed.
+    fireEvent.click(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY }))
+    await waitForSection('git_github')
+    fireEvent.click(within(section('git_github')!).getByRole('button', { name: /^GitHub\b/i }))
+    expect(shown('github_token')).toBe(false)
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Auth & Security' }))
+    await waitForRow('admin_key')
+    fireEvent.click(within(section('github')!).getByRole('button', { name: /^GitHub/i }))
+    expect(within(section('github')!).getByRole('button', { name: /^GitHub/i })).toHaveAttribute('aria-expanded', 'true')
+    expect(shown('sso_github_client_id')).toBe(true)
+
+    fireEvent.click(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY }))
+    await waitForSection('git_github')
+    expect(within(section('git_github')!).getByRole('button', { name: /^GitHub\b/i })).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('github_token')).toBe(false)
+  })
+
+  it('legacy ?tab=GitHub+issues expands git_github without expanding Auth & Security GitHub SSO', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=GitHub+issues')
+    await waitForRow('github_token')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    expect(within(section('git_github')!).getByRole('button', { name: /^GitHub\b/i })).toHaveAttribute('aria-expanded', 'true')
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Auth & Security' }))
+    await waitForRow('admin_key')
+    expect(within(section('github')!).getByRole('button', { name: /^GitHub/i })).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('sso_github_client_id')).toBe(false)
+  })
+
+  it('in search mode, collapsing Git providers GitHub (git_github) and Auth & Security GitHub SSO (github) are independent', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'github' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+
+    const gitHubToggle = within(section('git_github')!).getByRole('button', { name: /^GitHub\b/i })
+    const ssoGitHubToggle = within(section('github')!).getByRole('button', { name: /^GitHub/i })
+    expect(gitHubToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(ssoGitHubToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(shown('github_token')).toBe(true)
+    expect(shown('sso_github_client_id')).toBe(true)
+
+    // Collapsing Git providers GitHub leaves Auth & Security GitHub SSO expanded.
+    fireEvent.click(gitHubToggle)
+    expect(gitHubToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('github_token')).toBe(false)
+    expect(ssoGitHubToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(shown('sso_github_client_id')).toBe(true)
+
+    // Re-expand Git providers GitHub and collapse Auth & Security GitHub SSO.
+    fireEvent.click(gitHubToggle)
+    fireEvent.click(ssoGitHubToggle)
+    expect(ssoGitHubToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(shown('sso_github_client_id')).toBe(false)
+    expect(gitHubToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(shown('github_token')).toBe(true)
   })
 })

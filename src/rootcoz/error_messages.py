@@ -167,10 +167,10 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
     sentence names an auth method or a setting the reader cannot change.
 
     Args:
-        tracker: ``"github"`` or ``"jira"``.
+        tracker: ``"github"``, ``"gitlab"``, or ``"jira"``.
         reason: The reason code from the chat tracker state.
     """
-    kind = "GitHub" if tracker == "github" else "Jira"
+    kind = {"github": "GitHub", "gitlab": "GitLab", "jira": "Jira"}.get(tracker, "Jira")
     if reason == "server_unconfigured":
         # Verbatim the sentence #536 requirement 4 mandates: em dash, lowercase
         # "an". Pinned by tests and docs, so it is one string, not a style call.

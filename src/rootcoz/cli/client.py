@@ -2112,9 +2112,11 @@ class RootCozClient:
         title: str = "",
         body_text: str = "",
         github_repo_url: str = "",
+        gitlab_repo_url: str = "",
         jira_project_key: str = "",
         jira_security_level: str = "",
         include_github: bool = True,
+        include_gitlab: bool = True,
         include_jira: bool = True,
         issue_prompt: str = "",
         attachments: list[str] | None = None,
@@ -2139,6 +2141,8 @@ class RootCozClient:
             payload["issue_prompt"] = issue_prompt
         if include_github and github_repo_url:
             payload["github_repo_url"] = github_repo_url
+        if include_gitlab and gitlab_repo_url:
+            payload["gitlab_repo_url"] = gitlab_repo_url
         if include_jira and jira_project_key:
             payload["jira_project_key"] = jira_project_key
         if include_jira and jira_security_level:
@@ -2172,11 +2176,42 @@ class RootCozClient:
             ai_provider=ai_provider,
             ai_model=ai_model,
             github_repo_url=github_repo_url,
+            include_gitlab=False,
             include_jira=False,
             issue_prompt=issue_prompt,
         )
         return self._request(
             "POST", f"/results/{job_id}/preview-github-issue", json=body
+        )
+
+    def preview_gitlab_issue(
+        self,
+        job_id: str,
+        test_name: str,
+        *,
+        child_job_name: str = "",
+        child_build_number: int = 0,
+        include_links: bool = False,
+        ai_provider: str = "",
+        ai_model: str = "",
+        gitlab_repo_url: str = "",
+        issue_prompt: str = "",
+    ) -> dict[str, Any]:
+        """Preview a GitLab issue. POST /results/{job_id}/preview-gitlab-issue"""
+        body = self._build_tracker_body(
+            test_name,
+            child_job_name,
+            child_build_number,
+            include_links=include_links,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            gitlab_repo_url=gitlab_repo_url,
+            include_github=False,
+            include_jira=False,
+            issue_prompt=issue_prompt,
+        )
+        return self._request(
+            "POST", f"/results/{job_id}/preview-gitlab-issue", json=body
         )
 
     def preview_jira_bug(
@@ -2203,6 +2238,7 @@ class RootCozClient:
             jira_project_key=jira_project_key,
             jira_security_level=jira_security_level,
             include_github=False,
+            include_gitlab=False,
             issue_prompt=issue_prompt,
         )
         return self._request("POST", f"/results/{job_id}/preview-jira-bug", json=body)
@@ -2226,12 +2262,46 @@ class RootCozClient:
             title=title,
             body_text=body,
             github_repo_url=github_repo_url,
+            include_gitlab=False,
             include_jira=False,
             attachments=attachments,
         )
         return self._request(
             "POST",
             f"/results/{job_id}/create-github-issue",
+            json=payload,
+            accept_statuses=(201,),
+            timeout=self._attachment_request_timeout(attachments),
+            may_have_filed_issue=bool(attachments),
+        )
+
+    def create_gitlab_issue(
+        self,
+        job_id: str,
+        test_name: str,
+        title: str,
+        body: str,
+        *,
+        child_job_name: str = "",
+        child_build_number: int = 0,
+        gitlab_repo_url: str = "",
+        attachments: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a GitLab issue. POST /results/{job_id}/create-gitlab-issue"""
+        payload = self._build_tracker_body(
+            test_name,
+            child_job_name,
+            child_build_number,
+            title=title,
+            body_text=body,
+            gitlab_repo_url=gitlab_repo_url,
+            include_github=False,
+            include_jira=False,
+            attachments=attachments,
+        )
+        return self._request(
+            "POST",
+            f"/results/{job_id}/create-gitlab-issue",
             json=payload,
             accept_statuses=(201,),
             timeout=self._attachment_request_timeout(attachments),
@@ -2261,6 +2331,7 @@ class RootCozClient:
             jira_project_key=jira_project_key,
             jira_security_level=jira_security_level,
             include_github=False,
+            include_gitlab=False,
             attachments=attachments,
         )
         if jira_issue_type and jira_issue_type != "Bug":

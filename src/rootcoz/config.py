@@ -1002,6 +1002,15 @@ class Settings(BaseSettings):
         ),
     )
 
+    # Explicit GitLab issue creation toggle (optional)
+    enable_gitlab_issues: bool | None = Field(
+        default=None,
+        description=(
+            "Enable GitLab issue creation."
+            " When None, enabled if GITLAB_URL is configured."
+        ),
+    )
+
     # Explicit Jira issue creation toggle (optional)
     enable_jira_issues: bool | None = Field(
         default=None,
@@ -2810,6 +2819,17 @@ class Settings(BaseSettings):
                     "enable_github_issues is True but GITHUB_TOKEN is not configured"
                 )
         return bool(tests_repo_url and github_token)
+
+    @property
+    def gitlab_issues_enabled(self) -> bool:
+        """Check if GitLab issue creation is enabled and configured."""
+        if self.enable_gitlab_issues is False:
+            return False
+        if self.enable_gitlab_issues is True and not self.gitlab_url:
+            logger.warning(
+                "enable_gitlab_issues is True but GITLAB_URL is not configured"
+            )
+        return bool(self.gitlab_url)
 
     @property
     def feedback_enabled(self) -> bool:

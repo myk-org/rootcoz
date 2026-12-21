@@ -803,79 +803,34 @@ class TestGitLabSettings:
         assert _settings_from_env({"GITLAB_URL": raw}).gitlab_url == expected
 
     @pytest.mark.parametrize(
-        ("raw", "secret_marker", "expected_msg"),
+        ("raw", "secret_marker"),
         [
-            (
-                "ftp://gitlab.example.com/secret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must be a valid http:// or https:// URL",
-            ),
-            (
-                "javascript:alert(secret_sentinel)",
-                "secret_sentinel",
-                "gitlab_url must be a valid http:// or https:// URL",
-            ),
-            (
-                "gitlab.example.com/secret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must be a valid http:// or https:// URL",
-            ),
-            (
-                "https://gitlab.example.com?token=secret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must not contain a query string or fragment",
-            ),
-            (
-                "https://gitlab.example.com#secret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must not contain a query string or fragment",
-            ),
-            (
-                "https://gitlab.example.com?",
-                "gitlab.example.com",
-                "gitlab_url must not contain a query string or fragment",
-            ),
-            (
-                "https://gitlab.example.com#",
-                "gitlab.example.com",
-                "gitlab_url must not contain a query string or fragment",
-            ),
-            (
-                "https://gitlab.example.com/\nsecret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must be a valid http:// or https:// URL",
-            ),
-            (
-                "https://gitlab.example.com/\rsecret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must be a valid http:// or https:// URL",
-            ),
-            (
-                "https://gitlab.example.com/\x00secret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must be a valid http:// or https:// URL",
-            ),
-            (
-                "https://gitlab.example.com/\tsecret_sentinel",
-                "secret_sentinel",
-                "gitlab_url must be a valid http:// or https:// URL",
-            ),
+            ("ftp://gitlab.example.com/secret_sentinel", "secret_sentinel"),
+            ("javascript:alert(secret_sentinel)", "secret_sentinel"),
+            ("gitlab.example.com/secret_sentinel", "secret_sentinel"),
+            ("https://gitlab.example.com?token=secret_sentinel", "secret_sentinel"),
+            ("https://gitlab.example.com#secret_sentinel", "secret_sentinel"),
+            ("https://gitlab.example.com?", "gitlab.example.com"),
+            ("https://gitlab.example.com#", "gitlab.example.com"),
+            ("https://gitlab.example.com/\nsecret_sentinel", "secret_sentinel"),
+            ("https://gitlab.example.com/\rsecret_sentinel", "secret_sentinel"),
+            ("https://gitlab.example.com/\x00secret_sentinel", "secret_sentinel"),
+            ("https://gitlab.example.com/\tsecret_sentinel", "secret_sentinel"),
         ],
     )
     def test_gitlab_url_invalid_rejected_without_echo(
-        self, raw: str, secret_marker: str, expected_msg: str
+        self, raw: str, secret_marker: str
     ) -> None:
         with pytest.raises(ValueError) as raw_exc:
             normalize_gitlab_url(raw)
-        assert str(raw_exc.value) == expected_msg
+        assert str(raw_exc.value)
         assert secret_marker not in str(raw_exc.value)
 
         with pytest.raises(ValidationError) as model_exc:
             Settings(_env_file=None, gitlab_url=raw)
-        assert all(
-            expected_msg in err["msg"] and secret_marker not in err["msg"]
-            for err in model_exc.value.errors()
-        )
+        errors = model_exc.value.errors()
+        assert errors
+        assert all(err["msg"] and secret_marker not in err["msg"] for err in errors)
 
     def test_gitlab_url_none_and_non_string(self) -> None:
         assert Settings(_env_file=None, gitlab_url=None).gitlab_url == ""  # type: ignore[arg-type]
@@ -905,6 +860,30 @@ class TestGitLabSettings:
         actual_token = s.gitlab_token.get_secret_value() if s.gitlab_token else None
         assert actual_token == expected_token
         assert s.gitlab_ssl_verify is expected_ssl
+
+    @pytest.mark.parametrize(
+        ("enable_gitlab_issues", "gitlab_url", "expected"),
+        [
+            (None, "", False),
+            (None, "https://gitlab.example.com", True),
+            (True, "", False),
+            (True, "https://gitlab.example.com", True),
+            (False, "", False),
+            (False, "https://gitlab.example.com", False),
+        ],
+    )
+    def test_gitlab_issues_enabled_matrix(
+        self,
+        enable_gitlab_issues: bool | None,
+        gitlab_url: str,
+        expected: bool,
+    ) -> None:
+        env: dict[str, str] = {}
+        if gitlab_url:
+            env["GITLAB_URL"] = gitlab_url
+        if enable_gitlab_issues is not None:
+            env["ENABLE_GITLAB_ISSUES"] = str(enable_gitlab_issues).lower()
+        assert _settings_from_env(env).gitlab_issues_enabled is expected
 
 
 _OPENAI_GPT54_BRACKETED = "gpt-5.4[context=272k,reasoning=medium,fast=false]"

@@ -1995,15 +1995,21 @@ async def test_alerting_slack_webhook_and_smtp_sink(ns: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 20. GitLab (/gitlab/api/v4/user — PRIVATE-TOKEN auth & fault injection)
+# 20. GitLab (/gitlab/api/v4/user & /projects/:id/issues — auth & fault injection)
 # ---------------------------------------------------------------------------
 
 
 async def test_gitlab_mount(ns: str) -> None:
-    url = f"{MOCK_SERVERS}/gitlab/api/v4/user"
+    user_url = f"{MOCK_SERVERS}/gitlab/api/v4/user"
+    issues_url = f"{MOCK_SERVERS}/gitlab/api/v4/projects/org%2Ftests-repo/issues"
+    nested_issues_url = (
+        f"{MOCK_SERVERS}/gitlab/api/v4/projects/org%2Fsub%2Ftests-repo/issues"
+    )
     headers = {"PRIVATE-TOKEN": ns}
+    expected_fp = f"sha256:{hashlib.sha256(ns.encode()).hexdigest()[:12]}"
+
     async with httpx.AsyncClient(verify=CA_CONTEXT, timeout=15.0) as client:
-        ok = await client.get(url, headers=headers)
+        ok = await client.get(user_url, headers=headers)
         assert ok.status_code == 200
         assert ok.json() == {
             "id": 1,
@@ -2011,27 +2017,125 @@ async def test_gitlab_mount(ns: str) -> None:
             "name": "Mock GitLab User",
         }
 
+        # Seeded default issue is returned before any creation
+        seeded = await client.get(issues_url, headers=headers)
+        assert seeded.status_code == 200
+        seeded_items = seeded.json()
+        assert len(seeded_items) == 1
+        assert seeded_items[0]["iid"] == 1
+        assert seeded_items[0]["web_url"] == (
+            f"{MOCK_SERVERS}/gitlab/org/tests-repo/-/issues/1"
+        )
+
+        # Create issues under single-level and nested URL-encoded project paths
+        created_1 = await client.post(
+            issues_url,
+            headers=headers,
+            json={
+                "title": "Flaky network timeout in test_storage_mount",
+                "description": "Investigated by automated failure analysis",
+                "labels": "bug,ci",
+            },
+        )
+        assert created_1.status_code == 201
+        c1 = created_1.json()
+        assert c1["iid"] == 2
+        assert c1["state"] == "opened"
+        assert c1["labels"] == ["bug", "ci"]
+        assert c1["web_url"] == f"{MOCK_SERVERS}/gitlab/org/tests-repo/-/issues/2"
+
+        created_2 = await client.post(
+            issues_url,
+            headers=headers,
+            json={"title": "Second issue in tests-repo", "description": "Details"},
+        )
+        assert created_2.status_code == 201
+        assert created_2.json()["iid"] == 3
+
+        created_nested = await client.post(
+            nested_issues_url,
+            headers=headers,
+            json={
+                "title": "Nested group repo failure",
+                "description": "Subgroup project issue",
+                "labels": ["flaky"],
+            },
+        )
+        assert created_nested.status_code == 201
+        cn = created_nested.json()
+        assert cn["iid"] == 2
+        assert cn["web_url"] == f"{MOCK_SERVERS}/gitlab/org/sub/tests-repo/-/issues/2"
+
+        # Search + per_page filtering scoped to the requested project
+        found = await client.get(
+            issues_url,
+            headers=headers,
+            params={"search": "test_storage_mount", "per_page": 5},
+        )
+        assert found.status_code == 200
+        found_items = found.json()
+        assert [item["iid"] for item in found_items] == [2]
+        assert found_items[0]["title"] == "Flaky network timeout in test_storage_mount"
+
+        limited = await client.get(issues_url, headers=headers, params={"per_page": 1})
+        assert limited.status_code == 200
+        assert len(limited.json()) == 1
+
+        nested_found = await client.get(
+            nested_issues_url,
+            headers=headers,
+            params={"search": "Nested group repo"},
+        )
+        assert nested_found.status_code == 200
+        assert [item["iid"] for item in nested_found.json()] == [2]
+
+        # Request log records hashed PRIVATE-TOKEN across user + issues routes
         req_log = await _requests(client, ns)
-        matching = [
+        matching_user = [
             r for r in req_log["requests"] if r["route"] == "/gitlab/api/v4/user"
         ]
-        assert matching
-        expected_fp = f"sha256:{hashlib.sha256(ns.encode()).hexdigest()[:12]}"
-        assert matching[-1]["credentials"]["private-token"] == expected_fp
+        assert matching_user
+        assert matching_user[-1]["credentials"]["private-token"] == expected_fp
+        matching_issues = [
+            r
+            for r in req_log["requests"]
+            if r["route"] == "/gitlab/api/v4/projects/org/tests-repo/issues"
+        ]
+        assert matching_issues
+        assert matching_issues[-1]["credentials"]["private-token"] == expected_fp
 
+        # Missing / invalid / *-denied PRIVATE-TOKEN returns 401 on all routes
         for bad_headers in (
             {},
             {"PRIVATE-TOKEN": "invalid-token"},
             {"PRIVATE-TOKEN": f"{ns}-denied"},
         ):
-            denied = await client.get(url, headers=bad_headers)
-            assert denied.status_code == 401
-            assert denied.json() == {"message": "401 Unauthorized"}
+            for method, target, kwargs in (
+                ("GET", user_url, {}),
+                ("GET", issues_url, {}),
+                ("POST", issues_url, {"json": {"title": "denied"}}),
+            ):
+                denied = await client.request(
+                    method, target, headers=bad_headers, **kwargs
+                )
+                assert denied.status_code == 401
+                assert denied.json() == {"message": "401 Unauthorized"}
 
+        # Fault injection on "gitlab" faults user + issues GET/POST and recovers
         await _fail(client, ns, "gitlab", mode="500")
-        faulted = await client.get(url, headers=headers)
-        assert faulted.status_code == 500
+        assert (await client.get(user_url, headers=headers)).status_code == 500
+        assert (await client.get(issues_url, headers=headers)).status_code == 500
+        assert (
+            await client.post(
+                issues_url, headers=headers, json={"title": "should-fail"}
+            )
+        ).status_code == 500
 
         await _fail(client, ns, "gitlab", mode="")
-        recovered = await client.get(url, headers=headers)
-        assert recovered.status_code == 200
+        assert (await client.get(user_url, headers=headers)).status_code == 200
+        assert (await client.get(issues_url, headers=headers)).status_code == 200
+        assert (
+            await client.post(
+                issues_url, headers=headers, json={"title": "recovered-issue"}
+            )
+        ).status_code == 201

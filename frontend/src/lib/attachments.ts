@@ -158,7 +158,7 @@ export function formatAttachmentBytes(bytes: number): string {
     : `${wholeBytes.toLocaleString()} bytes`
 }
 
-export type IssueAttachmentDialogSurface = 'report_github' | 'report_jira' | 'feedback'
+export type IssueAttachmentDialogSurface = 'report_github' | 'report_gitlab' | 'report_jira' | 'feedback'
 
 export function attachmentPickerPropsFromCapability(
   capabilities: Capabilities | null | undefined,

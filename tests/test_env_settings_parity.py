@@ -200,6 +200,7 @@ async def test_stale_removed_db_setting_rows_do_not_crash_startup_or_settings_ap
         ("poll_interval_minutes", "Poll interval (minutes)"),
         ("jenkins_artifacts_max_size_mb", "Jenkins artifacts max size (MB)"),
         ("enable_github_issues", "Enable GitHub issues"),
+        ("enable_gitlab_issues", "Enable GitLab issues"),
         ("gitlab_url", "GitLab URL"),
         ("ai_model", "AI model"),
         ("mcp_sso_rbac_url_id", "MCP SSO RBAC URL ID"),
@@ -277,12 +278,13 @@ def test_sso_sections_and_conditional_visibility(client):
 
     # Collapsible Git providers sub-sections (#824) — never treated as SSO providers.
     for key, sec, label in (
-        ("github_token", "github", "GitHub"),
-        ("feedback_repo_url", "github", "GitHub"),
-        ("enable_github_issues", "github", "GitHub"),
-        ("gitlab_url", "gitlab", "GitLab"),
-        ("gitlab_token", "gitlab", "GitLab"),
-        ("gitlab_ssl_verify", "gitlab", "GitLab"),
+        ("github_token", "git_github", "GitHub"),
+        ("feedback_repo_url", "git_github", "GitHub"),
+        ("enable_github_issues", "git_github", "GitHub"),
+        ("gitlab_url", "git_gitlab", "GitLab"),
+        ("gitlab_token", "git_gitlab", "GitLab"),
+        ("gitlab_ssl_verify", "git_gitlab", "GitLab"),
+        ("enable_gitlab_issues", "git_gitlab", "GitLab"),
     ):
         assert by_key[key]["category"] == "Git providers", key
         assert by_key[key]["section"] == sec, key

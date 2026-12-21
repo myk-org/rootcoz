@@ -460,3 +460,11 @@ routes:
     key: gitlab
     served: GET /gitlab/api/v4/user
     fixture: synthetic user (validates PRIVATE-TOKEN header; also accepts /gitlab/user fault key)
+  - mount: gitlab
+    key: gitlab
+    served: GET /gitlab/api/v4/projects/{project_path:path}/issues
+    fixture: seeded + namespace-created issues (validates PRIVATE-TOKEN header; supports search and per_page)
+  - mount: gitlab
+    key: gitlab
+    served: POST /gitlab/api/v4/projects/{project_path:path}/issues
+    fixture: validates title and creates namespace-scoped issue -> 201

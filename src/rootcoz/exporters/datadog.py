@@ -1130,6 +1130,7 @@ class DatadogExporter(Exporter):
                 label = {
                     "jira": "Jira",
                     "github": "GitHub",
+                    "gitlab": "GitLab",
                 }.get(str(link.get("tracked_in_type", "") or ""), "issue")
                 lines.append(
                     f"- **Tracked in:** [{_escape_md_inline(label)}]({safe_url})"

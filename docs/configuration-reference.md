@@ -168,10 +168,13 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `GITLAB_URL` | empty | string | no | no | yes |
    | `GITLAB_TOKEN` | unset | string | yes | no | yes |
    | `GITLAB_SSL_VERIFY` | `true` | boolean | no | no | yes |
+   | `ENABLE_GITLAB_ISSUES` | unset | boolean | no | no | yes |
 
    `GITLAB_URL` is the base URL of the GitLab instance (for example `https://gitlab.com` or a self-hosted `https://gitlab.example.com`); an empty value disables the GitLab integration. The URL is normalised (a trailing slash is stripped, anything that is not a valid `http://` or `https://` URL is rejected, and any embedded username/password userinfo is stripped and discarded — it is never used for auth) and `GITLAB_SSL_VERIFY` turns TLS verification off for instances with self-signed certificates. `GITLAB_TOKEN` is the server's GitLab personal access token for server-scoped GitLab API access. The GitLab section carries its own `Test connection` button, which probes `GET <GITLAB_URL>/api/v4/user` with the configured token and never follows redirects.
 
    Per-user GitLab tokens saved in Profile Settings are a separate credential: they are validated and tested against the server's `GITLAB_URL` and `GITLAB_SSL_VERIFY`, but never fall back to the server's `GITLAB_TOKEN` — a caller without a saved token of their own gets a no-credential result, never a probe with the deployment token.
+
+   `ENABLE_GITLAB_ISSUES` is the explicit GitLab issue-creation toggle. When unset, GitLab issue creation auto-enables as soon as `GITLAB_URL` is configured: the smart `GitLab Issue` button on a report's failure cards (it appears when the job's test or additional repositories are hosted on the configured GitLab instance), `POST /results/{job_id}/preview-gitlab-issue`, and `POST /results/{job_id}/create-gitlab-issue` all become available, and `GET /api/capabilities` reports `gitlab_issues_enabled: true`. An explicit `false` disables issue creation only: the endpoints answer `403`, the button is greyed out with `GitLab issues are disabled on this server`, and the rest of the GitLab integration (token validation, `Test connection`) keeps working. An explicit `true` without `GITLAB_URL` logs a warning and the integration stays off. The toggle gates creation, never the credential: issue creation always uses the `gitlab_token` saved in the caller's Profile Settings and never falls back to the server's `GITLAB_TOKEN`.
 
    **Upgrade note (tab rename):** the tab was previously named `GitHub issues`; the GitHub rows above are unchanged, and a saved `GitHub issues` tab selection opens the `Git providers` tab with the `GitHub` section expanded.
 
@@ -521,6 +524,7 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `GITLAB_URL` | `gitlab_url` | Git providers | runtime |
 | `GITLAB_TOKEN` | `gitlab_token` | Git providers | runtime (sensitive) |
 | `GITLAB_SSL_VERIFY` | `gitlab_ssl_verify` | Git providers | runtime |
+| `ENABLE_GITLAB_ISSUES` | `enable_gitlab_issues` | Git providers | runtime |
 | `TESTS_REPO_URL` | `tests_repo_url` | Repos & workspace | runtime |
 | `TESTS_REPO_TOKEN` | `tests_repo_token` | Repos & workspace | runtime (sensitive) |
 | `ENABLE_REPORTPORTAL` | `enable_reportportal` | Report Portal | runtime |

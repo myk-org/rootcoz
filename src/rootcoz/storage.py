@@ -18172,7 +18172,7 @@ async def reserve_issue_attachments(
         or (job_id and (not _is_job_uuid(job_id) or str(uuid.UUID(job_id)) != job_id))
     ):
         raise ValueError("Attachments require an active account and valid run")
-    if tracker not in {"github", "jira"}:
+    if tracker not in {"github", "gitlab", "jira"}:
         raise ValueError("Invalid attachment tracker")
     submission_id = str(uuid.uuid4())
     rows: list[dict[str, Any]] = [
