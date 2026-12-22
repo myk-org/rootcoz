@@ -178,7 +178,10 @@ export const api = {
   ): Promise<{ blob: Blob; filename: string | null }> => {
     const res = await fetch(path, { credentials: 'include', signal })
     if (!res.ok) await throwApiError(res, path)
-    const blob = await res.blob()
+    const buf = await res.arrayBuffer()
+    const blob = new Blob([buf], {
+      type: res.headers.get('content-type')?.trim() || 'application/octet-stream',
+    })
     const filename = parseContentDispositionFilename(res.headers.get('content-disposition'))
     return { blob, filename }
   },

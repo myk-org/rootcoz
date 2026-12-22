@@ -199,29 +199,51 @@ describe('api', () => {
     headers: Record<string, string>
     withSignal: boolean
     expectedFilename: string | null
+    expectedType: string
   }>([
     {
-      label: 'parses Content-Disposition filename and forwards AbortSignal',
+      label: 'parses Content-Disposition filename, preserves Content-Type, and forwards AbortSignal',
       headers: {
         'Content-Type': 'application/gzip',
         'Content-Disposition': 'attachment; filename="rootcoz-results-20261215T000000Z.db.gz"',
       },
       withSignal: true,
       expectedFilename: 'rootcoz-results-20261215T000000Z.db.gz',
+      expectedType: 'application/gzip',
     },
     {
-      label: 'returns null filename when Content-Disposition header is absent',
-      headers: { 'Content-Type': 'application/gzip' },
+      label: 'trims whitespace-padded Content-Type and returns null filename when Content-Disposition is absent',
+      headers: { 'Content-Type': '  application/gzip  ' },
       withSignal: false,
       expectedFilename: null,
+      expectedType: 'application/gzip',
     },
-  ])('getBlob $label', async ({ headers, withSignal, expectedFilename }) => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response('gzip-payload', {
-        status: 200,
-        headers,
-      }),
-    )
+    {
+      label: 'falls back to application/octet-stream when Content-Type header is absent',
+      headers: {},
+      withSignal: false,
+      expectedFilename: null,
+      expectedType: 'application/octet-stream',
+    },
+    {
+      label: 'falls back to application/octet-stream when Content-Type header is empty',
+      headers: { 'Content-Type': '' },
+      withSignal: false,
+      expectedFilename: null,
+      expectedType: 'application/octet-stream',
+    },
+    {
+      label: 'falls back to application/octet-stream when Content-Type header is whitespace-only',
+      headers: { 'Content-Type': '   ' },
+      withSignal: false,
+      expectedFilename: null,
+      expectedType: 'application/octet-stream',
+    },
+  ])('getBlob $label', async ({ headers, withSignal, expectedFilename, expectedType }) => {
+    const gzipBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef])
+    const res = new Response(gzipBytes, { status: 200, headers })
+    const blobSpy = vi.spyOn(res, 'blob')
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(res)
     const controller = withSignal ? new AbortController() : undefined
 
     const result = await api.getBlob('/api/admin/db-backup', controller?.signal)
@@ -230,10 +252,33 @@ describe('api', () => {
       credentials: 'include',
       signal: controller?.signal,
     })
+    expect(blobSpy).not.toHaveBeenCalled()
     expect(result.filename).toBe(expectedFilename)
-    expect(result.blob.type).toBe('application/gzip')
-    expect(result.blob.size).toBe('gzip-payload'.length)
-    expect(await result.blob.text()).toBe('gzip-payload')
+    expect(result.blob.type).toBe(expectedType)
+    expect(result.blob.size).toBe(gzipBytes.byteLength)
+    expect(new Uint8Array(await result.blob.arrayBuffer())).toEqual(gzipBytes)
+  })
+
+  it('getBlob propagates AbortError when aborted while reading response body', async () => {
+    const controller = new AbortController()
+    const abortErr = new DOMException('The operation was aborted.', 'AbortError')
+    const res = new Response(new Uint8Array([0x1f, 0x8b]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/gzip' },
+    })
+    const blobSpy = vi.spyOn(res, 'blob')
+    vi.spyOn(res, 'arrayBuffer').mockImplementation(() => {
+      controller.abort()
+      return Promise.reject(abortErr)
+    })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(res)
+
+    await expect(api.getBlob('/api/admin/db-backup', controller.signal)).rejects.toThrow(abortErr)
+    expect(fetchSpy).toHaveBeenCalledWith('/api/admin/db-backup', {
+      credentials: 'include',
+      signal: controller.signal,
+    })
+    expect(blobSpy).not.toHaveBeenCalled()
   })
 
   it.each<{
