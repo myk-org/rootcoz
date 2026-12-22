@@ -125,6 +125,13 @@ export function ciSourceLabel(requestParams?: { [key: string]: unknown }): strin
 export const PROW_JOB_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
 export const PROW_BUILD_ID_RE = /^[0-9]+$/
 
+const WHITESPACE_OR_CONTROL_RE = /[\s\p{C}]/u
+
+/** Return true when `value` contains whitespace or any Unicode control/format/other (`\p{C}`) character. */
+export function hasWhitespaceOrControl(value: string): boolean {
+  return WHITESPACE_OR_CONTROL_RE.test(value)
+}
+
 /** Sanitize an http(s) URL: strip userinfo, reject other schemes, shorthands, and control chars. */
 export function sanitizeHttpHref(raw: string | null | undefined): string | null {
   if (!raw || /[\p{Cc}\p{Cf}]/u.test(raw)) return null

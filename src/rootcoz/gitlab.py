@@ -11,20 +11,29 @@ import httpx
 
 from rootcoz import get_child_logger
 from rootcoz.attribution import AiProvenance, apply_ai_attribution
-from rootcoz.config import get_settings, is_sendable_bearer_value, normalize_gitlab_url
+from rootcoz.config import (
+    get_settings,
+    invalid_token_result,
+    is_sendable_bearer_value,
+    normalize_gitlab_url,
+)
 from rootcoz.url_utils import (
     has_whitespace_or_control,
     mask_stored_url,
+    normalize_default_port,
     strip_url_credentials,
 )
 
 logger = get_child_logger(__name__)
 
-_DEFAULT_SCHEME_PORTS: dict[str, int] = {"http": 80, "https": 443}
 
+class GitLabDeploymentCredentialRefused(ValueError):
+    """A GitLab WRITE presented the deployment's own ``GITLAB_TOKEN``.
 
-def _invalid(message: str) -> dict[str, Any]:
-    return {"valid": False, "username": "", "message": message}
+    Subclasses ``ValueError`` so refusal mapping answers 400 with ``str(exc)``
+    and ``_create_may_have_filed`` classifies it as provably not filed, while
+    allowing audit handlers to record ``outcome="denied"``.
+    """
 
 
 def is_ssl_error(exc: BaseException) -> bool:
@@ -47,7 +56,8 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
     echoes the token value.
 
     Raises:
-        ValueError: When *gitlab_token* matches the configured deployment token.
+        GitLabDeploymentCredentialRefused: When *gitlab_token* matches the
+            configured deployment token.
     """
     clean_token = (gitlab_token or "").strip()
     if not clean_token:
@@ -58,19 +68,10 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
         logger.warning(
             "Refusing to create a GitLab issue with the deployment's own GitLab token"
         )
-        raise ValueError(
+        raise GitLabDeploymentCredentialRefused(
             "Refusing to create a GitLab issue with the deployment's own GitLab token. "
             "Configure your personal GitLab token in Profile Settings."
         )
-
-
-def _normalized_port(scheme: str, port: int | None) -> int | None:
-    """Collapse default HTTP/HTTPS ports to None so implicit and explicit forms match."""
-    if port is None:
-        return None
-    if _DEFAULT_SCHEME_PORTS.get(scheme) == port:
-        return None
-    return port
 
 
 def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
@@ -105,9 +106,9 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
     try:
         base_parsed = urlsplit(base_url)
         repo_parsed = urlsplit(cleaned)
-        base_port = _normalized_port(base_parsed.scheme.lower(), base_parsed.port)
+        base_port = normalize_default_port(base_parsed.scheme.lower(), base_parsed.port)
         repo_scheme = repo_parsed.scheme.lower()
-        repo_port = _normalized_port(repo_scheme, repo_parsed.port)
+        repo_port = normalize_default_port(repo_scheme, repo_parsed.port)
     except ValueError as exc:
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}") from exc
 
@@ -245,6 +246,24 @@ async def search_gitlab_duplicates(
     return results
 
 
+def prepare_gitlab_issue_target(
+    repo_url: str, gitlab_url: str, gitlab_token: str
+) -> tuple[str, str, str]:
+    """Validate caller token and target repo, returning ``(base_url, project_path, clean_token)``.
+
+    Raises:
+        GitLabDeploymentCredentialRefused: When *gitlab_token* matches the
+            deployment's own ``GITLAB_TOKEN``.
+        ValueError: Invalid token format, GitLab URL, or repository URL.
+    """
+    clean_token = (gitlab_token or "").strip()
+    require_caller_gitlab_token(clean_token)
+    if not is_sendable_bearer_value(clean_token):
+        raise ValueError("Invalid GitLab token format")
+    base_url, project_path = parse_gitlab_repo_url(repo_url, gitlab_url)
+    return base_url, project_path, clean_token
+
+
 async def create_gitlab_issue(
     title: str,
     body: str,
@@ -265,14 +284,14 @@ async def create_gitlab_issue(
         Dict with ``url``, ``number``, and ``title`` keys.
 
     Raises:
+        GitLabDeploymentCredentialRefused: When *gitlab_token* matches the
+            deployment's own ``GITLAB_TOKEN``.
         ValueError: Invalid token format, GitLab URL, or repository URL.
         httpx.HTTPStatusError: Redirect (3xx) or non-2xx GitLab API response.
     """
-    require_caller_gitlab_token(gitlab_token)
-    if not is_sendable_bearer_value(gitlab_token):
-        raise ValueError("Invalid GitLab token format")
-
-    base_url, project_path = parse_gitlab_repo_url(repo_url, gitlab_url)
+    base_url, project_path, clean_token = prepare_gitlab_issue_target(
+        repo_url, gitlab_url, gitlab_token
+    )
     attributed_body = apply_ai_attribution(
         body, attribution or AiProvenance(ai_used=False)
     )
@@ -282,6 +301,7 @@ async def create_gitlab_issue(
         payload["labels"] = ",".join(labels)
 
     url = f"{base_url}/api/v4/projects/{quote(project_path, safe='')}/issues"
+    logger.debug("Creating GitLab issue in project %s", project_path)
     try:
         async with httpx.AsyncClient(
             verify=verify_ssl,
@@ -291,12 +311,22 @@ async def create_gitlab_issue(
             resp = await client.post(
                 url,
                 json=payload,
-                headers={"PRIVATE-TOKEN": gitlab_token},
+                headers={"PRIVATE-TOKEN": clean_token},
             )
-    except httpx.InvalidURL:
+    except httpx.InvalidURL as exc:
+        logger.warning(
+            "GitLab issue creation failed for %s: %s",
+            project_path,
+            type(exc).__name__,
+        )
         raise ValueError("GitLab URL is invalid") from None
 
     if 300 <= resp.status_code < 400:
+        logger.warning(
+            "GitLab issue creation received unexpected redirect for %s (HTTP %d)",
+            project_path,
+            resp.status_code,
+        )
         raise httpx.HTTPStatusError(
             f"GitLab API returned unexpected redirect (HTTP {resp.status_code})",
             request=resp.request,
@@ -304,6 +334,11 @@ async def create_gitlab_issue(
         )
     resp.raise_for_status()
     data = resp.json()
+    logger.info(
+        "Created GitLab issue #%s in project %s",
+        data["iid"],
+        project_path,
+    )
     return {
         "url": data["web_url"],
         "number": data["iid"],
@@ -336,22 +371,22 @@ async def probe_gitlab_token(
         base_url = normalize_gitlab_url(gitlab_url)
     except ValueError:
         logger.debug("GitLab token probe failed: invalid configured URL")
-        return _invalid("GitLab URL is invalid")
+        return invalid_token_result("GitLab URL is invalid")
     if not base_url:
         logger.debug("GitLab token probe skipped: GitLab URL is not configured")
-        return _invalid("GitLab URL is not configured")
+        return invalid_token_result("GitLab URL is not configured")
 
     clean_token = (token or "").strip()
     if not clean_token:
         logger.debug(
             "GitLab token probe skipped for %s: token not configured", base_url
         )
-        return _invalid("GitLab token is not configured")
+        return invalid_token_result("GitLab token is not configured")
     if not is_sendable_bearer_value(clean_token):
         logger.debug(
             "GitLab token probe rejected for %s: invalid token format", base_url
         )
-        return _invalid("Invalid GitLab token format")
+        return invalid_token_result("Invalid GitLab token format")
 
     url = f"{base_url}/api/v4/user"
     try:
@@ -368,12 +403,12 @@ async def probe_gitlab_token(
         logger.warning(
             "GitLab token probe failed for %s: %s", base_url, type(exc).__name__
         )
-        return _invalid("GitLab URL is invalid")
+        return invalid_token_result("GitLab URL is invalid")
     except httpx.TimeoutException as exc:
         logger.warning(
             "GitLab token probe timed out for %s: %s", base_url, type(exc).__name__
         )
-        return _invalid("GitLab API request timed out")
+        return invalid_token_result("GitLab API request timed out")
     except httpx.RequestError as exc:
         if is_ssl_error(exc):
             logger.warning(
@@ -381,7 +416,7 @@ async def probe_gitlab_token(
                 base_url,
                 type(exc).__name__,
             )
-            return _invalid(
+            return invalid_token_result(
                 "GitLab SSL certificate verification failed — check GitLab SSL verify setting"
             )
         logger.warning(
@@ -389,7 +424,7 @@ async def probe_gitlab_token(
             base_url,
             type(exc).__name__,
         )
-        return _invalid("Could not reach GitLab API")
+        return invalid_token_result("Could not reach GitLab API")
 
     if 300 <= resp.status_code < 400:
         logger.warning(
@@ -397,7 +432,7 @@ async def probe_gitlab_token(
             base_url,
             resp.status_code,
         )
-        return _invalid(
+        return invalid_token_result(
             f"GitLab API returned unexpected redirect (HTTP {resp.status_code}) — check GitLab URL"
         )
     if resp.status_code in (401, 403):
@@ -406,14 +441,14 @@ async def probe_gitlab_token(
             base_url,
             resp.status_code,
         )
-        return _invalid(f"Invalid token (HTTP {resp.status_code})")
+        return invalid_token_result(f"Invalid token (HTTP {resp.status_code})")
     if resp.status_code != 200:
         logger.warning(
             "GitLab token probe failed for %s (HTTP %d)",
             base_url,
             resp.status_code,
         )
-        return _invalid(f"GitLab API returned HTTP {resp.status_code}")
+        return invalid_token_result(f"GitLab API returned HTTP {resp.status_code}")
 
     try:
         data = resp.json()
@@ -424,14 +459,14 @@ async def probe_gitlab_token(
             resp.status_code,
             type(exc).__name__,
         )
-        return _invalid("GitLab API returned an unexpected response")
+        return invalid_token_result("GitLab API returned an unexpected response")
     if not isinstance(data, dict):
         logger.warning(
             "GitLab token probe received non-object JSON from %s (HTTP %d)",
             base_url,
             resp.status_code,
         )
-        return _invalid("GitLab API returned an unexpected response")
+        return invalid_token_result("GitLab API returned an unexpected response")
 
     raw_username = data.get("username")
     username = raw_username.strip() if isinstance(raw_username, str) else ""
@@ -441,7 +476,7 @@ async def probe_gitlab_token(
             base_url,
             resp.status_code,
         )
-        return _invalid("GitLab API returned an unexpected response")
+        return invalid_token_result("GitLab API returned an unexpected response")
 
     return {
         "valid": True,

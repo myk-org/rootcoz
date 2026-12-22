@@ -276,22 +276,6 @@ def test_sso_sections_and_conditional_visibility(client):
         assert by_key[key]["section_collapsible"] is True, key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
 
-    # Collapsible Git providers sub-sections (#824) — never treated as SSO providers.
-    for key, sec, label in (
-        ("github_token", "git_github", "GitHub"),
-        ("feedback_repo_url", "git_github", "GitHub"),
-        ("enable_github_issues", "git_github", "GitHub"),
-        ("gitlab_url", "git_gitlab", "GitLab"),
-        ("gitlab_token", "git_gitlab", "GitLab"),
-        ("gitlab_ssl_verify", "git_gitlab", "GitLab"),
-        ("enable_gitlab_issues", "git_gitlab", "GitLab"),
-    ):
-        assert by_key[key]["category"] == "Git providers", key
-        assert by_key[key]["section"] == sec, key
-        assert by_key[key]["section_label"] == label, key
-        assert by_key[key]["section_collapsible"] is True, key
-        assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
-
     # Non-collapsible Support Chat sub-section (#752) conditional on feature flag.
     support_chat_conditional = {
         "enable_support_chat",

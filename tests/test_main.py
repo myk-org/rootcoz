@@ -4674,6 +4674,7 @@ class TestCreateIssueEndpoints:
                 assert response.status_code == expected_status
                 detail = response.json()["detail"]
                 assert detail
+                assert "not filed" in detail
                 assert "evil.example" not in detail
 
         events = (await storage.list_audit_events(action="issue.create"))["events"]
@@ -4691,7 +4692,10 @@ class TestCreateIssueEndpoints:
         """Caller token matching deployment GITLAB_TOKEN is refused (400), makes no HTTP call, never echoes token, and audits."""
         from uuid import uuid4
 
-        from rootcoz.gitlab import create_gitlab_issue
+        from rootcoz.gitlab import (
+            GitLabDeploymentCredentialRefused,
+            create_gitlab_issue,
+        )
 
         job_id = str(uuid4())
         await storage.save_result(
@@ -4716,7 +4720,7 @@ class TestCreateIssueEndpoints:
                 PUBLIC_BASE_URL="https://rootcoz.example.com",
             ),
         ):
-            with pytest.raises(ValueError) as direct_exc:
+            with pytest.raises(GitLabDeploymentCredentialRefused) as direct_exc:
                 await create_gitlab_issue(
                     title="Bug",
                     body="Details",
@@ -4752,7 +4756,7 @@ class TestCreateIssueEndpoints:
         events = (await storage.list_audit_events(action="issue.create"))["events"]
         matching = [e for e in events if e["target_id"] == job_id]
         assert len(matching) == 1
-        assert matching[0]["outcome"] == "failure"
+        assert matching[0]["outcome"] == "denied"
         assert matching[0]["details"].get("tracker") == "gitlab"
 
     @pytest.mark.asyncio
@@ -4810,7 +4814,7 @@ class TestCreateIssueEndpoints:
             )
 
         assert response.status_code == 502, response.text
-        assert response.json()["detail"]
+        assert "not filed" in response.json()["detail"]
         assert len(deleted_ids) == 1
         assert await storage.get_issue_attachment(deleted_ids[0]) is None
 
@@ -14898,6 +14902,236 @@ class TestIntegrationConnectionEndpoints:
             parse_gitlab_repo_url(repo_url, gitlab_url)
         if secret_sentinel:
             assert secret_sentinel not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("raw_token", "expected_headers"),
+        [
+            (
+                "  $$GLTOKEN_dup_search$$  ",  # pragma: allowlist secret  # gitleaks:allow
+                {
+                    "PRIVATE-TOKEN": "$$GLTOKEN_dup_search$$"  # pragma: allowlist secret  # gitleaks:allow
+                },
+            ),
+            ("", {}),
+        ],
+    )
+    async def test_search_gitlab_duplicates_maps_results_and_strips_token(
+        self, raw_token: str, expected_headers: dict[str, str]
+    ) -> None:
+        from rootcoz.gitlab import search_gitlab_duplicates
+
+        req = httpx.Request(
+            "GET",
+            "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fproj/issues",
+        )
+        payload: list[Any] = [
+            {
+                "iid": i,
+                "title": f"Issue {i}",
+                "web_url": f"https://gitlab.example.com/group/sub/proj/-/issues/{i}",
+                "state": "opened" if i % 2 else "closed",
+            }
+            for i in range(1, 7)
+        ]
+        payload.insert(1, "non-dict-ignored")
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(200, json=payload, request=req)
+
+        with patch(
+            "rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client
+        ) as client_cls:
+            results = await search_gitlab_duplicates(
+                "  login failure  ",
+                "https://gitlab.example.com/group/sub/proj.git",
+                "https://gitlab.example.com",
+                raw_token,
+                verify_ssl=False,
+            )
+
+        client_cls.assert_called_once_with(
+            verify=False, timeout=10.0, follow_redirects=False
+        )
+        fake_client.get.assert_awaited_once_with(
+            "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fproj/issues",
+            params={"search": "login failure", "per_page": 5},
+            headers=expected_headers,
+        )
+        assert results == [
+            {
+                "number": 1,
+                "title": "Issue 1",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/1",
+                "status": "opened",
+            },
+            {
+                "number": 2,
+                "title": "Issue 2",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/2",
+                "status": "closed",
+            },
+            {
+                "number": 3,
+                "title": "Issue 3",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/3",
+                "status": "opened",
+            },
+            {
+                "number": 4,
+                "title": "Issue 4",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/4",
+                "status": "closed",
+            },
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("title", "repo_url", "gitlab_url", "token"),
+        [
+            ("   ", "https://gitlab.example.com/g/p", "https://gitlab.example.com", ""),
+            ("Bug", "https://other.example.com/g/p", "https://gitlab.example.com", ""),
+            ("Bug", "https://gitlab.example.com/g/p", "", ""),
+            (
+                "Bug",
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+                "bad\ntoken",
+            ),
+        ],
+    )
+    async def test_search_gitlab_duplicates_short_circuits_without_http(
+        self, title: str, repo_url: str, gitlab_url: str, token: str
+    ) -> None:
+        from rootcoz.gitlab import search_gitlab_duplicates
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient") as client_cls:
+            results = await search_gitlab_duplicates(title, repo_url, gitlab_url, token)
+
+        assert results == []
+        client_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outcome",
+        ["non_200", "invalid_json", "non_list_json", "request_error"],
+    )
+    async def test_search_gitlab_duplicates_swallows_errors(self, outcome: str) -> None:
+        from rootcoz.gitlab import search_gitlab_duplicates
+
+        req = httpx.Request(
+            "GET",
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        if outcome == "non_200":
+            fake_client.get.return_value = httpx.Response(500, text="err", request=req)
+        elif outcome == "invalid_json":
+            fake_client.get.return_value = httpx.Response(
+                200, content=b"not-json", request=req
+            )
+        elif outcome == "non_list_json":
+            fake_client.get.return_value = httpx.Response(
+                200, json={"error": "unexpected"}, request=req
+            )
+        else:
+            fake_client.get.side_effect = httpx.ConnectError("down", request=req)
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            results = await search_gitlab_duplicates(
+                "failure title",
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+            )
+
+        assert results == []
+
+    @pytest.mark.asyncio
+    async def test_create_gitlab_issue_strips_token_whitespace(self) -> None:
+        from rootcoz.gitlab import create_gitlab_issue
+
+        req = httpx.Request(
+            "POST",
+            "https://gitlab.example.com/api/v4/projects/group%2Fproj/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            201,
+            json={
+                "iid": 42,
+                "title": "Bug",
+                "web_url": "https://gitlab.example.com/group/proj/-/issues/42",
+            },
+            request=req,
+        )
+        raw_token = (
+            "  $$GLTOKEN_padded123$$  "  # pragma: allowlist secret  # gitleaks:allow
+        )
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            created = await create_gitlab_issue(
+                title="Bug",
+                body="Details",
+                repo_url="https://gitlab.example.com/group/proj",
+                gitlab_url="https://gitlab.example.com",
+                gitlab_token=raw_token,
+            )
+
+        assert created["number"] == 42
+        sent_headers = fake_client.post.call_args.kwargs["headers"]
+        assert sent_headers["PRIVATE-TOKEN"] == raw_token.strip()
+
+    @pytest.mark.parametrize(
+        "exc_kind",
+        ["redirect", "ssl", "connect_error"],
+    )
+    def test_gitlab_issue_refusal_marks_not_filed(self, exc_kind: str) -> None:
+        import ssl
+
+        from rootcoz.main import _gitlab_issue_refusal
+
+        req = httpx.Request(
+            "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
+        )
+        if exc_kind == "redirect":
+            resp = httpx.Response(
+                302, headers={"location": "https://other"}, request=req
+            )
+            exc: Exception = httpx.HTTPStatusError(
+                "redirect", request=req, response=resp
+            )
+        elif exc_kind == "ssl":
+            exc = httpx.ConnectError("tls failed", request=req)
+            exc.__cause__ = ssl.SSLCertVerificationError("self-signed")
+        else:
+            exc = httpx.ConnectError("refused", request=req)
+
+        refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        assert refusal.status_code == 502
+        assert "so your bug report was not filed" in refusal.detail
+
+    def test_gitlab_issue_refusal_post_send_ssl_drop_warns_may_have_filed(
+        self,
+    ) -> None:
+        import ssl
+
+        from rootcoz.main import _gitlab_issue_refusal
+
+        req = httpx.Request(
+            "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
+        )
+        exc = httpx.ReadError("eof", request=req)
+        exc.__cause__ = ssl.SSLEOFError("eof")
+
+        refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        assert refusal.status_code == 502
+        assert "not filed" not in refusal.detail
+        assert "dropped the connection" in refusal.detail
+        assert "may have been filed" in refusal.detail
 
     def test_greenwave_basic_mode_authenticated_request(self, test_client) -> None:
         """A non-bearer mode: the basic strategy authenticates the probe."""

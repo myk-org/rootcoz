@@ -239,7 +239,16 @@ def is_safe_navigation_url(url: str, *, allow_loopback_http: bool = False) -> bo
 
 #: Default port per scheme, so ``https://host`` and ``https://host:443`` are one
 #: origin while ``https://host:444`` is not.
-_DEFAULT_PORTS = {"http": 80, "https": 443}
+DEFAULT_SCHEME_PORTS: dict[str, int] = {"http": 80, "https": 443}
+
+
+def normalize_default_port(scheme: str, port: int | None) -> int | None:
+    """Collapse a scheme's default port to ``None`` so implicit and explicit forms match."""
+    return (
+        None
+        if port is None or DEFAULT_SCHEME_PORTS.get(scheme.lower()) == port
+        else port
+    )
 
 
 def origin_of(url: str) -> tuple[str, str, int] | None:
@@ -266,9 +275,14 @@ def origin_of(url: str) -> tuple[str, str, int] | None:
     except ValueError:  # Malformed authority, e.g. an unmatched IPv6 bracket.
         return None
     scheme = parsed.scheme.lower()
-    if scheme not in _DEFAULT_PORTS or not parsed.hostname:
+    if scheme not in DEFAULT_SCHEME_PORTS or not parsed.hostname:
         return None
-    return scheme, parsed.hostname, _DEFAULT_PORTS[scheme] if port is None else port
+    normalized = normalize_default_port(scheme, port)
+    return (
+        scheme,
+        parsed.hostname,
+        DEFAULT_SCHEME_PORTS[scheme] if normalized is None else normalized,
+    )
 
 
 def is_same_origin(source: str, base: str) -> bool:

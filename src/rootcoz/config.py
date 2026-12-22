@@ -380,6 +380,11 @@ def invalid_bearer_token_error(key: str, value: str) -> str | None:
     )
 
 
+def invalid_token_result(message: str) -> dict[str, Any]:
+    """Build a standardized invalid-token validation response."""
+    return {"valid": False, "username": "", "message": message}
+
+
 def greenwave_token_shape_error(settings: Settings, mode: str) -> str | None:
     """Why a configured bearer token cannot be sent, or ``None`` when it can.
 

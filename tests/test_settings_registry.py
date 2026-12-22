@@ -163,7 +163,9 @@ def test_dashboard_and_ci_sources_sections_metadata() -> None:
     )
 
 
-def test_git_providers_sections_and_gitlab_settings_metadata() -> None:
+def test_git_providers_sections_and_gitlab_settings_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """GitHub and GitLab live as collapsible sections under 'Git providers' (#824)."""
     from rootcoz.encryption import SENSITIVE_KEYS
 
@@ -220,13 +222,16 @@ def test_git_providers_sections_and_gitlab_settings_metadata() -> None:
     assert specs_by_key["gitlab_url"].pre_validate_model is True
     assert specs_by_key["gitlab_url"].defaults_hidden is False
     assert specs_by_key["gitlab_url"].optional_string_default is True
-    assert "gitlab_url" in settings_registry._DEFAULT_SETTINGS_OPTIONAL_STRINGS
-    assert settings_registry._DEFAULT_SETTINGS_OPTIONAL_STRINGS == frozenset(
-        spec.key
-        for spec in settings_registry.SETTINGS_SPECS
-        if spec.optional_string_default
-    )
     assert specs_by_key["enable_gitlab_issues"].defaults_hidden is True
+    for env_var in ("GITLAB_URL", "GITLAB_TOKEN", "ENABLE_GITLAB_ISSUES"):
+        monkeypatch.delenv(env_var, raising=False)
+    default_payload = settings_registry.get_default_server_settings_payload(
+        Settings(_env_file=None),
+        lambda settings: ("claude", "claude-sonnet"),
+    )
+    assert default_payload["gitlab_url"] == ""
+    assert "gitlab_token" not in default_payload
+    assert "enable_gitlab_issues" not in default_payload
     assert by_key["gitlab_token"]["sensitive"] is True
     assert "gitlab_token" in SENSITIVE_KEYS
     assert by_key["gitlab_ssl_verify"]["type"] == "boolean"

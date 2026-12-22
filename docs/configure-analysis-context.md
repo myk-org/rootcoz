@@ -45,7 +45,7 @@ This clones the tests repository plus both extra repositories into the analysis 
    | Source | Field | Notes |
    | --- | --- | --- |
    | Per submission | `tests_repo_token` on the request | Encrypted at rest with the rest of the job parameters |
-   | Server default | `tests_repo_token` in the `GitHub` server settings category | A database override wins over the environment variable |
+   | Server default | `tests_repo_token` in the `Repos & workspace` tab in Server Settings | A database override wins over the environment variable |
 
    Additional repositories use their own per-repository token, set in the request, not in `.rootcoz/settings.json`.
 

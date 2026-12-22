@@ -155,7 +155,7 @@ from rootcoz.config import (
     get_settings,
     greenwave_method_missing_fields,
     greenwave_scheme_error,
-    is_sendable_bearer_value,
+    invalid_token_result,
     jira_availability,
     jira_unavailable_reason,
     normalize_greenwave_auth_mode,
@@ -263,11 +263,12 @@ from rootcoz.github_issues import (
     run_repo_urls,
 )
 from rootcoz.gitlab import (
+    GitLabDeploymentCredentialRefused,
     create_gitlab_issue,
     is_ssl_error,
     parse_gitlab_repo_url,
+    prepare_gitlab_issue_target,
     probe_gitlab_token,
-    require_caller_gitlab_token,
     search_gitlab_duplicates,
 )
 from rootcoz.health_monitor import run_health_monitor
@@ -14670,10 +14671,10 @@ async def _create_issue_from_text(
                 ),
             )
     elif gitlab:
-        tests_repo_url = (
-            gitlab_repo_url
-            or (gitlab_repo_resolver() if gitlab_repo_resolver is not None else "")
-            or _resolve_gitlab_repo_url(settings)
+        tests_repo_url = gitlab_repo_url or (
+            gitlab_repo_resolver()
+            if gitlab_repo_resolver is not None
+            else _resolve_gitlab_repo_url(settings)
         )
         if not tests_repo_url:
             raise HTTPException(
@@ -14819,11 +14820,9 @@ async def _create_issue_from_text(
         if github:
             parse_github_repo_url(tests_repo_url)
         elif gitlab:
-            clean_gl_token = gitlab_token.strip()
-            require_caller_gitlab_token(clean_gl_token)
-            if not is_sendable_bearer_value(clean_gl_token):
-                raise ValueError("Invalid GitLab token format")
-            parse_gitlab_repo_url(tests_repo_url, settings.gitlab_url)
+            prepare_gitlab_issue_target(
+                tests_repo_url, settings.gitlab_url, gitlab_token
+            )
         else:
             jira_conn = resolve_jira_connection(effective_jira_settings)
             require_caller_connection(jira_conn)
@@ -15083,6 +15082,9 @@ async def _create_git_report_issue(
             job_id=job_id,
         )
     except HTTPException as exc:
+        is_deployment_denial = isinstance(
+            exc.__cause__, GitLabDeploymentCredentialRefused
+        )
         ref_details: dict[str, Any] = {
             "tracker": tracker,
             **_attachment_refusal_audit_details(body.attachments),
@@ -15093,6 +15095,7 @@ async def _create_git_report_issue(
         await _record_refused_attempt(
             action="issue.create",
             request=request,
+            denied=is_deployment_denial,
             exc=exc,
             message=refusal_msg,
             target_type="job",
@@ -18969,10 +18972,7 @@ async def validate_token(
     """
     token = body.token.strip()
     if not token:
-        return {"valid": False, "username": "", "message": "Token is required"}
-
-    def _invalid(msg: str) -> dict[str, Any]:
-        return {"valid": False, "username": "", "message": msg}
+        return invalid_token_result("Token is required")
 
     def _status_message(status_code: int) -> str:
         if status_code in (401, 403):
@@ -18993,16 +18993,18 @@ async def validate_token(
                 try:
                     data = resp.json()
                 except ValueError, json.JSONDecodeError:
-                    return _invalid("Tracker API returned an unexpected response")
+                    return invalid_token_result(
+                        "Tracker API returned an unexpected response"
+                    )
                 return {
                     "valid": True,
                     "username": data.get("login", ""),
                     "message": f"Authenticated as {data.get('login', 'unknown')}",
                 }
         except httpx.HTTPStatusError as exc:
-            return _invalid(_status_message(exc.response.status_code))
+            return invalid_token_result(_status_message(exc.response.status_code))
         except httpx.RequestError:
-            return _invalid("Could not reach GitHub API")
+            return invalid_token_result("Could not reach GitHub API")
 
     elif body.token_type == "gitlab":
         return await probe_gitlab_token(
@@ -19041,15 +19043,15 @@ async def validate_token(
             try:
                 connection = await complete_jira_connection(connection)
             except JiraOAuthMintError as exc:
-                return _invalid(f"Jira connection failed: {exc}")
+                return invalid_token_result(f"Jira connection failed: {exc}")
             if not connection.api_base:
-                return _invalid(jira_api_base_unresolved_message())
+                return invalid_token_result(jira_api_base_unresolved_message())
         elif is_atst_token:
             # No minting — the ATST token is already an access token; only
             # the cloud ID may still need resolving from the site URL.
             connection = await complete_jira_connection(connection)
             if not connection.api_base:
-                return _invalid(jira_api_base_unresolved_message())
+                return invalid_token_result(jira_api_base_unresolved_message())
         elif not connection.api_base:
             # One text per state, whatever shape the submitted token has: this
             # endpoint sees a token, not the deployment, so it cannot know
@@ -19062,7 +19064,7 @@ async def validate_token(
                 bool(email),
                 kind or "none",
             )
-            return _invalid(jira_api_base_unresolved_message())
+            return invalid_token_result(jira_api_base_unresolved_message())
         # OAuth 2.0 credentials carry read:jira-work only — /myself needs
         # read:jira-users and 401s — so SA connections probe project
         # visibility instead of the current-user endpoint. ATST scoped
@@ -19086,10 +19088,14 @@ async def validate_token(
                 try:
                     data = resp.json()
                 except ValueError, json.JSONDecodeError:
-                    return _invalid("Tracker API returned an unexpected response")
+                    return invalid_token_result(
+                        "Tracker API returned an unexpected response"
+                    )
                 if connection.mode == "sa":
                     if not isinstance(data, list):
-                        return _invalid("Tracker API returned an unexpected response")
+                        return invalid_token_result(
+                            "Tracker API returned an unexpected response"
+                        )
                     return {
                         "valid": True,
                         "username": "service account",
@@ -19097,7 +19103,9 @@ async def validate_token(
                     }
                 if connection.mode == "atst":
                     if not isinstance(data, list):
-                        return _invalid("Tracker API returned an unexpected response")
+                        return invalid_token_result(
+                            "Tracker API returned an unexpected response"
+                        )
                     return {
                         "valid": True,
                         "username": "service account",
@@ -19110,9 +19118,9 @@ async def validate_token(
                     "message": f"Authenticated as {display}",
                 }
         except httpx.HTTPStatusError as exc:
-            return _invalid(_status_message(exc.response.status_code))
+            return invalid_token_result(_status_message(exc.response.status_code))
         except httpx.RequestError:
-            return _invalid("Could not reach Jira API")
+            return invalid_token_result("Could not reach Jira API")
 
 
 def _sanitize_sidecar_placeholder(value: str) -> str:
@@ -27994,7 +28002,8 @@ def _gitlab_issue_refusal(
                 status_code=502,
                 detail=(
                     f"GitLab API returned unexpected redirect "
-                    f"(HTTP {response.status_code}) — check GitLab URL in Server Settings."
+                    f"(HTTP {response.status_code}), so your {subject} was not filed — "
+                    "check GitLab URL in Server Settings."
                 ),
             )
         if response.status_code == 429:
@@ -28037,24 +28046,27 @@ def _gitlab_issue_refusal(
         return HTTPException(
             status_code=502, detail=f"GitLab API error: {response.status_code}"
         )
-    if is_ssl_error(exc):
-        logger.warning(
-            "GitLab SSL verification failed during issue creation: %s",
-            type(exc).__name__,
-        )
-        return HTTPException(
-            status_code=502,
-            detail=(
-                "GitLab SSL certificate verification failed — check "
-                "GitLab SSL verify setting in Server Settings."
-            ),
-        )
     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        if is_ssl_error(exc):
+            logger.warning(
+                "GitLab SSL verification failed during issue creation: %s",
+                type(exc).__name__,
+            )
+            return HTTPException(
+                status_code=502,
+                detail=(
+                    f"GitLab SSL certificate verification failed, so your {subject} was "
+                    "not filed — check GitLab SSL verify setting in Server Settings."
+                ),
+            )
         logger.warning(
             "GitLab API failed the issue creation: %s",
             type(exc).__name__,
         )
-        return HTTPException(status_code=502, detail="GitLab API unreachable.")
+        return HTTPException(
+            status_code=502,
+            detail=f"GitLab API unreachable, so your {subject} was not filed.",
+        )
     if isinstance(exc, httpx.TimeoutException):
         logger.warning(
             "GitLab timed out during the issue creation: %s",

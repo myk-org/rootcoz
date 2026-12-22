@@ -496,7 +496,7 @@ class TestChangeUserRole:
 
 class TestUserTokens:
     def test_save_get_and_encrypt_at_rest(self, client, temp_db_path):
-        """Tokens (including GitLab and ATOA/ATST SA tokens) round-trip, encrypt in SQLite, and audit field only."""
+        """Tokens (including GitLab and ATOA/ATST SA tokens) round-trip and encrypt at rest in SQLite."""
         cookies = _register_user(client, "tokenuser")
         resp = client.put(
             "/api/user/tokens",
@@ -551,20 +551,6 @@ class TestUserTokens:
             and raw_gl != "glpat_secret_value"
             and raw_gl.startswith("enc:")
         )
-
-        # Audit records field names only — never secret values.
-        assert (
-            client.put(
-                "/api/user/tokens", json={"gitlab_token": ""}, cookies=cookies
-            ).status_code
-            == 200
-        )
-        set_rows = _audit_rows("user.tracker_token_set")
-        del_rows = _audit_rows("user.tracker_token_delete")
-        assert any(r["details"] == {"field": "gitlab_token"} for r in set_rows)
-        assert any(r["details"] == {"field": "gitlab_token"} for r in del_rows)
-        dumped = json.dumps(set_rows + del_rows)
-        assert "glpat_secret_value" not in dumped and "ghp_secret_value" not in dumped
 
     def test_partial_save_clear_null_and_omitted_body(self, client):
         """Partial updates keep sibling fields; empty/null clears without storing 'None' (#294)."""

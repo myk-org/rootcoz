@@ -400,7 +400,7 @@ describe('ReportsPage filters', () => {
     expect(within(emptyRow).getByText('—')).toBeInTheDocument()
   })
 
-  it('renders GitLab Issues count and distinct badge styling in the Issues Created report', async () => {
+  it('renders GitLab Issues count, issue-type labels, and links in the Issues Created report', async () => {
     const fallback = apiGet.getMockImplementation()!
     apiGet.mockImplementation((path: string) => {
       if (path.startsWith('/api/reports/issues-created')) {
@@ -457,13 +457,9 @@ describe('ReportsPage filters', () => {
     expect(within(screen.getByText('GitHub Issues').parentElement!).getByText('1')).toBeInTheDocument()
     expect(within(screen.getByText('Jira Tickets').parentElement!).getByText('1')).toBeInTheDocument()
 
-    const ghBadge = screen.getByText('GitHub Issue')
-    const glBadge = screen.getByText('GitLab Issue')
-    const jiraBadge = screen.getByText('Jira Bug')
-
-    expect(ghBadge).toBeInTheDocument()
-    expect(glBadge).toBeInTheDocument()
-    expect(jiraBadge).toBeInTheDocument()
+    expect(screen.getByText('GitHub Issue')).toBeInTheDocument()
+    expect(screen.getByText('GitLab Issue')).toBeInTheDocument()
+    expect(screen.getByText('Jira Bug')).toBeInTheDocument()
 
     expect(screen.getByRole('link', { name: 'GH flaky test' })).toHaveAttribute(
       'href',
@@ -477,10 +473,6 @@ describe('ReportsPage filters', () => {
       'href',
       'https://jira.example.com/browse/PROJ-123',
     )
-
-    expect(glBadge.className).not.toBe(jiraBadge.className)
-    expect(glBadge.className).not.toBe(ghBadge.className)
-    expect(ghBadge.className).not.toBe(jiraBadge.className)
   })
 
   it('defaults GitLab Issues count to 0 when gitlab_total is omitted', async () => {

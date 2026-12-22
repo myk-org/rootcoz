@@ -1,4 +1,4 @@
-import { repoNameFromUrl } from '@/lib/utils'
+import { hasWhitespaceOrControl, repoNameFromUrl } from '@/lib/utils'
 
 export interface RepoEntry {
   name?: string
@@ -21,16 +21,23 @@ export interface RepoOption {
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i
 const SUPPORTED_GIT_SCHEMES = new Set(['http:', 'https:', 'git:'])
+// Match dot segments (including percent-encoded %2e) before WHATWG URL collapses them.
+const RAW_DOT_SEGMENT_RE = /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i
 
-const WHITESPACE_OR_CONTROL_RE = /\s|\p{C}/u
-
-function hasWhitespaceOrControl(value: string): boolean {
-  return WHITESPACE_OR_CONTROL_RE.test(value)
+function hasUnsafeRawPath(rawUrl: string): boolean {
+  const headEnd = rawUrl.search(/[?#]/)
+  const head = headEnd === -1 ? rawUrl : rawUrl.slice(0, headEnd)
+  const schemeEnd = head.indexOf('://')
+  if (schemeEnd === -1) return true
+  const pathOffset = head.slice(schemeEnd + 3).search(/[/\\]/)
+  if (pathOffset === -1) return false
+  const rawPath = head.slice(schemeEnd + 3 + pathOffset)
+  return rawPath.includes('\\') || RAW_DOT_SEGMENT_RE.test(rawPath)
 }
 
 function parseGitRepoUrl(url: string): URL | null {
   const trimmed = url.trim()
-  if (!trimmed || hasWhitespaceOrControl(trimmed)) return null
+  if (!trimmed || hasWhitespaceOrControl(trimmed) || hasUnsafeRawPath(trimmed)) return null
   try {
     const parsed = new URL(trimmed)
     if (!SUPPORTED_GIT_SCHEMES.has(parsed.protocol) || !parsed.hostname) return null
@@ -78,7 +85,7 @@ export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
   const rawBase = (gitlabUrl ?? '').trim()
   let relPath: string
   if (rawBase) {
-    if (hasWhitespaceOrControl(rawBase)) return false
+    if (hasWhitespaceOrControl(rawBase) || hasUnsafeRawPath(rawBase)) return false
     let base: URL
     try {
       base = new URL(rawBase)
