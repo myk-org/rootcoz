@@ -12398,10 +12398,11 @@ async def _preview_git_issue(
     body: PreviewIssueRequest,
     request: Request,
     settings: Settings,
+    *,
+    authorize: Callable[[], None],
 ) -> dict[str, Any]:
     """Shared preview handler for GitHub and GitLab issue drafts."""
-    _require_reviewer(request)
-    _check_allow_list(request)
+    authorize()
     logger.debug(
         "POST /results/%s/preview-%s-issue: test_name=%s",
         job_id,
@@ -12509,7 +12510,14 @@ async def preview_github_issue(
     _: None = Depends(_bind_job_id),
 ) -> dict[str, Any]:
     """Generate preview content for a GitHub issue from a failure analysis."""
-    return await _preview_git_issue("github", job_id, body, request, settings)
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _preview_git_issue(
+        "github", job_id, body, request, settings, authorize=_authorize
+    )
 
 
 @app.post("/results/{job_id}/preview-gitlab-issue", operation_id="previewGitlabIssue")
@@ -12521,7 +12529,14 @@ async def preview_gitlab_issue(
     _: None = Depends(_bind_job_id),
 ) -> dict[str, Any]:
     """Generate preview content for a GitLab issue from a failure analysis."""
-    return await _preview_git_issue("gitlab", job_id, body, request, settings)
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _preview_git_issue(
+        "gitlab", job_id, body, request, settings, authorize=_authorize
+    )
 
 
 @app.post("/results/{job_id}/preview-jira-bug", operation_id="previewJiraBug")
@@ -15013,6 +15028,8 @@ async def _create_git_report_issue(
     body: CreateIssueRequest,
     request: Request,
     settings: Settings,
+    *,
+    authorize: Callable[[], None],
 ) -> dict[str, Any]:
     """Shared report issue creation handler for GitHub and GitLab."""
     label = _TRACKER_LABELS[tracker]
@@ -15024,8 +15041,7 @@ async def _create_git_report_issue(
         else f"User '{username}' was refused a {label} issue"
     )
     try:
-        _require_reviewer(request)
-        _check_allow_list(request)
+        authorize()
         logger.debug(
             "POST /results/%s/create-%s-issue: test_name=%s",
             safe_job or "<invalid>",
@@ -15133,7 +15149,14 @@ async def create_github_issue_endpoint(
     _: None = Depends(_bind_job_id),
 ) -> dict[str, Any]:
     """Create a GitHub issue from a failure analysis."""
-    return await _create_git_report_issue("github", job_id, body, request, settings)
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _create_git_report_issue(
+        "github", job_id, body, request, settings, authorize=_authorize
+    )
 
 
 @app.post(
@@ -15149,7 +15172,14 @@ async def create_gitlab_issue_endpoint(
     _: None = Depends(_bind_job_id),
 ) -> dict[str, Any]:
     """Create a GitLab issue from a failure analysis."""
-    return await _create_git_report_issue("gitlab", job_id, body, request, settings)
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _create_git_report_issue(
+        "gitlab", job_id, body, request, settings, authorize=_authorize
+    )
 
 
 @app.post(
