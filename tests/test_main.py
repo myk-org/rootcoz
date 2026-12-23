@@ -81,17 +81,16 @@ def _patch_preflight():
 
 
 @contextmanager
-def _with_github_issue_config():
+def _with_github_issue_config(**extra_env: str):
     """Temporarily enable GitHub issue creation settings for tests."""
     from rootcoz.config import clear_settings_cache
 
-    with patch.dict(
-        os.environ,
-        {
-            "TESTS_REPO_URL": "https://github.com/org/repo",
-            "GITHUB_TOKEN": "ghp_test",  # pragma: allowlist secret
-        },
-    ):
+    env = {
+        "TESTS_REPO_URL": "https://github.com/org/repo",
+        "GITHUB_TOKEN": "ghp_test",  # pragma: allowlist secret
+        **extra_env,
+    }
+    with patch.dict(os.environ, env):
         clear_settings_cache()
         try:
             yield
@@ -5033,6 +5032,194 @@ class TestCreateIssueEndpoints:
                 assert preview_resp.status_code == 200, preview_resp.text
                 assert preview_resp.json()["similar_issues"] == []
                 mock_dup_search.assert_not_awaited()
+            elif override_url and not expected.startswith(
+                "https://gitlab.example.com/"
+            ):
+                preview_resp = test_client.post(
+                    f"/results/{job_id}/preview-gitlab-issue",
+                    json={
+                        "test_name": "test_login_success",
+                        "gitlab_repo_url": override_url,
+                    },
+                    headers=headers,
+                )
+                assert preview_resp.status_code == 400, preview_resp.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("job_repo", "additional_repos", "server_repo", "override_url", "expected"),
+        [
+            pytest.param(
+                "https://github.com/org/job-repo",
+                [],
+                "https://github.com/org/server-default",
+                "https://github.com/org/explicit-repo",
+                "https://github.com/org/explicit-repo",
+                id="explicit-github-override-wins",
+            ),
+            pytest.param(
+                "https://github.com/org/job-repo:main",
+                [{"name": "extra", "url": "https://github.com/org/extra-repo"}],
+                "https://github.com/org/server-default",
+                "",
+                "https://github.com/org/job-repo",
+                id="job-tests-repo-url-beats-additional-and-server",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/group/project",
+                [
+                    {
+                        "name": "gl-extra",
+                        "url": "https://gitlab.example.com/group/other",
+                    },
+                    {"name": "gh-extra", "url": "https://github.com/org/extra-repo"},
+                ],
+                "https://github.com/org/server-default",
+                "",
+                "https://github.com/org/extra-repo",
+                id="gitlab-job-picks-github-additional-repo",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/group/project",
+                [],
+                "https://github.com/org/server-default",
+                "",
+                "https://github.com/org/server-default",
+                id="gitlab-job-falls-back-to-github-server-default",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/group/project",
+                [
+                    {
+                        "name": "gl-extra",
+                        "url": "https://gitlab.example.com/group/other",
+                    }
+                ],
+                "https://gitlab.example.com/group/server-default",
+                "",
+                "",
+                id="no-github-candidate-returns-empty",
+            ),
+            pytest.param(
+                "https://github.com/org/job-repo",
+                [],
+                "https://github.com/org/server-default",
+                "https://gitlab.example.com/group/non-github",
+                "https://gitlab.example.com/group/non-github",
+                id="explicit-non-github-override-rejected",
+            ),
+            pytest.param(
+                "https://github.com/org/job-repo",
+                [],
+                "https://github.com/org/server-default",
+                "not-a-valid-url",
+                "not-a-valid-url",
+                id="explicit-malformed-override-rejected",
+            ),
+        ],
+    )
+    async def test_github_repo_url_resolution_and_endpoints(
+        self,
+        test_client,
+        job_repo: str,
+        additional_repos: list[dict[str, str]],
+        server_repo: str,
+        override_url: str,
+        expected: str,
+    ):
+        """GitHub preview/create honor explicit override -> job repo -> additional repos -> server default."""
+        from uuid import uuid4
+
+        from rootcoz.config import get_settings
+        from rootcoz.main import _resolve_github_repo_url
+
+        job_id = str(uuid4())
+        result_data = {
+            **_single_failure_result("test_login_success"),
+            "request_params": {
+                "tests_repo_url": job_repo,
+                "additional_repos": additional_repos,
+            },
+        }
+        await storage.save_result(job_id, "http://jenkins", "completed", result_data)
+        headers = await _tracker_user(
+            f"gh-resolve-{uuid4().hex[:8]}",
+            github_token="ghp_resolve123",  # pragma: allowlist secret  # gitleaks:allow
+        )
+
+        with (
+            patch(
+                "rootcoz.main.create_github_issue",
+                new_callable=AsyncMock,
+                side_effect=lambda **kw: (
+                    (_ for _ in ()).throw(
+                        ValueError(f"Cannot parse GitHub repo URL: {kw['repo_url']}")
+                    )
+                    if not kw["repo_url"].startswith("https://github.com/")
+                    else {
+                        "url": f"{kw['repo_url']}/issues/11",
+                        "number": 11,
+                        "title": kw["title"],
+                    }
+                ),
+            ) as mock_create,
+            patch(
+                "rootcoz.main.generate_github_issue_content",
+                new_callable=AsyncMock,
+                return_value={"title": "Draft title", "body": "Draft body"},
+            ),
+            patch(
+                "rootcoz.main.search_github_duplicates",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_dup_search,
+            _with_github_issue_config(TESTS_REPO_URL=server_repo),
+        ):
+            assert (
+                _resolve_github_repo_url(get_settings(), result_data, override_url)
+                == expected
+            )
+
+            preview_body: dict[str, Any] = {"test_name": "test_login_success"}
+            create_body: dict[str, Any] = {
+                "test_name": "test_login_success",
+                "title": "Bug",
+                "body": "Details",
+            }
+            if override_url:
+                preview_body["github_repo_url"] = override_url
+                create_body["github_repo_url"] = override_url
+
+            preview_resp = test_client.post(
+                f"/results/{job_id}/preview-github-issue",
+                json=preview_body,
+                headers=headers,
+            )
+            create_resp = test_client.post(
+                f"/results/{job_id}/create-github-issue",
+                json=create_body,
+                headers=headers,
+            )
+
+            if expected.startswith("https://github.com/"):
+                assert preview_resp.status_code == 200, preview_resp.text
+                mock_dup_search.assert_awaited_once()
+                assert mock_dup_search.call_args.kwargs["repo_url"] == expected
+                assert create_resp.status_code == 201, create_resp.text
+                mock_create.assert_awaited_once()
+                assert mock_create.call_args.kwargs["repo_url"] == expected
+            elif override_url:
+                assert preview_resp.status_code == 400, preview_resp.text
+                assert create_resp.status_code == 400, create_resp.text
+                assert "TESTS_REPO_URL" not in create_resp.json()["detail"]
+                assert "github_repo_url" in create_resp.json()["detail"]
+                mock_dup_search.assert_not_awaited()
+            else:
+                assert preview_resp.status_code == 200, preview_resp.text
+                assert preview_resp.json()["similar_issues"] == []
+                mock_dup_search.assert_not_awaited()
+                assert create_resp.status_code == 400, create_resp.text
+                mock_create.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -6292,6 +6479,91 @@ class TestCreateGithubIssueApiErrors:
                 "upstream_status": 503,
             }
             assert _REPORT_BODY not in json.dumps(events[0])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_slug",
+        [
+            # >512 chars (6 * 90 + 5 slashes = 545 chars, each segment <= 100)
+            "/".join(["a" * 90] * 6),
+            # >21 segments (22 segments exceeds GitLab's 20-level subgroup cap)
+            "/".join(["g"] * 22),
+            # bare .git segment
+            "group/.git",
+            "group/.git/project",
+            ".git/project",
+        ],
+    )
+    async def test_gitlab_repo_slug_bounds_and_refused_audit_details(
+        self, bad_slug: str
+    ):
+        """Overlong (>512 chars), >21-segment, and bare `.git` slugs are rejected and never enter audit details."""
+        from rootcoz.main import _refused_issue_details
+        from rootcoz.models import ChatIssueProposeRequest, _validate_gitlab_repo_slug
+
+        with pytest.raises(ValueError, match="GitLab project path"):
+            _validate_gitlab_repo_slug(bad_slug)
+
+        body = ChatIssueProposeRequest(
+            target="gitlab", title="t", body="b", repo=bad_slug
+        )
+        assert _refused_issue_details(body, "gitlab", "propose")["repo"] == ""
+
+        # Boundary checks: exactly 21 segments and exactly 512 chars remain valid.
+        max_segments = "/".join(["g"] * 21)
+        assert _validate_gitlab_repo_slug(max_segments) == max_segments
+        max_len_slug = "/".join(["a" * 80] * 6) + "/" + "b" * 26
+        assert len(max_len_slug) == 512
+        assert _validate_gitlab_repo_slug(max_len_slug) == max_len_slug
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("job_repo", "override_url", "expected_slug"),
+        [
+            ("", "https://github.com/custom-org/custom-repo", "custom-org/custom-repo"),
+            ("https://github.com/job-org/job-repo", "", "job-org/job-repo"),
+        ],
+    )
+    async def test_github_404_names_explicit_or_job_repo_not_tests_repo_url(
+        self, test_client, job_repo: str, override_url: str, expected_slug: str
+    ):
+        """GitHub 404 for an explicit github_repo_url or job repo names that repo slug, not TESTS_REPO_URL."""
+        from uuid import uuid4
+
+        job_id = f"job-gh-404-{uuid4().hex[:8]}"
+        result_data = _single_failure_result("test_foo")
+        if job_repo:
+            result_data["request_params"] = {"tests_repo_url": job_repo}
+        await storage.save_result(job_id, "http://jenkins", "completed", result_data)
+
+        exc = self._raise_status(404, json={"message": "Not Found"})
+        payload: dict[str, Any] = {
+            "test_name": "test_foo",
+            "title": "Bug",
+            "body": _REPORT_BODY,
+        }
+        if override_url:
+            payload["github_repo_url"] = override_url
+
+        with (
+            patch("rootcoz.main.create_github_issue", side_effect=exc),
+            _with_github_issue_config(
+                TESTS_REPO_URL="https://github.com/server/default"
+            ),
+        ):
+            headers = await _tracker_user(
+                f"gh-404-named-{uuid4().hex[:8]}", github_token=_REPORT_GITHUB_TOKEN
+            )
+            response = test_client.post(
+                f"/results/{job_id}/create-github-issue",
+                json=payload,
+                headers=headers,
+            )
+
+        assert response.status_code == 403, response.text
+        detail = response.json()["detail"]
+        assert expected_slug in detail
+        assert "TESTS_REPO_URL" not in detail
 
     @pytest.mark.asyncio
     async def test_github_message_cannot_forge_a_log_line(self, test_client, caplog):
@@ -16944,7 +17216,10 @@ async def test_admin_chat_processing_uses_session_source_and_resets_context(
             ai_model="test-model",
             ai_call_timeout=30,
             enable_github_issues=False,
+            enable_gitlab_issues=False,
             enable_jira_issues=False,
+            gitlab_url="",
+            tests_repo_url="",
         ),
     )
     monkeypatch.setattr(

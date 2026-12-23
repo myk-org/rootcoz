@@ -586,6 +586,45 @@ class TestCapabilitiesAndOrchestration:
             "reason": "browser_chat_unsupported",
         }
 
+        # GitLab-only deployment (GitHub + Jira disabled) still advertises direct_chat
+        # when PUBLIC_BASE_URL is set, and flips to public_base_url_required without it.
+        monkeypatch.setenv("PUBLIC_BASE_URL", "https://rootcoz.example.com")
+        monkeypatch.setenv("ENABLE_GITHUB_ISSUES", "false")
+        monkeypatch.setenv("ENABLE_JIRA_ISSUES", "false")
+        monkeypatch.setenv("ENABLE_GITLAB_ISSUES", "true")
+        monkeypatch.setenv("GITLAB_URL", "https://gitlab.example.com")
+        clear_settings_cache()
+        cap_gitlab_only = client.get(
+            "/api/capabilities", headers=_ADMIN_HEADERS
+        ).json()["issue_attachments"]
+        assert cap_gitlab_only["report_github"] == {
+            "available": False,
+            "reason": "tracker_disabled",
+        }
+        assert cap_gitlab_only["report_jira"] == {
+            "available": False,
+            "reason": "tracker_disabled",
+        }
+        assert cap_gitlab_only["report_gitlab"] == {
+            "available": True,
+            "reason": "available",
+        }
+        assert cap_gitlab_only["direct_chat"] == {
+            "available": True,
+            "reason": "available",
+        }
+
+        # Restore env for remaining assertions in this test.
+        for key in (
+            "PUBLIC_BASE_URL",
+            "ENABLE_GITHUB_ISSUES",
+            "ENABLE_JIRA_ISSUES",
+            "ENABLE_GITLAB_ISSUES",
+            "GITLAB_URL",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        clear_settings_cache()
+
         # #562: internal whitespace is refused — the predicate is the one definition.
         assert (
             main._attachment_public_base_url(

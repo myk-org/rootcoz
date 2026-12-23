@@ -4073,18 +4073,21 @@ def create_issue(
 
 @app.command("propose-chat-issue")
 def propose_chat_issue(
-    target: str = typer.Option(..., "--target", help="github or jira."),
+    target: str = typer.Option(..., "--target", help="github, gitlab, or jira."),
     title: str = typer.Option(..., "--title", help="Issue title."),
     body: str = typer.Option(..., "--body", help="Issue body."),
     repo: str = typer.Option(
         "",
         "--repo",
-        help="GitHub repository to file in, as owner/name (empty: the default).",
+        help=(
+            "Repository to file in: GitHub owner/name or GitLab group/project "
+            "(empty: the default)."
+        ),
     ),
     job_id: str = typer.Option(
         "",
         "--job-id",
-        help="Job whose repos bound a non-admin GitHub issue.",
+        help="Job whose repos bound a non-admin GitHub or GitLab issue.",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -4112,7 +4115,9 @@ def propose_chat_issue(
     reread files before filing.
     """
     _set_json(json_output)
-    normalized_target = _validate_choice(target, ("github", "jira"), "--target")
+    normalized_target = _validate_choice(
+        target, ("github", "gitlab", "jira"), "--target"
+    )
     try:
         client = _get_client()
         data = client.propose_chat_issue(
@@ -4173,7 +4178,9 @@ def propose_chat_issue(
 
 @app.command("create-chat-issue")
 def create_chat_issue(
-    target: str = typer.Option(..., "--target", help="github or jira, as proposed."),
+    target: str = typer.Option(
+        ..., "--target", help="github, gitlab, or jira, as proposed."
+    ),
     confirmation_id: str = typer.Option(
         ...,
         "--confirmation-id",
@@ -4189,12 +4196,15 @@ def create_chat_issue(
     repo: str = typer.Option(
         "",
         "--repo",
-        help="GitHub repository to file in, as proposed (empty: the default).",
+        help=(
+            "Repository to file in: GitHub owner/name or GitLab group/project, "
+            "as proposed (empty: the default)."
+        ),
     ),
     job_id: str = typer.Option(
         "",
         "--job-id",
-        help="Job whose repos bound a non-admin GitHub issue, as proposed.",
+        help="Job whose repos bound a non-admin GitHub or GitLab issue, as proposed.",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -4222,7 +4232,9 @@ def create_chat_issue(
     approved local files, and any byte or order change requires a new proposal.
     """
     _set_json(json_output)
-    normalized_target = _validate_choice(target, ("github", "jira"), "--target")
+    normalized_target = _validate_choice(
+        target, ("github", "gitlab", "jira"), "--target"
+    )
     try:
         client = _get_client()
         data = client.create_chat_issue(

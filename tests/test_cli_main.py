@@ -3050,7 +3050,7 @@ class TestIssuesAndAttachments:
         )
 
         mock_client.create_chat_issue.reset_mock()
-        for bad_target in ("invalid", "gitlab"):
+        for bad_target in ("invalid", "bitbucket"):
             bad = _invoke(
                 f"create-chat-issue --target {bad_target} --title X --body Y --confirmation-id d --confirmation-code C"
             )
@@ -3083,6 +3083,49 @@ class TestIssuesAndAttachments:
         ):
             assert opt in cmd_str
         mock_client.create_chat_issue.assert_not_called()
+
+        # GitLab chat-issue parity (nested group/sub/repo path)
+        mock_client.propose_chat_issue.reset_mock()
+        gl_prop = _invoke(
+            "propose-chat-issue --target gitlab --title 'GL bug' --body 'GL details' --repo group/sub/repo --job-id job-2"
+        )
+        assert gl_prop.exit_code == 0
+        assert (
+            "--target gitlab" in gl_prop.output
+            and "--repo group/sub/repo" in gl_prop.output
+        )
+        mock_client.propose_chat_issue.assert_called_once_with(
+            target="gitlab",
+            title="GL bug",
+            body="GL details",
+            repo="group/sub/repo",
+            job_id="job-2",
+            jira_project_key="",
+            jira_security_level="",
+            jira_issue_type="Bug",
+        )
+        mock_client.create_chat_issue.return_value = {
+            "url": "https://gitlab.example.com/group/sub/repo/-/issues/7",
+            "number": 7,
+            "key": "",
+            "title": "GL bug",
+        }
+        gl_create = _invoke(
+            "create-chat-issue --target gitlab --title 'GL bug' --body 'GL details' --repo group/sub/repo --job-id job-2 --confirmation-id draft-1 --confirmation-code ABC234"
+        )
+        assert gl_create.exit_code == 0 and "#7" in gl_create.output
+        mock_client.create_chat_issue.assert_called_once_with(
+            target="gitlab",
+            title="GL bug",
+            body="GL details",
+            confirmation_id="draft-1",
+            confirmation_code="ABC234",
+            repo="group/sub/repo",
+            job_id="job-2",
+            jira_project_key="",
+            jira_security_level="",
+            jira_issue_type="Bug",
+        )
 
     def test_repeatable_attach_and_propose_manifest_quoting(self, mock_client):
         mock_client.create_github_issue.return_value = {

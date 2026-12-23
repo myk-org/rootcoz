@@ -1573,12 +1573,21 @@ class _TrackerChoiceMixin(BaseModel):
     jira_security_level: str = Field(
         default="", description="Jira security level name for restricted issues"
     )
+    github_repo_url: str = Field(
+        default="",
+        description="Override GitHub repository URL for issue preview/creation",
+    )
     gitlab_repo_url: str = Field(
         default="",
         description="Override GitLab repository URL for issue preview/creation",
     )
 
-    @field_validator("jira_project_key", "jira_security_level", "gitlab_repo_url")
+    @field_validator(
+        "jira_project_key",
+        "jira_security_level",
+        "github_repo_url",
+        "gitlab_repo_url",
+    )
     @classmethod
     def _strip_tracker_overrides(cls, v: str) -> str:
         return v.strip() if isinstance(v, str) else v
@@ -1586,13 +1595,13 @@ class _TrackerChoiceMixin(BaseModel):
 
 # NOTE: Preview/create request models intentionally do NOT inherit
 # BaseAnalysisRequest. Their bodies carry CHOICES ONLY — the issue text and
-# the tracker destination (Jira project/security level/issue type). The
-# tracker credential is always the caller's stored account token, resolved by
-# the server when the request is handled; a body token is ignored, and a
-# deployment credential is never reachable from these paths. Analysis
-# overrides remain out of scope.
+# the tracker destination (Jira project/security level/issue type, or
+# GitHub/GitLab repository URL). The tracker credential is always the caller's
+# stored account token, resolved by the server when the request is handled; a
+# body token is ignored, and a deployment credential is never reachable from
+# these paths. Analysis overrides remain out of scope.
 class PreviewIssueRequest(_ChildJobFieldsValidator, _TrackerChoiceMixin):
-    """Request body for previewing a GitHub issue or Jira bug."""
+    """Request body for previewing a GitHub issue, GitLab issue, or Jira bug."""
 
     test_name: str
     include_links: bool = False
@@ -1653,7 +1662,7 @@ class IssueAttachmentSummary(BaseModel):
 
 
 class CreateIssueRequest(_ChildJobFieldsValidator, _TrackerChoiceMixin):
-    """Request body for creating a GitHub issue or Jira bug."""
+    """Request body for creating a GitHub issue, GitLab issue, or Jira bug."""
 
     test_name: str
     title: IssueTitle
@@ -1695,6 +1704,40 @@ def _validate_repo_slug(v: str) -> str:
     return slug
 
 
+#: ``group[/subgroup...]/project`` shape of a GitLab project path (never a URL).
+#: At least two `/`-separated segments (up to GitLab's 20-level subgroup limit,
+#: 21 segments total, <= 512 chars), no leading `-`, no `.`, `..`, or `.git`
+#: segments (or `..` anywhere), no whitespace/control chars, no URL/query/fragment/backslash.
+_GITLAB_REPO_SLUG_MAX_LEN = 512
+_GITLAB_REPO_SEGMENT = r"(?!-)(?!\.(?:/|\Z))(?!\.git(?:/|\Z))[A-Za-z0-9._-]{1,100}"
+_GITLAB_REPO_SLUG_RE = re.compile(
+    rf"(?=.{{1,{_GITLAB_REPO_SLUG_MAX_LEN}}}\Z)(?!.*\.\.){_GITLAB_REPO_SEGMENT}(?:/{_GITLAB_REPO_SEGMENT}){{1,20}}"
+)
+
+_GITLAB_REPO_SLUG_ERROR = (
+    "repo must be a bare 'group/project' or 'group/subgroup/project' GitLab "
+    "project path (for example 'team/sub/repo') — pass the path, not a URL "
+    "and not a project name alone"
+)
+
+
+def _is_valid_gitlab_repo_slug(slug: str) -> bool:
+    """Return True if *slug* is a non-empty, length-bounded GitLab project path."""
+    return (
+        bool(slug)
+        and len(slug) <= _GITLAB_REPO_SLUG_MAX_LEN
+        and bool(_GITLAB_REPO_SLUG_RE.fullmatch(slug))
+    )
+
+
+def _validate_gitlab_repo_slug(v: str) -> str:
+    """Accept an empty value (the run's test repo) or a bare GitLab project path."""
+    slug = v.strip() if isinstance(v, str) else v
+    if slug and not _is_valid_gitlab_repo_slug(slug):
+        raise ValueError(_GITLAB_REPO_SLUG_ERROR)
+    return slug
+
+
 class ChatIssueProposeRequest(BaseModel):
     """Request body for drafting a chat issue the user has to approve.
 
@@ -1713,7 +1756,7 @@ class ChatIssueProposeRequest(BaseModel):
     with the code itself.
     """
 
-    target: Literal["github", "jira"]
+    target: Literal["github", "gitlab", "jira"]
     title: IssueTitle
     body: str
     repo: str = ""
@@ -1746,11 +1789,12 @@ class ChatIssueRequest(BaseModel):
     ``POST /api/chat-issue/propose``); a missing, unknown or unconfirmed pair
     files nothing.
 
-    ``repo`` is a bare ``owner/name`` GitHub slug, empty for the run's test
-    repo; ``job_id`` is the run that bounds which repos a non-admin may name.
+    ``repo`` is a bare ``owner/name`` GitHub slug or ``group[/subgroup...]/project``
+    GitLab project path, empty for the run's test repo; ``job_id`` is the run
+    that bounds which repos a non-admin may name.
     """
 
-    target: Literal["github", "jira"]
+    target: Literal["github", "gitlab", "jira"]
     title: IssueTitle
     body: str
     repo: str = ""
