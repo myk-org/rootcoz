@@ -51,7 +51,7 @@ Connecting Jenkins gives RootCoz more than a JUnit XML upload can. A connected J
 
 4. **Map Jenkins settings to RootCoz.**
 
-   All Jenkins settings live under **Server Settings -> CI Sources -> Jenkins** in the admin UI, except `get_job_artifacts` which lives under **Server Settings -> Analysis**. The Jenkins section is collapsed by default; expand it to edit the fields, then click **Test Connection** to verify the credentials against `/whoAmI/api/json`.
+   All Jenkins settings live under **Server Settings -> CI Sources -> Jenkins** in the admin UI, except `get_job_artifacts` which lives under **Server Settings -> Analysis**. Select the **Jenkins** sub-tab under **CI Sources** to edit the fields, then click **Test Connection** to verify the credentials against `/whoAmI/api/json`.
 
    | Environment variable | Field | UI location | Default | Per-request |
    | --- | --- | --- | --- | --- |

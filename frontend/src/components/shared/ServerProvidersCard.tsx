@@ -272,7 +272,7 @@ export function ServerProvidersCard() {
           <p className="mt-1 text-xs text-text-tertiary">
             Provider keys stored on the server; models you include here run on server credentials.
             Mark models free to let every user run them while the{' '}
-            <span className="font-medium">Enable free models</span> setting is on. Existing keys are never shown here.
+            <span className="font-medium">Enable free AI models</span> setting is on. Existing keys are never shown here.
           </p>
         </div>
         {error && <p role="alert" className="text-xs text-signal-red">{error}</p>}
