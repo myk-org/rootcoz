@@ -16507,70 +16507,46 @@ _ISSUE_TOTAL_KEY: dict[str, str] = {
     "Jira Bug": "jira_total",
 }
 
-# Prefix regex for issue tracker markdown links; bracket balancing happens in
+# Prefix regex for issue tracker markdown links; title/URL extraction happens in
 # _parse_issue_link so titles containing brackets (e.g. pytest params) survive.
 _ISSUE_LINK_PREFIX_PATTERN = re.compile(
     rf"({'|'.join(re.escape(label) for label in _ISSUE_TOTAL_KEY)})"
-    r"(?:[ \t]*\[[^\[\]\r\n]*\])?:[ \t]*\["
+    r"(?:\s*\[[^\[\]]*\])?:\s*\["
 )
 
 
 def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
-    """Extract ``(issue_type, title, url)`` from the first valid issue link in *comment*."""
+    """Extract ``(issue_type, title, url)`` from a tracker issue comment in O(n) time."""
+    match = _ISSUE_LINK_PREFIX_PATTERN.search(comment)
+    if not match:
+        return None
+    issue_type = match.group(1)
+    title_start = match.end()
     n = len(comment)
-    pos = 0
-    next_nl = -1
-    while pos < n:
-        match = _ISSUE_LINK_PREFIX_PATTERN.search(comment, pos)
-        if not match:
-            return None
-        issue_type = match.group(1)
-        title_start = match.end()
-        if next_nl < title_start:
-            found_nl = comment.find("\n", title_start)
-            next_nl = n if found_nl == -1 else found_nl
-        line_end = (
-            next_nl - 1
-            if next_nl > title_start and comment[next_nl - 1] == "\r"
-            else next_nl
-        )
-        depth = 1
-        fallback_i = -1
-        for i in range(title_start, line_end):
-            ch = comment[i]
-            if ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-                if i + 1 < line_end and comment[i + 1] == "(":
-                    if depth <= 0:
-                        close_paren = comment.find(")", i + 2, line_end)
-                        if close_paren == -1:
-                            pos = next_nl + 1
-                            break
-                        title = comment[title_start:i]
-                        url = sanitize_http_href(comment[i + 2 : close_paren])
-                        if title.strip() and url:
-                            return issue_type, title, url
-                        pos = close_paren + 1
-                        break
-                    if (
-                        fallback_i == -1
-                        and i > title_start
-                        and comment[i + 2 : i + 10]
-                        .lower()
-                        .startswith(("http://", "https://"))
-                    ):
-                        fallback_i = i
-        else:
-            if fallback_i != -1:
-                close_paren = comment.find(")", fallback_i + 2, line_end)
-                if close_paren != -1:
-                    title = comment[title_start:fallback_i]
-                    url = sanitize_http_href(comment[fallback_i + 2 : close_paren])
-                    if title.strip() and url:
+    next_paren = -1
+    next_bad_url_ch = -1
+    for i in range(n - 1, title_start - 1, -1):
+        ch = comment[i]
+        if ch == ")":
+            next_paren = i
+        elif ch.isspace() or not ch.isprintable():
+            next_bad_url_ch = i
+        elif ch == "]" and i + 1 < n and comment[i + 1] == "(":
+            url_start = i + 2
+            if (
+                next_paren > url_start
+                and (next_bad_url_ch == -1 or next_bad_url_ch > next_paren)
+                and comment[url_start : url_start + 8]
+                .lower()
+                .startswith(("http://", "https://"))
+            ):
+                title = comment[title_start:i]
+                if title.strip():
+                    url = sanitize_http_href(comment[url_start:next_paren])
+                    if url:
                         return issue_type, title, url
-            pos = next_nl + 1
+            # Reset so no earlier '](' can reuse a ')' across another '](' (keeps O(n)).
+            next_paren = -1
     return None
 
 
