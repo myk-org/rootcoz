@@ -1332,7 +1332,11 @@ class RootCozClient:
         )
 
     def test_integration(self, integration: str) -> dict[str, Any]:
-        """Test an integration connection. POST /api/admin/settings/test/{integration}"""
+        """Test an integration connection (jenkins, jira, github, gitlab,
+        reportportal, datadog, greenwave, prow).
+
+        POST /api/admin/settings/test/{integration}
+        """
         return self._request("POST", f"/api/admin/settings/test/{integration}")
 
     def approve_user(
@@ -2108,9 +2112,11 @@ class RootCozClient:
         title: str = "",
         body_text: str = "",
         github_repo_url: str = "",
+        gitlab_repo_url: str = "",
         jira_project_key: str = "",
         jira_security_level: str = "",
         include_github: bool = True,
+        include_gitlab: bool = True,
         include_jira: bool = True,
         issue_prompt: str = "",
         attachments: list[str] | None = None,
@@ -2135,6 +2141,8 @@ class RootCozClient:
             payload["issue_prompt"] = issue_prompt
         if include_github and github_repo_url:
             payload["github_repo_url"] = github_repo_url
+        if include_gitlab and gitlab_repo_url:
+            payload["gitlab_repo_url"] = gitlab_repo_url
         if include_jira and jira_project_key:
             payload["jira_project_key"] = jira_project_key
         if include_jira and jira_security_level:
@@ -2168,11 +2176,42 @@ class RootCozClient:
             ai_provider=ai_provider,
             ai_model=ai_model,
             github_repo_url=github_repo_url,
+            include_gitlab=False,
             include_jira=False,
             issue_prompt=issue_prompt,
         )
         return self._request(
             "POST", f"/results/{job_id}/preview-github-issue", json=body
+        )
+
+    def preview_gitlab_issue(
+        self,
+        job_id: str,
+        test_name: str,
+        *,
+        child_job_name: str = "",
+        child_build_number: int = 0,
+        include_links: bool = False,
+        ai_provider: str = "",
+        ai_model: str = "",
+        gitlab_repo_url: str = "",
+        issue_prompt: str = "",
+    ) -> dict[str, Any]:
+        """Preview a GitLab issue. POST /results/{job_id}/preview-gitlab-issue"""
+        body = self._build_tracker_body(
+            test_name,
+            child_job_name,
+            child_build_number,
+            include_links=include_links,
+            ai_provider=ai_provider,
+            ai_model=ai_model,
+            gitlab_repo_url=gitlab_repo_url,
+            include_github=False,
+            include_jira=False,
+            issue_prompt=issue_prompt,
+        )
+        return self._request(
+            "POST", f"/results/{job_id}/preview-gitlab-issue", json=body
         )
 
     def preview_jira_bug(
@@ -2199,6 +2238,7 @@ class RootCozClient:
             jira_project_key=jira_project_key,
             jira_security_level=jira_security_level,
             include_github=False,
+            include_gitlab=False,
             issue_prompt=issue_prompt,
         )
         return self._request("POST", f"/results/{job_id}/preview-jira-bug", json=body)
@@ -2222,12 +2262,46 @@ class RootCozClient:
             title=title,
             body_text=body,
             github_repo_url=github_repo_url,
+            include_gitlab=False,
             include_jira=False,
             attachments=attachments,
         )
         return self._request(
             "POST",
             f"/results/{job_id}/create-github-issue",
+            json=payload,
+            accept_statuses=(201,),
+            timeout=self._attachment_request_timeout(attachments),
+            may_have_filed_issue=bool(attachments),
+        )
+
+    def create_gitlab_issue(
+        self,
+        job_id: str,
+        test_name: str,
+        title: str,
+        body: str,
+        *,
+        child_job_name: str = "",
+        child_build_number: int = 0,
+        gitlab_repo_url: str = "",
+        attachments: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a GitLab issue. POST /results/{job_id}/create-gitlab-issue"""
+        payload = self._build_tracker_body(
+            test_name,
+            child_job_name,
+            child_build_number,
+            title=title,
+            body_text=body,
+            gitlab_repo_url=gitlab_repo_url,
+            include_github=False,
+            include_jira=False,
+            attachments=attachments,
+        )
+        return self._request(
+            "POST",
+            f"/results/{job_id}/create-gitlab-issue",
             json=payload,
             accept_statuses=(201,),
             timeout=self._attachment_request_timeout(attachments),
@@ -2257,6 +2331,7 @@ class RootCozClient:
             jira_project_key=jira_project_key,
             jira_security_level=jira_security_level,
             include_github=False,
+            include_gitlab=False,
             attachments=attachments,
         )
         if jira_issue_type and jira_issue_type != "Bug":
@@ -2456,12 +2531,13 @@ class RootCozClient:
         jira_email: str = "",
         jira_token: str = "",
         jira_sa_token: str | None = None,
+        gitlab_token: str | None = None,
     ) -> dict[str, Any]:
         """Save user tokens. PUT /api/user/tokens
 
-        ``jira_sa_token`` uses ``None`` as the omission sentinel so callers
-        can explicitly clear the stored service account token with an empty
-        string — the API preserves omitted fields and clears empty ones.
+        ``jira_sa_token`` and ``gitlab_token`` use ``None`` as the omission
+        sentinel so callers can explicitly clear the stored token with an
+        empty string — the API preserves omitted fields and clears empty ones.
         """
         body: dict[str, Any] = {}
         if github_token:
@@ -2472,10 +2548,12 @@ class RootCozClient:
             body["jira_token"] = jira_token
         if jira_sa_token is not None:
             body["jira_sa_token"] = jira_sa_token
+        if gitlab_token is not None:
+            body["gitlab_token"] = gitlab_token
         return self._request("PUT", "/api/user/tokens", json=body)
 
     def test_user_token(self, integration: str) -> dict[str, Any]:
-        """Test a token saved in your account.
+        """Test a token saved in your account (github, gitlab, jira).
 
         POST /api/user/tokens/test/{integration} — always HTTP 200 with
         ``{ok, message, details?}``; it tests the SAVED credential only.
@@ -2490,7 +2568,7 @@ class RootCozClient:
         token: str,
         email: str = "",
     ) -> dict[str, Any]:
-        """Validate a tracker token. POST /api/validate-token"""
+        """Validate a GitHub, GitLab, or Jira token. POST /api/validate-token"""
         body: dict[str, Any] = {"token_type": token_type, "token": token}
         if email:
             body["email"] = email

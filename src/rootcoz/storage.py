@@ -2713,6 +2713,7 @@ async def init_db() -> None:
         # Migration: add encrypted token columns to users table
         for col in (
             "github_token_enc",
+            "gitlab_token_enc",
             "jira_email_enc",
             "jira_token_enc",
             "jira_sa_token_enc",
@@ -12874,6 +12875,7 @@ async def save_user_tokens(
     username: str,
     *,
     github_token: str | None = None,
+    gitlab_token: str | None = None,
     jira_email: str | None = None,
     jira_token: str | None = None,
     jira_sa_token: str | None = None,
@@ -12887,6 +12889,9 @@ async def save_user_tokens(
     if github_token is not None:
         updates.append("github_token_enc = ?")
         params.append(encrypt_value(github_token))
+    if gitlab_token is not None:
+        updates.append("gitlab_token_enc = ?")
+        params.append(encrypt_value(gitlab_token))
     if jira_email is not None:
         updates.append("jira_email_enc = ?")
         params.append(encrypt_value(jira_email))
@@ -12912,27 +12917,29 @@ async def save_user_tokens(
 async def get_user_tokens(username: str) -> dict[str, str]:
     """Get decrypted user tokens.
 
-    Returns dict with github_token, jira_email, jira_token, jira_sa_token.
+    Returns dict with github_token, gitlab_token, jira_email, jira_token, jira_sa_token.
     """
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT github_token_enc, jira_email_enc, jira_token_enc, "
-            "jira_sa_token_enc FROM users WHERE username = ?",
+            "SELECT github_token_enc, gitlab_token_enc, jira_email_enc, "
+            "jira_token_enc, jira_sa_token_enc FROM users WHERE username = ?",
             (username,),
         )
         row = await cursor.fetchone()
         if not row:
             return {
                 "github_token": "",
+                "gitlab_token": "",
                 "jira_email": "",
                 "jira_token": "",
                 "jira_sa_token": "",
             }
         return {
             "github_token": decrypt_value(row[0] or ""),
-            "jira_email": decrypt_value(row[1] or ""),
-            "jira_token": decrypt_value(row[2] or ""),
-            "jira_sa_token": decrypt_value(row[3] or ""),
+            "gitlab_token": decrypt_value(row[1] or ""),
+            "jira_email": decrypt_value(row[2] or ""),
+            "jira_token": decrypt_value(row[3] or ""),
+            "jira_sa_token": decrypt_value(row[4] or ""),
         }
 
 
@@ -16501,9 +16508,18 @@ async def complete_chat_message_if_generation(
 # ─── Reports queries ────────────────────────────────────────────────────────
 
 
-# Regex for detecting GitHub Issue / Jira Bug links in comments.
+# Single source of truth for tracker issue labels, link regex, and SQL prefilter.
+_ISSUE_TOTAL_KEY: dict[str, str] = {
+    "GitHub Issue": "github_total",
+    "GitLab Issue": "gitlab_total",
+    "Jira Bug": "jira_total",
+}
 _ISSUE_LINK_PATTERN = re.compile(
-    r"(GitHub Issue|Jira Bug)(?:\s*\[[^\]]*\])?:\s*\[([^\]]+)\]\(([^)]+)\)"
+    rf"({'|'.join(re.escape(label) for label in _ISSUE_TOTAL_KEY)})"
+    r"(?:\s*\[[^\]]*\])?:\s*\[([^\]]+)\]\(([^)]+)\)"
+)
+_ISSUE_COMMENT_LIKE_SQL = " OR ".join(
+    f"c.comment LIKE '%{label}%'" for label in _ISSUE_TOTAL_KEY
 )
 
 
@@ -17687,12 +17703,12 @@ async def get_report_issues_created(
     limit: int = 0,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Find GitHub/Jira issues created from comments.
+    """Find GitHub/GitLab/Jira issues created from comments.
 
-    Matches comments containing 'GitHub Issue' or 'Jira Bug' patterns
-    and parses the markdown link for URL and title.
+    Matches comments containing 'GitHub Issue', 'GitLab Issue', or 'Jira Bug'
+    patterns and parses the markdown link for URL and title.
     Only http/https URLs are included (prevents javascript: XSS).
-    Returns separate github_total and jira_total counts.
+    Returns separate github_total, gitlab_total, and jira_total counts.
     """
     effective = _resolve_report_filters(
         filters,
@@ -17724,7 +17740,7 @@ async def get_report_issues_created(
         tag_facets=get_settings().parsed_tag_facets,
     )
     conditions = [
-        "(c.comment LIKE '%GitHub Issue%' OR c.comment LIKE '%Jira Bug%')",
+        f"({_ISSUE_COMMENT_LIKE_SQL})",
         *compiled.conditions,
     ]
     where = " AND ".join(conditions)
@@ -17744,8 +17760,7 @@ async def get_report_issues_created(
         rows = await cursor.fetchall()
 
     issues: list[dict[str, Any]] = []
-    github_total = 0
-    jira_total = 0
+    totals = {key: 0 for key in _ISSUE_TOTAL_KEY.values()}
     for row in rows:
         match = _ISSUE_LINK_PATTERN.search(row["comment"])
         if not match:
@@ -17756,10 +17771,7 @@ async def get_report_issues_created(
         # Only allow safe URL schemes — prevents javascript: XSS
         if not url.startswith(("http://", "https://")):
             continue
-        if issue_type == "GitHub Issue":
-            github_total += 1
-        else:
-            jira_total += 1
+        totals[_ISSUE_TOTAL_KEY[issue_type]] += 1
         issues.append(
             {
                 "issue_type": issue_type,
@@ -17780,8 +17792,7 @@ async def get_report_issues_created(
 
     return {
         "total": len(issues),
-        "github_total": github_total,
-        "jira_total": jira_total,
+        **totals,
         "issues": paginated,
     }
 
@@ -18165,7 +18176,7 @@ async def reserve_issue_attachments(
         or (job_id and (not _is_job_uuid(job_id) or str(uuid.UUID(job_id)) != job_id))
     ):
         raise ValueError("Attachments require an active account and valid run")
-    if tracker not in {"github", "jira"}:
+    if tracker not in {"github", "gitlab", "jira"}:
         raise ValueError("Invalid attachment tracker")
     submission_id = str(uuid.uuid4())
     rows: list[dict[str, Any]] = [

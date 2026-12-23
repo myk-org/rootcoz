@@ -349,6 +349,7 @@ def _default_chat_tracker_state(
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool,
+    gitlab_repo_available: bool = True,
     has_profile: bool = True,
     job_chat: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -359,8 +360,18 @@ def _default_settings_github_repo_available(settings: Settings) -> bool:
     return False
 
 
+def _default_settings_gitlab_repo_available(settings: Settings) -> bool:
+    return False
+
+
 def _default_job_issue_repo_slugs(
     params: dict[str, Any],
+) -> tuple[str, set[str]]:
+    return "", set()
+
+
+def _default_job_gitlab_issue_repo_slugs(
+    params: dict[str, Any], gitlab_url: str
 ) -> tuple[str, set[str]]:
     return "", set()
 
@@ -371,6 +382,7 @@ async def _default_issue_blocked_notice(
     username: str,
     settings: Settings,
     github_repo_available: bool,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
 ) -> str:
     return ""
@@ -439,9 +451,15 @@ class ChatRuntimeHost:
     settings_github_repo_available: Callable[[Settings], bool] = (
         _default_settings_github_repo_available
     )
+    settings_gitlab_repo_available: Callable[[Settings], bool] = (
+        _default_settings_gitlab_repo_available
+    )
     job_issue_repo_slugs: Callable[[dict[str, Any]], tuple[Any, AbstractSet[str]]] = (
         _default_job_issue_repo_slugs
     )
+    job_gitlab_issue_repo_slugs: Callable[
+        [dict[str, Any], str], tuple[Any, AbstractSet[str]]
+    ] = _default_job_gitlab_issue_repo_slugs
     issue_blocked_notice: Callable[..., Awaitable[str]] = _default_issue_blocked_notice
     post_server_notice: Callable[..., Awaitable[int]] = _default_post_server_notice
     validate_catalog_selection: Callable[
@@ -618,14 +636,20 @@ class JobChatAdapter(ChatModeAdapter):
         request_params = ((self._stored_result or {}).get("result") or {}).get(
             "request_params", {}
         )
+        settings = runtime.host.get_settings()
         return await runtime.host.issue_blocked_notice(
             message=message,
             username=username,
-            settings=runtime.host.get_settings(),
+            settings=settings,
             # This run's own repos are a destination too, exactly as the
             # background task reads them for the tool list.
             github_repo_available=bool(
                 runtime.host.job_issue_repo_slugs(request_params)[1]
+            ),
+            gitlab_repo_available=bool(
+                runtime.host.job_gitlab_issue_repo_slugs(
+                    request_params, str(getattr(settings, "gitlab_url", "") or "")
+                )[1]
             ),
             job_chat=True,
         )
@@ -689,10 +713,14 @@ class JobChatAdapter(ChatModeAdapter):
         auth_header = await runtime.host.create_ai_auth_header(username)
 
         issue_repos = runtime.host.job_issue_repo_slugs(decrypted_params)[1]
+        gitlab_issue_repos = runtime.host.job_gitlab_issue_repo_slugs(
+            decrypted_params, str(getattr(settings, "gitlab_url", "") or "")
+        )[1]
         tracker_targets, tracker_unavailable = runtime.host.chat_tracker_state(
             settings,
             await storage.get_user_tokens(username),
             github_repo_available=bool(issue_repos),
+            gitlab_repo_available=bool(gitlab_issue_repos),
             has_profile=await runtime.host.account_has_profile(username),
             job_chat=True,
         )
@@ -711,6 +739,7 @@ class JobChatAdapter(ChatModeAdapter):
                 jira_connection=jira_connection,
                 tracker_targets=tracker_targets,
                 issue_repos=tuple(sorted(issue_repos)),
+                gitlab_issue_repos=tuple(sorted(gitlab_issue_repos)),
             )
         else:
             logger.warning(
@@ -741,6 +770,7 @@ class JobChatAdapter(ChatModeAdapter):
                 "repos_available": repos_available,
                 "ci_build_data_available": ci_build_data_available,
                 "issue_repos": tuple(sorted(issue_repos)),
+                "gitlab_issue_repos": tuple(sorted(gitlab_issue_repos)),
             },
         )
 
@@ -775,6 +805,7 @@ class JobChatAdapter(ChatModeAdapter):
             ci_build_data_available=prepared.extra["ci_build_data_available"],
             tracker_unavailable=prepared.tracker_unavailable,
             issue_repos=prepared.extra["issue_repos"],
+            gitlab_issue_repos=prepared.extra.get("gitlab_issue_repos", ()),
             # Display only: the stored reply is still the whole text.
             on_delta=on_delta,
             on_warning=on_warning,
@@ -822,6 +853,7 @@ class AdminChatAdapter(ChatModeAdapter):
             username=username,
             settings=settings,
             github_repo_available=runtime.host.settings_github_repo_available(settings),
+            gitlab_repo_available=runtime.host.settings_gitlab_repo_available(settings),
         )
 
     async def prepare_turn(
@@ -855,6 +887,7 @@ class AdminChatAdapter(ChatModeAdapter):
             settings,
             await storage.get_user_tokens(username),
             github_repo_available=runtime.host.settings_github_repo_available(settings),
+            gitlab_repo_available=runtime.host.settings_gitlab_repo_available(settings),
             has_profile=await runtime.host.account_has_profile(username),
         )
         custom_tools = chat_engine.build_admin_custom_tools(
@@ -2459,10 +2492,14 @@ class ChatRuntime:
             if not await self.available_chat_session(job_id, username):
                 custom_tools: list[dict[str, Any]] = []
                 issue_repos = self.host.job_issue_repo_slugs(decrypted_params)[1]
+                gitlab_issue_repos = self.host.job_gitlab_issue_repo_slugs(
+                    decrypted_params, str(getattr(settings, "gitlab_url", "") or "")
+                )[1]
                 tracker_targets, tracker_unavailable = self.host.chat_tracker_state(
                     settings,
                     await storage.get_user_tokens(username),
                     github_repo_available=bool(issue_repos),
+                    gitlab_repo_available=bool(gitlab_issue_repos),
                     has_profile=await self.host.account_has_profile(username),
                     job_chat=True,
                 )
@@ -2484,6 +2521,7 @@ class ChatRuntime:
                         jira_connection=jira_connection,
                         tracker_targets=tracker_targets,
                         issue_repos=tuple(sorted(issue_repos)),
+                        gitlab_issue_repos=tuple(sorted(gitlab_issue_repos)),
                     )
                 else:
                     logger.warning(
@@ -2517,6 +2555,7 @@ class ChatRuntime:
                         repos_available=repos_available,
                         ci_build_data_available=ci_build_data_available,
                         issue_repos=tuple(sorted(issue_repos)),
+                        gitlab_issue_repos=tuple(sorted(gitlab_issue_repos)),
                         tracker_unavailable=tracker_unavailable,
                         pinned_credential_source=credential_source,
                         thinking_level=thinking_level,
@@ -2803,6 +2842,9 @@ class ChatRuntime:
                     settings,
                     await storage.get_user_tokens(username),
                     github_repo_available=self.host.settings_github_repo_available(
+                        settings
+                    ),
+                    gitlab_repo_available=self.host.settings_gitlab_repo_available(
                         settings
                     ),
                     has_profile=await self.host.account_has_profile(username),

@@ -1,5 +1,6 @@
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { api, extractApiDetail } from '@/lib/api'
+import { isSafeHref } from '@/lib/autoLink'
 import { buildRepoOptions, type RepoEntry } from '@/lib/repoOptions'
 import { createIssueFailureMessage, createOutcomeUnknown } from '@/lib/issueCreateError'
 import { IssueCreateError } from '@/components/shared/IssueCreateError'
@@ -44,8 +45,38 @@ import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared
 import { IssueMatchList } from './IssueMatchList'
 import { useAuth } from '@/lib/auth'
 
-type BugTarget = 'github' | 'jira'
+export type BugTarget = 'github' | 'gitlab' | 'jira'
 type Phase = 'idle' | 'loading-prompt' | 'prompt' | 'loading' | 'preview' | 'creating' | 'success' | 'error'
+
+const TARGET_CONFIG: Record<BugTarget, {
+  previewPath: string
+  createPath: string
+  label: string
+  provider: 'GitHub' | 'GitLab' | 'Jira'
+  attachmentSurface: 'report_github' | 'report_gitlab' | 'report_jira'
+}> = {
+  github: {
+    previewPath: 'preview-github-issue',
+    createPath: 'create-github-issue',
+    label: 'GitHub Issue',
+    provider: 'GitHub',
+    attachmentSurface: 'report_github',
+  },
+  gitlab: {
+    previewPath: 'preview-gitlab-issue',
+    createPath: 'create-gitlab-issue',
+    label: 'GitLab Issue',
+    provider: 'GitLab',
+    attachmentSurface: 'report_gitlab',
+  },
+  jira: {
+    previewPath: 'preview-jira-bug',
+    createPath: 'create-jira-bug',
+    label: 'Jira Ticket',
+    provider: 'Jira',
+    attachmentSurface: 'report_jira',
+  },
+}
 
 type JiraProject = { key: string; name: string }
 type JiraSecurityLevel = { id: string; name: string; description: string }
@@ -140,13 +171,12 @@ export function BugCreationDialog({
   /** No provider selected = server default (resolved server-side), so only gate an explicit pair. */
   const aiUnavailable = aiProvider.trim() !== '' && !isAnalysisAiAvailable(providers, providerStatus, aiProvider, aiModel, false, canUseServerProviders, canUseFreeProviders)
 
-  const previewPath = target === 'github' ? 'preview-github-issue' : 'preview-jira-bug'
-  const createPath = target === 'github' ? 'create-github-issue' : 'create-jira-bug'
-  const label = target === 'github' ? 'GitHub Issue' : 'Jira Ticket'
+  const { previewPath, createPath, label, provider, attachmentSurface } = TARGET_CONFIG[target]
+  const isGitTarget = target === 'github' || target === 'gitlab'
   // "Can I file?" is the account's stored state at the moment the dialog opens —
   // the browser holds no tracker token to read.
   const tokenPresence = useUserTokenPresence(open)
-  const hasToken = target === 'github' ? tokenPresence.github : tokenPresence.jira
+  const hasToken = tokenPresence[target]
   const tokenMissing = tokenPresence.loaded && !hasToken
   const capabilityState = useCapabilities(
     open,
@@ -157,7 +187,7 @@ export function BugCreationDialog({
   const pickerProps = attachmentPickerPropsFromCapability(
     capabilityState.capabilities,
     capabilityState.loaded,
-    target === 'github' ? 'report_github' : 'report_jira',
+    attachmentSurface,
   )
   const uncertainAttachmentLock = createMaybeFiled && attachments.length > 0
   const previewAbortRef = useRef<AbortController | null>(null)
@@ -183,6 +213,7 @@ export function BugCreationDialog({
   function getTrackerChoices() {
     return {
       ...(target === 'github' && selectedRepoOption ? { github_repo_url: selectedRepoOption.url } : {}),
+      ...(target === 'gitlab' && selectedRepoOption ? { gitlab_repo_url: selectedRepoOption.url } : {}),
       ...(target === 'jira' && jiraProjectKey ? { jira_project_key: jiraProjectKey } : {}),
       ...(target === 'jira' && jiraSecurityLevel ? { jira_security_level: jiraSecurityLevel } : {}),
       ...(target === 'jira' ? { jira_issue_type: jiraIssueType === '__custom__' ? customIssueType : jiraIssueType } : {}),
@@ -487,7 +518,7 @@ export function BugCreationDialog({
                 {attachments.length > 0 && ' Selected files remain listed below for inspection.'}
               </p>
             )}
-            {target === 'github' && repoOptions.length > 1 && (
+            {isGitTarget && repoOptions.length > 1 && (
               <div className="space-y-2">
                 <label htmlFor="bug-repo" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Repository</label>
                 <Select value={selectedRepoOption?.value ?? ''} onValueChange={setSelectedRepoKey}>
@@ -677,14 +708,16 @@ export function BugCreationDialog({
               <CheckCircle2 className="h-8 w-8 text-signal-green" />
             </div>
             <p className="text-sm text-text-secondary">{label} created successfully.</p>
-            <a
-              href={createdUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1 text-sm text-text-link hover:underline"
-            >
-              Open {label} <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            {isSafeHref(createdUrl) && (
+              <a
+                href={createdUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 text-sm text-text-link hover:underline"
+              >
+                Open {label} <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
             {attachmentSummary && <IssueAttachmentDeliverySummary summary={attachmentSummary} />}
           </div>
         )}
@@ -700,7 +733,7 @@ export function BugCreationDialog({
         )}
 
         {promptPhase === 'preview' && tokenMissing && (
-          <TokenRequiredBanner provider={target === 'github' ? 'GitHub' : 'Jira'} />
+          <TokenRequiredBanner provider={provider} />
         )}
 
         <DialogFooter className="flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">

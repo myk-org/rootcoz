@@ -148,6 +148,8 @@ function ReportContent() {
     dispatch({ type: 'SET_CAPABILITIES', payload: caps ?? null })
     if (!caps) return
     dispatch({ type: 'SET_GITHUB_ISSUES_ENABLED', payload: caps.github_issues_enabled ?? false })
+    dispatch({ type: 'SET_GITLAB_ISSUES_ENABLED', payload: caps.gitlab_issues_enabled ?? false })
+    dispatch({ type: 'SET_GITLAB_URL', payload: caps.gitlab_url ?? '' })
     dispatch({ type: 'SET_JIRA_ISSUES_ENABLED', payload: caps.jira_issues_enabled ?? false })
     dispatch({ type: 'SET_REPORTPORTAL_AVAILABLE', payload: caps.reportportal ?? false })
     dispatch({ type: 'SET_REPORTPORTAL_PROJECT', payload: caps.reportportal_project ?? '' })

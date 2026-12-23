@@ -2,7 +2,7 @@
 
 Reads ``e2e/mock-servers/annotations.yaml`` and scans all wiring files under ``e2e/mock-servers/``.
 Fails when:
-* Mount count != 17 or inert alias count != 6.
+* Mount count != 18 or inert alias count != 6.
 * Any mount host or alias default resolves to ``github.com`` (non-``api.github.com``).
 * Any alias default equals a vendor host.
 * Any non-comment wiring line references bare ``github.com``.
@@ -21,7 +21,7 @@ ANNOTATIONS = MOCK_SERVERS_DIR / "annotations.yaml"
 COMPOSE = MOCK_SERVERS_DIR / "docker-compose.yaml"
 
 GITHUB_HOST = re.compile(r"(?<!api\.)\bgithub\.com\b")
-EXPECTED_MOUNTS = 17
+EXPECTED_MOUNTS = 18
 EXPECTED_ALIASES = 6
 
 

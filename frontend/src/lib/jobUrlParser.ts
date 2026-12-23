@@ -1,4 +1,4 @@
-import { PROW_BUILD_ID_RE, PROW_JOB_NAME_RE } from '@/lib/utils'
+import { hasWhitespaceOrControl, PROW_BUILD_ID_RE, PROW_JOB_NAME_RE } from '@/lib/utils'
 
 export interface ParsedJenkinsJobUrl {
   type: 'jenkins'
@@ -18,7 +18,6 @@ export interface ParsedProwJobUrl {
 
 export type ParsedJobUrl = ParsedJenkinsJobUrl | ParsedProwJobUrl
 
-const WHITESPACE_OR_CONTROL_RE = /\s|\p{Cc}|\p{Cf}/u
 const CONTROL_OR_FORMAT_RE = /[\p{Cc}\p{Cf}]/u
 const HTTP_SCHEME_PREFIX_RE = /^https?:\/\//i
 const GCS_BUCKET_RE = /^[a-z0-9][a-z0-9._-]*$/
@@ -230,7 +229,7 @@ function parseJenkinsSegments(url: URL, segments: string[]): ParsedJenkinsJobUrl
 export function parseJobUrl(raw: string): ParsedJobUrl | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
-  if (!trimmed || WHITESPACE_OR_CONTROL_RE.test(trimmed)) return null
+  if (!trimmed || hasWhitespaceOrControl(trimmed)) return null
 
   const segments = extractValidatedRawSegments(trimmed)
   if (!segments) return null

@@ -1,7 +1,7 @@
 import { AlertTriangle } from 'lucide-react'
 
 interface TokenRequiredBannerProps {
-  provider: 'GitHub' | 'Jira'
+  provider: 'GitHub' | 'GitLab' | 'Jira'
   action?: string
 }
 

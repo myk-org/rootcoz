@@ -1,7 +1,7 @@
 import { childJobHashId } from '@/lib/childJobHash'
 import { findChildNode } from '@/lib/failureKeys'
 import { reviewKey } from '@/lib/reviewKey'
-import { resolveBuildDisplayId, sanitizeHttpHref } from '@/lib/utils'
+import { hasWhitespaceOrControl, resolveBuildDisplayId, sanitizeHttpHref } from '@/lib/utils'
 import type {
   AnalysisResult,
   Capabilities,
@@ -51,9 +51,6 @@ const CONTROL_AND_INVISIBLE_RE = /[\x00-\x1f\x7f\p{Cc}\p{Cf}]/gu
 // Control, invisible/bidi, and Unicode line/paragraph separators rejected in raw URL/jobId inputs.
 // eslint-disable-next-line no-control-regex
 const RAW_URL_FORBIDDEN_RE = /[\x00-\x1f\x7f\p{Cc}\p{Cf}\u2028\u2029]/u
-// Any whitespace or control/format character — rejected before WHATWG URL parsing can strip/encode it.
-// eslint-disable-next-line no-control-regex
-const URL_WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1f\x7f\p{Cc}\p{Cf}]/u
 // Horizontal whitespace (spaces, tabs, Unicode spaces, etc. — excluding LF/CR/BOM)
 // collapsed per line in free-text gating comments while preserving intentional `\n`.
 const HORIZONTAL_WHITESPACE_RE = /(?:[^\S\n\r\ufeff]|\u0085)+/gu
@@ -125,7 +122,7 @@ export function sanitizeGatingFreeText(value: string | null | undefined): string
 }
 
 function parseStrictHttpUrl(raw: string): URL | null {
-  if (!raw || URL_WHITESPACE_OR_CONTROL_RE.test(raw)) return null
+  if (!raw || hasWhitespaceOrControl(raw)) return null
   try {
     const parsed = new URL(raw)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
@@ -247,7 +244,7 @@ function resolveReportUrl(
   const rawBase = capabilities?.public_base_url
   if (!rawBase || RAW_URL_FORBIDDEN_RE.test(rawBase)) return ''
   const trimmedBase = rawBase.trim()
-  if (!trimmedBase || URL_WHITESPACE_OR_CONTROL_RE.test(trimmedBase) || trimmedBase.includes('\\')) {
+  if (!trimmedBase || hasWhitespaceOrControl(trimmedBase) || trimmedBase.includes('\\')) {
     return ''
   }
   const rawParsed = parseStrictHttpUrl(trimmedBase)
@@ -265,7 +262,7 @@ function resolveReportUrl(
     !jobId ||
     jobId === '.' ||
     jobId === '..' ||
-    URL_WHITESPACE_OR_CONTROL_RE.test(jobId) ||
+    hasWhitespaceOrControl(jobId) ||
     JOB_ID_FORBIDDEN_RE.test(jobId)
   ) {
     return ''

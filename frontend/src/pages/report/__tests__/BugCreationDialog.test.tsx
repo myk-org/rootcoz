@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { useEffect, useState, type ReactNode } from 'react'
 import { ReportProvider } from '../ReportContext'
 import { useReportDispatch, useReportState } from '../reportState'
-import { BugCreationDialog } from '../BugCreationDialog'
+import { BugCreationDialog, type BugTarget } from '../BugCreationDialog'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
 import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { ApiError } from '@/lib/api'
@@ -24,6 +24,7 @@ let grant = true
 /** The caller's stored tracker credentials — the dialog's only token source. */
 const mockUserTokens = vi.fn(() => ({
   github_token: 'ghp_test_token',
+  gitlab_token: 'glpat_test_token',
   jira_email: '',
   jira_token: 'jira-tok',
   jira_sa_token: '',
@@ -100,6 +101,7 @@ beforeEach(() => {
   grant = true
   mockUserTokens.mockReturnValue({
     github_token: 'ghp_test_token',
+    gitlab_token: 'glpat_test_token',
     jira_email: '',
     jira_token: 'jira-tok',
     jira_sa_token: '',
@@ -268,7 +270,7 @@ describe('BugCreationDialog Jira pickers', () => {
 })
 
 /** Opens the dialog, generates the preview, and leaves it on the Create button. */
-async function openGeneratedPreview(user: ReturnType<typeof userEvent.setup>, target: 'github' | 'jira' = 'github') {
+async function openGeneratedPreview(user: ReturnType<typeof userEvent.setup>, target: BugTarget = 'github') {
   render(
     <MemoryRouter>
       <ReportProvider>
@@ -281,13 +283,33 @@ async function openGeneratedPreview(user: ReturnType<typeof userEvent.setup>, ta
   await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
 }
 
-const previewPathFor = (target: 'github' | 'jira') =>
-  target === 'github' ? '/results/job-1/preview-github-issue' : '/results/job-1/preview-jira-bug'
-const createPathFor = (target: 'github' | 'jira') =>
-  target === 'github' ? '/results/job-1/create-github-issue' : '/results/job-1/create-jira-bug'
+const previewPathFor = (target: BugTarget) =>
+  target === 'github'
+    ? '/results/job-1/preview-github-issue'
+    : target === 'gitlab'
+      ? '/results/job-1/preview-gitlab-issue'
+      : '/results/job-1/preview-jira-bug'
+const createPathFor = (target: BugTarget) =>
+  target === 'github'
+    ? '/results/job-1/create-github-issue'
+    : target === 'gitlab'
+      ? '/results/job-1/create-gitlab-issue'
+      : '/results/job-1/create-jira-bug'
+const createButtonNameFor = (target: BugTarget) =>
+  target === 'github'
+    ? /create github issue/i
+    : target === 'gitlab'
+      ? /create gitlab issue/i
+      : /create jira ticket/i
+const createdSuccessTextFor = (target: BugTarget) =>
+  target === 'github'
+    ? 'GitHub Issue created successfully.'
+    : target === 'gitlab'
+      ? 'GitLab Issue created successfully.'
+      : 'Jira Ticket created successfully.'
 
 /** Preview resolves, create fails `failures` times with `failure`, then succeeds. */
-function mockCreateFlow(target: 'github' | 'jira', failure: unknown, failures = 1) {
+function mockCreateFlow(target: BugTarget, failure: unknown, failures = 1) {
   let attempts = 0
   post.mockImplementation(async (path: string) => {
     if (path === previewPathFor(target)) return { title: 'Issue title', body: 'Issue body', similar_issues: [] }
@@ -301,15 +323,20 @@ function mockCreateFlow(target: 'github' | 'jira', failure: unknown, failures = 
 }
 
 describe('BugCreationDialog submit retry', () => {
-  it.each(['github', 'jira'] as const)(
+  it.each(['github', 'gitlab', 'jira'] as const)(
     'keeps the generated issue after a failed %s create, and Retry resubmits the same payload',
     async (target) => {
       const user = userEvent.setup()
-      const detail = target === 'github' ? 'GitHub is unavailable right now.' : 'Jira is unavailable right now.'
+      const detail =
+        target === 'github'
+          ? 'GitHub is unavailable right now.'
+          : target === 'gitlab'
+            ? 'GitLab is unavailable right now.'
+            : 'Jira is unavailable right now.'
       mockCreateFlow(target, new ApiError(502, 'Bad Gateway', { detail }))
       await openGeneratedPreview(user, target)
 
-      await user.click(screen.getByRole('button', { name: target === 'github' ? /create github issue/i : /create jira ticket/i }))
+      await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
 
       expect(await screen.findByRole('alert')).toHaveTextContent(detail)
       expect(screen.getByLabelText('Title')).toHaveValue('Issue title')
@@ -319,7 +346,7 @@ describe('BugCreationDialog submit retry', () => {
       const before = post.mock.calls.filter(([path]) => path === createPathFor(target))
       await user.click(screen.getByRole('button', { name: /retry/i }))
       await waitFor(() =>
-        expect(screen.getByText(target === 'github' ? 'GitHub Issue created successfully.' : 'Jira Ticket created successfully.')).toBeInTheDocument(),
+        expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument(),
       )
 
       // The preview is never regenerated, and the create payload is sent untouched.
@@ -414,6 +441,24 @@ describe('BugCreationDialog submit retry', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     // No duplicate POST: one create attempt, and the failure was not retried.
     expect(post.mock.calls.filter(([path]) => path === createPathFor('github'))).toHaveLength(1)
+  })
+
+  it('omits the success link when the returned createdUrl is unsafe', async () => {
+    const user = userEvent.setup()
+    post.mockImplementation(async (path: string) => {
+      if (path === previewPathFor('github')) return { title: 'Issue title', body: 'Issue body', similar_issues: [] }
+      if (path === createPathFor('github')) {
+        return { url: 'javascript:alert(1)', key: 'KEY-1', title: 'Issue title', comment_id: 1 }
+      }
+      return {}
+    })
+    await openGeneratedPreview(user, 'github')
+
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('github') }))
+
+    expect(await screen.findByText('GitHub Issue created successfully.')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /open github issue/i })).not.toBeInTheDocument()
+    expect(document.querySelector('a[href^="javascript:"]')).toBeNull()
   })
 
   it('never adopts another user\'s issue for the same failure', async () => {
@@ -518,38 +563,48 @@ describe('BugCreationDialog similar issues', () => {
 })
 
 describe('BugCreationDialog tracker credential', () => {
-  const CREDENTIAL_KEYS = ['github_token', 'jira_token', 'jira_email', 'jira_sa_token']
+  const CREDENTIAL_KEYS = ['github_token', 'gitlab_token', 'jira_token', 'jira_email', 'jira_sa_token']
 
-  it('sends no tracker credential in the preview or the create payload', async () => {
-    const user = userEvent.setup()
-    await openGeneratedPreview(user)
-    await user.click(screen.getByRole('button', { name: /create github issue/i }))
-    await waitFor(() => expect(screen.getByText('GitHub Issue created successfully.')).toBeInTheDocument())
+  it.each(['github', 'gitlab'] as const)(
+    'sends no tracker credential in the %s preview or create payload',
+    async (target) => {
+      const user = userEvent.setup()
+      await openGeneratedPreview(user, target)
+      await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
+      await waitFor(() => expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument())
 
-    const trackerBodies = post.mock.calls
-      .filter(([path]) => path === previewPathFor('github') || path === createPathFor('github'))
-      .map(([, body]) => body as Record<string, unknown>)
-    expect(trackerBodies).toHaveLength(2)
-    for (const body of trackerBodies) {
-      for (const key of CREDENTIAL_KEYS) expect(body).not.toHaveProperty(key)
-    }
-  })
+      const trackerBodies = post.mock.calls
+        .filter(([path]) => path === previewPathFor(target) || path === createPathFor(target))
+        .map(([, body]) => body as Record<string, unknown>)
+      expect(trackerBodies).toHaveLength(2)
+      for (const body of trackerBodies) {
+        for (const key of CREDENTIAL_KEYS) expect(body).not.toHaveProperty(key)
+      }
+    },
+  )
 
   it.each([
-    ['github', '/results/job-1/preview-github-issue'],
-    ['jira', '/results/job-1/preview-jira-bug'],
+    ['github', '/results/job-1/preview-github-issue', 'GitHub'],
+    ['gitlab', '/results/job-1/preview-gitlab-issue', 'GitLab'],
+    ['jira', '/results/job-1/preview-jira-bug', 'Jira'],
   ] as const)(
     'disables Create and points at Profile Settings when the row holds no %s token',
-    async (target, previewPath) => {
-      mockUserTokens.mockReturnValue({ github_token: '', jira_email: '', jira_token: '', jira_sa_token: '' })
+    async (target, previewPath, providerLabel) => {
+      mockUserTokens.mockReturnValue({
+        github_token: '',
+        gitlab_token: '',
+        jira_email: '',
+        jira_token: '',
+        jira_sa_token: '',
+      })
       const user = userEvent.setup()
       await openGeneratedPreview(user, target)
 
       expect(post.mock.calls.filter(([path]) => path === previewPath)).toHaveLength(1)
-      expect(await screen.findByRole('link', { name: /Open Profile Settings/ })).toBeInTheDocument()
-      expect(
-        screen.getByRole('button', { name: target === 'github' ? /create github issue/i : /create jira ticket/i }),
-      ).toBeDisabled()
+      const profileLink = await screen.findByRole('link', { name: /Open Profile Settings/ })
+      expect(profileLink).toBeInTheDocument()
+      expect(screen.getByText(new RegExp(`${providerLabel} token required`, 'i'))).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: createButtonNameFor(target) })).toBeDisabled()
     },
   )
 
@@ -595,6 +650,7 @@ function makeAttachmentCapabilities(
       max_owner_bytes: 524288000,
       types: ['text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp'],
       report_github: { available: true, reason: 'available' },
+      report_gitlab: { available: true, reason: 'available' },
       report_jira: { available: true, reason: 'available' },
       feedback: { available: true, reason: 'available' },
       chat_ui: { available: false, reason: 'browser_chat_unsupported' },
@@ -606,7 +662,7 @@ function makeAttachmentCapabilities(
 
 async function openPreviewWithCapabilities(
   user: ReturnType<typeof userEvent.setup>,
-  target: 'github' | 'jira',
+  target: BugTarget,
   capabilities?: Capabilities | null,
 ) {
   const view = render(
@@ -678,6 +734,7 @@ describe('BugCreationDialog issue attachments', () => {
     const user = userEvent.setup()
     const caps = makeAttachmentCapabilities({
       report_github: { available: false, reason: 'public_base_url_required' },
+      report_gitlab: { available: false, reason: 'tracker_disabled' },
       report_jira: { available: false, reason: 'tracker_disabled' },
     })
 
@@ -688,9 +745,19 @@ describe('BugCreationDialog issue attachments', () => {
     expect(get.mock.calls.filter(([path]) => path === '/api/capabilities')).toHaveLength(0)
     cleanup()
 
+    await openPreviewWithCapabilities(user, 'gitlab', caps)
+    expect(screen.getByRole('button', { name: 'Attach files' })).toBeDisabled()
+    expect(screen.getByText(/issue tracker is disabled/i)).toBeInTheDocument()
+    cleanup()
+
     await openPreviewWithCapabilities(user, 'jira', caps)
     expect(screen.getByRole('button', { name: 'Attach files' })).toBeDisabled()
     expect(screen.getByText(/issue tracker is disabled/i)).toBeInTheDocument()
+    cleanup()
+
+    await openPreviewWithCapabilities(user, 'gitlab', makeAttachmentCapabilities())
+    expect(screen.getByRole('button', { name: 'Attach files' })).toBeEnabled()
+    expect(screen.getByText('Up to 3 files (5 MiB each, 10 MiB total).')).toBeInTheDocument()
     cleanup()
 
     await openPreviewWithCapabilities(user, 'github', makeAttachmentCapabilities())
@@ -955,8 +1022,9 @@ describe('BugCreationDialog issue attachments', () => {
 })
 
 describe('BugCreationDialog repository picker', () => {
-  async function openGithubPreviewWithRepos(
+  async function openGitPreviewWithRepos(
     user: ReturnType<typeof userEvent.setup>,
+    target: 'github' | 'gitlab',
     availableRepos: Array<{ name: string; url: string; ref?: string }>,
   ) {
     render(
@@ -967,7 +1035,7 @@ describe('BugCreationDialog repository picker', () => {
             onOpenChange={() => {}}
             jobId="job-1"
             testName="test-a"
-            target="github"
+            target={target}
             availableRepos={availableRepos}
           />
         </ReportProvider>
@@ -978,19 +1046,62 @@ describe('BugCreationDialog repository picker', () => {
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
   }
 
-  it('handles a single repo without rendering a redundant picker and submits its URL', async () => {
-    const user = userEvent.setup()
-    const singleUrl = 'https://github.com/kubevirt/containerized-data-importer'
+  it.each([
+    {
+      target: 'github' as const,
+      repoUrl: 'https://github.com/kubevirt/containerized-data-importer',
+      payloadKey: 'github_repo_url',
+    },
+    {
+      target: 'gitlab' as const,
+      repoUrl: 'https://gitlab.example.com/group/sub/project',
+      payloadKey: 'gitlab_repo_url',
+    },
+  ])(
+    'handles a single $target repo without rendering a redundant picker and submits its URL on preview and create',
+    async ({ target, repoUrl, payloadKey }) => {
+      const user = userEvent.setup()
 
-    await openGithubPreviewWithRepos(user, [
-      { name: 'containerized-data-importer', url: singleUrl, ref: 'main' },
+      await openGitPreviewWithRepos(user, target, [
+        { name: 'project', url: repoUrl, ref: 'main' },
+      ])
+
+      expect(screen.queryByRole('combobox', { name: 'Repository' })).not.toBeInTheDocument()
+      expect(post).toHaveBeenCalledWith(
+        previewPathFor(target),
+        expect.objectContaining({ [payloadKey]: repoUrl }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      )
+
+      await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
+      await waitFor(() => expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument())
+      expect(post).toHaveBeenCalledWith(
+        createPathFor(target),
+        expect.objectContaining({ [payloadKey]: repoUrl }),
+      )
+    },
+  )
+
+  it('renders a Repository picker for multi-repo GitLab targets and submits the selected gitlab_repo_url', async () => {
+    const user = userEvent.setup()
+    const firstUrl = 'https://gitlab.example.com/group/tests-repo'
+    const secondUrl = 'https://gitlab.example.com/group/product-repo'
+
+    await openGitPreviewWithRepos(user, 'gitlab', [
+      { name: 'tests-repo', url: firstUrl, ref: 'main' },
+      { name: 'product-repo', url: secondUrl, ref: 'main' },
     ])
 
-    expect(screen.queryByRole('combobox', { name: 'Repository' })).not.toBeInTheDocument()
+    const picker = screen.getByRole('combobox', { name: 'Repository' })
+    expect(picker).toHaveTextContent('tests-repo')
+    await user.click(picker)
+    await user.click(await screen.findByRole('option', { name: 'product-repo' }))
+
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('gitlab') }))
+    await waitFor(() => expect(screen.getByText(createdSuccessTextFor('gitlab'))).toBeInTheDocument())
     expect(post).toHaveBeenCalledWith(
-      '/results/job-1/preview-github-issue',
-      expect.objectContaining({ github_repo_url: singleUrl }),
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      createPathFor('gitlab'),
+      expect.objectContaining({ gitlab_repo_url: secondUrl }),
     )
   })
 })

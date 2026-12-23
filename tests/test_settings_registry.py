@@ -163,6 +163,81 @@ def test_dashboard_and_ci_sources_sections_metadata() -> None:
     )
 
 
+def test_git_providers_sections_and_gitlab_settings_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub and GitLab live as collapsible sections under 'Git providers' (#824)."""
+    from rootcoz.encryption import SENSITIVE_KEYS
+
+    assert "Git providers" in settings_registry.CATEGORY_ORDER
+    assert "GitHub issues" not in settings_registry.CATEGORY_ORDER
+
+    specs = [
+        spec
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Git providers"
+    ]
+    assert [spec.key for spec in specs] == [
+        "github_token",
+        "feedback_repo_url",
+        "enable_github_issues",
+        "gitlab_url",
+        "gitlab_token",
+        "gitlab_ssl_verify",
+        "enable_gitlab_issues",
+    ]
+    assert all(spec.section_collapsible is True for spec in specs)
+
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+    for section, label, keys in (
+        (
+            "git_github",
+            "GitHub",
+            ("github_token", "feedback_repo_url", "enable_github_issues"),
+        ),
+        (
+            "git_gitlab",
+            "GitLab",
+            ("gitlab_url", "gitlab_token", "gitlab_ssl_verify", "enable_gitlab_issues"),
+        ),
+    ):
+        for key in keys:
+            row = by_key[key]
+            assert row["category"] == "Git providers", key
+            assert row["section"] == section, key
+            assert row["section_label"] == label, key
+            assert row["section_collapsible"] is True, key
+            assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    # Git providers section IDs must never collide with Auth & Security SSO sections.
+    auth_sections = {
+        spec.section
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Auth & Security" and spec.section
+    }
+    git_sections = {spec.section for spec in specs if spec.section}
+    assert git_sections.isdisjoint(auth_sections)
+
+    specs_by_key = {spec.key: spec for spec in specs}
+    assert specs_by_key["gitlab_url"].pre_validate_model is True
+    assert specs_by_key["gitlab_url"].defaults_hidden is False
+    assert specs_by_key["gitlab_url"].optional_string_default is True
+    assert specs_by_key["enable_gitlab_issues"].defaults_hidden is True
+    for env_var in ("GITLAB_URL", "GITLAB_TOKEN", "ENABLE_GITLAB_ISSUES"):
+        monkeypatch.delenv(env_var, raising=False)
+    default_payload = settings_registry.get_default_server_settings_payload(
+        Settings(_env_file=None),
+        lambda settings: ("claude", "claude-sonnet"),
+    )
+    assert default_payload["gitlab_url"] == ""
+    assert "gitlab_token" not in default_payload
+    assert "enable_gitlab_issues" not in default_payload
+    assert by_key["gitlab_token"]["sensitive"] is True
+    assert "gitlab_token" in SENSITIVE_KEYS
+    assert by_key["gitlab_ssl_verify"]["type"] == "boolean"
+    assert by_key["gitlab_ssl_verify"]["default"] == "true"
+
+
 def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
 

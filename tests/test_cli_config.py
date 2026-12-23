@@ -308,6 +308,12 @@ class TestServerFieldParsing:
             ('labels = ""\nmetadata_labels = "Nightly,CNV"\n', "labels", ""),
             ('peers = "claude:opus,gemini:pro"\n', "peers", "claude:opus,gemini:pro"),
             ("peer_analysis_max_rounds = 5\n", "peer_analysis_max_rounds", 5),
+            (
+                'gitlab_repo_url = "https://gitlab.example.com/group/tests"\n',
+                "gitlab_repo_url",
+                "https://gitlab.example.com/group/tests",
+            ),
+            ({"gitlab_repo_url": None}, "gitlab_repo_url", ""),
             ({"peers": None}, "peers", ""),
             ({"peer_analysis_max_rounds": None}, "peer_analysis_max_rounds", 0),
         ],
@@ -318,6 +324,8 @@ class TestServerFieldParsing:
             "empty_labels_no_fallback",
             "peers",
             "peer_max_rounds",
+            "gitlab_repo_url",
+            "gitlab_repo_url_none",
             "peers_none",
             "peer_max_rounds_none",
         ],
@@ -375,6 +383,11 @@ class TestServerFieldParsing:
                 TypeError,
                 r"greenwave_waiver_comment.*must be a string",
             ),
+            (
+                "gitlab_repo_url = 42\n",
+                TypeError,
+                r"gitlab_repo_url.*must be a string",
+            ),
         ],
         ids=[
             "additional_repos_int",
@@ -386,6 +399,7 @@ class TestServerFieldParsing:
             "max_ai_calls_bool",
             "max_ai_calls_str",
             "greenwave_comment_int",
+            "gitlab_repo_url_int",
         ],
     )
     def test_invalid_field_types_rejected(

@@ -106,23 +106,25 @@ interface SettingsImportResult {
 // Categories with a card-level test-connection endpoint (category -> integration id).
 const TEST_INTEGRATIONS: Record<string, string> = {
   Jira: 'jira',
-  'GitHub issues': 'github',
 }
 
 // Sections with a section-level test-connection endpoint (section id -> integration id).
 const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
   jenkins: 'jenkins',
   prow: 'prow',
+  git_github: 'github',
+  git_gitlab: 'gitlab',
   datadog: 'datadog',
   greenwave: 'greenwave',
   reportportal: 'reportportal',
 }
 
 // Legacy tab names redirected to their unified tab and target section so
-// existing bookmarks and saved localStorage values land on the right place (#749, #769).
+// existing bookmarks and saved localStorage values land on the right place (#749, #769, #824).
 const LEGACY_TAB_ALIASES: Record<string, { tab: string; section: string }> = {
   Jenkins: { tab: 'CI Sources', section: 'jenkins' },
   Prow: { tab: 'CI Sources', section: 'prow' },
+  'GitHub issues': { tab: 'Git providers', section: 'git_github' },
 }
 
 // Jira auth methods (exactly one is selected in Server Settings; none = Jira disabled)
@@ -1872,7 +1874,7 @@ export function ServerSettingsPage() {
     : landingTab?.category ?? ''
 
   // Auto-expand the targeted collapsible section once when landing via a legacy
-  // ?tab=Jenkins / ?tab=Prow deep link or saved tab preference (#769).
+  // ?tab=Jenkins / ?tab=Prow / ?tab=GitHub+issues deep link or saved tab preference (#769, #824).
   const appliedLegacyAliasRef = useRef('')
   useEffect(() => {
     if (!matchedLegacyAlias) {
@@ -2507,6 +2509,8 @@ export function ServerSettingsPage() {
       const activeSearchCollapsed =
         searchCollapseState.query === committedSearch ? searchCollapseState.collapsed : null
 
+      const isSsoProviderCategory = category === 'Auth & Security'
+
       const renderSectionTestButton = (id: string, sectionLabel: string) => {
         const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
         if (!sectionIntegration) return null
@@ -2527,7 +2531,6 @@ export function ServerSettingsPage() {
       }
 
       const hasAboveCollapsible = ungrouped.length > 0 || nonCollapsible.size > 0
-      const isSsoProviderCategory = category === 'Auth & Security'
 
       return (
         <>

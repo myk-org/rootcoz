@@ -30,7 +30,7 @@ This clones the tests repository plus both extra repositories into the analysis 
 
    `Tests Repo URL` is the repository that owns the failing tests — usually a test repository rather than the product repository. `Ref / Branch` pins the checkout; leave it empty to use the remote default branch. RootCoz clones with a shallow history bounded by `analysis_clone_depth` (default `1` — Git's `depth` is a graph depth rather than a commit count, so deeper values on merge-heavy histories pull many commits), using `--filter=blob:none` partial cloning whenever a full-history fallback is needed (with automatic fallback when a remote does not support partial-clone filtering) while bounded shallow clones retain blobs for the requested depth so raised depths remain usable offline after credential scrubbing. The ref may be a branch, a tag or a full 40-character commit id; the clone is then exposed to the AI as a readable resource.
 
-   The field is per submission. Setting it once on the server (`tests_repo_url` in the `GitHub` category of Server Settings) makes it the default for every later submission.
+   The field is per submission. Setting it once on the server (`tests_repo_url` in the `Repos & workspace` tab of Server Settings) makes it the default for every later submission.
 
    | Detail | Behaviour |
    | --- | --- |
@@ -45,7 +45,7 @@ This clones the tests repository plus both extra repositories into the analysis 
    | Source | Field | Notes |
    | --- | --- | --- |
    | Per submission | `tests_repo_token` on the request | Encrypted at rest with the rest of the job parameters |
-   | Server default | `tests_repo_token` in the `GitHub` server settings category | A database override wins over the environment variable |
+   | Server default | `tests_repo_token` in the `Repos & workspace` tab in Server Settings | A database override wins over the environment variable |
 
    Additional repositories use their own per-repository token, set in the request, not in `.rootcoz/settings.json`.
 
@@ -227,7 +227,7 @@ This clones the tests repository plus both extra repositories into the analysis 
 - **Per-request raw prompt.** `Raw Prompt` on `New Analysis` is appended to the analysis prompt for that one submission. Use it for one-off nudges; use `ROOTCOZ_PROMPT.md` for instructions that should apply every time.
 - **Tune timeouts and concurrency.** `ai_call_timeout` (minutes, default 10) and `max_concurrent_ai_calls` (default 3) are the two knobs most worth raising for large, slow analyses. Both can be set per submission, in `.rootcoz/settings.json`, or server-wide.
 - **Defer the AI choice.** When a tests repository is set and no provider or model is chosen, RootCoz can resolve the AI configuration from `.rootcoz/settings.json` after the clone, so the repository picks its own model.
-- **Repository-wide defaults.** `tests_repo_url`, `additional_repos`, `peer_ai_configs`, `peer_analysis_max_rounds`, `ai_call_timeout`, and `max_concurrent_ai_calls` all exist as server settings in the `AI`, `GitHub`, and `Server` categories, which makes them defaults for every submission. See [Managing Users and Server Settings](manage-users-and-server-settings.html) for details.
+- **Repository-wide defaults.** `tests_repo_url`, `additional_repos`, `peer_ai_configs`, `peer_analysis_max_rounds`, `ai_call_timeout`, and `max_concurrent_ai_calls` all exist as server settings in the `Analysis` and `Repos & workspace` categories, which makes them defaults for every submission. See [Managing Users and Server Settings](manage-users-and-server-settings.html) for details.
 - **Metadata rules.** `metadata_rules_file` extracts team, tier, and version metadata from job names so history and reports can filter by them. It requires a restart when changed. Explicit `team`, `tier`, and `version` fields on `POST /analyze` / `POST /submit` (or `--team`, `--tier`, `--version` on the CLI) take per-field precedence over `metadata_rules_file` whenever the stored column is NULL; non-NULL stored values are never overwritten by ingest.
 - **Auto-review.** `enable_auto_review` marks a failure reviewed automatically when the same job, test, and error signature was reviewed by a human before — useful once you have history to match against. Results retention shrinks that window: with `results_retention_days` set, a pruned job's failure history and reviews are gone, so nothing older than the retained window can be auto-reviewed from. See [Managing Users and Server Settings](manage-users-and-server-settings.html).
 

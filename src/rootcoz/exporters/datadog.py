@@ -881,7 +881,7 @@ class DatadogExporter(Exporter):
         push_classifications: Include the classification (tag, title prefix,
             and message line) in the event.
         push_rootcoz_url: Include the RootCoz report link in the event message.
-        push_tracker_links: Include tracked-in Jira/GitHub issue links in
+        push_tracker_links: Include tracked-in Jira/GitHub/GitLab issue links in
             the event message.
 
     Raises:
@@ -1130,6 +1130,7 @@ class DatadogExporter(Exporter):
                 label = {
                     "jira": "Jira",
                     "github": "GitHub",
+                    "gitlab": "GitLab",
                 }.get(str(link.get("tracked_in_type", "") or ""), "issue")
                 lines.append(
                     f"- **Tracked in:** [{_escape_md_inline(label)}]({safe_url})"

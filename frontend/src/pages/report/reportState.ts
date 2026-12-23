@@ -26,6 +26,8 @@ export interface ReportState {
   capabilities: Capabilities | null
   capabilitiesLoaded: boolean
   githubIssuesEnabled: boolean
+  gitlabIssuesEnabled: boolean
+  gitlabUrl: string
   jiraIssuesEnabled: boolean
   reportportalProject: string
   reportportalAvailable: boolean
@@ -62,6 +64,8 @@ export type ReportAction =
   | { type: 'SET_REVIEW'; payload: { key: string; state: ReviewState } }
   | { type: 'SET_CAPABILITIES'; payload: Capabilities | null }
   | { type: 'SET_GITHUB_ISSUES_ENABLED'; payload: boolean }
+  | { type: 'SET_GITLAB_ISSUES_ENABLED'; payload: boolean }
+  | { type: 'SET_GITLAB_URL'; payload: string }
   | { type: 'SET_JIRA_ISSUES_ENABLED'; payload: boolean }
   | { type: 'SET_REPORTPORTAL_PROJECT'; payload: string }
   | { type: 'SET_REPORTPORTAL_AVAILABLE'; payload: boolean }
@@ -122,6 +126,8 @@ export const initialState: ReportState = {
   capabilities: null,
   capabilitiesLoaded: false,
   githubIssuesEnabled: false,
+  gitlabIssuesEnabled: false,
+  gitlabUrl: '',
   jiraIssuesEnabled: false,
   reportportalProject: '',
   reportportalAvailable: false,
@@ -193,6 +199,10 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       return { ...state, capabilities: action.payload, capabilitiesLoaded: true }
     case 'SET_GITHUB_ISSUES_ENABLED':
       return { ...state, githubIssuesEnabled: action.payload }
+    case 'SET_GITLAB_ISSUES_ENABLED':
+      return { ...state, gitlabIssuesEnabled: action.payload }
+    case 'SET_GITLAB_URL':
+      return { ...state, gitlabUrl: action.payload }
     case 'SET_JIRA_ISSUES_ENABLED':
       return { ...state, jiraIssuesEnabled: action.payload }
     case 'SET_REPORTPORTAL_PROJECT':

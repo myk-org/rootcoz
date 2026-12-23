@@ -48,6 +48,7 @@ from rootcoz.url_utils import (
     mask_stored_url,
     normalize_build_url,
     sanitize_http_href,
+    strip_trailing_dot_git,
     strip_url_credentials,
     strip_url_userinfo,
     validate_http_url,
@@ -1573,8 +1574,21 @@ class _TrackerChoiceMixin(BaseModel):
     jira_security_level: str = Field(
         default="", description="Jira security level name for restricted issues"
     )
+    github_repo_url: str = Field(
+        default="",
+        description="Override GitHub repository URL for issue preview/creation",
+    )
+    gitlab_repo_url: str = Field(
+        default="",
+        description="Override GitLab repository URL for issue preview/creation",
+    )
 
-    @field_validator("jira_project_key", "jira_security_level")
+    @field_validator(
+        "jira_project_key",
+        "jira_security_level",
+        "github_repo_url",
+        "gitlab_repo_url",
+    )
     @classmethod
     def _strip_tracker_overrides(cls, v: str) -> str:
         return v.strip() if isinstance(v, str) else v
@@ -1582,13 +1596,13 @@ class _TrackerChoiceMixin(BaseModel):
 
 # NOTE: Preview/create request models intentionally do NOT inherit
 # BaseAnalysisRequest. Their bodies carry CHOICES ONLY — the issue text and
-# the tracker destination (Jira project/security level/issue type). The
-# tracker credential is always the caller's stored account token, resolved by
-# the server when the request is handled; a body token is ignored, and a
-# deployment credential is never reachable from these paths. Analysis
-# overrides remain out of scope.
+# the tracker destination (Jira project/security level/issue type, or
+# GitHub/GitLab repository URL). The tracker credential is always the caller's
+# stored account token, resolved by the server when the request is handled; a
+# body token is ignored, and a deployment credential is never reachable from
+# these paths. Analysis overrides remain out of scope.
 class PreviewIssueRequest(_ChildJobFieldsValidator, _TrackerChoiceMixin):
-    """Request body for previewing a GitHub issue or Jira bug."""
+    """Request body for previewing a GitHub issue, GitLab issue, or Jira bug."""
 
     test_name: str
     include_links: bool = False
@@ -1649,7 +1663,7 @@ class IssueAttachmentSummary(BaseModel):
 
 
 class CreateIssueRequest(_ChildJobFieldsValidator, _TrackerChoiceMixin):
-    """Request body for creating a GitHub issue or Jira bug."""
+    """Request body for creating a GitHub issue, GitLab issue, or Jira bug."""
 
     test_name: str
     title: IssueTitle
@@ -1691,6 +1705,54 @@ def _validate_repo_slug(v: str) -> str:
     return slug
 
 
+#: ``group[/subgroup...]/project`` shape of a GitLab project path (never a URL).
+#: At least two `/`-separated segments (up to GitLab's 20-level subgroup limit,
+#: 21 segments total, <= 512 chars), no leading `-`, no `.`, `..`, or `.git`
+#: segments (or `..` anywhere), no whitespace/control chars, no URL/query/fragment/backslash.
+_GITLAB_REPO_SLUG_MAX_LEN = 512
+_GITLAB_REPO_SEGMENT = r"(?!-)(?!\.(?:/|\Z))(?!(?i:\.git)(?:/|\Z))[A-Za-z0-9._-]{1,100}"
+_GITLAB_REPO_SLUG_RE = re.compile(
+    rf"(?=.{{1,{_GITLAB_REPO_SLUG_MAX_LEN}}}\Z)(?!.*\.\.){_GITLAB_REPO_SEGMENT}(?:/{_GITLAB_REPO_SEGMENT}){{1,20}}"
+)
+
+_GITLAB_REPO_SLUG_ERROR = (
+    "repo must be a bare 'group/project' or 'group/subgroup/project' GitLab "
+    "project path (for example 'team/sub/repo') — pass the path, not a URL "
+    "and not a project name alone"
+)
+
+
+def _is_valid_gitlab_repo_slug(slug: str) -> bool:
+    """Return True if *slug* is a non-empty, length-bounded GitLab project path.
+
+    A single trailing `.git` suffix is tolerated (the stripped path must validate).
+    """
+    if (
+        not slug
+        or len(slug) > _GITLAB_REPO_SLUG_MAX_LEN
+        or not _GITLAB_REPO_SLUG_RE.fullmatch(slug)
+    ):
+        return False
+    stripped = strip_trailing_dot_git(slug)
+    if strip_trailing_dot_git(stripped) != stripped:
+        return False
+    return stripped == slug or bool(_GITLAB_REPO_SLUG_RE.fullmatch(stripped))
+
+
+def _validate_gitlab_repo_slug(v: str) -> str:
+    """Accept an empty value (the run's test repo) or a bare GitLab project path.
+
+    Strips a single trailing ``.git`` suffix (case-insensitively) to match
+    :func:`rootcoz.gitlab.parse_gitlab_repo_url`.
+    """
+    slug = v.strip() if isinstance(v, str) else v
+    if not slug:
+        return slug
+    if not _is_valid_gitlab_repo_slug(slug):
+        raise ValueError(_GITLAB_REPO_SLUG_ERROR)
+    return strip_trailing_dot_git(slug)
+
+
 class ChatIssueProposeRequest(BaseModel):
     """Request body for drafting a chat issue the user has to approve.
 
@@ -1709,7 +1771,7 @@ class ChatIssueProposeRequest(BaseModel):
     with the code itself.
     """
 
-    target: Literal["github", "jira"]
+    target: Literal["github", "gitlab", "jira"]
     title: IssueTitle
     body: str
     repo: str = ""
@@ -1742,11 +1804,12 @@ class ChatIssueRequest(BaseModel):
     ``POST /api/chat-issue/propose``); a missing, unknown or unconfirmed pair
     files nothing.
 
-    ``repo`` is a bare ``owner/name`` GitHub slug, empty for the run's test
-    repo; ``job_id`` is the run that bounds which repos a non-admin may name.
+    ``repo`` is a bare ``owner/name`` GitHub slug or ``group[/subgroup...]/project``
+    GitLab project path, empty for the run's test repo; ``job_id`` is the run
+    that bounds which repos a non-admin may name.
     """
 
-    target: Literal["github", "jira"]
+    target: Literal["github", "gitlab", "jira"]
     title: IssueTitle
     body: str
     repo: str = ""
@@ -1839,15 +1902,15 @@ class SetTrackedInRequest(_ChildJobFieldsValidator):
     url: str = Field(default="", description="Tracking issue URL (empty to clear)")
     type: str = Field(
         default="",
-        description="Tracker type: 'jira', 'github', or '' to clear",
+        description="Tracker type: 'jira', 'github', 'gitlab', or '' to clear",
     )
 
     @field_validator("type")
     @classmethod
     def validate_tracked_type(cls, v: str) -> str:
         v = v.strip().lower()
-        if v and v not in ("jira", "github"):
-            raise ValueError("type must be 'jira', 'github', or empty")
+        if v and v not in ("jira", "github", "gitlab"):
+            raise ValueError("type must be 'jira', 'github', 'gitlab', or empty")
         return v
 
     @field_validator("url")

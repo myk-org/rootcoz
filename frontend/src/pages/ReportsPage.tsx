@@ -90,12 +90,15 @@ interface OverridesData {
   }>
 }
 
+type CreatedIssueType = 'GitHub Issue' | 'GitLab Issue' | 'Jira Bug'
+
 interface IssuesData {
   total: number
   github_total: number
+  gitlab_total?: number
   jira_total: number
   issues: Array<{
-    issue_type: string
+    issue_type: CreatedIssueType
     title: string
     url: string
     test_name: string
@@ -639,6 +642,12 @@ function OverridesReport({ data, search, expandedGroups, onToggleGroup, onExpand
   )
 }
 
+const ISSUE_TYPE_BADGE_CLASS: Record<CreatedIssueType, string> = {
+  'GitHub Issue': 'bg-signal-blue/10 text-signal-blue',
+  'GitLab Issue': 'bg-signal-purple/10 text-signal-purple',
+  'Jira Bug': 'bg-signal-orange/10 text-signal-orange',
+}
+
 function IssuesReport({ data, search }: { data: IssuesData; search: string }) {
   const [page, setPage] = useReducer((_: number, p: number) => p, 1)
   const q = search.toLowerCase()
@@ -652,9 +661,10 @@ function IssuesReport({ data, search }: { data: IssuesData; search: string }) {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-3 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <StatCard label="Total Issues" value={data.total} />
         <StatCard label="GitHub Issues" value={data.github_total} tone="text-signal-blue" />
+        <StatCard label="GitLab Issues" value={data.gitlab_total ?? 0} tone="text-signal-purple" />
         <StatCard label="Jira Tickets" value={data.jira_total} tone="text-signal-orange" />
       </div>
 
@@ -677,9 +687,7 @@ function IssuesReport({ data, search }: { data: IssuesData; search: string }) {
                   <TableCell>
                     <span className={cn(
                       'inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium',
-                      issue.issue_type === 'GitHub Issue'
-                        ? 'bg-signal-blue/10 text-signal-blue'
-                        : 'bg-signal-orange/10 text-signal-orange',
+                      ISSUE_TYPE_BADGE_CLASS[issue.issue_type] ?? 'bg-surface-elevated text-text-secondary',
                     )}>
                       {issue.issue_type}
                     </span>

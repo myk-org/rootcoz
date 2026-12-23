@@ -496,12 +496,13 @@ class TestChangeUserRole:
 
 class TestUserTokens:
     def test_save_get_and_encrypt_at_rest(self, client, temp_db_path):
-        """Tokens (including ATOA/ATST SA tokens) round-trip and are encrypted in SQLite."""
+        """Tokens (including GitLab and ATOA/ATST SA tokens) round-trip and encrypt at rest in SQLite."""
         cookies = _register_user(client, "tokenuser")
         resp = client.put(
             "/api/user/tokens",
             json={
                 "github_token": "ghp_secret_value",
+                "gitlab_token": "glpat_secret_value",  # pragma: allowlist secret
                 "jira_email": "a@b.com",
                 "jira_token": "jira_tok",
                 "jira_sa_token": "ATOA-user-secret",
@@ -511,6 +512,7 @@ class TestUserTokens:
         assert resp.status_code == 200
         assert client.get("/api/user/tokens", cookies=cookies).json() == {
             "github_token": "ghp_secret_value",
+            "gitlab_token": "glpat_secret_value",  # pragma: allowlist secret
             "jira_email": "a@b.com",
             "jira_token": "jira_tok",
             "jira_sa_token": "ATOA-user-secret",
@@ -530,23 +532,32 @@ class TestUserTokens:
             == "ATST-user-token"
         )
 
-        # Raw DB column must be encrypted, never plaintext.
-        async def raw_github_token():
+        # Raw DB columns must be encrypted, never plaintext.
+        async def raw_tokens():
             async with aiosqlite.connect(temp_db_path) as db:
                 cursor = await db.execute(
-                    "SELECT github_token_enc FROM users WHERE username = 'tokenuser'"
+                    "SELECT github_token_enc, gitlab_token_enc FROM users WHERE username = 'tokenuser'"
                 )
-                row = await cursor.fetchone()
-                return row[0] if row else None
+                return await cursor.fetchone()
 
-        raw = asyncio.run(raw_github_token())
-        assert raw is not None and raw != "ghp_secret_value" and raw.startswith("enc:")
+        raw_gh, raw_gl = asyncio.run(raw_tokens())
+        assert (
+            raw_gh is not None
+            and raw_gh != "ghp_secret_value"
+            and raw_gh.startswith("enc:")
+        )
+        assert (
+            raw_gl is not None
+            and raw_gl != "glpat_secret_value"
+            and raw_gl.startswith("enc:")
+        )
 
     def test_partial_save_clear_null_and_omitted_body(self, client):
         """Partial updates keep sibling fields; empty/null clears without storing 'None' (#294)."""
         cookies = _register_user(client, "partialuser")
         initial = {
             "github_token": "ghp_orig",
+            "gitlab_token": "glpat_orig",  # pragma: allowlist secret
             "jira_email": "orig@test.com",
             "jira_token": "jira_orig",
             "jira_sa_token": "ATOA-orig",
@@ -562,7 +573,7 @@ class TestUserTokens:
         assert empty.json() == {"ok": True, "saved": False}
         assert client.get("/api/user/tokens", cookies=cookies).json() == initial
 
-        # Partial update & single-field empty-string clear leave siblings intact.
+        # Partial update & single-field empty-string clear leave siblings (including gitlab_token) intact.
         assert (
             client.put(
                 "/api/user/tokens",
@@ -573,16 +584,28 @@ class TestUserTokens:
         )
         assert client.get("/api/user/tokens", cookies=cookies).json() == {
             "github_token": "ghp_updated",
+            "gitlab_token": "glpat_orig",  # pragma: allowlist secret
             "jira_email": "orig@test.com",
             "jira_token": "jira_orig",
             "jira_sa_token": "",
         }
 
+        # Clearing gitlab_token with "" removes it while preserving siblings.
+        assert (
+            client.put(
+                "/api/user/tokens", json={"gitlab_token": ""}, cookies=cookies
+            ).json()["saved"]
+            is True
+        )
+        assert (
+            client.get("/api/user/tokens", cookies=cookies).json()["gitlab_token"] == ""
+        )
+
         # Null clears without storing literal "None", and stays cleared on next partial save.
         assert (
             client.put(
                 "/api/user/tokens",
-                json={"jira_token": None, "jira_email": None},
+                json={"jira_token": None, "jira_email": None, "gitlab_token": None},
                 cookies=cookies,
             ).status_code
             == 200
@@ -591,6 +614,7 @@ class TestUserTokens:
         after_null = client.get("/api/user/tokens", cookies=cookies).json()
         assert after_null == {
             "github_token": "ghp_v2",
+            "gitlab_token": "",
             "jira_email": "",
             "jira_token": "",
             "jira_sa_token": "",
@@ -602,6 +626,7 @@ class TestUserTokens:
             "/api/user/tokens",
             json={
                 "github_token": "",
+                "gitlab_token": "",
                 "jira_email": "",
                 "jira_token": "",
                 "jira_sa_token": "",
@@ -611,10 +636,30 @@ class TestUserTokens:
         assert cleared.status_code == 200 and cleared.json()["saved"] is True
         assert client.get("/api/user/tokens", cookies=cookies).json() == {
             "github_token": "",
+            "gitlab_token": "",
             "jira_email": "",
             "jira_token": "",
             "jira_sa_token": "",
         }
+
+    def test_bootstrap_admin_tokens_behavior(self, client):
+        """Bootstrap admin (no DB user row) reads empty token fields and cannot save tokens."""
+        headers = {"Authorization": f"Bearer {_ADMIN_KEY}"}
+        get_resp = client.get("/api/user/tokens", headers=headers)
+        assert get_resp.status_code == 200
+        assert get_resp.json() == {
+            "github_token": "",
+            "gitlab_token": "",
+            "jira_email": "",
+            "jira_token": "",
+            "jira_sa_token": "",
+        }
+        put_resp = client.put(
+            "/api/user/tokens",
+            json={"gitlab_token": "glpat_bootstrap"},  # pragma: allowlist secret
+            headers=headers,
+        )
+        assert put_resp.status_code == 404
 
     @pytest.mark.parametrize(
         ("method", "body", "cookies"),
@@ -629,13 +674,12 @@ class TestUserTokens:
         resp = client.request(method, "/api/user/tokens", json=body, cookies=cookies)
         assert resp.status_code == 401
 
-    def test_non_string_field_rejected(self, client):
-        cookies = _register_user(client, "badtype")
-        resp = client.put(
-            "/api/user/tokens", json={"github_token": 12345}, cookies=cookies
-        )
+    @pytest.mark.parametrize("field", ["github_token", "gitlab_token"])
+    def test_non_string_field_rejected(self, client, field):
+        cookies = _register_user(client, f"badtype-{field}")
+        resp = client.put("/api/user/tokens", json={field: 12345}, cookies=cookies)
         assert resp.status_code == 400
-        assert "github_token" in resp.json()["detail"]
+        assert field in resp.json()["detail"]
 
 
 class TestAdminDeleteComment:

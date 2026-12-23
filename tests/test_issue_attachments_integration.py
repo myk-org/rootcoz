@@ -137,6 +137,9 @@ def integration_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://rootcoz.example.com")
     monkeypatch.setenv("TESTS_REPO_URL", "https://github.com/org/tests-repo")
     monkeypatch.setenv("ENABLE_GITHUB_ISSUES", "true")
+    monkeypatch.setenv("GITLAB_URL", "https://gitlab.example.com")
+    monkeypatch.setenv("ENABLE_GITLAB_ISSUES", "true")
+    monkeypatch.delenv("GITLAB_TOKEN", raising=False)
     monkeypatch.setenv("ENABLE_JIRA", "true")
     monkeypatch.setenv("ENABLE_JIRA_ISSUES", "true")
     monkeypatch.setenv("JIRA_AUTH_MODE", "pat")
@@ -455,7 +458,7 @@ class TestPrepareFeedbackAndSettings:
 
         assert (
             "feedback_repo_url"
-            in settings_registry.SETTINGS_CATEGORIES["GitHub issues"]
+            in settings_registry.SETTINGS_CATEGORIES["Git providers"]
         )
 
         monkeypatch.setenv("FEEDBACK_REPO_URL", "   ")
@@ -477,7 +480,7 @@ class TestPrepareFeedbackAndSettings:
         admin_settings = client.get("/api/admin/settings", headers=_ADMIN_HEADERS)
         assert admin_settings.status_code == 200
         by_key = {row["key"]: row for row in admin_settings.json()}
-        assert by_key["feedback_repo_url"]["category"] == "GitHub issues"
+        assert by_key["feedback_repo_url"]["category"] == "Git providers"
         assert by_key["feedback_repo_url"]["sensitive"] is False
         assert by_key["feedback_repo_url"]["env_var"] == "FEEDBACK_REPO_URL"
 
@@ -542,6 +545,7 @@ class TestCapabilitiesAndOrchestration:
                 "image/webp",
             ],
             "report_github": {"available": True, "reason": "available"},
+            "report_gitlab": {"available": True, "reason": "available"},
             "report_jira": {"available": True, "reason": "available"},
             "feedback": {"available": True, "reason": "available"},
             "chat_ui": {"available": False, "reason": "browser_chat_unsupported"},
@@ -564,6 +568,10 @@ class TestCapabilitiesAndOrchestration:
             "available": False,
             "reason": "public_base_url_required",
         }
+        assert cap2["report_gitlab"] == {
+            "available": False,
+            "reason": "public_base_url_required",
+        }
         assert cap2["feedback"] == {
             "available": False,
             "reason": "public_base_url_required",
@@ -577,6 +585,45 @@ class TestCapabilitiesAndOrchestration:
             "available": False,
             "reason": "browser_chat_unsupported",
         }
+
+        # GitLab-only deployment (GitHub + Jira disabled) still advertises direct_chat
+        # when PUBLIC_BASE_URL is set, and flips to public_base_url_required without it.
+        monkeypatch.setenv("PUBLIC_BASE_URL", "https://rootcoz.example.com")
+        monkeypatch.setenv("ENABLE_GITHUB_ISSUES", "false")
+        monkeypatch.setenv("ENABLE_JIRA_ISSUES", "false")
+        monkeypatch.setenv("ENABLE_GITLAB_ISSUES", "true")
+        monkeypatch.setenv("GITLAB_URL", "https://gitlab.example.com")
+        clear_settings_cache()
+        cap_gitlab_only = client.get(
+            "/api/capabilities", headers=_ADMIN_HEADERS
+        ).json()["issue_attachments"]
+        assert cap_gitlab_only["report_github"] == {
+            "available": False,
+            "reason": "tracker_disabled",
+        }
+        assert cap_gitlab_only["report_jira"] == {
+            "available": False,
+            "reason": "tracker_disabled",
+        }
+        assert cap_gitlab_only["report_gitlab"] == {
+            "available": True,
+            "reason": "available",
+        }
+        assert cap_gitlab_only["direct_chat"] == {
+            "available": True,
+            "reason": "available",
+        }
+
+        # Restore env for remaining assertions in this test.
+        for key in (
+            "PUBLIC_BASE_URL",
+            "ENABLE_GITHUB_ISSUES",
+            "ENABLE_JIRA_ISSUES",
+            "ENABLE_GITLAB_ISSUES",
+            "GITLAB_URL",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        clear_settings_cache()
 
         # #562: internal whitespace is refused — the predicate is the one definition.
         assert (

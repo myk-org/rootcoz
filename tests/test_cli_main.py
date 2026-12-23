@@ -35,7 +35,13 @@ _FAKE_JIRA_CLI_TOKEN = "jira-tok"
 _FAKE_GITHUB_TEST_TOKEN = "ghp_test"
 
 #: Tracker-credential keys no CLI call may send (server reads Profile Settings).
-_CREDENTIAL_KWARGS = ("github_token", "jira_token", "jira_email", "jira_sa_token")
+_CREDENTIAL_KWARGS = (
+    "github_token",
+    "gitlab_token",
+    "jira_token",
+    "jira_email",
+    "jira_sa_token",
+)
 
 
 def _invoke(args: str | list[str], **kwargs: Any):
@@ -955,9 +961,14 @@ _CHILD_SCOPE_COMMANDS: list[tuple[str, str]] = [
     ("classify t --type FLAKY --job-id job-1", "classify_test"),
     ("comments add job-1 --test t --message m", "add_comment"),
     ("preview-issue job-1 --test t --type github", "preview_github_issue"),
+    ("preview-issue job-1 --test t --type gitlab", "preview_gitlab_issue"),
     (
         "create-issue job-1 --test t --type github --title T --body B",
         "create_github_issue",
+    ),
+    (
+        "create-issue job-1 --test t --type gitlab --title T --body B",
+        "create_gitlab_issue",
     ),
     (
         "override-classification job-1 --test t --classification 'CODE ISSUE'",
@@ -2697,12 +2708,21 @@ class TestCoreResources:
         mock_client.validate_token.assert_called_once_with(
             token_type="jira", token=_FAKE_JIRA_CLI_TOKEN, email="user@example.com"
         )
+        mock_client.validate_token.reset_mock()
+        gl_ok = _invoke("validate-token GITLAB --token gitlab-cli-tok")
+        assert gl_ok.exit_code == 0 and "Valid" in gl_ok.output
+        mock_client.validate_token.assert_called_once_with(
+            token_type="gitlab", token="gitlab-cli-tok", email=""
+        )
+        bad_type = _invoke("validate-token bitbucket --token tok")
+        assert bad_type.exit_code == 1 and "gitlab" in bad_type.output
         mock_client.validate_token.return_value = {
             "valid": False,
             "username": "",
             "message": "HTTP 401",
         }
         assert _invoke("validate-token github --token bad").exit_code == 1
+        assert _invoke("validate-token gitlab --token bad").exit_code == 1
 
         mock_client.jira_projects.return_value = [{"key": "PROJ", "name": "P"}]
         assert "PROJ" in _invoke("jira-projects").output
@@ -2854,6 +2874,12 @@ class TestIssuesAndAttachments:
                 {"github_repo_url": "https://github.com/org/repo"},
             ),
             (
+                "gitlab",
+                "preview_gitlab_issue",
+                "--gitlab-repo-url https://gitlab.example.com/group/repo",
+                {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+            ),
+            (
                 "jira",
                 "preview_jira_bug",
                 "--jira-project-key PROJ --jira-security-level Internal",
@@ -2910,6 +2936,20 @@ class TestIssuesAndAttachments:
                     "comment_id": 42,
                 },
                 "github.com",
+            ),
+            (
+                "gitlab",
+                "create_gitlab_issue",
+                "--gitlab-repo-url https://gitlab.example.com/group/repo",
+                {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+                {
+                    "url": "https://gitlab.example.com/group/repo/-/issues/12",
+                    "number": 12,
+                    "key": "",
+                    "title": "Bug",
+                    "comment_id": 44,
+                },
+                "gitlab.example.com",
             ),
             (
                 "jira",
@@ -3010,11 +3050,17 @@ class TestIssuesAndAttachments:
         )
 
         mock_client.create_chat_issue.reset_mock()
-        bad = _invoke(
-            "create-chat-issue --target invalid --title X --body Y --confirmation-id d --confirmation-code C"
-        )
-        assert bad.exit_code == 1 and "--target" in bad.output
+        for bad_target in ("invalid", "bitbucket"):
+            bad = _invoke(
+                f"create-chat-issue --target {bad_target} --title X --body Y --confirmation-id d --confirmation-code C"
+            )
+            assert bad.exit_code == 1 and "--target" in bad.output
+            bad_prop = _invoke(
+                f"propose-chat-issue --target {bad_target} --title X --body Y"
+            )
+            assert bad_prop.exit_code == 1 and "--target" in bad_prop.output
         mock_client.create_chat_issue.assert_not_called()
+        mock_client.propose_chat_issue.assert_not_called()
 
         mock_client.propose_chat_issue.return_value = {
             "confirmation_id": "draft-1",
@@ -3038,9 +3084,57 @@ class TestIssuesAndAttachments:
             assert opt in cmd_str
         mock_client.create_chat_issue.assert_not_called()
 
+        # GitLab chat-issue parity (nested group/sub/repo path)
+        mock_client.propose_chat_issue.reset_mock()
+        gl_prop = _invoke(
+            "propose-chat-issue --target gitlab --title 'GL bug' --body 'GL details' --repo group/sub/repo --job-id job-2"
+        )
+        assert gl_prop.exit_code == 0
+        assert (
+            "--target gitlab" in gl_prop.output
+            and "--repo group/sub/repo" in gl_prop.output
+        )
+        mock_client.propose_chat_issue.assert_called_once_with(
+            target="gitlab",
+            title="GL bug",
+            body="GL details",
+            repo="group/sub/repo",
+            job_id="job-2",
+            jira_project_key="",
+            jira_security_level="",
+            jira_issue_type="Bug",
+        )
+        mock_client.create_chat_issue.return_value = {
+            "url": "https://gitlab.example.com/group/sub/repo/-/issues/7",
+            "number": 7,
+            "key": "",
+            "title": "GL bug",
+        }
+        gl_create = _invoke(
+            "create-chat-issue --target gitlab --title 'GL bug' --body 'GL details' --repo group/sub/repo --job-id job-2 --confirmation-id draft-1 --confirmation-code ABC234"
+        )
+        assert gl_create.exit_code == 0 and "#7" in gl_create.output
+        mock_client.create_chat_issue.assert_called_once_with(
+            target="gitlab",
+            title="GL bug",
+            body="GL details",
+            confirmation_id="draft-1",
+            confirmation_code="ABC234",
+            repo="group/sub/repo",
+            job_id="job-2",
+            jira_project_key="",
+            jira_security_level="",
+            jira_issue_type="Bug",
+        )
+
     def test_repeatable_attach_and_propose_manifest_quoting(self, mock_client):
         mock_client.create_github_issue.return_value = {
             "url": "https://github.com/o/r/issues/10",
+            "number": 10,
+            "title": "Bug",
+        }
+        mock_client.create_gitlab_issue.return_value = {
+            "url": "https://gitlab.example.com/g/r/-/issues/10",
             "number": 10,
             "title": "Bug",
         }
@@ -3059,6 +3153,10 @@ class TestIssuesAndAttachments:
             (
                 "create-issue job-1 --test t --type github --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
                 "create_github_issue",
+            ),
+            (
+                "create-issue job-1 --test t --type gitlab --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
+                "create_gitlab_issue",
             ),
             (
                 "create-issue job-1 --test t --type jira --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
@@ -4656,8 +4754,18 @@ class TestAdminCommands:
         t_ok = _invoke("admin settings test JENKINS")
         assert t_ok.exit_code == 0 and "authenticated_user: u" in t_ok.output
         mock_client.test_integration.assert_called_once_with("jenkins")
+        mock_client.test_integration.reset_mock()
+        mock_client.test_integration.return_value = {
+            "ok": True,
+            "message": "GitLab ok",
+            "details": {"username": "gl-bot"},
+        }
+        t_gl = _invoke("admin settings test GITLAB")
+        assert t_gl.exit_code == 0 and "username: gl-bot" in t_gl.output
+        mock_client.test_integration.assert_called_once_with("gitlab")
         mock_client.test_integration.return_value = {"ok": False, "message": "refused"}
         assert _invoke("admin settings test jenkins").exit_code == 1
+        assert _invoke("admin settings test gitlab").exit_code == 1
 
         mock_client.test_user_token.return_value = {
             "ok": True,
@@ -4666,8 +4774,18 @@ class TestAdminCommands:
         }
         assert "login: octocat" in _invoke("user tokens test GITHUB").output
         mock_client.test_user_token.assert_called_once_with("github")
+        mock_client.test_user_token.reset_mock()
+        mock_client.test_user_token.return_value = {
+            "ok": True,
+            "message": "ok",
+            "details": {"username": "gl-user"},
+        }
+        u_gl = _invoke("user tokens test GITLAB")
+        assert u_gl.exit_code == 0 and "username: gl-user" in u_gl.output
+        mock_client.test_user_token.assert_called_once_with("gitlab")
         mock_client.test_user_token.return_value = {"ok": False, "message": "HTTP 401"}
         assert _invoke("user tokens test github").exit_code == 1
+        assert _invoke("user tokens test gitlab").exit_code == 1
 
     def test_admin_settings_export_security_symlink_and_atomic_write(
         self, mock_client, tmp_path, monkeypatch

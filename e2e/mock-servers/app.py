@@ -39,7 +39,7 @@ from email.policy import HTTP as EMAIL_HTTP_POLICY
 from email.policy import default as EMAIL_DEFAULT_POLICY
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlunparse
 
 import spnego
 import spnego.exceptions
@@ -3208,6 +3208,162 @@ async def gw_oidc_token(request: Request) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# GitLab (path-prefix mount on /gitlab)
+# ---------------------------------------------------------------------------
+
+gitlab = APIRouter(tags=["mount:gitlab"])
+
+
+def _gitlab_token(request: Request) -> str | None:
+    token = request.headers.get("private-token", "")
+    if not NS_PATTERN.match(token) or token.endswith("-denied"):
+        return None
+    return token
+
+
+def _gitlab_unauthorized() -> JSONResponse:
+    return JSONResponse(status_code=401, content={"message": "401 Unauthorized"})
+
+
+def _gitlab_project_path(project_path: str) -> str:
+    return unquote(project_path).strip("/")
+
+
+def _gitlab_issue_url(request: Request, project_path: str, iid: int) -> str:
+    return f"{request.url.scheme}://{request.url.netloc}/gitlab/{project_path}/-/issues/{iid}"
+
+
+def _gitlab_seeded_issues(request: Request, project_path: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": 1001,
+            "iid": 1,
+            "title": "Seeded sample test failure issue",
+            "description": "Default seeded GitLab issue for e2e search.",
+            "state": "opened",
+            "labels": ["bug"],
+            "web_url": _gitlab_issue_url(request, project_path, 1),
+        }
+    ]
+
+
+@gitlab.get("/api/v4/user")
+async def gitlab_user(request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/user", "gitlab")
+    return JSONResponse(
+        {"id": 1, "username": "mock-gitlab-user", "name": "Mock GitLab User"}
+    )
+
+
+@gitlab.get("/api/v4/projects/{project_path:path}/issues")
+async def gitlab_list_issues(project_path: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    decoded = _gitlab_project_path(project_path)
+    if not decoded:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/issues", "gitlab")
+
+    state = _touch_ns(token)
+    created = (
+        list(
+            reversed(
+                (state["objects"].get("gitlab:issues_by_project") or {}).get(
+                    decoded, []
+                )
+            )
+        )
+        if state
+        else []
+    )
+    items = [*created, *_gitlab_seeded_issues(request, decoded)]
+
+    issue_state = (request.query_params.get("state") or "").strip().lower()
+    if issue_state and issue_state != "all":
+        items = [item for item in items if item.get("state") == issue_state]
+
+    search = (request.query_params.get("search") or "").strip().lower()
+    if search:
+        terms = search.split()
+        items = [
+            item
+            for item in items
+            if search
+            in f"{item.get('title', '')} {item.get('description', '')}".lower()
+            or all(
+                term in f"{item.get('title', '')} {item.get('description', '')}".lower()
+                for term in terms
+            )
+        ]
+
+    per_page = max(0, _int_param(request.query_params.get("per_page"), 20))
+    return JSONResponse(items[:per_page])
+
+
+@gitlab.post("/api/v4/projects/{project_path:path}/issues")
+async def gitlab_create_issue(project_path: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    decoded = _gitlab_project_path(project_path)
+    if not decoded:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/issue-create", "gitlab")
+
+    try:
+        payload = await request.json()
+    except ValueError:
+        return JSONResponse(status_code=400, content={"message": "Invalid JSON body"})
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=400, content={"message": "Request body must be a JSON object"}
+        )
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        return JSONResponse(status_code=400, content={"message": "title is required"})
+    description = str(payload.get("description") or "")
+    raw_labels = payload.get("labels")
+    if isinstance(raw_labels, str):
+        labels = [lbl.strip() for lbl in raw_labels.split(",") if lbl.strip()]
+    elif isinstance(raw_labels, list):
+        labels = [str(lbl).strip() for lbl in raw_labels if str(lbl).strip()]
+    else:
+        labels = []
+
+    state = _ensure_ns(token)
+    _reserve(token, "gitlab:issues", 1)
+    by_project: dict[str, list[dict[str, Any]]] = state["objects"].setdefault(
+        "gitlab:issues_by_project", {}
+    )
+    project_issues = by_project.setdefault(decoded, [])
+    iid = len(project_issues) + 2  # iid 1 is the seeded default issue
+    issue_id = 1001 + int(state["objects"]["gitlab:issues"])
+    issue = {
+        "id": issue_id,
+        "iid": iid,
+        "title": title,
+        "description": description,
+        "state": "opened",
+        "labels": labels,
+        "web_url": _gitlab_issue_url(request, decoded, iid),
+    }
+    project_issues.append(issue)
+    LOG.info("gitlab: created %s#%d", decoded, iid)
+    return JSONResponse(status_code=201, content=issue)
+
+
+# ---------------------------------------------------------------------------
 # Control plane and router wiring
 # ---------------------------------------------------------------------------
 
@@ -3228,6 +3384,7 @@ ROUTERS: dict[str, APIRouter] = {
     "datadog-series": datadog_series,
     "datadog-events": datadog_events,
     "github": github,
+    "gitlab": gitlab,
     "sidecar-fault": sidecar,
 }
 

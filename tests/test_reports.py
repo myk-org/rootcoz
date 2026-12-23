@@ -1244,11 +1244,99 @@ class TestReportIssues:
                 username="jira_user",
             )
             res = await storage.get_report_issues_created()
-            assert (res["total"], res["github_total"], res["jira_total"]) == (1, 0, 1)
+            assert (
+                res["total"],
+                res["github_total"],
+                res["gitlab_total"],
+                res["jira_total"],
+            ) == (1, 0, 0, 1)
             assert (res["issues"][0]["issue_type"], res["issues"][0]["title"]) == (
                 "Jira Bug",
                 "Login fails",
             )
+
+    def test_gitlab_issue_reported_in_api_with_separate_total(
+        self, reports_api_client: TestClient, temp_db_path: Path
+    ) -> None:
+        """GitLab Issue comments appear in GET /api/reports/issues-created with gitlab_total and do not inflate jira_total or github_total."""
+
+        async def _seed_gitlab_only() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.save_result(
+                    job_id="job-gitlab",
+                    jenkins_url="https://jenkins.example.com/job/test/4/",
+                    status="completed",
+                    result={
+                        "job_name": "gitlab-job",
+                        "build_number": 4,
+                        "failures": [],
+                    },
+                )
+                await storage.add_comment(
+                    job_id="job-gitlab",
+                    test_name="test_gl",
+                    comment="GitLab Issue: [Runner timeout](https://gitlab.example.com/group/project/-/issues/42)",
+                    username="gitlab_user",
+                )
+                await storage.add_comment(
+                    job_id="job-gitlab",
+                    test_name="test_gl_xss",
+                    comment="GitLab Issue: [Bad link](javascript:alert(1))",
+                    username="attacker",
+                )
+
+        asyncio.run(_seed_gitlab_only())
+        resp = reports_api_client.get("/api/reports/issues-created")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert (
+            body["total"],
+            body["github_total"],
+            body["gitlab_total"],
+            body["jira_total"],
+        ) == (1, 0, 1, 0)
+        assert len(body["issues"]) == 1
+        item = body["issues"][0]
+        assert (
+            item["issue_type"],
+            item["title"],
+            item["url"],
+            item["created_by"],
+        ) == (
+            "GitLab Issue",
+            "Runner timeout",
+            "https://gitlab.example.com/group/project/-/issues/42",
+            "gitlab_user",
+        )
+
+        async def _seed_github_and_jira() -> None:
+            with patch.object(storage, "DB_PATH", temp_db_path):
+                await storage.add_comment(
+                    job_id="job-gitlab",
+                    test_name="test_gh",
+                    comment="GitHub Issue: [GH bug](https://github.com/org/repo/issues/7)",
+                    username="gh_user",
+                )
+                await storage.add_comment(
+                    job_id="job-gitlab",
+                    test_name="test_jira",
+                    comment="Jira Bug [PROJ-9]: [Jira bug](https://jira.example.com/browse/PROJ-9)",
+                    username="jira_user",
+                )
+
+        asyncio.run(_seed_github_and_jira())
+        mixed = reports_api_client.get("/api/reports/issues-created").json()
+        assert (
+            mixed["total"],
+            mixed["github_total"],
+            mixed["gitlab_total"],
+            mixed["jira_total"],
+        ) == (3, 1, 1, 1)
+        assert {i["issue_type"] for i in mixed["issues"]} == {
+            "GitHub Issue",
+            "GitLab Issue",
+            "Jira Bug",
+        }
 
 
 class TestHistoryAndEffectiveClassification:
