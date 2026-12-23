@@ -16501,10 +16501,77 @@ async def complete_chat_message_if_generation(
 # ─── Reports queries ────────────────────────────────────────────────────────
 
 
-# Regex for detecting GitHub Issue / Jira Bug links in comments.
-_ISSUE_LINK_PATTERN = re.compile(
-    r"(GitHub Issue|Jira Bug)(?:\s*\[[^\]]*\])?:\s*\[([^\]]+)\]\(([^)]+)\)"
+# Single source of truth mapping comment tracker labels to report total keys.
+_ISSUE_TOTAL_KEY: dict[str, str] = {
+    "GitHub Issue": "github_total",
+    "Jira Bug": "jira_total",
+}
+
+# Prefix regex for issue tracker markdown links; bracket balancing happens in
+# _parse_issue_link so titles containing brackets (e.g. pytest params) survive.
+_ISSUE_LINK_PREFIX_PATTERN = re.compile(
+    rf"({'|'.join(re.escape(label) for label in _ISSUE_TOTAL_KEY)})"
+    r"(?:[ \t]*\[[^\[\]\r\n]*\])?:[ \t]*\["
 )
+
+
+def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
+    """Extract ``(issue_type, title, url)`` from the first valid issue link in *comment*."""
+    n = len(comment)
+    pos = 0
+    next_nl = -1
+    while pos < n:
+        match = _ISSUE_LINK_PREFIX_PATTERN.search(comment, pos)
+        if not match:
+            return None
+        issue_type = match.group(1)
+        title_start = match.end()
+        if next_nl < title_start:
+            found_nl = comment.find("\n", title_start)
+            next_nl = n if found_nl == -1 else found_nl
+        line_end = (
+            next_nl - 1
+            if next_nl > title_start and comment[next_nl - 1] == "\r"
+            else next_nl
+        )
+        depth = 1
+        fallback_i = -1
+        for i in range(title_start, line_end):
+            ch = comment[i]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if i + 1 < line_end and comment[i + 1] == "(":
+                    if depth <= 0:
+                        close_paren = comment.find(")", i + 2, line_end)
+                        if close_paren == -1:
+                            pos = next_nl + 1
+                            break
+                        title = comment[title_start:i]
+                        url = sanitize_http_href(comment[i + 2 : close_paren])
+                        if title.strip() and url:
+                            return issue_type, title, url
+                        pos = close_paren + 1
+                        break
+                    if (
+                        fallback_i == -1
+                        and i > title_start
+                        and comment[i + 2 : i + 10]
+                        .lower()
+                        .startswith(("http://", "https://"))
+                    ):
+                        fallback_i = i
+        else:
+            if fallback_i != -1:
+                close_paren = comment.find(")", fallback_i + 2, line_end)
+                if close_paren != -1:
+                    title = comment[title_start:fallback_i]
+                    url = sanitize_http_href(comment[fallback_i + 2 : close_paren])
+                    if title.strip() and url:
+                        return issue_type, title, url
+            pos = next_nl + 1
+    return None
 
 
 def _resolve_report_filters(
@@ -17723,8 +17790,11 @@ async def get_report_issues_created(
         ungrouped_label_mode="or",
         tag_facets=get_settings().parsed_tag_facets,
     )
+    like_filter = " OR ".join(
+        f"c.comment LIKE '%{label}%'" for label in _ISSUE_TOTAL_KEY
+    )
     conditions = [
-        "(c.comment LIKE '%GitHub Issue%' OR c.comment LIKE '%Jira Bug%')",
+        f"({like_filter})",
         *compiled.conditions,
     ]
     where = " AND ".join(conditions)
@@ -17744,22 +17814,13 @@ async def get_report_issues_created(
         rows = await cursor.fetchall()
 
     issues: list[dict[str, Any]] = []
-    github_total = 0
-    jira_total = 0
+    totals = dict.fromkeys(_ISSUE_TOTAL_KEY.values(), 0)
     for row in rows:
-        match = _ISSUE_LINK_PATTERN.search(row["comment"])
-        if not match:
+        parsed = _parse_issue_link(row["comment"])
+        if parsed is None:
             continue
-        issue_type = match.group(1)
-        title = match.group(2)
-        url = match.group(3)
-        # Only allow safe URL schemes — prevents javascript: XSS
-        if not url.startswith(("http://", "https://")):
-            continue
-        if issue_type == "GitHub Issue":
-            github_total += 1
-        else:
-            jira_total += 1
+        issue_type, title, url = parsed
+        totals[_ISSUE_TOTAL_KEY[issue_type]] += 1
         issues.append(
             {
                 "issue_type": issue_type,
@@ -17780,8 +17841,7 @@ async def get_report_issues_created(
 
     return {
         "total": len(issues),
-        "github_total": github_total,
-        "jira_total": jira_total,
+        **totals,
         "issues": paginated,
     }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -1249,6 +1250,181 @@ class TestReportIssues:
                 "Jira Bug",
                 "Login fails",
             )
+
+    @staticmethod
+    async def _seed_comment(comment: str) -> None:
+        await storage.save_result(
+            job_id="job-issue-link",
+            jenkins_url="https://jenkins.example.com/job/test/1/",
+            status="completed",
+            result={"job_name": "issue-job", "build_number": 1, "failures": []},
+        )
+        await storage.add_comment(
+            job_id="job-issue-link",
+            test_name="test_issue_link",
+            comment=comment,
+            username="tester",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "comment,expected_type,expected_title,expected_url,expected_gh,expected_jira",
+        [
+            (
+                "GitHub Issue: [Test failure: test_create_storage_pool[fast-tier]](https://github.com/org/repo/issues/10)",
+                "GitHub Issue",
+                "Test failure: test_create_storage_pool[fast-tier]",
+                "https://github.com/org/repo/issues/10",
+                1,
+                0,
+            ),
+            (
+                "GitHub Issue [GH-42]: [test_worker[0]](https://github.com/org/repo/issues/42)",
+                "GitHub Issue",
+                "test_worker[0]",
+                "https://github.com/org/repo/issues/42",
+                1,
+                0,
+            ),
+            (
+                "Jira Bug [PROJ-99]: [Outer [mid [0]] failure](https://jira.example.com/browse/PROJ-99)",
+                "Jira Bug",
+                "Outer [mid [0]] failure",
+                "https://jira.example.com/browse/PROJ-99",
+                0,
+                1,
+            ),
+            (
+                "GitHub Issue: [[CI] test_a[0] and test_b[fast-tier]](https://github.com/org/repo/issues/11)",
+                "GitHub Issue",
+                "[CI] test_a[0] and test_b[fast-tier]",
+                "https://github.com/org/repo/issues/11",
+                1,
+                0,
+            ),
+            (
+                "GitHub Issue: [Error: arr[0](x) failed](https://github.com/org/repo/issues/12)",
+                "GitHub Issue",
+                "Error: arr[0](x) failed",
+                "https://github.com/org/repo/issues/12",
+                1,
+                0,
+            ),
+            (
+                "GitHub Issue: [test_foo[fast-tier]](https://github.com/org/repo/issues/13) see [docs](https://docs.example.com)",
+                "GitHub Issue",
+                "test_foo[fast-tier]",
+                "https://github.com/org/repo/issues/13",
+                1,
+                0,
+            ),
+            (
+                "Jira Bug: [Unexpected ] token in output](http://jira.internal/browse/PROJ-5)",
+                "Jira Bug",
+                "Unexpected ] token in output",
+                "http://jira.internal/browse/PROJ-5",
+                0,
+                1,
+            ),
+            (
+                "GitHub Issue: [Unclosed [ in output](https://github.com/org/repo/issues/14)",
+                "GitHub Issue",
+                "Unclosed [ in output",
+                "https://github.com/org/repo/issues/14",
+                1,
+                0,
+            ),
+            (
+                "GitHub Issue: [test_empty[]](https://github.com/org/repo/issues/15)",
+                "GitHub Issue",
+                "test_empty[]",
+                "https://github.com/org/repo/issues/15",
+                1,
+                0,
+            ),
+            (
+                "Created GitHub Issue: [test_foo[1]](https://github.com/org/repo/issues/16)",
+                "GitHub Issue",
+                "test_foo[1]",
+                "https://github.com/org/repo/issues/16",
+                1,
+                0,
+            ),
+        ],
+    )
+    async def test_issue_link_titles_and_formats(
+        self,
+        setup_test_db: Path,
+        comment: str,
+        expected_type: str,
+        expected_title: str,
+        expected_url: str,
+        expected_gh: int,
+        expected_jira: int,
+    ) -> None:
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await self._seed_comment(comment)
+            res = await storage.get_report_issues_created()
+            assert (res["total"], res["github_total"], res["jira_total"]) == (
+                1,
+                expected_gh,
+                expected_jira,
+            )
+            issue = res["issues"][0]
+            assert (issue["issue_type"], issue["title"], issue["url"]) == (
+                expected_type,
+                expected_title,
+                expected_url,
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "comment",
+        [
+            "GitHub Issue: [test[fast-tier]](javascript:alert(1))",
+            "GitHub Issue: [Click me](javascript:alert(1)) see [doc](https://example.com)",
+            "Jira Bug [PROJ-1]: [Payload](data:text/html,<script>alert(1)</script>)",
+            "GitHub Issue: [File](ftp://example.com/file)",
+            "GitHub Issue: [](https://github.com/org/repo/issues/1)",
+            "GitHub Issue: [   ](https://github.com/org/repo/issues/1)",
+            "GitHub Issue: [test[0]](https://github.com/org/repo/issues/1",
+            "GitHub Issue: [test[0]]()",
+            "GitHub Issue: [test[0]](https://example.com/a b)",
+            "GitHub Issue: [test[0]](https://)",
+            "GitHub Issue: [test[0]] (https://github.com/org/repo/issues/1)",
+        ],
+    )
+    async def test_invalid_and_unsafe_issue_links_rejected(
+        self, setup_test_db: Path, comment: str
+    ) -> None:
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await self._seed_comment(comment)
+            res = await storage.get_report_issues_created()
+            assert (res["total"], res["issues"]) == (0, [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "comment",
+        [
+            "GitHub Issue: [" + "[" * 50_000,
+            "GitHub Issue: [" + "]" * 50_000,
+            "GitHub Issue: [" + "a](" * 20_000,
+            "GitHub Issue: [" * 5_000,
+            "GitHub Issue [" * 5_000,
+            "GitHub Issue: [" + "[" * 10_000 + "](https://a " * 10_000 + ")",
+            "GitHub Issue: [x](bad) " * 5_000,
+        ],
+    )
+    async def test_issue_link_parsing_linear_time_on_malformed_inputs(
+        self, setup_test_db: Path, comment: str
+    ) -> None:
+        with patch.object(storage, "DB_PATH", setup_test_db):
+            await self._seed_comment(comment)
+            start = time.perf_counter()
+            res = await storage.get_report_issues_created()
+            elapsed = time.perf_counter() - start
+            assert (res["total"], res["issues"]) == (0, [])
+            assert elapsed < 1.0
 
 
 class TestHistoryAndEffectiveClassification:
