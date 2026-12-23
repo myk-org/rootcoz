@@ -99,7 +99,7 @@ from rootcoz.models import (
 )
 from rootcoz.sso_providers import SSO_PROVIDERS as SSO_PROVIDER_NAMES
 from rootcoz.tag_facets import TagFacet
-from rootcoz.url_utils import sanitize_http_href
+from rootcoz.url_utils import has_whitespace_or_control, sanitize_http_href
 
 if TYPE_CHECKING:
     from rootcoz.issue_attachments import ValidatedAttachment
@@ -16501,10 +16501,95 @@ async def complete_chat_message_if_generation(
 # ─── Reports queries ────────────────────────────────────────────────────────
 
 
-# Regex for detecting GitHub Issue / Jira Bug links in comments.
-_ISSUE_LINK_PATTERN = re.compile(
-    r"(GitHub Issue|Jira Bug)(?:\s*\[[^\]]*\])?:\s*\[([^\]]+)\]\(([^)]+)\)"
+# Single source of truth mapping comment tracker labels to report total keys.
+_ISSUE_TOTAL_KEY: dict[str, str] = {
+    "GitHub Issue": "github_total",
+    "Jira Bug": "jira_total",
+}
+
+# Prefix regex for issue tracker markdown links; title/URL extraction happens in
+# _parse_issue_link so titles containing brackets (e.g. pytest params) survive.
+_ISSUE_LINK_PREFIX_PATTERN = re.compile(
+    rf"({'|'.join(re.escape(label) for label in _ISSUE_TOTAL_KEY)})"
+    r"(?:\s*\[[^\[\]]*\])?:\s*\["
 )
+
+# URL path markers used only to disambiguate same-depth fallback candidates.
+_ISSUE_TRACKER_PATH_MARKERS = ("/issues/", "/browse/")
+
+
+def _finish_issue_link(
+    comment: str, issue_type: str, title_start: int, close_bracket: int
+) -> tuple[str, str, str] | None:
+    """Build and validate an issue link from its title span and closing bracket."""
+    close_paren = comment.find(")", close_bracket + 2)
+    if close_paren == -1:
+        return None
+    title = comment[title_start:close_bracket]
+    raw_url = comment[close_bracket + 2 : close_paren]
+    if has_whitespace_or_control(raw_url):
+        return None
+    url = sanitize_http_href(raw_url)
+    if not title.strip() or not url:
+        return None
+    return issue_type, title, url
+
+
+def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
+    """Extract ``(issue_type, title, url)`` from a tracker issue comment in O(n) time.
+
+    The first balanced outer ``](url)`` wins, so a valid tracker link followed by
+    trailing markdown links keeps its URL. A title may contain stray ``]`` and
+    balanced bracket groups (e.g. parametrized pytest names). When no balanced
+    outer link exists, fallback candidates are compared by bracket depth; a
+    tracker-looking URL (GitHub/GitLab ``/issues/`` or Jira ``/browse/``) wins
+    over a non-tracker URL at the same depth, and the earliest candidate wins
+    when neither looks like a tracker.
+    """
+    match = _ISSUE_LINK_PREFIX_PATTERN.search(comment)
+    if not match:
+        return None
+    issue_type = match.group(1)
+    title_start = match.end()
+    depth = 0
+    candidates: list[tuple[int, int]] = []
+    for i in range(title_start, len(comment) - 1):
+        ch = comment[i]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            if comment[i + 1] == "(":
+                if depth == 0:
+                    return _finish_issue_link(comment, issue_type, title_start, i)
+                candidates.append((i, depth))
+            if depth:
+                depth -= 1
+    if not candidates:
+        return None
+
+    min_depth = min(depth for _, depth in candidates)
+    min_positions = {i for i, depth in candidates if depth == min_depth}
+    first_position = min(min_positions)
+    lowered = comment.lower()
+    next_close = len(comment)
+    next_marker = len(comment)
+    tracker_position = -1
+    for i in range(len(comment) - 1, title_start - 1, -1):
+        if i in min_positions:
+            url_start = i + 2
+            if (
+                next_close < len(comment)
+                and next_marker < next_close
+                and lowered.startswith(("http://", "https://"), url_start)
+            ):
+                tracker_position = i
+                break
+        if comment[i] == ")":
+            next_close = i
+        if lowered.startswith(_ISSUE_TRACKER_PATH_MARKERS, i):
+            next_marker = i
+    chosen = tracker_position if tracker_position != -1 else first_position
+    return _finish_issue_link(comment, issue_type, title_start, chosen)
 
 
 def _resolve_report_filters(
@@ -17723,8 +17808,11 @@ async def get_report_issues_created(
         ungrouped_label_mode="or",
         tag_facets=get_settings().parsed_tag_facets,
     )
+    like_filter = " OR ".join(
+        f"c.comment LIKE '%{label}%'" for label in _ISSUE_TOTAL_KEY
+    )
     conditions = [
-        "(c.comment LIKE '%GitHub Issue%' OR c.comment LIKE '%Jira Bug%')",
+        f"({like_filter})",
         *compiled.conditions,
     ]
     where = " AND ".join(conditions)
@@ -17744,22 +17832,13 @@ async def get_report_issues_created(
         rows = await cursor.fetchall()
 
     issues: list[dict[str, Any]] = []
-    github_total = 0
-    jira_total = 0
+    totals = dict.fromkeys(_ISSUE_TOTAL_KEY.values(), 0)
     for row in rows:
-        match = _ISSUE_LINK_PATTERN.search(row["comment"])
-        if not match:
+        parsed = _parse_issue_link(row["comment"])
+        if parsed is None:
             continue
-        issue_type = match.group(1)
-        title = match.group(2)
-        url = match.group(3)
-        # Only allow safe URL schemes — prevents javascript: XSS
-        if not url.startswith(("http://", "https://")):
-            continue
-        if issue_type == "GitHub Issue":
-            github_total += 1
-        else:
-            jira_total += 1
+        issue_type, title, url = parsed
+        totals[_ISSUE_TOTAL_KEY[issue_type]] += 1
         issues.append(
             {
                 "issue_type": issue_type,
@@ -17780,8 +17859,7 @@ async def get_report_issues_created(
 
     return {
         "total": len(issues),
-        "github_total": github_total,
-        "jira_total": jira_total,
+        **totals,
         "issues": paginated,
     }
 
