@@ -414,6 +414,7 @@ class SettingSpec:
     visible_when: dict[str, Any] | None = None
     section: str | None = None
     section_label: str | None = None
+    # Kept on API metadata for backward compatibility while UI renders sectioned categories as horizontal sub-tabs (Auth & Security distinguishes SSO provider sub-tabs from general `sso`).
     section_collapsible: bool = False
     group: str | None = None
     hint: str | None = None
@@ -548,7 +549,7 @@ def _mode_visible(key: str, modes: list[str]) -> dict[str, Any]:
 def _exporter_section(
     section_id: str, label: str, specs: tuple[SettingSpec, ...]
 ) -> tuple[SettingSpec, ...]:
-    """Stamp one exporter's specs into its own collapsible sub-section (#183)."""
+    """Stamp one exporter's specs into its own sub-tab section (#183)."""
     return tuple(
         replace(spec, section=section_id, section_label=label, section_collapsible=True)
         for spec in specs
@@ -633,7 +634,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "CI Sources",
         (
-            # Jenkins section (collapsible, collapsed by default)
+            # Jenkins sub-tab section (rendered as a horizontal sub-tab in Server Settings)
             SettingSpec(
                 "jenkins_url",
                 section="jenkins",
@@ -696,7 +697,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     )
                 },
             ),
-            # Prow section (collapsible, collapsed by default)
+            # Prow sub-tab section (rendered as a horizontal sub-tab in Server Settings)
             SettingSpec(
                 "prow_url",
                 label_override="Prow Deck URL",
@@ -782,6 +783,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "Jira",
         (
+            SettingSpec("enable_jira"),
             SettingSpec(
                 "jira_auth_mode",
                 db_only=True,
@@ -789,7 +791,6 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 pre_validate_model=True,
                 jira_verified_invalidating=True,
             ),
-            SettingSpec("enable_jira"),
             SettingSpec("enable_jira_issues"),
             SettingSpec("jira_project_key"),
             SettingSpec("jira_site_url"),
@@ -872,12 +873,12 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
     (
         "GitHub issues",
         (
+            SettingSpec("enable_github_issues", defaults_hidden=True),
             SettingSpec("github_token", sensitive=True),
             SettingSpec(
                 "feedback_repo_url",
                 label_override="Feedback repository URL",
             ),
-            SettingSpec("enable_github_issues", defaults_hidden=True),
         ),
     ),
     (
@@ -908,13 +909,18 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 "Greenwave",
                 (
                     SettingSpec("enable_greenwave"),
+                    SettingSpec("greenwave_url"),
+                    SettingSpec("greenwave_verify_ssl"),
+                    # Trust configuration for every mode, so it sits next to
+                    # greenwave_verify_ssl instead of inside the mtls block.
+                    SettingSpec("greenwave_ca_bundle"),
+                    SettingSpec("greenwave_default_waiver_comment", multiline=True),
                     SettingSpec(
                         "greenwave_auth_mode",
                         db_only=True,
                         options=tuple(GREENWAVE_AUTH_MODES),
                         pre_validate_model=True,
                     ),
-                    SettingSpec("greenwave_url"),
                     SettingSpec(
                         "greenwave_api_token",
                         sensitive=True,
@@ -976,11 +982,6 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         "greenwave_sso_audience",
                         visible_when=_mode_visible("greenwave_auth_mode", ["sso"]),
                     ),
-                    SettingSpec("greenwave_verify_ssl"),
-                    # Trust configuration for every mode, so it sits next to
-                    # greenwave_verify_ssl instead of inside the mtls block.
-                    SettingSpec("greenwave_ca_bundle"),
-                    SettingSpec("greenwave_default_waiver_comment", multiline=True),
                 ),
             ),
             *_exporter_section(
@@ -1061,7 +1062,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 label_override="Failed logins before lockout",
                 hint="Failed logins before the account locks. 0 disables lockout.",
             ),
-            # SSO policy settings (non-collapsible "SSO" sub-section)
+            # General SSO policy sub-tab (no section_collapsible: not an SSO provider sub-tab)
             SettingSpec(
                 "sso_allowed_domains",
                 defaults_hidden=True,
