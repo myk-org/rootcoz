@@ -16514,6 +16514,9 @@ _ISSUE_LINK_PREFIX_PATTERN = re.compile(
     r"(?:\s*\[[^\[\]]*\])?:\s*\["
 )
 
+# URL path markers used only to disambiguate same-depth fallback candidates.
+_ISSUE_TRACKER_PATH_MARKERS = ("/issues/", "/browse/")
+
 
 def _finish_issue_link(
     comment: str, issue_type: str, title_start: int, close_bracket: int
@@ -16537,9 +16540,11 @@ def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
 
     The first balanced outer ``](url)`` wins, so a valid tracker link followed by
     trailing markdown links keeps its URL. A title may contain stray ``]`` and
-    balanced bracket groups (e.g. parametrized pytest names); nested
-    markdown-looking text inside the title is only considered when no balanced
-    outer link exists.
+    balanced bracket groups (e.g. parametrized pytest names). When no balanced
+    outer link exists, fallback candidates are compared by bracket depth; a
+    tracker-looking URL (GitHub/GitLab ``/issues/`` or Jira ``/browse/``) wins
+    over a non-tracker URL at the same depth, and the earliest candidate wins
+    when neither looks like a tracker.
     """
     match = _ISSUE_LINK_PREFIX_PATTERN.search(comment)
     if not match:
@@ -16547,8 +16552,7 @@ def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
     issue_type = match.group(1)
     title_start = match.end()
     depth = 0
-    fallback_i = -1
-    fallback_depth = len(comment) + 1
+    candidates: list[tuple[int, int]] = []
     for i in range(title_start, len(comment) - 1):
         ch = comment[i]
         if ch == "[":
@@ -16557,14 +16561,35 @@ def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
             if comment[i + 1] == "(":
                 if depth == 0:
                     return _finish_issue_link(comment, issue_type, title_start, i)
-                if depth <= fallback_depth:
-                    fallback_depth = depth
-                    fallback_i = i
+                candidates.append((i, depth))
             if depth:
                 depth -= 1
-    if fallback_i == -1:
+    if not candidates:
         return None
-    return _finish_issue_link(comment, issue_type, title_start, fallback_i)
+
+    min_depth = min(depth for _, depth in candidates)
+    min_positions = {i for i, depth in candidates if depth == min_depth}
+    first_position = min(min_positions)
+    lowered = comment.lower()
+    next_close = len(comment)
+    next_marker = len(comment)
+    tracker_position = -1
+    for i in range(len(comment) - 1, title_start - 1, -1):
+        if i in min_positions:
+            url_start = i + 2
+            if (
+                next_close < len(comment)
+                and next_marker < next_close
+                and lowered.startswith(("http://", "https://"), url_start)
+            ):
+                tracker_position = i
+                break
+        if comment[i] == ")":
+            next_close = i
+        if lowered.startswith(_ISSUE_TRACKER_PATH_MARKERS, i):
+            next_marker = i
+    chosen = tracker_position if tracker_position != -1 else first_position
+    return _finish_issue_link(comment, issue_type, title_start, chosen)
 
 
 def _resolve_report_filters(

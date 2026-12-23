@@ -1375,6 +1375,22 @@ class TestReportIssues:
                 0,
             ),
             (
+                "GitHub Issue: [Unclosed [ in output](https://github.com/org/repo/issues/14) see [docs](https://docs.example.com)",
+                "GitHub Issue",
+                "Unclosed [ in output",
+                "https://github.com/org/repo/issues/14",
+                1,
+                0,
+            ),
+            (
+                "GitHub Issue: [title [](https://tracker.example/issue/1) [docs](https://docs.example/)",
+                "GitHub Issue",
+                "title [",
+                "https://tracker.example/issue/1",
+                1,
+                0,
+            ),
+            (
                 "GitHub Issue: [test_empty[]](https://github.com/org/repo/issues/15)",
                 "GitHub Issue",
                 "test_empty[]",
