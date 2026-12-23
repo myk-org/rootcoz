@@ -16557,7 +16557,7 @@ def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
             if comment[i + 1] == "(":
                 if depth == 0:
                     return _finish_issue_link(comment, issue_type, title_start, i)
-                if depth < fallback_depth:
+                if depth <= fallback_depth:
                     fallback_depth = depth
                     fallback_i = i
             if depth:

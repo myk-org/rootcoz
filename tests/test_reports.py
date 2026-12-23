@@ -1327,6 +1327,14 @@ class TestReportIssues:
                 0,
             ),
             (
+                "GitHub Issue [GH-123]: [Failure [docs](https://attacker.example/path) [](https://github.com/org/repo/issues/123)",
+                "GitHub Issue",
+                "Failure [docs](https://attacker.example/path) [",
+                "https://github.com/org/repo/issues/123",
+                1,
+                0,
+            ),
+            (
                 "GitHub Issue [GH-125]: [Fix login\ntimeout](https://github.com/org/repo/issues/125)",
                 "GitHub Issue",
                 "Fix login\ntimeout",
