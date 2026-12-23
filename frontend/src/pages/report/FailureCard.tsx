@@ -255,19 +255,20 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
     () => repoUrls.filter((r) => isGitLabRepoUrl(r.url, gitlabUrl)),
     [repoUrls, gitlabUrl],
   )
-  const showGitLabButton = gitlabRepos.length > 0
-  const showGitHubButton = githubRepos.length > 0 || gitlabRepos.length === 0
+  const testsRepoUrl = result?.request_params?.tests_repo_url ?? ''
+  const showGitLabButton = isGitLabRepoUrl(testsRepoUrl, gitlabUrl)
+  const showGitHubButton = !showGitLabButton
   const gitlabDisabledTooltip = !gitlabIssuesEnabled
     ? (!gitlabUrl ? 'GitLab URL is not configured on this server' : 'GitLab issues are disabled on this server')
     : undefined
   const dialogRepos =
     bugTarget === 'gitlab'
-      ? gitlabRepos
-      : bugTarget === 'github' && gitlabRepos.length > 0 && githubRepos.length > 0
+      ? gitlabRepos.length > 0
+        ? gitlabRepos
+        : undefined
+      : bugTarget === 'github' && isGitHubRepoUrl(testsRepoUrl)
         ? githubRepos
-        : repoUrls.length > 0
-          ? repoUrls
-          : undefined
+        : undefined
 
   const scopedReviewKey = (testName: string) =>
     reviewKey(testName, scopedChildJobName, scopedChildBuildNumber)

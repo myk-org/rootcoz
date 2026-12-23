@@ -12127,12 +12127,13 @@ def _resolve_git_repo_url(
     override_url: str = "",
     validator: Callable[[str], Any],
 ) -> str:
-    """Resolve target Git repo URL: explicit override -> job repo -> additional repos -> server default.
+    """Resolve target Git repo URL: explicit override -> job repo -> server default.
 
     An explicit *override_url* is returned verbatim so malformed or wrong-host
     overrides fail validation rather than silently retargeting another repo.
     Implicit candidates are validated with *validator* so repos on another host
-    fall through cleanly.
+    fall through cleanly. Reference repos in ``additional_repos`` are not
+    auto-picked for issue filing.
     """
     explicit = (override_url or "").strip()
     if explicit:
@@ -12140,15 +12141,10 @@ def _resolve_git_repo_url(
     request_params = (result_data or {}).get("request_params") or {}
     if not isinstance(request_params, Mapping):
         request_params = {}
-    candidates: list[str] = [str(request_params.get("tests_repo_url", "") or "")]
-    raw_additional = request_params.get("additional_repos")
-    if isinstance(raw_additional, list):
-        for entry in raw_additional:
-            if isinstance(entry, Mapping):
-                candidates.append(str(entry.get("url", "") or ""))
-            elif isinstance(entry, str):
-                candidates.append(entry)
-    candidates.append(str(getattr(settings, "tests_repo_url", "") or ""))
+    candidates = (
+        str(request_params.get("tests_repo_url", "") or ""),
+        str(getattr(settings, "tests_repo_url", "") or ""),
+    )
     for raw in candidates:
         url, _ref = safe_parse_repo_ref(raw)
         if not url:
@@ -12166,7 +12162,7 @@ def _resolve_github_repo_url(
     result_data: dict[str, Any] | None = None,
     override_url: str = "",
 ) -> str:
-    """Resolve target GitHub repo URL: explicit override -> job repo -> additional repos -> server default."""
+    """Resolve target GitHub repo URL: explicit override -> job repo -> server default."""
     return _resolve_git_repo_url(
         settings,
         result_data=result_data,
@@ -12180,7 +12176,7 @@ def _resolve_gitlab_repo_url(
     result_data: dict[str, Any] | None = None,
     override_url: str = "",
 ) -> str:
-    """Resolve target GitLab repo URL: explicit override -> job repo -> additional repos -> server default."""
+    """Resolve target GitLab repo URL: explicit override -> job repo -> server default."""
     explicit = (override_url or "").strip()
     if explicit:
         return explicit
@@ -12540,7 +12536,7 @@ async def _preview_git_issue(
 # Tracker enablement and deployment defaults (TESTS_REPO_URL, GITLAB_URL, Jira
 # server config) come from server settings, while credentials come from the
 # caller's stored user tokens and repo targets resolve from explicit body
-# overrides -> job repo -> additional repos -> server default.
+# overrides -> job repo -> server default.
 @app.post("/results/{job_id}/preview-github-issue", operation_id="previewGithubIssue")
 async def preview_github_issue(
     job_id: str,
@@ -14773,8 +14769,7 @@ async def _create_issue_from_text(
                 detail=(
                     "No GitHub repository URL available. Provide "
                     "github_repo_url, analyze the job with a GitHub-hosted "
-                    "tests_repo_url or additional_repos entry, or configure "
-                    "TESTS_REPO_URL."
+                    "tests_repo_url, or configure TESTS_REPO_URL."
                 ),
             )
     elif gitlab:
@@ -14789,8 +14784,8 @@ async def _create_issue_from_text(
                 detail=(
                     "No GitLab repository URL available for the configured "
                     "GitLab instance. Provide gitlab_repo_url, analyze the job "
-                    "with a GitLab-hosted tests_repo_url or additional_repos "
-                    "entry, or configure TESTS_REPO_URL."
+                    "with a GitLab-hosted tests_repo_url, or configure "
+                    "TESTS_REPO_URL."
                 ),
             )
     else:

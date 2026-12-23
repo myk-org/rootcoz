@@ -4904,8 +4904,34 @@ class TestCreateIssueEndpoints:
                 ],
                 "https://gitlab.example.com/group/server-default",
                 "",
+                "https://gitlab.example.com/group/server-default",
+                id="github-job-skips-gitlab-additional-repo-for-server-default",
+            ),
+            pytest.param(
+                "https://github.com/org/tests",
+                [
+                    {
+                        "name": "gl-extra",
+                        "url": "https://gitlab.example.com/group/extra-repo",
+                    }
+                ],
+                "https://github.com/org/server-tests",
+                "",
+                "",
+                id="gitlab-additional-repo-not-auto-picked-when-no-usable-default",
+            ),
+            pytest.param(
+                "https://github.com/org/tests",
+                [
+                    {
+                        "name": "gl-extra",
+                        "url": "https://gitlab.example.com/group/extra-repo",
+                    }
+                ],
+                "https://github.com/org/server-tests",
                 "https://gitlab.example.com/group/extra-repo",
-                id="github-job-picks-gitlab-additional-repo",
+                "https://gitlab.example.com/group/extra-repo",
+                id="explicit-gitlab-override-to-additional-repo-works",
             ),
             pytest.param(
                 "https://github.com/org/tests",
@@ -5021,6 +5047,8 @@ class TestCreateIssueEndpoints:
             else:
                 assert create_resp.status_code == 400, create_resp.text
                 assert create_resp.json()["detail"]
+                if not override_url:
+                    assert "additional_repos" not in create_resp.json()["detail"]
                 fake_client.post.assert_not_called()
 
             if not expected:
@@ -5076,8 +5104,24 @@ class TestCreateIssueEndpoints:
                 ],
                 "https://github.com/org/server-default",
                 "",
+                "https://github.com/org/server-default",
+                id="gitlab-job-skips-github-additional-repo-for-server-default",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/group/project",
+                [{"name": "gh-extra", "url": "https://github.com/org/extra-repo"}],
+                "https://gitlab.example.com/group/server-default",
+                "",
+                "",
+                id="github-additional-repo-not-auto-picked-when-no-usable-default",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/group/project",
+                [{"name": "gh-extra", "url": "https://github.com/org/extra-repo"}],
+                "https://gitlab.example.com/group/server-default",
                 "https://github.com/org/extra-repo",
-                id="gitlab-job-picks-github-additional-repo",
+                "https://github.com/org/extra-repo",
+                id="explicit-github-override-to-additional-repo-works",
             ),
             pytest.param(
                 "https://gitlab.example.com/group/project",
@@ -5127,7 +5171,7 @@ class TestCreateIssueEndpoints:
         override_url: str,
         expected: str,
     ):
-        """GitHub preview/create honor explicit override -> job repo -> additional repos -> server default."""
+        """GitHub preview/create honor explicit override -> job repo -> server default (skipping additional_repos)."""
         from uuid import uuid4
 
         from rootcoz.config import get_settings
@@ -5219,6 +5263,7 @@ class TestCreateIssueEndpoints:
                 assert preview_resp.json()["similar_issues"] == []
                 mock_dup_search.assert_not_awaited()
                 assert create_resp.status_code == 400, create_resp.text
+                assert "additional_repos" not in create_resp.json()["detail"]
                 mock_create.assert_not_awaited()
 
     @pytest.mark.asyncio

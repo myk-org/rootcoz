@@ -323,7 +323,21 @@ describe('FailureCard issue buttons and GitLab routing', () => {
       expectGitLab: true,
     },
     {
-      label: 'mixed GitHub and GitLab repos render both GitHub Issue and GitLab Issue',
+      label: 'GitLab tests_repo_url with GitHub additional_repos shows only GitLab Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: {
+          tests_repo_url: 'https://gitlab.example.com/group/tests-repo',
+          additional_repos: [{ name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' }],
+        },
+      },
+      expectGitHub: false,
+      expectGitLab: true,
+    },
+    {
+      label: 'GitHub tests_repo_url with GitLab additional_repos shows only GitHub Issue',
       opts: {
         githubIssuesEnabled: true,
         gitlabIssuesEnabled: true,
@@ -334,7 +348,7 @@ describe('FailureCard issue buttons and GitLab routing', () => {
         },
       },
       expectGitHub: true,
-      expectGitLab: true,
+      expectGitLab: false,
     },
     {
       label: 'GitHub-only repo keeps GitHub Issue and omits GitLab Issue',
@@ -343,6 +357,20 @@ describe('FailureCard issue buttons and GitLab routing', () => {
         gitlabIssuesEnabled: true,
         gitlabUrl: 'https://gitlab.example.com',
         requestParams: { tests_repo_url: 'https://github.com/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'empty tests_repo_url with GitLab additional_repos shows only GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: {
+          tests_repo_url: '',
+          additional_repos: [{ name: 'app-repo', url: 'https://gitlab.example.com/group/app-repo', ref: 'main' }],
+        },
       },
       expectGitHub: true,
       expectGitLab: false,
@@ -418,17 +446,69 @@ describe('FailureCard issue buttons and GitLab routing', () => {
     )
   })
 
-  it('passes filtered availableRepos to BugCreationDialog for each target in mixed-repo jobs', async () => {
+  it.each([
+    {
+      label: 'GitHub tests_repo_url filters to GitHub repos',
+      buttonLabel: 'GitHub Issue',
+      target: 'github',
+      testsRepoUrl: 'https://github.com/org/tests-repo',
+      additionalRepos: [
+        { name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' },
+        { name: 'gl-app', url: 'https://gitlab.example.com/group/product-repo', ref: 'main' },
+      ],
+      expectedUrls: ['https://github.com/org/tests-repo', 'https://github.com/org/app-repo'],
+    },
+    {
+      label: 'GitLab tests_repo_url filters to GitLab repos',
+      buttonLabel: 'GitLab Issue',
+      target: 'gitlab',
+      testsRepoUrl: 'https://gitlab.example.com/group/tests-repo',
+      additionalRepos: [
+        { name: 'gl-app', url: 'https://gitlab.example.com/group/product-repo', ref: 'main' },
+        { name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' },
+      ],
+      expectedUrls: ['https://gitlab.example.com/group/tests-repo', 'https://gitlab.example.com/group/product-repo'],
+    },
+  ])('passes same-host availableRepos to BugCreationDialog when $label', async ({ buttonLabel, target, testsRepoUrl, additionalRepos, expectedUrls }) => {
     const user = userEvent.setup()
-    const ghUrl = 'https://github.com/org/tests-repo'
-    const glUrl = 'https://gitlab.example.com/group/product-repo'
     renderCardWithState({
       githubIssuesEnabled: true,
       gitlabIssuesEnabled: true,
       gitlabUrl: 'https://gitlab.example.com',
       requestParams: {
-        tests_repo_url: ghUrl,
-        additional_repos: [{ name: 'product-repo', url: glUrl, ref: 'main' }],
+        tests_repo_url: testsRepoUrl,
+        additional_repos: additionalRepos,
+      },
+    })
+
+    await user.click(screen.getByRole('button', { name: buttonLabel }))
+    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        open: true,
+        target,
+        availableRepos: expectedUrls.map((url) => expect.objectContaining({ url })),
+      }),
+    )
+  })
+
+  it.each([
+    {
+      label: 'GitLab-only additional_repos',
+      additionalRepos: [{ name: 'gl-app', url: 'https://gitlab.example.com/group/product-repo', ref: 'main' }],
+    },
+    {
+      label: 'GitHub-only additional_repos',
+      additionalRepos: [{ name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' }],
+    },
+  ])('passes undefined availableRepos for GitHub Issue when tests_repo_url is empty with $label', async ({ additionalRepos }) => {
+    const user = userEvent.setup()
+    renderCardWithState({
+      githubIssuesEnabled: true,
+      gitlabIssuesEnabled: true,
+      gitlabUrl: 'https://gitlab.example.com',
+      requestParams: {
+        tests_repo_url: '',
+        additional_repos: additionalRepos,
       },
     })
 
@@ -437,16 +517,7 @@ describe('FailureCard issue buttons and GitLab routing', () => {
       expect.objectContaining({
         open: true,
         target: 'github',
-        availableRepos: [expect.objectContaining({ url: ghUrl })],
-      }),
-    )
-
-    await user.click(screen.getByRole('button', { name: 'GitLab Issue' }))
-    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        open: true,
-        target: 'gitlab',
-        availableRepos: [expect.objectContaining({ url: glUrl })],
+        availableRepos: undefined,
       }),
     )
   })
