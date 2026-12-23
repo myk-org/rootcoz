@@ -99,7 +99,7 @@ from rootcoz.models import (
 )
 from rootcoz.sso_providers import SSO_PROVIDERS as SSO_PROVIDER_NAMES
 from rootcoz.tag_facets import TagFacet
-from rootcoz.url_utils import sanitize_http_href
+from rootcoz.url_utils import has_whitespace_or_control, sanitize_http_href
 
 if TYPE_CHECKING:
     from rootcoz.issue_attachments import ValidatedAttachment
@@ -16515,39 +16515,56 @@ _ISSUE_LINK_PREFIX_PATTERN = re.compile(
 )
 
 
+def _finish_issue_link(
+    comment: str, issue_type: str, title_start: int, close_bracket: int
+) -> tuple[str, str, str] | None:
+    """Build and validate an issue link from its title span and closing bracket."""
+    close_paren = comment.find(")", close_bracket + 2)
+    if close_paren == -1:
+        return None
+    title = comment[title_start:close_bracket]
+    raw_url = comment[close_bracket + 2 : close_paren]
+    if has_whitespace_or_control(raw_url):
+        return None
+    url = sanitize_http_href(raw_url)
+    if not title.strip() or not url:
+        return None
+    return issue_type, title, url
+
+
 def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
-    """Extract ``(issue_type, title, url)`` from a tracker issue comment in O(n) time."""
+    """Extract ``(issue_type, title, url)`` from a tracker issue comment in O(n) time.
+
+    The first balanced outer ``](url)`` wins, so a valid tracker link followed by
+    trailing markdown links keeps its URL. A title may contain stray ``]`` and
+    balanced bracket groups (e.g. parametrized pytest names); nested
+    markdown-looking text inside the title is only considered when no balanced
+    outer link exists.
+    """
     match = _ISSUE_LINK_PREFIX_PATTERN.search(comment)
     if not match:
         return None
     issue_type = match.group(1)
     title_start = match.end()
-    n = len(comment)
-    next_paren = -1
-    next_bad_url_ch = -1
-    for i in range(n - 1, title_start - 1, -1):
+    depth = 0
+    fallback_i = -1
+    fallback_depth = len(comment) + 1
+    for i in range(title_start, len(comment) - 1):
         ch = comment[i]
-        if ch == ")":
-            next_paren = i
-        elif ch.isspace() or not ch.isprintable():
-            next_bad_url_ch = i
-        elif ch == "]" and i + 1 < n and comment[i + 1] == "(":
-            url_start = i + 2
-            if (
-                next_paren > url_start
-                and (next_bad_url_ch == -1 or next_bad_url_ch > next_paren)
-                and comment[url_start : url_start + 8]
-                .lower()
-                .startswith(("http://", "https://"))
-            ):
-                title = comment[title_start:i]
-                if title.strip():
-                    url = sanitize_http_href(comment[url_start:next_paren])
-                    if url:
-                        return issue_type, title, url
-            # Reset so no earlier '](' can reuse a ')' across another '](' (keeps O(n)).
-            next_paren = -1
-    return None
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            if comment[i + 1] == "(":
+                if depth == 0:
+                    return _finish_issue_link(comment, issue_type, title_start, i)
+                if depth < fallback_depth:
+                    fallback_depth = depth
+                    fallback_i = i
+            if depth:
+                depth -= 1
+    if fallback_i == -1:
+        return None
+    return _finish_issue_link(comment, issue_type, title_start, fallback_i)
 
 
 def _resolve_report_filters(
