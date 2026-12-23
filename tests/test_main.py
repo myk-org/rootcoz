@@ -6533,8 +6533,11 @@ class TestCreateGithubIssueApiErrors:
             "/".join(["a" * 90] * 6),
             # >21 segments (22 segments exceeds GitLab's 20-level subgroup cap)
             "/".join(["g"] * 22),
-            # bare .git segment
+            # bare .git segment (including uppercase and double .git)
             "group/.git",
+            "group/.GIT",
+            "group/.git.git",
+            "group/repo.git.git",
             "group/.git/project",
             ".git/project",
         ],
@@ -6784,6 +6787,105 @@ class TestCreateJiraBugApiErrors:
         )
         assert response.status_code == 502
         assert "Jira API unreachable" in response.json()["detail"]
+
+
+class TestGitLabChatIssueSlugs:
+    """GitLab repo slug normalization (`.git` suffix) in chat-issue propose/create."""
+
+    @pytest.mark.parametrize(
+        ("raw_slug", "expected"),
+        [
+            ("team/sub/repo.git", "team/sub/repo"),
+            ("team/sub/repo.GIT", "team/sub/repo"),
+            ("  team/repo.git  ", "team/repo"),
+            ("group/a.git", "group/a"),
+        ],
+    )
+    def test_gitlab_repo_slug_strips_trailing_dot_git(
+        self, raw_slug: str, expected: str
+    ):
+        """A single trailing `.git` suffix (any case) is stripped to match parse_gitlab_repo_url."""
+        from rootcoz.models import _validate_gitlab_repo_slug
+
+        assert _validate_gitlab_repo_slug(raw_slug) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tests_repo_url",
+        [
+            "https://gitlab.example.com/team/repo.git",
+            "https://gitlab.example.com/team/repo",
+        ],
+    )
+    async def test_gitlab_chat_issue_accepts_dot_git_repo_slug(
+        self, test_client, tests_repo_url: str
+    ):
+        """Job chat propose+create with `repo='team/repo.git'` matches a job's GitLab repo with or without `.git`."""
+        from uuid import uuid4
+
+        job_id = f"job-gl-dotgit-{uuid4().hex[:8]}"
+        await storage.save_result(
+            job_id,
+            "http://jenkins/job/gl-dotgit/1/",
+            "completed",
+            {
+                "job_name": "gl-dotgit",
+                "build_number": 1,
+                "request_params": {
+                    "analysis_type": "jenkins",
+                    "job_name": "gl-dotgit",
+                    "build_number": 1,
+                    "tests_repo_url": tests_repo_url,
+                },
+            },
+        )
+        headers = await _tracker_user(
+            f"gl-dotgit-{uuid4().hex[:8]}",
+            gitlab_token="glpat-caller-dotgit",  # pragma: allowlist secret  # gitleaks:allow
+        )
+        propose_body = {
+            "target": "gitlab",
+            "title": "Dot-git slug test",
+            "body": "Failure details",
+            "repo": "team/repo.git",
+            "job_id": job_id,
+        }
+        with (
+            _with_gitlab_issue_config(),
+            patch(
+                "rootcoz.main.create_gitlab_issue",
+                new_callable=AsyncMock,
+                return_value={
+                    "url": "https://gitlab.example.com/team/repo/-/issues/9",
+                    "number": 9,
+                    "title": "Dot-git slug test",
+                },
+            ) as mock_create,
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=propose_body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            assert draft["repo"] == "team/repo"
+
+            created = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **propose_body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+
+        assert created.status_code == 201, created.text
+        assert created.json()["repo"] == "team/repo"
+        mock_create.assert_awaited_once()
+        assert (
+            mock_create.call_args.kwargs["repo_url"]
+            == "https://gitlab.example.com/team/repo"
+        )
 
 
 class TestChatIssueEndpoint:

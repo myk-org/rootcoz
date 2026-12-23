@@ -48,6 +48,7 @@ from rootcoz.url_utils import (
     mask_stored_url,
     normalize_build_url,
     sanitize_http_href,
+    strip_trailing_dot_git,
     strip_url_credentials,
     strip_url_userinfo,
     validate_http_url,
@@ -1709,7 +1710,7 @@ def _validate_repo_slug(v: str) -> str:
 #: 21 segments total, <= 512 chars), no leading `-`, no `.`, `..`, or `.git`
 #: segments (or `..` anywhere), no whitespace/control chars, no URL/query/fragment/backslash.
 _GITLAB_REPO_SLUG_MAX_LEN = 512
-_GITLAB_REPO_SEGMENT = r"(?!-)(?!\.(?:/|\Z))(?!\.git(?:/|\Z))[A-Za-z0-9._-]{1,100}"
+_GITLAB_REPO_SEGMENT = r"(?!-)(?!\.(?:/|\Z))(?!(?i:\.git)(?:/|\Z))[A-Za-z0-9._-]{1,100}"
 _GITLAB_REPO_SLUG_RE = re.compile(
     rf"(?=.{{1,{_GITLAB_REPO_SLUG_MAX_LEN}}}\Z)(?!.*\.\.){_GITLAB_REPO_SEGMENT}(?:/{_GITLAB_REPO_SEGMENT}){{1,20}}"
 )
@@ -1722,20 +1723,34 @@ _GITLAB_REPO_SLUG_ERROR = (
 
 
 def _is_valid_gitlab_repo_slug(slug: str) -> bool:
-    """Return True if *slug* is a non-empty, length-bounded GitLab project path."""
-    return (
-        bool(slug)
-        and len(slug) <= _GITLAB_REPO_SLUG_MAX_LEN
-        and bool(_GITLAB_REPO_SLUG_RE.fullmatch(slug))
-    )
+    """Return True if *slug* is a non-empty, length-bounded GitLab project path.
+
+    A single trailing `.git` suffix is tolerated (the stripped path must validate).
+    """
+    if (
+        not slug
+        or len(slug) > _GITLAB_REPO_SLUG_MAX_LEN
+        or not _GITLAB_REPO_SLUG_RE.fullmatch(slug)
+    ):
+        return False
+    stripped = strip_trailing_dot_git(slug)
+    if strip_trailing_dot_git(stripped) != stripped:
+        return False
+    return stripped == slug or bool(_GITLAB_REPO_SLUG_RE.fullmatch(stripped))
 
 
 def _validate_gitlab_repo_slug(v: str) -> str:
-    """Accept an empty value (the run's test repo) or a bare GitLab project path."""
+    """Accept an empty value (the run's test repo) or a bare GitLab project path.
+
+    Strips a single trailing ``.git`` suffix (case-insensitively) to match
+    :func:`rootcoz.gitlab.parse_gitlab_repo_url`.
+    """
     slug = v.strip() if isinstance(v, str) else v
-    if slug and not _is_valid_gitlab_repo_slug(slug):
+    if not slug:
+        return slug
+    if not _is_valid_gitlab_repo_slug(slug):
         raise ValueError(_GITLAB_REPO_SLUG_ERROR)
-    return slug
+    return strip_trailing_dot_git(slug)
 
 
 class ChatIssueProposeRequest(BaseModel):

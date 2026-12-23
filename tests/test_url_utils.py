@@ -19,6 +19,7 @@ from rootcoz.url_utils import (
     sanitize_clone_url,
     sanitize_http_href,
     strip_nonprintable,
+    strip_trailing_dot_git,
     validate_http_url,
     validate_public_https_url,
 )
@@ -432,3 +433,20 @@ class TestNormalizeDefaultPort:
         self, scheme: str, port: int | None, expected: int | None
     ) -> None:
         assert normalize_default_port(scheme, port) == expected
+
+
+class TestStripTrailingDotGit:
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("team/repo.git", "team/repo"),
+            ("team/repo.GIT", "team/repo"),
+            ("team/repo.Git", "team/repo"),
+            ("team/repo.git.git", "team/repo.git"),
+            ("team/repo", "team/repo"),
+            (".git", ""),
+            ("", ""),
+        ],
+    )
+    def test_strip_trailing_dot_git(self, path: str, expected: str) -> None:
+        assert strip_trailing_dot_git(path) == expected

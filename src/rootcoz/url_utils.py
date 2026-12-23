@@ -340,6 +340,11 @@ def strip_url_credentials(url: str) -> str:
     return strip_url_query(strip_url_userinfo(url))
 
 
+def strip_trailing_dot_git(path: str) -> str:
+    """Strip a single trailing ``.git`` suffix (case-insensitively) from *path*."""
+    return path[:-4] if path.lower().endswith(".git") else path
+
+
 # git:// is a supported clone scheme (RepositoryManager.clone_into
 # allowlist: https/git only) — its URLs carry userinfo too (#361 Qodo r2).
 # RFC 3986 §3.1 schemes are case-insensitive (HTTPS://, HTTP://, GIT://).

@@ -21,6 +21,7 @@ from rootcoz.url_utils import (
     has_whitespace_or_control,
     mask_stored_url,
     normalize_default_port,
+    strip_trailing_dot_git,
     strip_url_credentials,
 )
 
@@ -136,9 +137,7 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
     if not rel_path.startswith("/"):
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
 
-    rel_path = rel_path[1:].rstrip("/")
-    if rel_path.lower().endswith(".git"):
-        rel_path = rel_path[:-4]
+    rel_path = strip_trailing_dot_git(rel_path[1:].rstrip("/"))
 
     segments = rel_path.split("/")
     if len(segments) < 2:
@@ -155,6 +154,20 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
             raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
 
     return base_url, "/".join(segments)
+
+
+def _gitlab_project_issues_url(base_url: str, project_path: str) -> str:
+    """Return the GitLab REST v4 issues endpoint URL for *project_path*."""
+    return f"{base_url}/api/v4/projects/{quote(project_path, safe='')}/issues"
+
+
+def _gitlab_http_client(*, verify: bool, timeout: float) -> httpx.AsyncClient:
+    """Return an ``httpx.AsyncClient`` for GitLab API requests without redirects."""
+    return httpx.AsyncClient(
+        timeout=timeout,
+        verify=verify,
+        follow_redirects=False,
+    )
 
 
 async def search_gitlab_duplicates(
@@ -190,13 +203,9 @@ async def search_gitlab_duplicates(
             return []
         headers["PRIVATE-TOKEN"] = clean_token
 
-    url = f"{base_url}/api/v4/projects/{quote(project_path, safe='')}/issues"
+    url = _gitlab_project_issues_url(base_url, project_path)
     try:
-        async with httpx.AsyncClient(
-            verify=verify_ssl,
-            timeout=timeout,
-            follow_redirects=False,
-        ) as client:
+        async with _gitlab_http_client(verify=verify_ssl, timeout=timeout) as client:
             resp = await client.get(
                 url,
                 params={"search": clean_title, "per_page": 5},
@@ -300,14 +309,10 @@ async def create_gitlab_issue(
     if labels:
         payload["labels"] = ",".join(labels)
 
-    url = f"{base_url}/api/v4/projects/{quote(project_path, safe='')}/issues"
+    url = _gitlab_project_issues_url(base_url, project_path)
     logger.debug("Creating GitLab issue in project %s", project_path)
     try:
-        async with httpx.AsyncClient(
-            verify=verify_ssl,
-            timeout=15,
-            follow_redirects=False,
-        ) as client:
+        async with _gitlab_http_client(verify=verify_ssl, timeout=15) as client:
             resp = await client.post(
                 url,
                 json=payload,
@@ -390,11 +395,7 @@ async def probe_gitlab_token(
 
     url = f"{base_url}/api/v4/user"
     try:
-        async with httpx.AsyncClient(
-            verify=verify_ssl,
-            timeout=timeout,
-            follow_redirects=False,
-        ) as client:
+        async with _gitlab_http_client(verify=verify_ssl, timeout=timeout) as client:
             resp = await client.get(
                 url,
                 headers={"PRIVATE-TOKEN": clean_token},
