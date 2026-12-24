@@ -1189,9 +1189,9 @@ def _pr_tools(
                 "unified diff, branch/fork plan, and duplicate check without pushing "
                 "or opening anything. Returns confirmation_id, confirmation_code, and "
                 "a preview; the server also posts that preview to this chat. Tell "
-                "the user the preview is below and wait for them to reply in this "
-                "chat with the confirmation code. Call again for any edit."
-                + _CHAT_TOOL_ATTACHMENT_NOTE
+                "the user the preview is below and wait for them to click Approve "
+                "below (or reply in this chat with the confirmation code). Call "
+                "again for any edit." + _CHAT_TOOL_ATTACHMENT_NOTE
             ),
             "parameters": {
                 "type": "object",
@@ -1264,11 +1264,11 @@ def _pr_tools(
             "description": (
                 "Step 2 of opening a GitHub PR or GitLab MR: commit the approved "
                 "changes to a branch and open the PR/MR. Call ONLY after the user "
-                "has replied in this chat with the confirmation code from the "
-                "propose_pr preview, passing the exact confirmation_id, "
-                "confirmation_code, target, repo, head_branch, title, and body "
-                "unchanged. Never claim a PR/MR exists before this succeeds; "
-                "relay any refusal verbatim." + _CHAT_TOOL_ATTACHMENT_NOTE
+                "has clicked Approve below the propose_pr preview (or replied in "
+                "this chat with the confirmation code), passing the exact "
+                "confirmation_id, confirmation_code, target, repo, head_branch, "
+                "title, and body unchanged. Never claim a PR/MR exists before this "
+                "succeeds; relay any refusal verbatim." + _CHAT_TOOL_ATTACHMENT_NOTE
             ),
             "parameters": {
                 "type": "object",

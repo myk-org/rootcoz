@@ -14734,9 +14734,10 @@ async def _post_issue_consent_request(
         content=(
             f"Proposed {kind} issue — nothing has been filed yet.\n\n"
             f"{shown}\n\n"
-            "To file exactly this, reply in this chat with the confirmation "
-            f"code {code} within {minutes} minutes. Nothing is filed until that "
-            "reply arrives, and only a reply from you can confirm it.\n\n"
+            "To file exactly this, click Approve below within "
+            f"{minutes} minutes (or reply with the confirmation code {code}). "
+            "Nothing is filed until that reply arrives, and only a reply from "
+            "you can confirm it.\n\n"
             f"Proposal id: {confirmation_id}"
         ),
     )
@@ -15012,11 +15013,11 @@ async def _store_issue_draft(
     preview = (
         f"Proposed {kind} issue — nothing has been filed yet.\n\n"
         f"{shown}\n\n"
-        "To file exactly this, the user has to reply in this chat with the "
-        f"confirmation code {code} within {minutes} minutes. The server has "
-        "posted this preview to the chat itself: show it to the user and wait "
-        "for their reply. Nothing is filed until that reply arrives, and the "
-        "code has to come from the user.\n\n"
+        "To file exactly this, click Approve below within "
+        f"{minutes} minutes (or reply with the confirmation code {code}). The "
+        "server has posted this preview to the chat itself: show it to the user "
+        "and wait for their reply. Nothing is filed until that reply arrives, "
+        "and the code has to come from the user.\n\n"
         f"Then call create_{target}_issue with confirmation_id {draft_id} and "
         f"confirmation_code {code}, with the title, body and destination above "
         "unchanged."
@@ -15224,11 +15225,11 @@ async def _store_pr_draft(
     preview = (
         f"Proposed {kind} {pr_noun} — nothing has been pushed or opened yet.\n\n"
         f"{shown}\n\n"
-        f"To create exactly this {pr_noun}, the user has to reply in this chat "
-        f"with the confirmation code {code} within {minutes} minutes. The server "
-        "has posted this preview to the chat itself: show it to the user and wait "
-        "for their reply. Nothing is pushed or opened until that reply arrives, "
-        "and the code has to come from the user.\n\n"
+        f"To create exactly this {pr_noun}, click Approve below within "
+        f"{minutes} minutes (or reply with the confirmation code {code}). The "
+        "server has posted this preview to the chat itself: show it to the user "
+        "and wait for their reply. Nothing is pushed or opened until that reply "
+        "arrives, and the code has to come from the user.\n\n"
         f"Then call POST /api/chat-pr with confirmation_id {draft_id} and "
         f"confirmation_code {code}, with the title, description, branches and "
         "target repository above unchanged."
@@ -15237,10 +15238,10 @@ async def _store_pr_draft(
         consent_content = (
             f"Proposed {kind} {pr_noun} — nothing has been pushed or opened yet.\n\n"
             f"{shown}\n\n"
-            f"To create exactly this {pr_noun}, reply in this chat with the "
-            f"confirmation code {code} within {minutes} minutes. Nothing is "
-            "pushed or opened until that reply arrives, and only a reply from "
-            "you can confirm it.\n\n"
+            f"To create exactly this {pr_noun}, click Approve below within "
+            f"{minutes} minutes (or reply with the confirmation code {code}). "
+            "Nothing is pushed or opened until that reply arrives, and only a "
+            "reply from you can confirm it.\n\n"
             f"Proposal id: {draft_id}"
         )
         await _post_chat_consent_notice(
