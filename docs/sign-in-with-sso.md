@@ -46,8 +46,8 @@ For each provider, register two things at the IdP:
 ### Google
 
 Create an OAuth client in the Google Cloud Console and copy the client id and
-secret into Server Settings → Auth & Security (under the collapsible **Google**
-section). Google publishes its endpoints at a fixed issuer, so there is nothing
+secret into Server Settings → Auth & Security (under the **Google**
+sub-tab). Google publishes its endpoints at a fixed issuer, so there is nothing
 else to configure.
 
 ### GitHub

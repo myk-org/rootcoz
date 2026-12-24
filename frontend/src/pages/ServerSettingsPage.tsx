@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, ApiError, extractApiDetail, type TestIntegrationResult } from '@/lib/api'
 import { patchSearchParams, readStringParam, useUrlTextParam } from '@/lib/urlState'
@@ -17,6 +17,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
 import { SearchableMultiSelect } from '@/components/ui/searchable-multi-select'
+import { InlineClearButton } from '@/components/ui/inline-clear-button'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -35,8 +36,6 @@ import {
 } from '@/components/ui/tooltip'
 import {
   Search,
-  ChevronDown,
-  ChevronRight,
   Eye,
   EyeOff,
   AlertTriangle,
@@ -49,6 +48,8 @@ import {
   Upload,
   Database,
   X,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react'
 import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
@@ -224,15 +225,132 @@ interface HistoryEntry {
   changed_at: string
 }
 
+interface SubtabDef {
+  id: string
+  label: string
+  isUngrouped: boolean
+  isSsoProvider: boolean
+  allSettings: ServerSetting[]
+  rows: ServerSetting[]
+}
+
+interface SubtabBadge {
+  text: string
+  tone: 'green' | 'amber' | 'muted'
+}
+
+const SUBTAB_BADGE_TONE_CLASSES: Record<SubtabBadge['tone'], string> = {
+  green: 'border-signal-green/30 bg-signal-green/10 text-signal-green',
+  amber: 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber',
+  muted: 'border-border-muted bg-surface-elevated text-text-tertiary',
+}
+
+function ungroupedSubtabMeta(category: string): { id: string; label: string } {
+  return category === 'Data & retention'
+    ? { id: 'retention', label: 'Retention' }
+    : { id: 'general', label: 'General' }
+}
+
+const subtabIdForSetting = (s: ServerSetting) => s.section || ungroupedSubtabMeta(s.category).id
+
+function buildCategorySubtabs(
+  category: string,
+  allSettings: ServerSetting[],
+  rowSettings: ServerSetting[],
+): SubtabDef[] {
+  if (!allSettings.some((s) => s.section)) return []
+  const subtabs: SubtabDef[] = []
+  const ungroupedAll = allSettings.filter((s) => !s.section)
+  const ungroupedRows = rowSettings.filter((s) => !s.section)
+  if (ungroupedAll.length > 0) {
+    const meta = ungroupedSubtabMeta(category)
+    subtabs.push({
+      id: meta.id,
+      label: meta.label,
+      isUngrouped: true,
+      isSsoProvider: false,
+      allSettings: ungroupedAll,
+      rows: ungroupedRows,
+    })
+  }
+  const bySection = new Map<string, SubtabDef>()
+  for (const s of allSettings) {
+    if (!s.section) continue
+    let entry = bySection.get(s.section)
+    if (!entry) {
+      entry = {
+        id: s.section,
+        label: s.section_label || s.section,
+        isUngrouped: false,
+        isSsoProvider: category === 'Auth & Security' && Boolean(s.section_collapsible),
+        allSettings: [],
+        rows: [],
+      }
+      bySection.set(s.section, entry)
+      subtabs.push(entry)
+    }
+    entry.allSettings.push(s)
+  }
+  for (const s of rowSettings) {
+    if (!s.section) continue
+    bySection.get(s.section)?.rows.push(s)
+  }
+  return subtabs
+}
+
+function computeSubtabBadge(
+  category: string,
+  sub: SubtabDef,
+  exportersOptions?: DynamicOptions,
+): SubtabBadge | null {
+  if (sub.isUngrouped) return null
+  if (sub.isSsoProvider) {
+    const setCount = sub.allSettings.filter((r) => r.is_set ?? Boolean(r.value)).length
+    const total = sub.allSettings.length
+    if (total > 0 && setCount === total) return { text: 'Configured', tone: 'green' }
+    if (setCount > 0) return { text: `Partial (${setCount}/${total})`, tone: 'amber' }
+    return { text: 'Not configured', tone: 'muted' }
+  }
+  if (category === 'CI Sources') {
+    const configured = sub.allSettings.some(
+      (r) =>
+        r.source !== 'default' ||
+        (r.key === `${sub.id}_url` && Boolean(r.value) && r.value !== r.default),
+    )
+    return configured
+      ? { text: 'Configured', tone: 'green' }
+      : { text: 'Default', tone: 'muted' }
+  }
+  const enableSetting = sub.allSettings.find(
+    (r) =>
+      r.type === 'boolean' &&
+      (r.key === `enable_${sub.id}` ||
+        r.key === `${sub.id}_schedule_enabled` ||
+        r.key === `${sub.id}_enabled`),
+  )
+  if (category === 'Results exporters') {
+    if (exportersOptions?.status !== 'ready') return null
+    const inCatalog = exportersOptions.options.includes(sub.id)
+    const disabledReason = ownDisabledHint(exportersOptions.disabled, sub.id)
+    if (inCatalog && !disabledReason) return { text: 'Enabled', tone: 'green' }
+    if (enableSetting?.value === 'true') return { text: 'Incomplete', tone: 'amber' }
+    return { text: 'Off', tone: 'muted' }
+  }
+  if (!enableSetting) return null
+  return enableSetting.value === 'true'
+    ? { text: 'Enabled', tone: 'green' }
+    : { text: 'Off', tone: 'muted' }
+}
+
 interface PageState {
   settings: ServerSetting[]
   loading: boolean
   error: string | null
-  collapsedCategories: Set<string>
   editingKey: string | null
   editValue: string
   saving: boolean
   saveError: string | null
+  saveErrorKey: string | null
   refreshError: string | null
   resetError: string | null
   resettingKeys: Set<string>
@@ -250,13 +368,13 @@ type PageAction =
   | { type: 'FETCH_START' }
   | { type: 'FETCH_SUCCESS'; settings: ServerSetting[] }
   | { type: 'FETCH_ERROR'; error: string }
-  | { type: 'TOGGLE_CATEGORY'; category: string }
   | { type: 'START_EDIT'; key: string; currentValue: string }
   | { type: 'CANCEL_EDIT'; keys?: string[] }
   | { type: 'SET_EDIT_VALUE'; value: string }
   | { type: 'SAVE_START' }
   | { type: 'SAVE_SUCCESS'; keepEditor?: boolean }
-  | { type: 'SAVE_ERROR'; error: string }
+  | { type: 'SAVE_ERROR'; error: string; key?: string | null }
+  | { type: 'CLEAR_SAVE_ERROR' }
   | { type: 'REFRESH_ERROR'; error: string }
   | { type: 'CLEAR_REFRESH_ERROR' }
   | { type: 'RESET_START'; key: string }
@@ -279,32 +397,44 @@ function reducer(state: PageState, action: PageAction): PageState {
       return { ...state, loading: false, settings: action.settings, error: null }
     case 'FETCH_ERROR':
       return { ...state, loading: false, error: action.error }
-    case 'TOGGLE_CATEGORY': {
-      const next = new Set(state.collapsedCategories)
-      if (next.has(action.category)) next.delete(action.category)
-      else next.add(action.category)
-      return { ...state, collapsedCategories: next }
-    }
     case 'START_EDIT':
-      return { ...state, editingKey: action.key, editValue: action.currentValue, saveError: null }
-    case 'CANCEL_EDIT':
+      return {
+        ...state,
+        editingKey: action.key,
+        editValue: action.currentValue,
+        saveError: null,
+        saveErrorKey: null,
+      }
+    case 'CANCEL_EDIT': {
       // Optional keys scope the cancel (import): an editor on a setting the
       // document does not touch keeps its draft (#361 Qodo r2).
       if (action.keys && state.editingKey && !action.keys.includes(state.editingKey))
         return state
-      return { ...state, editingKey: null, editValue: '', saveError: null }
+      // A failed save owns its editor; preserve feedback belonging to a
+      // different setting (or a multi-key/validation save with no owner).
+      const clearsError = state.editingKey !== null && state.saveErrorKey === state.editingKey
+      return {
+        ...state,
+        editingKey: null,
+        editValue: '',
+        saveError: clearsError ? null : state.saveError,
+        saveErrorKey: clearsError ? null : state.saveErrorKey,
+      }
+    }
     case 'SET_EDIT_VALUE':
       return { ...state, editValue: action.value }
     case 'SAVE_START':
-      return { ...state, saving: true, saveError: null, resetError: null }
+      return { ...state, saving: true, saveError: null, saveErrorKey: null, resetError: null }
     case 'SAVE_SUCCESS':
       // keepEditor: a Jira method switch saves auth mode without touching the
       // field being edited — an editor on a field still visible under the new
-      // method keeps its draft across the switch (#346).
+      // method (#346).
       if (action.keepEditor) return { ...state, saving: false, resetError: null }
       return { ...state, saving: false, editingKey: null, editValue: '', resetError: null }
     case 'SAVE_ERROR':
-      return { ...state, saving: false, saveError: action.error }
+      return { ...state, saving: false, saveError: action.error, saveErrorKey: action.key ?? null }
+    case 'CLEAR_SAVE_ERROR':
+      return { ...state, saveError: null, saveErrorKey: null }
     case 'REFRESH_ERROR':
       return { ...state, refreshError: action.error }
     case 'CLEAR_REFRESH_ERROR':
@@ -375,11 +505,11 @@ const initialState: PageState = {
   settings: [],
   loading: true,
   error: null,
-  collapsedCategories: new Set(),
   editingKey: null,
   editValue: '',
   saving: false,
   saveError: null,
+  saveErrorKey: null,
   refreshError: null,
   resetError: null,
   resettingKeys: new Set(),
@@ -522,12 +652,14 @@ async function fetchSettingOptions(
   return { options: data.users.map(u => u.username), disabled: {} }
 }
 
-/** Fetch each needed dynamic list once per mount; a failed list stays failed. */
+/** Fetch each needed dynamic list on mount; re-fetch exporters whenever settings change. */
 function useDynamicSettingOptions(
   sources: OptionSource[],
+  exportersVersion: number,
 ): Partial<Record<OptionSource, DynamicOptions>> {
   const [state, setState] = useState<Partial<Record<OptionSource, DynamicOptions>>>({})
   const requested = useRef(new Set<OptionSource>())
+  const exportersGen = useRef(0)
   const alive = useRef(true)
   // StrictMode mounts, unmounts and remounts in development: the flag must be
   // set again on mount, or every resolved fetch after the remount is discarded
@@ -538,24 +670,37 @@ function useDynamicSettingOptions(
   }, [])
   // Keyed by the set, so a settings refetch with the same sources is free.
   const key = sources.join(',')
+  const loadSource = useCallback((source: OptionSource) => {
+    const gen = source === 'exporters' ? ++exportersGen.current : 0
+    fetchSettingOptions(source)
+      .then(v => {
+        if (!alive.current) return
+        if (source === 'exporters' && gen !== exportersGen.current) return
+        setState(prev => ({ ...prev, [source]: { status: 'ready', ...v } }))
+      })
+      .catch(() => {
+        if (source === 'exporters' && gen !== exportersGen.current) return
+        // Allow a later refetch to retry this source instead of pinning the
+        // field to its fallback input for the rest of the session.
+        requested.current.delete(source)
+        if (alive.current) {
+          setState(prev => ({ ...prev, [source]: { status: 'failed', options: [], disabled: {} } }))
+        }
+      })
+  }, [])
   useEffect(() => {
     const pending = (key ? (key.split(',') as OptionSource[]) : []).filter(s => !requested.current.has(s))
     for (const source of pending) {
       requested.current.add(source)
-      fetchSettingOptions(source)
-        .then(v => {
-          if (alive.current) setState(prev => ({ ...prev, [source]: { status: 'ready', ...v } }))
-        })
-        .catch(() => {
-          // Allow a later refetch to retry this source instead of pinning the
-          // field to its fallback input for the rest of the session.
-          requested.current.delete(source)
-          if (alive.current) {
-            setState(prev => ({ ...prev, [source]: { status: 'failed', options: [], disabled: {} } }))
-          }
-        })
+      loadSource(source)
     }
-  }, [key])
+  }, [key, loadSource])
+  const hasExporters = sources.includes('exporters')
+  useEffect(() => {
+    if (exportersVersion === 0 || !hasExporters) return
+    requested.current.add('exporters')
+    loadSource('exporters')
+  }, [exportersVersion, hasExporters, loadSource])
   return state
 }
 
@@ -564,14 +709,19 @@ function useDynamicSettingOptions(
 // ---------------------------------------------------------------------------
 
 function SourceBadge({ source }: { source: 'default' | 'env' | 'db' }) {
-  const styles: Record<string, string> = {
-    default: 'bg-surface-elevated text-text-tertiary',
-    env: 'bg-signal-blue/10 text-signal-blue',
-    db: 'bg-signal-green/10 text-signal-green',
+  const styles: Record<'default' | 'env' | 'db', string> = {
+    default: 'border-border-muted bg-surface-elevated text-text-tertiary',
+    env: 'border-signal-blue/30 bg-signal-blue/10 text-signal-blue',
+    db: 'border-signal-green/30 bg-signal-green/10 text-signal-green',
+  }
+  const labels: Record<'default' | 'env' | 'db', string> = {
+    default: 'Default',
+    env: 'Env',
+    db: 'DB',
   }
   return (
-    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${styles[source]}`}>
-      {source}
+    <span className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] leading-tight font-medium ${styles[source]}`}>
+      {labels[source]}
     </span>
   )
 }
@@ -580,10 +730,10 @@ function SaveToDbButton({ saving, onClick }: { saving: boolean; onClick: () => v
   return (
     <Button
       size="sm"
-      variant="ghost"
+      variant="outline"
       onClick={onClick}
       disabled={saving}
-      className="h-6 px-2 text-xs text-text-tertiary hover:text-text-secondary"
+      className="h-6 px-2 text-[11px] font-medium text-text-secondary hover:text-text-primary"
     >
       {saving && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
       Save to DB
@@ -627,33 +777,28 @@ function TestConnectionButton({
   )
 }
 
-// Every row is titled with its human label. The label's tooltip carries the
-// row's whole story: the description (every setting has one, #585) and the env
-// var, the operator's link to `.env` and the docs — discoverable, copyable,
-// never a permanent second line (E2E-F27). One affordance, every row.
+// Every row is titled with its human label (with its description rendered
+// inline below). The label's tooltip carries the copyable env var — the
+// operator's link to `.env` and the docs — without duplicating the inline
+// description or cluttering the row.
 function SettingRowLabel({ setting }: { setting: ServerSetting }) {
   const label = (tabIndex?: number) => (
     <span data-setting-title="" tabIndex={tabIndex} className="text-sm font-semibold text-text-primary">
       {setting.label}
     </span>
   )
-  // Nothing to say (no description, no env var): no dead hover.
-  if (!setting.description && !setting.env_var) return label()
+  // No env var to show: no dead hover or redundant tooltip.
+  if (!setting.env_var) return label()
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         {/* Focusable: the tooltip must open without a pointer, not hover-only. */}
         {label(0)}
       </TooltipTrigger>
-      <TooltipContent side="top" className="max-w-xs space-y-1">
-        {setting.description && (
-          <p data-setting-description="" className="text-xs">{setting.description}</p>
-        )}
-        {setting.env_var && (
-          <span data-setting-env-var="" className="block select-text font-mono text-xs text-text-tertiary">
-            {setting.env_var}
-          </span>
-        )}
+      <TooltipContent side="top" className="max-w-xs">
+        <span data-setting-env-var="" className="block select-text font-mono text-xs text-text-tertiary">
+          {setting.env_var}
+        </span>
       </TooltipContent>
     </Tooltip>
   )
@@ -672,22 +817,214 @@ function ValueTrap({ text }: { text: string }) {
 function SettingRowHeader({
   setting,
   saveToDbNode,
-  children,
 }: {
   setting: ServerSetting
   saveToDbNode?: React.ReactNode
-  children?: React.ReactNode
 }) {
-  return (
+  const titleRow = (
     <div className="flex flex-wrap items-center gap-2">
       <SettingRowLabel setting={setting} />
       <SourceBadge source={setting.source} />
       {saveToDbNode}
       <EnvVarWarning setting={setting} />
       {setting.restart_required && <RestartBadge />}
-      {children}
     </div>
   )
+  if (!setting.description) return titleRow
+  return (
+    <div className="space-y-1">
+      {titleRow}
+      <p className="text-xs text-text-tertiary">{setting.description}</p>
+    </div>
+  )
+}
+
+function SettingModifiedBy({ setting }: { setting: ServerSetting }) {
+  if (setting.source !== 'db' || !setting.updated_by) return null
+  return (
+    <p className="text-xs text-text-tertiary">
+      Modified by <span className="font-medium text-text-secondary">{setting.updated_by}</span>
+      {setting.updated_at && (
+        <> at <span className="font-medium text-text-secondary">{formatTimestamp(setting.updated_at)}</span></>
+      )}
+    </p>
+  )
+}
+
+function SettingResetIconButton({
+  setting,
+  resetting,
+  disabled = false,
+  ariaLabel,
+  onReset,
+  className,
+}: {
+  setting: ServerSetting
+  resetting: boolean
+  disabled?: boolean
+  ariaLabel?: string
+  onReset: () => void
+  className?: string
+}) {
+  if (setting.source !== 'db') return null
+  return (
+    <div
+      className={`shrink-0 transition-opacity ${
+        resetting
+          ? 'opacity-100'
+          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
+      }${className ? ` ${className}` : ''}`}
+    >
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={onReset}
+            disabled={resetting || disabled}
+            aria-busy={resetting || undefined}
+            className="h-7 w-7 p-0 text-text-tertiary hover:text-signal-red"
+            aria-label={ariaLabel ?? `Reset ${setting.env_var}`}
+          >
+            {resetting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RotateCcw className="h-3.5 w-3.5" />
+            )}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>
+          {setting.has_env_var
+            ? `Restore from OS env (${setting.env_var})`
+            : 'Reset to default'}
+        </TooltipContent>
+      </Tooltip>
+    </div>
+  )
+}
+
+interface HorizontalSettingRowProps {
+  setting: ServerSetting
+  saveToDbNode?: React.ReactNode
+  metaExtra?: React.ReactNode
+  showMeta?: boolean
+  historyKey: string
+  history: HistoryEntry[]
+  historyLoading: boolean
+  onShowHistory: () => void
+  showResetIcon?: boolean
+  resetting: boolean
+  resetDisabled?: boolean
+  resetAriaLabel?: string
+  onReset: () => void
+  controlAlign?: 'center' | 'start'
+  control: React.ReactNode
+}
+
+function HorizontalSettingRow({
+  setting,
+  saveToDbNode,
+  metaExtra,
+  showMeta = true,
+  historyKey,
+  history,
+  historyLoading,
+  onShowHistory,
+  showResetIcon = true,
+  resetting,
+  resetDisabled = false,
+  resetAriaLabel,
+  onReset,
+  controlAlign = 'center',
+  control,
+}: HorizontalSettingRowProps) {
+  return (
+    <div className="group py-3.5">
+      <div className="flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between lg:gap-6">
+        <div className="min-w-0 flex-1 space-y-1">
+          <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
+          {metaExtra}
+          {showMeta && <SettingModifiedBy setting={setting} />}
+          {showMeta && setting.source === 'db' && (
+            <HistoryToggle
+              settingKey={setting.key}
+              sensitive={setting.sensitive}
+              historyKey={historyKey}
+              history={history}
+              historyLoading={historyLoading}
+              onShowHistory={onShowHistory}
+            />
+          )}
+        </div>
+        <div className="lg:w-[380px] xl:w-[440px] lg:shrink-0">
+          {showResetIcon ? (
+            <div className={`flex ${controlAlign === 'start' ? 'items-start' : 'items-center'} gap-1.5`}>
+              <div className="min-w-0 flex-1">{control}</div>
+              <SettingResetIconButton
+                setting={setting}
+                resetting={resetting}
+                disabled={resetDisabled}
+                ariaLabel={resetAriaLabel}
+                onReset={onReset}
+                className={controlAlign === 'start' ? 'pt-1' : undefined}
+              />
+            </div>
+          ) : (
+            control
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function PrimaryTabsScrollButton({
+  direction,
+  onClick,
+}: {
+  direction: -1 | 1
+  onClick: () => void
+}) {
+  const isLeft = direction === -1
+  const Icon = isLeft ? ChevronLeft : ChevronRight
+  return (
+    <button
+      type="button"
+      aria-label={isLeft ? 'Scroll categories left' : 'Scroll categories right'}
+      onClick={onClick}
+      className={`absolute bottom-0 top-0 z-10 flex w-8 items-center justify-center from-surface-card via-surface-card/95 to-transparent text-text-secondary transition-colors hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-accent ${
+        isLeft ? 'left-0 rounded-l-lg bg-gradient-to-r' : 'right-0 rounded-r-lg bg-gradient-to-l'
+      }`}
+    >
+      <Icon className="h-4 w-4" aria-hidden="true" />
+    </button>
+  )
+}
+
+function AuthModeGroupHeader({ mode }: { mode: string }) {
+  return (
+    <div
+      data-auth-mode-group={mode}
+      className="mt-1 -mx-5 border-y border-border-muted bg-surface-page px-5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-text-tertiary"
+    >
+      {mode.toUpperCase()} authentication
+    </div>
+  )
+}
+
+function subtabElementId(category: string, subId: string, kind: 'tab' | 'panel'): string {
+  const slug = category.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  return `settings-sub${kind}-${slug}-${subId}`
+}
+
+function splitAuthModeRows(rows: ServerSetting[], authKey: string, enableKey: string) {
+  const rawGeneral = rows.filter((r) => r.visible_when?.key !== authKey)
+  const enableRow = rawGeneral.find((r) => r.key === enableKey)
+  const generalRows = enableRow
+    ? [enableRow, ...rawGeneral.filter((r) => r.key !== enableKey)]
+    : rawGeneral
+  const authModeRows = rows.filter((r) => r.visible_when?.key === authKey)
+  return { generalRows, authModeRows }
 }
 
 function EnvVarWarning({ setting }: { setting: ServerSetting }) {
@@ -1093,9 +1430,14 @@ export function ServerSettingsPage() {
     }
   })
   const urlTab = readStringParam(searchParams, 'tab')
-  // Local non-destructive override used when ?highlight=<key> opens another tab
-  // without mutating localStorage or ?tab=.
+  const urlSubtab = readStringParam(searchParams, 'subtab')
+  // Last selected sub-tab per category in component state so switching away
+  // from a primary tab and back restores the admin's chosen sub-tab.
+  const [lastSubtabByCategory, setLastSubtabByCategory] = useState<Record<string, string>>({})
+  // Local non-destructive overrides used when ?highlight=<key> opens another
+  // tab or sub-tab without mutating localStorage or ?tab=/?subtab=.
   const [highlightTab, setHighlightTab] = useState('')
+  const [highlightSubtab, setHighlightSubtab] = useState('')
 
   // Jira auth method switch confirmation (target method, or 'none' = disable) + section-local save error
   const [pendingJiraSwitch, setPendingJiraSwitch] = useState<JiraMethod | 'none' | null>(null)
@@ -1109,6 +1451,9 @@ export function ServerSettingsPage() {
   // Save-response warnings (e.g. the non-loopback sidecar_host trust warning).
   const [saveWarning, setSaveWarning] = useState<string | null>(null)
   const [backupRefreshToken, setBackupRefreshToken] = useState(0)
+  const [exportersVersion, setExportersVersion] = useState(0)
+  const primaryTabsRef = useRef<HTMLDivElement>(null)
+  const [tabsOverflow, setTabsOverflow] = useState({ left: false, right: false })
 
   // "Save to DB" in-flight key (persisting an env-sourced setting into the DB).
   const [persistingKey, setPersistingKey] = useState<string | null>(null)
@@ -1124,15 +1469,6 @@ export function ServerSettingsPage() {
   const [settingsIoError, setSettingsIoError] = useState<string | null>(null)
   const importFileRef = useRef<HTMLInputElement>(null)
 
-  // Collapsible sections (CI Sources, SSO providers) — collapsed by default.
-  const [expandedSections, setExpandedSections] = useState<Set<string>>(() => new Set())
-  // Sections manually collapsed while a search query is active; scoped by query
-  // so search-time toggles never leak into tab-view `expandedSections`.
-  const [searchCollapseState, setSearchCollapseState] = useState<{
-    query: string
-    collapsed: Set<string>
-  }>(() => ({ query: '', collapsed: new Set() }))
-
   // Debounced URL-persisted search
   const {
     inputValue: searchInput,
@@ -1146,18 +1482,21 @@ export function ServerSettingsPage() {
   const highlightKey = searchParams.get('highlight') ?? ''
   const [prevHighlightKey, setPrevHighlightKey] = useState(highlightKey)
   const [prevUrlTab, setPrevUrlTab] = useState(urlTab)
-  if (highlightKey !== prevHighlightKey || urlTab !== prevUrlTab) {
+  const [prevUrlSubtab, setPrevUrlSubtab] = useState(urlSubtab)
+  if (highlightKey !== prevHighlightKey || urlTab !== prevUrlTab || urlSubtab !== prevUrlSubtab) {
     setPrevHighlightKey(highlightKey)
     setPrevUrlTab(urlTab)
+    setPrevUrlSubtab(urlSubtab)
     setHighlightTab('')
+    setHighlightSubtab('')
   }
   const [highlighted, setHighlighted] = useState('')
   // Track which highlight key has already cleared search, jumped tabs, or
-  // expanded its collapsible section once so the admin's own typing, manual
-  // tab switch, or manual section collapse during the 2.5s window survives.
+  // selected its sub-tab once so the admin's own typing or manual tab/sub-tab
+  // switch during the 2.5s window survives.
   const clearedHighlightRef = useRef('')
   const appliedHighlightTabRef = useRef('')
-  const appliedHighlightSectionRef = useRef('')
+  const appliedHighlightSubtabRef = useRef('')
   useEffect(() => {
     if (!highlightKey) {
       setHighlighted('')
@@ -1184,6 +1523,7 @@ export function ServerSettingsPage() {
       const data = await api.get<ServerSetting[]>('/api/admin/settings')
       if (generation !== settingsGenerationRef.current) return null // superseded
       dispatch({ type: 'FETCH_SUCCESS', settings: data })
+      if (silent) setExportersVersion((v) => v + 1)
       return data
     } catch (err) {
       if (generation === settingsGenerationRef.current) {
@@ -1200,6 +1540,8 @@ export function ServerSettingsPage() {
   // Latest editing key for async flows (Jira method switch): the closure state
   // captured at call time can be stale once the awaited save resolves (#346).
   const editingKeyRef = useLatestRef(state.editingKey)
+  const savingRef = useLatestRef(state.saving)
+  const saveErrorKeyRef = useLatestRef(state.saveErrorKey)
 
   useEffect(() => {
     fetchSettings()
@@ -1244,7 +1586,7 @@ export function ServerSettingsPage() {
     )].sort(),
     [state.settings],
   )
-  const dynamicOptions = useDynamicSettingOptions(optionSources)
+  const dynamicOptions = useDynamicSettingOptions(optionSources, exportersVersion)
 
   // ---- Shared save helper (returns null on success, the error message on failure) ----
   // opts.keepEditor: the Jira method switch uses this so the SAVE_SUCCESS it
@@ -1278,7 +1620,12 @@ export function ServerSettingsPage() {
         const body = err.body as { detail?: string } | null
         msg = body?.detail ?? `Save failed (${err.status})`
       }
-      dispatch({ type: 'SAVE_ERROR', error: msg })
+      const updateKeys = Object.keys(updates)
+      dispatch({
+        type: 'SAVE_ERROR',
+        error: msg,
+        key: updateKeys.length === 1 ? updateKeys[0] : null,
+      })
       return msg
     }
   }
@@ -1365,6 +1712,8 @@ export function ServerSettingsPage() {
   async function handleReset(key: string) {
     const startTabEpoch = tabEpochRef.current
     dispatch({ type: 'RESET_START', key })
+    if (key === 'jira_auth_mode') setJiraModeError(null)
+    if (key === 'greenwave_auth_mode') setGreenwaveModeError(null)
     try {
       await api.delete(`/api/admin/settings/${encodeURIComponent(key)}`)
       await fetchSettings(true)
@@ -1734,7 +2083,11 @@ export function ServerSettingsPage() {
     // method hides are cancelled above (#346).
     const error = await saveSettings({ [modeKey]: method ?? '' }, { keepEditor: true })
     onError(error)
-    if (!error) cancelHiddenEdit()
+    if (error) {
+      dispatch({ type: 'CLEAR_SAVE_ERROR' })
+    } else {
+      cancelHiddenEdit()
+    }
     // The admin must land on a WORKING method: after a successful switch to a
     // real method, auto-run the existing test for it. Disabling an integration
     // never tests; the result is surfaced, the switch itself never reverts (#346).
@@ -1845,12 +2198,24 @@ export function ServerSettingsPage() {
 
   function handleTabChange(tab: string) {
     setHighlightTab('')
+    setHighlightSubtab('')
     setHighlighted('')
     dispatch({ type: 'CLEAR_RESET_ERROR' })
     setStoredTab(tab)
+    const targetGroup = allGroups.find(g => g.category === tab)
+    const targetSubtabs = targetGroup
+      ? buildCategorySubtabs(tab, targetGroup.settings, targetGroup.settings)
+      : []
+    const defaultSubId = targetSubtabs[0]?.id ?? ''
+    const remembered = lastSubtabByCategory[tab]
+    const nextSubtab =
+      remembered && targetSubtabs.some(st => st.id === remembered) && remembered !== defaultSubId
+        ? remembered
+        : ''
     // Always write ?tab= explicitly (including Server) so a shared link opens
     // the chosen tab even when the recipient's localStorage remembers another.
-    patchSearchParams(setSearchParams, { tab })
+    // Omit ?subtab= when the default (first) sub-tab is active.
+    patchSearchParams(setSearchParams, { tab, subtab: nextSubtab })
     try {
       localStorage.setItem('rootcoz_settings_tab', tab)
     } catch {
@@ -1858,37 +2223,134 @@ export function ServerSettingsPage() {
     }
   }
 
+  function handleSubtabChange(category: string, subId: string, defaultSubId: string) {
+    const editedSubId = editedSetting ? subtabIdForSetting(editedSetting) : null
+    if (
+      !state.saving &&
+      editedSetting?.category === category &&
+      editedSubId !== subId &&
+      state.saveErrorKey !== editedSetting.key
+    ) {
+      dispatch({ type: 'CANCEL_EDIT' })
+    }
+    setHighlightSubtab('')
+    setHighlighted('')
+    setLastSubtabByCategory(prev => ({ ...prev, [category]: subId }))
+    patchSearchParams(setSearchParams, {
+      tab: category,
+      subtab: subId === defaultSubId ? '' : subId,
+    })
+  }
+
   // The strip follows the backend order above; the Server tab stays the tab a
   // first-time admin lands on (changing that is a UX decision, not a rename).
   // Precedence: transient ?highlight= tab jump > explicit ?tab= > localStorage > Server.
   const landingTab = allGroups.find(g => g.category === 'Server') ?? allGroups[0]
   const rawCandidateTab = highlightTab || urlTab || storedTab
-  const matchedLegacyAlias = allGroups.some(g => g.category === rawCandidateTab)
-    ? undefined
-    : LEGACY_TAB_ALIASES[rawCandidateTab]
+  const matchedLegacyAlias =
+    !allGroups.some(g => g.category === rawCandidateTab) &&
+    Object.hasOwn(LEGACY_TAB_ALIASES, rawCandidateTab)
+      ? LEGACY_TAB_ALIASES[rawCandidateTab]
+      : undefined
   const candidateTab = matchedLegacyAlias?.tab ?? rawCandidateTab
   const effectiveTab = allGroups.some(g => g.category === candidateTab)
     ? candidateTab
     : landingTab?.category ?? ''
 
-  // Auto-expand the targeted collapsible section once when landing via a legacy
-  // ?tab=Jenkins / ?tab=Prow deep link or saved tab preference (#769).
-  const appliedLegacyAliasRef = useRef('')
+  // Latest values for the bfcache pageshow handler below. Stable useLatestRef
+  // deps let the listener attach once and always read current values via refs.
+  const committedSearchRef = useLatestRef(committedSearch)
+  const effectiveTabRef = useLatestRef(effectiveTab)
+  const editedSettingRef = useLatestRef(editedSetting)
+
+  const resolveActiveSubtabId = useCallback(
+    (category: string, subtabs: SubtabDef[]): string => {
+      if (subtabs.length === 0) return ''
+      const has = (id: string) => subtabs.some(st => st.id === id)
+      if (category === effectiveTab && highlightSubtab && has(highlightSubtab)) {
+        return highlightSubtab
+      }
+      // Explicit legacy URL aliases (?tab=Prow, ?tab=Jenkins) name their section
+      // outright, so they beat a conflicting ?subtab= and remembered state.
+      if (
+        category === effectiveTab &&
+        Boolean(urlTab) &&
+        matchedLegacyAlias?.section &&
+        has(matchedLegacyAlias.section)
+      ) {
+        return matchedLegacyAlias.section
+      }
+      if (category === effectiveTab && urlSubtab && has(urlSubtab)) {
+        return urlSubtab
+      }
+      // Explicit canonical ?tab= without ?subtab= means the default (first) sub-tab
+      // so browser Back/Forward from ?tab=X&subtab=Y -> ?tab=X restores the first sub-tab.
+      if (category === effectiveTab && urlTab === category) {
+        return subtabs[0].id
+      }
+      const remembered = lastSubtabByCategory[category]
+      if (remembered && has(remembered)) {
+        return remembered
+      }
+      if (category === effectiveTab && matchedLegacyAlias?.section && has(matchedLegacyAlias.section)) {
+        return matchedLegacyAlias.section
+      }
+      return subtabs[0].id
+    },
+    [effectiveTab, highlightSubtab, urlSubtab, urlTab, lastSubtabByCategory, matchedLegacyAlias],
+  )
+
+  const isSettingSubtabResolved = useCallback((setting: ServerSetting) => {
+    const catGroup = allGroups.find(g => g.category === setting.category)
+    if (!catGroup?.settings.some(s => s.section)) return true
+    const subtabs = buildCategorySubtabs(setting.category, catGroup.settings, catGroup.settings)
+    return resolveActiveSubtabId(setting.category, subtabs) === subtabIdForSetting(setting)
+  }, [allGroups, resolveActiveSubtabId])
+
+  // The click/keyboard path cancels in handleSubtabChange, but URL/history
+  // navigation only changes the RESOLVED sub-tab. Cancel a hidden editor there
+  // too, so returning to its sub-tab cannot restore a stale draft and leave
+  // Test connection disabled. Never yank an editor out from under a save.
   useEffect(() => {
-    if (!matchedLegacyAlias) {
-      appliedLegacyAliasRef.current = ''
-      return
+    // Known limit: a draft can also be hidden by the search filter itself; this effect intentionally only handles sub-tab resolution (search hiding is pre-existing behavior).
+    if (!editedSetting || state.saving || committedSearch) return
+    // Only the active primary tab's resolved sub-tab is meaningful; resolving a
+    // hidden category would cancel based on history (e.g. a deep-linked Prow
+    // editor as soon as Jira becomes active).
+    if (editedSetting.category !== effectiveTab) return
+    // A failed save owns the editor until its error is dismissed/cleared; do
+    // not silently drop that feedback when saving flips back to false.
+    // Unlike the pageshow handler's any-error guard, only this editor's own failed save blocks cancellation.
+    if (state.saveErrorKey === editedSetting.key) return
+    if (!isSettingSubtabResolved(editedSetting)) {
+      dispatch({ type: 'CANCEL_EDIT' })
     }
-    if (highlighted || state.settings.length === 0) return
-    if (appliedLegacyAliasRef.current === rawCandidateTab) return
-    appliedLegacyAliasRef.current = rawCandidateTab
-    setExpandedSections((prev) => {
-      if (prev.has(matchedLegacyAlias.section)) return prev
-      const next = new Set(prev)
-      next.add(matchedLegacyAlias.section)
-      return next
-    })
-  }, [matchedLegacyAlias, rawCandidateTab, highlighted, state.settings.length])
+  }, [editedSetting, state.saving, state.saveErrorKey, committedSearch, isSettingSubtabResolved, effectiveTab])
+
+  // bfcache restores the whole React tree, including an open editor in the
+  // active tab, without re-running effects. Cancel that editor on restore so
+  // returning to the page never resurrects a stale draft. Preserve it when it
+  // is on another primary tab or in flat search results, while a save is in
+  // flight, or while a save-error alert is still showing.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return
+      const edited = editedSettingRef.current
+      if (!edited) return
+      // Search results are a flat view, so no sub-tab can hide the editor.
+      if (committedSearchRef.current) return
+      // A deep-linked editor on another primary tab is intentionally preserved.
+      if (edited.category !== effectiveTabRef.current) return
+      // Never yank the editor out from under an in-flight save.
+      if (savingRef.current) return
+      // A failed save owns the editor (and its feedback) until dismissed —
+      // including a non-editor save like a boolean toggle.
+      if (saveErrorKeyRef.current) return
+      dispatch({ type: 'CANCEL_EDIT' })
+    }
+    window.addEventListener('pageshow', handlePageShow)
+    return () => window.removeEventListener('pageshow', handlePageShow)
+  }, [savingRef, saveErrorKeyRef, committedSearchRef, effectiveTabRef, editedSettingRef])
 
   // Invalidate in-flight connection tests and release testing state on ANY
   // tab change — manual clicks AND Back/Forward URL navigations alike.
@@ -1907,16 +2369,22 @@ export function ServerSettingsPage() {
   // The card follows the transcript rows themselves — they ship on Advanced
   // (the directory) and Data & retention (the budgets) — so no category name
   // is hardcoded here and a rename can never orphan it again (#585 E2E).
-  const showsTranscriptsUsage = (category: string, settings: ServerSetting[]) =>
-    !state.collapsedCategories.has(category)
-    && settings.some(s => s.group === 'transcripts')
   // Only fetched while the transcript rows are actually on screen: the probe
   // samples CPU and walks the data directory, which no unrelated tab pays for.
-  const transcriptsUsageVisible = groups.some(
-    ({ category, settings }) =>
-      showsTranscriptsUsage(category, settings)
-      && (Boolean(committedSearch) || effectiveTab === category),
-  )
+  const transcriptsUsageVisible = useMemo(() => {
+    if (committedSearch) {
+      return groups.some(({ settings }) => settings.some(s => s.group === 'transcripts'))
+    }
+    const activeGroup = allGroups.find(g => g.category === effectiveTab)
+    if (!activeGroup) return false
+    if (!activeGroup.settings.some(s => s.section)) {
+      return activeGroup.settings.some(s => s.group === 'transcripts')
+    }
+    const subtabs = buildCategorySubtabs(activeGroup.category, activeGroup.settings, activeGroup.settings)
+    const activeId = resolveActiveSubtabId(activeGroup.category, subtabs)
+    const activeSub = subtabs.find(st => st.id === activeId) ?? subtabs[0]
+    return activeSub ? activeSub.allSettings.some(s => s.group === 'transcripts') : false
+  }, [committedSearch, groups, allGroups, effectiveTab, resolveActiveSubtabId])
   const [transcriptsUsage, setTranscriptsUsage] = useState<ServerStatusDisk | null>(null)
   const [transcriptsUsageLoading, setTranscriptsUsageLoading] = useState(false)
   // Bumped whenever the card becomes visible: a request started before a
@@ -1946,15 +2414,76 @@ export function ServerSettingsPage() {
     void fetchTranscriptsUsage(transcriptsUsageGeneration.current)
   }, [transcriptsUsageVisible, fetchTranscriptsUsage])
 
+  const updateTabsOverflow = useCallback(() => {
+    const el = primaryTabsRef.current
+    if (!el || el.scrollWidth <= el.clientWidth + 1) {
+      setTabsOverflow((prev) => (prev.left || prev.right ? { left: false, right: false } : prev))
+      return
+    }
+    const left = el.scrollLeft > 1
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+    setTabsOverflow((prev) => (prev.left === left && prev.right === right ? prev : { left, right }))
+  }, [])
+
+  useEffect(() => {
+    const el = primaryTabsRef.current
+    if (!el) return
+    updateTabsOverflow()
+    el.addEventListener('scroll', updateTabsOverflow, { passive: true })
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateTabsOverflow)
+      observer.observe(el)
+    }
+    return () => {
+      el.removeEventListener('scroll', updateTabsOverflow)
+      observer?.disconnect()
+    }
+  }, [allGroups.length, committedSearch, state.loading, updateTabsOverflow])
+
+  useEffect(() => {
+    const el = primaryTabsRef.current
+    if (!el || !effectiveTab) return
+    const activeTrigger = el.querySelector<HTMLElement>('[role="tab"][data-state="active"]')
+    if (activeTrigger && typeof activeTrigger.scrollIntoView === 'function') {
+      activeTrigger.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+    }
+    updateTabsOverflow()
+  }, [effectiveTab, committedSearch, updateTabsOverflow])
+
+  const scrollPrimaryTabs = (direction: -1 | 1) => {
+    const el = primaryTabsRef.current
+    if (!el) return
+    const delta = direction * 240
+    if (typeof el.scrollBy === 'function') {
+      el.scrollBy({ left: delta, behavior: 'smooth' })
+    } else {
+      el.scrollLeft += delta
+      updateTabsOverflow()
+    }
+  }
+
+  const inlineSaveErrorKey =
+    state.saveError && state.editingKey && state.saveErrorKey === state.editingKey
+      ? state.editingKey
+      : null
+  const isEditedRowVisible = Boolean(
+    editedSetting &&
+      (committedSearch
+        ? groups.some((g) => g.settings.some((s) => s.key === editedSetting.key))
+        : editedSetting.category === effectiveTab && isSettingSubtabResolved(editedSetting)),
+  )
+  const suppressTopSaveError = Boolean(inlineSaveErrorKey && isEditedRowVisible)
+
   // A highlighted row has to be visible: drop a search that filters it out,
-  // open its category, expand it, then scroll to the row. One change per pass,
+  // open its category and sub-tab, then scroll to the row. One change per pass,
   // and the saved tab is left alone — following an audit link must not rewrite
   // the admin's own preference.
   useEffect(() => {
     if (!highlighted) {
       clearedHighlightRef.current = ''
       appliedHighlightTabRef.current = ''
-      appliedHighlightSectionRef.current = ''
+      appliedHighlightSubtabRef.current = ''
       return
     }
     // A filtered-out row is never rendered, so there would be nothing to mark.
@@ -1967,36 +2496,29 @@ export function ServerSettingsPage() {
     }
     const setting = state.settings.find(s => s.key === highlighted)
     const category = setting?.category
-    if (category) {
-      if (state.collapsedCategories.has(category)) {
-        dispatch({ type: 'TOGGLE_CATEGORY', category })
+    if (category && appliedHighlightTabRef.current !== highlighted) {
+      appliedHighlightTabRef.current = highlighted
+      if (category !== effectiveTab) {
+        setHighlightTab(category)
         return
       }
-      if (appliedHighlightTabRef.current !== highlighted) {
-        appliedHighlightTabRef.current = highlighted
-        if (category !== effectiveTab) {
-          setHighlightTab(category)
-          return
-        }
-      }
     }
-    // Auto-expand a collapsible section that contains the highlighted setting
-    // once per highlight so manually collapsing it during the 2.5s window sticks.
-    if (setting && appliedHighlightSectionRef.current !== highlighted) {
-      appliedHighlightSectionRef.current = highlighted
-      if (setting.section && setting.section_collapsible && !expandedSections.has(setting.section)) {
-        setExpandedSections((prev) => new Set(prev).add(setting.section!))
+    // Auto-select the sub-tab that contains the highlighted setting once per
+    // highlight so manually switching sub-tabs during the 2.5s window sticks.
+    if (setting && category && appliedHighlightSubtabRef.current !== highlighted) {
+      appliedHighlightSubtabRef.current = highlighted
+      if (!isSettingSubtabResolved(setting)) {
+        setHighlightSubtab(subtabIdForSetting(setting))
         return
       }
     }
     document
       .querySelector(`[data-setting-key="${CSS.escape(highlighted)}"]`)
       ?.scrollIntoView({ block: 'center' })
-  }, [highlighted, searchInput, committedSearch, commitSearchNow, state.settings, state.collapsedCategories, effectiveTab, expandedSections])
+  }, [highlighted, searchInput, committedSearch, commitSearchNow, state.settings, effectiveTab, isSettingSubtabResolved])
 
   // ---- Per-category card (shared by the tab view and search results) ----
   function renderCategory(category: string, settings: ServerSetting[]) {
-    const isCollapsed = state.collapsedCategories.has(category)
     // "Save to DB" affordance for env-sourced rows (null for db/default rows
     // and for server-only settings the backend owns exclusively). The
     // backend's persistable flag is authoritative — derived settings like
@@ -2005,45 +2527,12 @@ export function ServerSettingsPage() {
       s.source === 'env' && !s.server_only && s.persistable !== false ? (
         <SaveToDbButton saving={persistingKey === s.key} onClick={() => handlePersistEnv(s.key)} />
       ) : null
-    // An auth-mode setting has no row of its own (E2E-F33): its label,
-    // source, env line, reset and history live in its method selector card.
-    const methodCardHeader = (setting: ServerSetting | undefined) => setting ? (
-      <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)}>
-        {setting.source === 'db' && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => handleReset(setting.key)}
-            disabled={state.resettingKeys.has(setting.key)}
-            className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
-            aria-label={`Reset ${setting.label}`}
-          >
-            {state.resettingKeys.has(setting.key) ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <RotateCcw className="h-3 w-3" />
-            )}
-          </Button>
-        )}
-      </SettingRowHeader>
-    ) : undefined
-    const methodCardHistory = (setting: ServerSetting | undefined) =>
-      setting?.source === 'db' ? (
-        <HistoryToggle
-          settingKey={setting.key}
-          sensitive={setting.sensitive}
-          historyKey={state.historyKey}
-          history={state.history}
-          historyLoading={state.historyLoading}
-          onShowHistory={() => handleShowHistory(setting.key)}
-        />
-      ) : null
     // Search must be able to find every field, so hiding only applies in the tab
-    // view. The auth-mode settings are edited by their cards' selectors, so they
-    // never get rows of their own (E2E-F33). Which field belongs to which mode
-    // comes from the server's `visible_when` metadata, for Jira and Greenwave
-    // alike. Hiding is rendering only: no hidden setting is ever reset or
-    // written back (#585).
+    // view. The auth-mode settings render via their dedicated horizontal
+    // AuthMethodSettingRow (E2E-F33), so they are excluded from the generic
+    // rowSettings list. Which field belongs to which mode comes from the
+    // server's `visible_when` metadata, for Jira and Greenwave alike. Hiding is
+    // rendering only: no hidden setting is ever reset or written back (#585).
     const effectiveSettingValue = (key: string) =>
       key === 'enable_support_chat' && supportChatEnabling ? 'true' : settingValue(key)
     const rowSettings = settings.filter(s =>
@@ -2087,6 +2576,7 @@ export function ServerSettingsPage() {
             onSave={() => editor.saveProvider(editor.providerValue)}
             onReset={() => handleReset(setting.key)}
             saving={state.saving || isResettingAny}
+            resetting={state.resettingKeys.has(setting.key)}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -2124,6 +2614,7 @@ export function ServerSettingsPage() {
             onSave={() => editor.saveModel(editor.modelValue)}
             onReset={() => handleReset(setting.key)}
             saving={state.saving || isResettingAny}
+            resetting={state.resettingKeys.has(setting.key)}
             historyKey={state.historyKey}
             history={state.history}
             historyLoading={state.historyLoading}
@@ -2151,7 +2642,7 @@ export function ServerSettingsPage() {
               : [...checked, provider],
           )
         return (
-          <div key={setting.key} className="py-3 space-y-2">
+          <div key={setting.key} className="py-3.5 space-y-2">
             <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)} />
             {options.length === 0 ? (
               setting.value.trim() ? (
@@ -2213,9 +2704,7 @@ export function ServerSettingsPage() {
                 </div>
               </div>
             )}
-            {setting.source === 'db' && setting.updated_by && (
-              <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
-            )}
+            <SettingModifiedBy setting={setting} />
             {setting.source === 'db' && (
               <HistoryToggle
                 settingKey={setting.key}
@@ -2233,7 +2722,7 @@ export function ServerSettingsPage() {
       // ---- PEER_AI_CONFIGS: structured editor ----
       if (setting.key === 'peer_ai_configs') {
         return (
-          <div key={setting.key} className="py-3 space-y-2">
+          <div key={setting.key} className="py-3.5 space-y-2">
             <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)} />
             {/* The editor is the row (E2E-F28): never hidden behind a link.
                 Save/Cancel appear only while a draft differs from the stored
@@ -2261,9 +2750,7 @@ export function ServerSettingsPage() {
                 )}
               </div>
             )}
-            {setting.source === 'db' && setting.updated_by && (
-              <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
-            )}
+            <SettingModifiedBy setting={setting} />
             {setting.source === 'db' && (
               <HistoryToggle
                 settingKey={setting.key}
@@ -2281,7 +2768,7 @@ export function ServerSettingsPage() {
       // ---- ADDITIONAL_REPOS: structured editor ----
       if (setting.key === 'additional_repos') {
         return (
-          <div key={setting.key} className="py-3 space-y-2">
+          <div key={setting.key} className="py-3.5 space-y-2">
             <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)} />
             {/* Always inline, same empty/dirty contract as the peers above. */}
             <AdditionalReposList repos={repos} setRepos={setRepos} />
@@ -2302,9 +2789,7 @@ export function ServerSettingsPage() {
                 )}
               </div>
             )}
-            {setting.source === 'db' && setting.updated_by && (
-              <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
-            )}
+            <SettingModifiedBy setting={setting} />
             {setting.source === 'db' && (
               <HistoryToggle
                 settingKey={setting.key}
@@ -2322,7 +2807,7 @@ export function ServerSettingsPage() {
       // ---- TAG_FACETS: structured inline editor (#658) ----
       if (setting.key === 'tag_facets') {
         return (
-          <div key={setting.key} className="py-3 space-y-2">
+          <div key={setting.key} className="py-3.5 space-y-2">
             <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)} />
             <TagFacetsEditor
               facets={tagFacets}
@@ -2346,9 +2831,7 @@ export function ServerSettingsPage() {
                 )}
               </div>
             )}
-            {setting.source === 'db' && setting.updated_by && (
-              <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
-            )}
+            <SettingModifiedBy setting={setting} />
             {setting.source === 'db' && (
               <HistoryToggle
                 settingKey={setting.key}
@@ -2415,8 +2898,9 @@ export function ServerSettingsPage() {
           saveToDbNode={saveToDbNode(setting)}
           hint={lockoutOff ? LOCKOUT_OFF_HINT : settingHint(category, persistedJiraMethod, setting)}
           disabled={lockoutOff || (setting.type === 'boolean' && isResettingAny)}
-          isEditing={state.editingKey === setting.key}
+          isEditing={state.editingKey === setting.key && !setting.server_only}
           editValue={state.editValue}
+          saveError={inlineSaveErrorKey === setting.key ? state.saveError : null}
           saving={state.saving}
           resetting={state.resettingKeys.has(setting.key)}
           revealed={state.revealedKeys.has(setting.key)}
@@ -2425,7 +2909,8 @@ export function ServerSettingsPage() {
           historyLoading={state.historyLoading}
           onShowHistory={() => handleShowHistory(setting.key)}
           revealedValue={state.revealedValues[setting.key]}
-          onStartEdit={() =>
+          onStartEdit={() => {
+            if (setting.server_only) return
             dispatch({
               type: 'START_EDIT',
               key: setting.key,
@@ -2436,7 +2921,7 @@ export function ServerSettingsPage() {
                 ? (state.revealedValues[setting.key] ?? '')
                 : setting.value,
             })
-          }
+          }}
           onCancelEdit={() => dispatch({ type: 'CANCEL_EDIT' })}
           onSetEditValue={(v) => dispatch({ type: 'SET_EDIT_VALUE', value: v })}
           onSave={() => handleSave(setting.key, state.editValue)}
@@ -2473,299 +2958,431 @@ export function ServerSettingsPage() {
       )
     }
 
-    // Section-aware renderer: ungrouped rows on top, then non-collapsible
-    // sections (e.g. generic SSO policy), then collapsible sections (providers).
-    // The server declares which section owns each setting and whether it is
-    // collapsible, so a provider this UI has never heard of still gets its own
-    // block — the frontend never enumerates providers.
-    function renderSections(rows: ServerSetting[]) {
-      const ungrouped = rows.filter((s) => !s.section)
-      const nonCollapsible = new Map<string, { label: string; rows: ServerSetting[] }>()
-      const collapsible = new Map<string, { label: string; rows: ServerSetting[] }>()
-      // Seed every collapsible section from the unfiltered-by-visibility
-      // settings in server declaration order first, so a search that matches
-      // only one exporter cannot reorder the sections alphabetically.
-      // A section whose only setting owns a card instead of a row (an auth
-      // mode) also gets its block, so its card stays reachable.
-      for (const s of settings) {
-        if (!s.section || !s.section_collapsible || collapsible.has(s.section)) continue
-        collapsible.set(s.section, { label: s.section_label || s.section, rows: [] })
-      }
-      for (const s of rows) {
-        if (!s.section) continue
-        const target = s.section_collapsible ? collapsible : nonCollapsible
-        const entry = target.get(s.section) ?? {
-          label: s.section_label || s.section,
-          rows: [],
-        }
-        entry.rows.push(s)
-        target.set(s.section, entry)
-      }
+    const renderTranscriptsUsage = (rows: ServerSetting[]) =>
+      rows.some((s) => s.group === 'transcripts') ? (
+        <SidecarTranscriptsUsage
+          disk={transcriptsUsage}
+          loading={transcriptsUsageLoading}
+          onRefresh={() => void fetchTranscriptsUsage()}
+        />
+      ) : null
 
-      const greenwaveAuthInView = settings.find((s) => s.key === 'greenwave_auth_mode')
-      const isSearching = Boolean(committedSearch)
-      const activeSearchCollapsed =
-        searchCollapseState.query === committedSearch ? searchCollapseState.collapsed : null
-
-      const renderSectionTestButton = (id: string, sectionLabel: string) => {
-        const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
-        if (!sectionIntegration) return null
-        const sectionTarget = `section:${id}`
-        return (
-          <TestConnectionButton
-            targetLabel={sectionLabel}
-            testing={testingTargets.has(sectionTarget)}
-            disabledByEdit={editedSetting?.category === category && editedSetting?.section === id}
-            onClick={() => handleTestConnection(sectionTarget, sectionIntegration)}
-          />
-        )
-      }
-
-      const renderSectionTestBanner = (id: string) => {
-        const result = testResults[`section:${id}`]
-        return result ? <TestResultBanner result={result} className="mx-0 mb-3" /> : null
-      }
-
-      const hasAboveCollapsible = ungrouped.length > 0 || nonCollapsible.size > 0
-      const isSsoProviderCategory = category === 'Auth & Security'
-
+    function renderAuthModeSplitBody({
+      rows,
+      modeSettingKey,
+      enableKey,
+      activeMethod,
+      authRow,
+      extraBeforeModeRows,
+    }: {
+      rows: ServerSetting[]
+      modeSettingKey: string
+      enableKey: string
+      activeMethod: string | null
+      authRow: React.ReactNode
+      extraBeforeModeRows?: React.ReactNode
+    }) {
+      const { generalRows, authModeRows } = splitAuthModeRows(rows, modeSettingKey, enableKey)
+      const showModeGroup =
+        !committedSearch &&
+        Boolean(activeMethod) &&
+        (authModeRows.length > 0 || Boolean(extraBeforeModeRows))
       return (
         <>
-          {ungrouped.length > 0 && (
+          {(generalRows.length > 0 || Boolean(authRow)) && (
             <div className="divide-y divide-border-default">
-              {ungrouped.map(renderSettingRowInRow)}
+              {generalRows.map(renderSettingRowInRow)}
+              {authRow}
             </div>
           )}
-          {Array.from(nonCollapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
-            const showDivider = ungrouped.length > 0 || index > 0
-            return (
-              <div
-                key={id}
-                className={showDivider ? 'mt-5 border-t border-border-default pt-4' : undefined}
-                data-setting-section={id}
-              >
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <h4 className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
-                    {sectionLabel}
-                  </h4>
-                  {renderSectionTestButton(id, sectionLabel)}
-                </div>
-                {renderSectionTestBanner(id)}
-                <div className="divide-y divide-border-default">
-                  {rows.map(renderSettingRowInRow)}
-                </div>
-                {id === 'db_backup' && <DbBackupPanel refreshToken={backupRefreshToken} />}
-              </div>
-            )
-          })}
-          {Array.from(collapsible.entries()).map(([id, { label: sectionLabel, rows }], index) => {
-            const isOpen = isSearching
-              ? !(activeSearchCollapsed?.has(id) ?? false)
-              : expandedSections.has(id)
-            // The auth mode owns no row of its own, so it must only render and
-            // count toward the section's settings count when in view.
-            const showGreenwaveAuthCard = id === 'greenwave' && Boolean(greenwaveAuthInView)
-            const enableGreenwaveRow =
-              id === 'greenwave' ? rows.find((r) => r.key === 'enable_greenwave') : undefined
-            const remainingRows = enableGreenwaveRow
-              ? rows.filter((r) => r.key !== 'enable_greenwave')
-              : rows
-            const settingCount = rows.length + (showGreenwaveAuthCard ? 1 : 0)
-            const ssoBadge = isSsoProviderCategory
-              ? (() => {
-                  const setCount = rows.filter((r) => r.is_set ?? Boolean(r.value)).length
-                  const badgeClass =
-                    setCount === rows.length && rows.length > 0
-                      ? 'border-signal-green/30 bg-signal-green/10 text-signal-green'
-                      : setCount > 0
-                        ? 'border-signal-amber/30 bg-signal-amber/10 text-signal-amber'
-                        : 'border-border-muted bg-surface-elevated text-text-tertiary'
-                  const badgeText =
-                    setCount === rows.length && rows.length > 0
-                      ? 'Configured'
-                      : setCount > 0
-                        ? `Partial (${setCount}/${rows.length})`
-                        : 'Not configured'
-                  return { badgeClass, badgeText }
-                })()
-              : null
-            const containerClass = hasAboveCollapsible
-              ? 'mt-4'
-              : index > 0
-                ? 'mt-4 border-t border-border-default pt-4'
-                : undefined
-
-            return (
-              <div
-                key={id}
-                className={containerClass}
-                data-setting-section={id}
-                data-sso-provider={isSsoProviderCategory ? id : undefined}
-              >
-                <div className="flex w-full items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    aria-expanded={isOpen}
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-surface-hover"
-                    onClick={() => {
-                      if (isOpen && !state.saving && editedSetting?.category === category && editedSetting?.section === id) {
-                        dispatch({ type: 'CANCEL_EDIT' })
-                      }
-                      if (isSearching) {
-                        setSearchCollapseState((prev) => {
-                          const base = prev.query === committedSearch ? prev.collapsed : new Set<string>()
-                          const next = new Set(base)
-                          if (next.has(id)) next.delete(id)
-                          else next.add(id)
-                          return { query: committedSearch, collapsed: next }
-                        })
-                      } else {
-                        setExpandedSections((prev) => {
-                          const next = new Set(prev)
-                          if (next.has(id)) next.delete(id)
-                          else next.add(id)
-                          return next
-                        })
-                      }
-                    }}
-                  >
-                    {isOpen ? (
-                      <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
-                    ) : (
-                      <ChevronRight className="h-4 w-4 shrink-0 text-text-tertiary" />
-                    )}
-                    <span className="text-xs font-semibold tracking-wide text-text-tertiary uppercase">
-                      {sectionLabel}
-                    </span>
-                    {!isSsoProviderCategory && (
-                      <span className="text-xs text-text-tertiary">
-                        ({settingCount} {settingCount === 1 ? 'setting' : 'settings'})
-                      </span>
-                    )}
-                    {ssoBadge && (
-                      <span
-                        className={`ml-auto inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${ssoBadge.badgeClass}`}
-                      >
-                        {ssoBadge.badgeText}
-                      </span>
-                    )}
-                  </button>
-                  {renderSectionTestButton(id, sectionLabel)}
-                </div>
-                {renderSectionTestBanner(id)}
-                {isOpen && (
-                  <>
-                    {enableGreenwaveRow && (
-                      <div className="divide-y divide-border-default">
-                        {renderSettingRowInRow(enableGreenwaveRow)}
-                      </div>
-                    )}
-                    {showGreenwaveAuthCard && (
-                      <AuthMethodSelectCard
-                        settingKey="greenwave_auth_mode"
-                        highlighted={highlighted === 'greenwave_auth_mode'}
-                        label="Greenwave auth method"
-                        methods={GREENWAVE_METHODS}
-                        selected={persistedGreenwaveMethod}
-                        saving={state.saving}
-                        error={greenwaveModeError}
-                        header={methodCardHeader(greenwaveAuthSetting)}
-                        history={methodCardHistory(greenwaveAuthSetting)}
-                        footer="Unset disables the exporter. None is an active mode: it sends no credentials (and is the only mode that may use a loopback http:// URL)."
-                        placeholder="Not set — exporter disabled"
-                        onSelect={(value) => void handleGreenwaveMethodChange(value as GreenwaveMethod)}
-                      />
-                    )}
-                    {remainingRows.length > 0 && (
-                      <div className="divide-y divide-border-default">
-                        {remainingRows.map(renderSettingRowInRow)}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            )
-          })}
+          {showModeGroup && activeMethod && <AuthModeGroupHeader mode={activeMethod} />}
+          {extraBeforeModeRows}
+          {authModeRows.length > 0 && (
+            <div className="divide-y divide-border-default">
+              {authModeRows.map(renderSettingRowInRow)}
+            </div>
+          )}
         </>
       )
     }
 
-    return (
-      <Card key={category}>
-        <div className="flex w-full items-center justify-between gap-2 px-4 py-3">
-          <button
-            type="button"
-            onClick={() => dispatch({ type: 'TOGGLE_CATEGORY', category })}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 text-left transition-colors hover:bg-surface-hover"
-            aria-expanded={!isCollapsed}
-          >
-            {isCollapsed ? (
-              <ChevronRight className="h-4 w-4 shrink-0 text-text-tertiary" />
-            ) : (
-              <ChevronDown className="h-4 w-4 shrink-0 text-text-tertiary" />
-            )}
-            <span className="font-display text-sm font-semibold text-text-primary">
-              {category}
-            </span>
-            <span className="text-xs text-text-tertiary">
-              ({settings.length} {settings.length === 1 ? 'setting' : 'settings'})
-            </span>
-          </button>
-          {TEST_INTEGRATIONS[category] && (
-            <TestConnectionButton
-              targetLabel={category}
-              testing={testingTargets.has(category)}
-              disabledByEdit={editedSetting?.category === category}
-              onClick={() => handleTestConnection(category, TEST_INTEGRATIONS[category])}
-            />
-          )}
-        </div>
-        {testResults[category] && <TestResultBanner result={testResults[category]} />}
-        {!isCollapsed && (
-          <CardContent className="px-4 pb-4 pt-0">
-            {category === 'Jira' && (
-              <JiraAuthMethodControl
-                selected={persistedJiraMethod}
+    // Shared body for a single sub-tab panel (tab view and search view).
+    function renderSubtabBody(
+      subId: string,
+      subRows: ServerSetting[],
+      subAllSettings: ServerSetting[],
+    ) {
+      if (subId === 'greenwave') {
+        const showGreenwaveAuthRow = Boolean(
+          greenwaveAuthSetting && subAllSettings.some((s) => s.key === 'greenwave_auth_mode'),
+        )
+        return renderAuthModeSplitBody({
+          rows: subRows,
+          modeSettingKey: 'greenwave_auth_mode',
+          enableKey: 'enable_greenwave',
+          activeMethod: persistedGreenwaveMethod,
+          authRow:
+            showGreenwaveAuthRow && greenwaveAuthSetting ? (
+              <AuthMethodSettingRow
+                setting={greenwaveAuthSetting}
+                highlighted={highlighted === 'greenwave_auth_mode'}
+                label="Greenwave auth method"
+                methods={GREENWAVE_METHODS}
+                selected={persistedGreenwaveMethod}
                 saving={state.saving}
-                pendingSwitch={pendingJiraSwitch}
-                error={jiraModeError}
-                onChange={handleJiraMethodChange}
-                onCancelSwitch={() => setPendingJiraSwitch(null)}
-                onConfirmSwitch={() => {
-                  const target = pendingJiraSwitch
-                  setPendingJiraSwitch(null)
-                  if (target) void applyJiraMode(target === 'none' ? null : target)
-                }}
-                header={methodCardHeader(jiraAuthSetting)}
-                history={methodCardHistory(jiraAuthSetting)}
+                error={greenwaveModeError}
+                footer="None is an active mode: it sends no credentials (and is the only mode that may use a loopback http:// URL)."
+                placeholder="Not set — exporter disabled"
+                saveToDbNode={saveToDbNode(greenwaveAuthSetting)}
+                historyKey={state.historyKey}
+                history={state.history}
+                historyLoading={state.historyLoading}
+                onShowHistory={() => handleShowHistory(greenwaveAuthSetting.key)}
+                resetting={state.resettingKeys.has(greenwaveAuthSetting.key)}
+                onReset={() => handleReset(greenwaveAuthSetting.key)}
+                onSelect={(value) => void handleGreenwaveMethodChange(value as GreenwaveMethod)}
               />
-            )}
-            {category === 'Jira' && (persistedJiraMethod === 'oauth' || persistedJiraMethod === 'atst') && (
-              <JiraOauthUrlRow
-                cloudId={state.settings.find(s => s.key === 'atlassian_oauth_cloud_id')?.value ?? ''}
-              />
-            )}
-            {settings.some((s) => s.section)
-              ? renderSections(rowSettings)
-              : (
-                <div className="divide-y divide-border-default">
-                  {rowSettings.map(renderSettingRowInRow)}
-                </div>
-              )}
-            {category === 'Analysis' && <ServerProvidersCard />}
-            {showsTranscriptsUsage(category, rowSettings)
-              && (
-                <SidecarTranscriptsUsage
-                  disk={transcriptsUsage}
-                  loading={transcriptsUsageLoading}
-                  onRefresh={() => void fetchTranscriptsUsage()}
-                />
-              )}
+            ) : null,
+        })
+      }
 
-          </CardContent>
+      return (
+        <>
+          {subRows.length > 0 && (
+            <div className="divide-y divide-border-default">
+              {subRows.map(renderSettingRowInRow)}
+            </div>
+          )}
+          {!committedSearch && subId === 'db_backup' && (
+            <DbBackupPanel refreshToken={backupRefreshToken} />
+          )}
+          {renderTranscriptsUsage(subRows)}
+        </>
+      )
+    }
+
+    const renderSectionTestButton = (id: string, sectionLabel: string) => {
+      const sectionIntegration = SECTION_TEST_INTEGRATIONS[id]
+      if (!sectionIntegration) return null
+      const sectionTarget = `section:${id}`
+      return (
+        <TestConnectionButton
+          targetLabel={sectionLabel}
+          testing={testingTargets.has(sectionTarget)}
+          disabledByEdit={editedSetting?.category === category && editedSetting?.section === id}
+          onClick={() => handleTestConnection(sectionTarget, sectionIntegration)}
+        />
+      )
+    }
+
+    const renderCategoryTestButton = () => {
+      if (!TEST_INTEGRATIONS[category]) return null
+      return (
+        <TestConnectionButton
+          targetLabel={category}
+          testing={testingTargets.has(category)}
+          disabledByEdit={editedSetting?.category === category}
+          onClick={() => handleTestConnection(category, TEST_INTEGRATIONS[category])}
+        />
+      )
+    }
+
+    type CategoryFrameSection = {
+      key: string
+      header?: ReactNode
+      testButton?: ReactNode
+      testResult?: TestIntegrationResult | null
+      children: ReactNode
+      // Only rendered when sectioned is true; the flat Fragment branch drops them.
+      dataSettingSection?: string
+      dataSsoProvider?: string
+    }
+
+    // Shared test strip + result banner, used by both the category frame and
+    // the normal tabbed panel so their markup cannot drift.
+    const renderTestStrip = (
+      testButton?: ReactNode,
+      testResult?: TestIntegrationResult | null,
+    ) => (
+      <>
+        {testButton && (
+          <div
+            data-setting-test-strip
+            className="flex items-center justify-start border-b border-border-muted px-5 py-2.5"
+          >
+            {testButton}
+          </div>
         )}
+        {testResult && (
+          <TestResultBanner result={testResult} className="mx-5 mt-3 mb-0" />
+        )}
+      </>
+    )
+
+    // One frame for the category Card chrome (header, left-aligned test strip,
+    // banner, body). Simple cards pass one section; search's sectioned cards
+    // pass one per matching sub-tab, so the three frame-based render paths stay in sync.
+    const renderCategoryFrame = ({
+      category,
+      sections,
+      sectioned = false,
+    }: {
+      category: string
+      sections: CategoryFrameSection[]
+      sectioned?: boolean
+    }) => (
+      <Card key={category} className="overflow-hidden">
+        {sections.map((section, idx) => {
+          const content = (
+            <>
+              {section.header}
+              {renderTestStrip(section.testButton, section.testResult)}
+              {section.children}
+            </>
+          )
+          if (!sectioned) return <Fragment key={section.key}>{content}</Fragment>
+          return (
+            <div
+              key={section.key}
+              data-setting-section={section.dataSettingSection}
+              data-sso-provider={section.dataSsoProvider}
+              className={idx > 0 ? 'border-t border-border-default' : undefined}
+            >
+              {content}
+            </div>
+          )
+        })}
       </Card>
     )
+
+    const fullCategorySettings =
+      allGroups.find((g) => g.category === category)?.settings ?? settings
+    const hasSections = fullCategorySettings.some((s) => s.section)
+
+    const renderFlatBody = () => {
+      if (category === 'Jira') {
+        // Search filters the rows, but the auth selector belongs to the whole
+        // Jira category: keep it whenever any Jira setting matches.
+        const showJiraAuthRow = Boolean(jiraAuthSetting)
+        const showJiraOauthUrl = Boolean(
+          showJiraAuthRow && (persistedJiraMethod === 'oauth' || persistedJiraMethod === 'atst'),
+        )
+        return (
+          <CardContent className="px-5 pb-4 pt-1">
+            {renderAuthModeSplitBody({
+              rows: rowSettings,
+              modeSettingKey: 'jira_auth_mode',
+              enableKey: 'enable_jira',
+              activeMethod: persistedJiraMethod,
+              authRow:
+                showJiraAuthRow && jiraAuthSetting ? (
+                  <JiraAuthMethodControl
+                    setting={jiraAuthSetting}
+                    highlighted={highlighted === 'jira_auth_mode'}
+                    selected={persistedJiraMethod}
+                    saving={state.saving}
+                    pendingSwitch={pendingJiraSwitch}
+                    error={jiraModeError}
+                    saveToDbNode={saveToDbNode(jiraAuthSetting)}
+                    historyKey={state.historyKey}
+                    history={state.history}
+                    historyLoading={state.historyLoading}
+                    onShowHistory={() => handleShowHistory(jiraAuthSetting.key)}
+                    resetting={state.resettingKeys.has(jiraAuthSetting.key)}
+                    onReset={() => handleReset(jiraAuthSetting.key)}
+                    onChange={handleJiraMethodChange}
+                    onCancelSwitch={() => setPendingJiraSwitch(null)}
+                    onConfirmSwitch={() => {
+                      const target = pendingJiraSwitch
+                      setPendingJiraSwitch(null)
+                      if (target) void applyJiraMode(target === 'none' ? null : target)
+                    }}
+                  />
+                ) : null,
+              extraBeforeModeRows: showJiraOauthUrl ? (
+                <JiraOauthUrlRow
+                  cloudId={state.settings.find(s => s.key === 'atlassian_oauth_cloud_id')?.value ?? ''}
+                />
+              ) : undefined,
+            })}
+            {renderTranscriptsUsage(rowSettings)}
+          </CardContent>
+        )
+      }
+
+      return (
+        <CardContent className="px-5 pb-4 pt-1">
+          <div className="divide-y divide-border-default">
+            {rowSettings.map(renderSettingRowInRow)}
+          </div>
+          {!committedSearch && category === 'Analysis' && <ServerProvidersCard />}
+          {renderTranscriptsUsage(rowSettings)}
+        </CardContent>
+      )
+    }
+
+    // ---- Search mode: open cards showing Category (or Category › Sub-tab) ----
+    if (committedSearch) {
+      const searchHeader = (label?: string) => (
+        <div className="border-b border-border-muted bg-surface-page px-5 py-2.5">
+          <span className="font-display text-[13px] font-semibold text-text-primary">
+            {label ? (
+              <>
+                {category} <span className="text-text-tertiary">&rsaquo;</span> {label}
+              </>
+            ) : (
+              category
+            )}
+          </span>
+        </div>
+      )
+
+      if (hasSections) {
+        const fullSubtabs = buildCategorySubtabs(category, fullCategorySettings, fullCategorySettings)
+        const matchingSubtabs = fullSubtabs
+          .map((sub) => ({
+            sub,
+            matchedAll: settings.filter((s) => (sub.isUngrouped ? !s.section : s.section === sub.id)),
+            matchedRows: rowSettings.filter((s) => (sub.isUngrouped ? !s.section : s.section === sub.id)),
+          }))
+          .filter(({ matchedAll }) => matchedAll.length > 0)
+
+        return renderCategoryFrame({
+          category,
+          sectioned: true,
+          sections: matchingSubtabs.map(({ sub, matchedAll, matchedRows }) => ({
+            key: sub.id,
+            dataSettingSection: sub.id,
+            dataSsoProvider: sub.isSsoProvider ? sub.id : undefined,
+            header: searchHeader(sub.label),
+            testButton: renderSectionTestButton(sub.id, sub.label),
+            testResult: testResults[`section:${sub.id}`],
+            children: (
+              <CardContent className="px-5 pb-4 pt-1">
+                {/* Intentional asymmetry: Greenwave's auth picker hides during search (filtered
+                    matchedAll), while Jira's stays visible via unfiltered category metadata. */}
+                {renderSubtabBody(sub.id, matchedRows, matchedAll)}
+              </CardContent>
+            ),
+          })),
+        })
+      }
+
+      return renderCategoryFrame({
+        category,
+        sections: [
+          {
+            key: category,
+            header: searchHeader(),
+            testButton: renderCategoryTestButton(),
+            testResult: testResults[category],
+            children: renderFlatBody(),
+          },
+        ],
+      })
+    }
+
+    // ---- Normal tabbed view: horizontal bordered sub-tabs for sectioned categories ----
+    if (hasSections) {
+      const subtabs = buildCategorySubtabs(category, settings, rowSettings)
+      const defaultSubId = subtabs[0]?.id ?? ''
+      const activeSubId = resolveActiveSubtabId(category, subtabs)
+      const activeSub = subtabs.find((st) => st.id === activeSubId) ?? subtabs[0]
+      const activeTestButton = activeSub ? renderSectionTestButton(activeSub.id, activeSub.label) : null
+      const activeTestBanner = activeSub ? testResults[`section:${activeSub.id}`] : undefined
+
+      return (
+        <Card key={category} className="overflow-hidden">
+          <div
+            role="tablist"
+            aria-label={`${category} sections`}
+            className="flex items-end gap-1.5 overflow-x-auto border-b border-border-default bg-surface-page px-5 pt-2.5"
+          >
+            {subtabs.map((sub, idx) => {
+              const isActive = sub.id === activeSub?.id
+              const badge = computeSubtabBadge(category, sub, dynamicOptions.exporters)
+              const tabId = subtabElementId(category, sub.id, 'tab')
+              const panelId = subtabElementId(category, sub.id, 'panel')
+              return (
+                <button
+                  key={sub.id}
+                  id={tabId}
+                  type="button"
+                  role="tab"
+                  tabIndex={isActive ? 0 : -1}
+                  aria-selected={isActive}
+                  aria-controls={isActive ? panelId : undefined}
+                  data-state={isActive ? 'active' : 'inactive'}
+                  data-subtab={sub.id}
+                  onClick={() => handleSubtabChange(category, sub.id, defaultSubId)}
+                  onKeyDown={(e) => {
+                    let nextIdx: number | null = null
+                    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % subtabs.length
+                    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + subtabs.length) % subtabs.length
+                    else if (e.key === 'Home') nextIdx = 0
+                    else if (e.key === 'End') nextIdx = subtabs.length - 1
+                    if (nextIdx === null) return
+                    e.preventDefault()
+                    handleSubtabChange(category, subtabs[nextIdx].id, defaultSubId)
+                    const tabButtons = e.currentTarget
+                      .closest('[role="tablist"]')
+                      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                    tabButtons?.[nextIdx]?.focus()
+                  }}
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-t-md border border-b-transparent -mb-px px-3 py-2 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-accent focus-visible:ring-inset ${
+                    isActive
+                      ? 'border-border-default border-b-surface-card bg-surface-card font-semibold text-text-primary shadow-[inset_0_2px_0_var(--color-signal-blue)]'
+                      : 'border-border-muted bg-transparent font-medium text-text-tertiary hover:border-border-default hover:border-b-transparent hover:bg-surface-hover hover:text-text-primary'
+                  }`}
+                >
+                  <span className="text-[13px] leading-tight">{sub.label}</span>
+                  {badge && (
+                    <>
+                      {' '}
+                      <span
+                        className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] leading-tight font-medium ${SUBTAB_BADGE_TONE_CLASSES[badge.tone]}`}
+                      >
+                        {badge.text}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+          {activeSub && (
+            <div
+              id={subtabElementId(category, activeSub.id, 'panel')}
+              role="tabpanel"
+              tabIndex={0}
+              aria-labelledby={subtabElementId(category, activeSub.id, 'tab')}
+              data-setting-section={activeSub.id}
+              data-sso-provider={activeSub.isSsoProvider ? activeSub.id : undefined}
+              className="focus-visible:outline-none"
+            >
+              {renderTestStrip(activeTestButton, activeTestBanner)}
+              <CardContent className="px-5 pb-4 pt-1">
+                {renderSubtabBody(activeSub.id, activeSub.rows, activeSub.allSettings)}
+              </CardContent>
+            </div>
+          )}
+        </Card>
+      )
+    }
+
+    // ---- Normal tabbed view: flat category (no duplicate header) ----
+    const categoryTestButton = renderCategoryTestButton()
+    return renderCategoryFrame({
+      category,
+      sections: [
+        {
+          key: category,
+          testButton: categoryTestButton,
+          testResult: testResults[category],
+          children: renderFlatBody(),
+        },
+      ],
+    })
   }
 
   // ---- Render ----
@@ -2785,19 +3402,26 @@ export function ServerSettingsPage() {
           <div className="min-w-0">
             <h1 className="font-display text-xl font-bold text-text-primary">Server Settings</h1>
             <p className="mt-0.5 text-sm text-text-tertiary">
-              {state.settings.length} settings across {groups.length} {groups.length === 1 ? 'category' : 'categories'}
+              {state.settings.length} settings across {allGroups.length} {allGroups.length === 1 ? 'category' : 'categories'}
             </p>
           </div>
           <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <div className="relative w-full min-w-[180px] flex-1 sm:w-64 sm:flex-initial">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-tertiary" />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-tertiary" />
               <Input
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 placeholder="Search settings..."
-                className="h-9 pl-9 text-sm"
+                className={`h-9 pl-9 text-sm${searchInput ? ' pr-8' : ''}`}
                 aria-label="Search settings"
               />
+              {searchInput && (
+                <InlineClearButton
+                  label="Clear search"
+                  onClick={() => commitSearchNow('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2"
+                />
+              )}
             </div>
             <Button
               size="sm"
@@ -2848,9 +3472,22 @@ export function ServerSettingsPage() {
           <p role="alert" className="text-center text-signal-red py-4">{state.error}</p>
         )}
 
-        {/* Save error toast */}
-        {state.saveError && (
-          <p role="alert" className="text-center text-signal-red text-sm py-2">{state.saveError}</p>
+        {/* Save error alert (suppressed when active inline row displays the same error) */}
+        {state.saveError && !suppressTopSaveError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 rounded-md border border-signal-red/40 bg-signal-red/10 px-4 py-2.5 text-sm text-signal-red"
+          >
+            <span>{state.saveError}</span>
+            <button
+              type="button"
+              onClick={() => dispatch({ type: 'CLEAR_SAVE_ERROR' })}
+              className="shrink-0 rounded-md p-1 text-signal-red/80 transition-colors hover:bg-signal-red/10 hover:text-signal-red"
+              aria-label="Dismiss error"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
         )}
         {state.refreshError && (
           <p role="alert" className="text-center text-signal-red text-sm py-2">{state.refreshError}</p>
@@ -2997,13 +3634,29 @@ export function ServerSettingsPage() {
           </div>
         ) : (
           <Tabs value={effectiveTab} onValueChange={handleTabChange}>
-            <TabsList className="flex w-full">
-              {allGroups.map(({ category }) => (
-                <TabsTrigger key={category} value={category}>
-                  {category}
-                </TabsTrigger>
-              ))}
-            </TabsList>
+            <div className="relative">
+              {tabsOverflow.left && (
+                <PrimaryTabsScrollButton direction={-1} onClick={() => scrollPrimaryTabs(-1)} />
+              )}
+              <TabsList
+                ref={primaryTabsRef}
+                aria-label="Setting categories"
+                className="flex w-full flex-nowrap items-center gap-0.5 overflow-x-auto p-1"
+              >
+                {allGroups.map(({ category }) => (
+                  <TabsTrigger
+                    key={category}
+                    value={category}
+                    className="shrink-0 whitespace-nowrap px-2 py-1.5 text-[13px]"
+                  >
+                    {category}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              {tabsOverflow.right && (
+                <PrimaryTabsScrollButton direction={1} onClick={() => scrollPrimaryTabs(1)} />
+              )}
+            </div>
             {allGroups.map(({ category, settings }) => (
               <TabsContent key={category} value={category}>
                 {renderCategory(category, settings)}
@@ -3031,6 +3684,7 @@ interface AiSettingRowProps {
   onSave: () => void
   onReset: () => void
   saving: boolean
+  resetting: boolean
   historyKey: string
   history: HistoryEntry[]
   historyLoading: boolean
@@ -3052,6 +3706,7 @@ function AiSettingRow({
   onSave,
   onReset,
   saving,
+  resetting,
   historyKey,
   history,
   historyLoading,
@@ -3063,52 +3718,52 @@ function AiSettingRow({
 }: AiSettingRowProps) {
   const shownValue = displayValue || setting.value
   return (
-    <div key={setting.key} className="py-3 space-y-2">
-      <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
-      {editing ? (
-        <div className="space-y-3">
-          {children}
-          <div className="flex items-center gap-2 pt-1">
-            <Button size="sm" onClick={onSave} disabled={saving} className="h-7 text-xs">
-              {saving ? <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Saving</> : 'Save'}
-            </Button>
-            <Button size="sm" variant="outline" onClick={onCancel} disabled={saving} className="h-7 text-xs">Cancel</Button>
-            {setting.source === 'db' && (
-              <Button size="sm" variant="ghost" onClick={onReset} disabled={saving} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
-                <RotateCcw className="mr-1 h-3 w-3" /> Reset
+    <HorizontalSettingRow
+      setting={setting}
+      saveToDbNode={saveToDbNode}
+      metaExtra={notice}
+      historyKey={historyKey}
+      history={history}
+      historyLoading={historyLoading}
+      onShowHistory={onShowHistory}
+      showResetIcon={!editing}
+      resetting={resetting}
+      resetDisabled={saving}
+      onReset={onReset}
+      control={
+        editing ? (
+          <div className="space-y-3">
+            {children}
+            <div className="flex items-center gap-2 pt-1">
+              <Button size="sm" onClick={onSave} disabled={saving} className="h-7 text-xs">
+                {saving ? <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Saving</> : 'Save'}
               </Button>
-            )}
+              <Button size="sm" variant="outline" onClick={onCancel} disabled={saving} className="h-7 text-xs">Cancel</Button>
+              {setting.source === 'db' && (
+                <Button size="sm" variant="ghost" onClick={onReset} disabled={saving || resetting} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+                  <RotateCcw className="mr-1 h-3 w-3" /> Reset
+                </Button>
+              )}
+            </div>
           </div>
-        </div>
-      ) : (
-        <div>
-          {shownValue ? (
-            <span className="inline-flex items-center rounded-md bg-surface-elevated px-2 py-0.5 text-xs font-mono border border-border-default text-text-primary truncate max-w-md">
-              {shownValue}
-            </span>
-          ) : (
-            <span className="text-xs text-text-tertiary italic">{notConfiguredLabel}</span>
-          )}
-          <button type="button" onClick={() => onStartEdit(setting.value || '')} className="mt-1.5 block text-xs text-text-link hover:text-signal-blue font-medium">
-            {configureLabel}
+        ) : (
+          <button
+            type="button"
+            onClick={() => onStartEdit(setting.value || '')}
+            aria-label={configureLabel}
+            className="flex min-h-9 w-full cursor-pointer items-center rounded-md border border-transparent px-2.5 py-1.5 text-left font-mono text-sm text-text-secondary transition-colors hover:border-border-default hover:bg-surface-hover hover:text-text-primary focus-visible:border-border-accent focus-visible:outline-none"
+          >
+            {shownValue ? (
+              <span className="truncate">{shownValue}</span>
+            ) : (
+              <span className="truncate font-sans text-xs italic text-text-tertiary">
+                {notConfiguredLabel}
+              </span>
+            )}
           </button>
-        </div>
-      )}
-      {notice}
-      {setting.source === 'db' && setting.updated_by && (
-        <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
-      )}
-      {setting.source === 'db' && (
-        <HistoryToggle
-          settingKey={setting.key}
-          sensitive={setting.sensitive}
-          historyKey={historyKey}
-          history={history}
-          historyLoading={historyLoading}
-          onShowHistory={() => onShowHistory()}
-        />
-      )}
-    </div>
+        )
+      }
+    />
   )
 }
 
@@ -3132,6 +3787,7 @@ interface AiProviderSettingRowProps {
   onSave: () => void
   onReset: () => void
   saving: boolean
+  resetting: boolean
   historyKey: string
   history: HistoryEntry[]
   historyLoading: boolean
@@ -3158,6 +3814,7 @@ function AiProviderSettingRow({
   onSave,
   onReset,
   saving,
+  resetting,
   historyKey,
   history,
   historyLoading,
@@ -3174,6 +3831,7 @@ function AiProviderSettingRow({
       onSave={onSave}
       onReset={onReset}
       saving={saving}
+      resetting={resetting}
       historyKey={historyKey}
       history={history}
       historyLoading={historyLoading}
@@ -3236,6 +3894,7 @@ interface AiModelSettingRowProps {
   onSave: () => void
   onReset: () => void
   saving: boolean
+  resetting: boolean
   historyKey: string
   history: HistoryEntry[]
   historyLoading: boolean
@@ -3264,6 +3923,7 @@ function AiModelSettingRow({
   onSave,
   onReset,
   saving,
+  resetting,
   historyKey,
   history,
   historyLoading,
@@ -3287,6 +3947,7 @@ function AiModelSettingRow({
       onSave={onSave}
       onReset={onReset}
       saving={saving}
+      resetting={resetting}
       historyKey={historyKey}
       history={history}
       historyLoading={historyLoading}
@@ -3379,58 +4040,48 @@ function EnumSettingRow({
   const options = dynamic ? dynamic.options : setting.options ?? []
   const failed = dynamic?.status === 'failed'
   return (
-    <div className="py-3 space-y-2">
-      <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode}>
-        {setting.source === 'db' && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={onReset}
-            disabled={resetting}
-            className="h-6 px-2 text-xs text-text-tertiary hover:text-signal-red"
-            aria-label={`Reset ${setting.env_var}`}
-          >
-            {resetting ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
-          </Button>
-        )}
-      </SettingRowHeader>
-      {failed ? (
-        <FallbackSettingInput setting={setting} saving={saving} onSave={onSave} />
-      ) : setting.multiple ? (
-        <MultiValuePicker
-          setting={setting}
-          options={options}
-          disabledOptions={dynamic?.disabled ?? {}}
-          loading={dynamic?.status === 'loading'}
-          disabled={disabled}
-          saving={saving}
-          onSave={onSave}
-        />
-      ) : (
-        <SingleValuePicker
-          setting={setting}
-          options={options}
-          disabledOptions={dynamic?.disabled}
-          disabled={disabled}
-          saving={saving}
-          onSave={onSave}
-        />
-      )}
-      {hint && <p className="text-xs text-text-tertiary">{hint}</p>}
-      {setting.source === 'db' && setting.updated_by && (
-        <p className="text-xs text-text-quaternary">Modified by {setting.updated_by}</p>
-      )}
-      {setting.source === 'db' && (
-        <HistoryToggle
-          settingKey={setting.key}
-          sensitive={setting.sensitive}
-          historyKey={historyKey}
-          history={history}
-          historyLoading={historyLoading}
-          onShowHistory={onShowHistory}
-        />
-      )}
-    </div>
+    <HorizontalSettingRow
+      setting={setting}
+      saveToDbNode={saveToDbNode}
+      metaExtra={hint && <p className="text-xs text-text-tertiary">{hint}</p>}
+      historyKey={historyKey}
+      history={history}
+      historyLoading={historyLoading}
+      onShowHistory={onShowHistory}
+      resetting={resetting}
+      onReset={onReset}
+      controlAlign="start"
+      control={
+        setting.server_only ? (
+          <div className="flex min-h-9 cursor-default items-center px-2.5 py-1.5 font-mono text-sm text-text-secondary">
+            <span className="truncate">
+              {setting.value || <span className="italic text-text-tertiary">(empty)</span>}
+            </span>
+          </div>
+        ) : failed ? (
+          <FallbackSettingInput setting={setting} saving={saving} onSave={onSave} />
+        ) : setting.multiple ? (
+          <MultiValuePicker
+            setting={setting}
+            options={options}
+            disabledOptions={dynamic?.disabled ?? {}}
+            loading={dynamic?.status === 'loading'}
+            disabled={disabled}
+            saving={saving}
+            onSave={onSave}
+          />
+        ) : (
+          <SingleValuePicker
+            setting={setting}
+            options={options}
+            disabledOptions={dynamic?.disabled}
+            disabled={disabled}
+            saving={saving}
+            onSave={onSave}
+          />
+        )
+      }
+    />
   )
 }
 
@@ -3584,6 +4235,7 @@ interface SettingRowProps {
   disabled?: boolean
   isEditing: boolean
   editValue: string
+  saveError?: string | null
   saving: boolean
   resetting: boolean
   revealed: boolean
@@ -3608,6 +4260,7 @@ function SettingRow({
   disabled = false,
   isEditing,
   editValue,
+  saveError,
   saving,
   resetting,
   revealed,
@@ -3624,6 +4277,7 @@ function SettingRow({
   onToggleReveal,
   onBooleanToggle,
 }: SettingRowProps) {
+  const isReadOnly = Boolean(setting.server_only)
   const inputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const isMultiline = setting.type === 'string' && !setting.sensitive && setting.multiline === true
@@ -3632,10 +4286,10 @@ function SettingRow({
 
   // Focus input when editing starts
   useEffect(() => {
-    if (isEditing) {
+    if (isEditing && !isReadOnly) {
       ;(isMultiline ? textareaRef.current : inputRef.current)?.focus()
     }
-  }, [isEditing, isMultiline])
+  }, [isEditing, isMultiline, isReadOnly])
 
   // De-emphasis without a layout change: the row keeps its height and value.
   const disabledClass = disabled ? ' cursor-not-allowed opacity-50' : ''
@@ -3661,192 +4315,199 @@ function SettingRow({
     isEditing && setting.type === 'integer'
       ? validateNumericSetting(editValue, setting.min, setting.max)
       : null
+  const activeError = numericError ?? (isEditing ? saveError ?? null : null)
+  const errorId = activeError ? `${setting.key}-error` : undefined
   const saveBlocked = (isUnrevealedSecret && !editValue.trim()) || Boolean(numericError)
 
-  if (isEditing) {
-    return (
-      <div className="py-3 space-y-2">
-        <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
-        {isMultiline ? (
-          <Textarea
-            ref={textareaRef}
-            rows={3}
-            value={editValue}
-            disabled={disabled}
-            onChange={(e) => onSetEditValue(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') onCancelEdit()
-            }}
-            className="font-mono text-sm"
-            aria-label={`Edit ${setting.env_var}`}
-          />
+  const revealButton =
+    maskSecret && !isEditing ? (
+      <button
+        type="button"
+        onClick={onToggleReveal}
+        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-text-tertiary transition-colors hover:bg-surface-hover hover:text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-accent"
+        aria-label={revealed ? 'Hide value' : 'Reveal value'}
+      >
+        {revealed ? <EyeOff className="h-3.5 w-3.5" aria-hidden="true" /> : <Eye className="h-3.5 w-3.5" aria-hidden="true" />}
+      </button>
+    ) : null
+
+  const editActionButtons = (
+    <div className="flex items-center gap-2">
+      <Button size="sm" onClick={onSave} disabled={saving || disabled || saveBlocked} className="h-7 text-xs">
+        {saving ? (
+          <>
+            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+            Saving…
+          </>
         ) : (
-          <Input
-            ref={inputRef}
-            type={setting.type === 'integer' ? 'number' : setting.sensitive ? 'password' : 'text'}
-            min={safeMin}
-            max={safeMax}
-            step={setting.type === 'integer' ? 1 : undefined}
-            autoComplete={setting.sensitive ? 'new-password' : 'off'}
-            value={editValue}
-            placeholder={isUnrevealedSecret ? 'Enter new value to replace' : undefined}
-            disabled={disabled}
-            onChange={(e) => onSetEditValue(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !saveBlocked) onSave()
-              if (e.key === 'Escape') onCancelEdit()
-            }}
-            className="h-9 font-mono text-sm"
-            aria-label={`Edit ${setting.env_var}`}
-            aria-invalid={numericError ? true : undefined}
-          />
+          'Save'
         )}
-        {numericError && <p role="alert" className="text-xs text-signal-red">{numericError}</p>}
-        {trap && <ValueTrap text={trap} />}
-        {hint && <p className="text-xs text-text-quaternary">{hint}</p>}
-        <div className="flex items-center gap-2">
-          <Button size="sm" onClick={onSave} disabled={saving || disabled || saveBlocked} className="h-7 text-xs">
-            {saving ? (
-              <>
-                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                Saving…
-              </>
-            ) : (
-              'Save'
-            )}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={onCancelEdit} disabled={saving} className="h-7 text-xs">
-            Cancel
-          </Button>
-          {setting.source === 'db' && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={onReset}
-              disabled={resetting}
-              className="h-7 text-xs text-text-tertiary hover:text-signal-red"
-            >
-              <RotateCcw className="mr-1 h-3 w-3" />
-              Reset to default
-            </Button>
+      </Button>
+      <Button size="sm" variant="ghost" onClick={onCancelEdit} disabled={saving} className="h-7 text-xs">
+        Cancel
+      </Button>
+      {setting.source === 'db' && (
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={onReset}
+          disabled={resetting}
+          className="h-7 text-xs text-text-tertiary hover:text-signal-red"
+        >
+          <RotateCcw className="mr-1 h-3 w-3" />
+          Reset to default
+        </Button>
+      )}
+    </div>
+  )
+
+  const extraMeta = (
+    <>
+      {trap && <ValueTrap text={trap} />}
+      {hint && <p className="text-xs text-text-quaternary">{hint}</p>}
+    </>
+  )
+
+  // ---- Multiline strings: full-width stacked layout ----
+  if (isMultiline) {
+    return (
+      <div className="group py-3.5 space-y-2">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode} />
+          </div>
+          {!isEditing && (
+            <SettingResetIconButton setting={setting} resetting={resetting} onReset={onReset} />
           )}
         </div>
+        {isEditing && !isReadOnly ? (
+          <div className="space-y-2">
+            <Textarea
+              ref={textareaRef}
+              rows={3}
+              value={editValue}
+              disabled={disabled}
+              onChange={(e) => onSetEditValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') onCancelEdit()
+              }}
+              className={`font-mono text-sm${activeError ? ' border-signal-red' : ''}`}
+              aria-label={`Edit ${setting.env_var}`}
+              aria-invalid={activeError ? true : undefined}
+              aria-describedby={errorId}
+            />
+            {activeError && <p id={errorId} role="alert" className="text-xs text-signal-red">{activeError}</p>}
+            {editActionButtons}
+          </div>
+        ) : isReadOnly ? (
+          <div className="block w-full cursor-default whitespace-pre-line break-words px-2.5 py-2 text-left font-mono text-sm text-text-secondary">
+            {displayValue || <span className="italic text-text-tertiary">(empty)</span>}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onStartEdit}
+            disabled={disabled}
+            className={`block w-full cursor-pointer whitespace-pre-line break-words rounded-md border border-transparent px-2.5 py-2 text-left font-mono text-sm text-text-secondary transition-colors hover:border-border-default hover:bg-surface-hover hover:text-text-primary focus-visible:border-border-accent focus-visible:outline-none${disabledClass}`}
+            aria-label={`Edit ${setting.env_var}`}
+          >
+            {displayValue || <span className="italic text-text-tertiary">(empty)</span>}
+          </button>
+        )}
+        {extraMeta}
+        {!isEditing && <SettingModifiedBy setting={setting} />}
+        {!isEditing && setting.source === 'db' && (
+          <HistoryToggle
+            settingKey={setting.key}
+            sensitive={setting.sensitive}
+            historyKey={historyKey}
+            history={history}
+            historyLoading={historyLoading}
+            onShowHistory={onShowHistory}
+          />
+        )}
       </div>
     )
   }
 
-  // ---- Display mode ----
+  // ---- Scalar rows (booleans, strings, integers, secrets): horizontal 2-column layout ----
   return (
-    <div className="group py-3">
-      <div className="flex items-start justify-between gap-4">
-        {/* Left side: info */}
-        <div className="min-w-0 flex-1 space-y-1">
-          <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode}>
-            {maskSecret && (
+    <HorizontalSettingRow
+      setting={setting}
+      saveToDbNode={saveToDbNode}
+      metaExtra={extraMeta}
+      showMeta={!isEditing}
+      historyKey={historyKey}
+      history={history}
+      historyLoading={historyLoading}
+      onShowHistory={onShowHistory}
+      showResetIcon={!isEditing}
+      resetting={resetting}
+      onReset={onReset}
+      control={
+        isEditing && !isReadOnly ? (
+          <div className="space-y-2">
+            <Input
+              ref={inputRef}
+              type={setting.type === 'integer' ? 'number' : setting.sensitive ? 'password' : 'text'}
+              min={safeMin}
+              max={safeMax}
+              step={setting.type === 'integer' ? 1 : undefined}
+              autoComplete={setting.sensitive ? 'new-password' : 'off'}
+              value={editValue}
+              placeholder={isUnrevealedSecret ? 'Enter new value to replace' : undefined}
+              disabled={disabled}
+              onChange={(e) => onSetEditValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !saveBlocked) onSave()
+                if (e.key === 'Escape') onCancelEdit()
+              }}
+              className={`h-9 font-mono text-sm${activeError ? ' border-signal-red' : ''}`}
+              aria-label={`Edit ${setting.env_var}`}
+              aria-invalid={activeError ? true : undefined}
+              aria-describedby={errorId}
+            />
+            {activeError && <p id={errorId} role="alert" className="text-xs text-signal-red">{activeError}</p>}
+            {editActionButtons}
+          </div>
+        ) : setting.type === 'boolean' ? (
+          <div className="flex min-h-9 items-center gap-2">
+            <Switch
+              checked={setting.value === 'true'}
+              disabled={disabled || saving || isReadOnly}
+              onCheckedChange={() => onBooleanToggle()}
+              aria-label={`Toggle ${setting.env_var}`}
+            />
+            <span className="font-mono text-xs text-text-secondary">
+              {setting.value === 'true' ? 'Enabled' : 'Disabled'}
+            </span>
+          </div>
+        ) : (
+          <div className="flex min-w-0 items-center gap-1">
+            {isReadOnly ? (
+              <div className="flex min-h-9 min-w-0 flex-1 cursor-default items-center px-2.5 py-1.5 font-mono text-sm text-text-secondary">
+                <span className="truncate">
+                  {displayValue || <span className="italic text-text-tertiary">(empty)</span>}
+                </span>
+              </div>
+            ) : (
               <button
                 type="button"
-                onClick={onToggleReveal}
-                className="rounded p-0.5 text-text-tertiary transition-colors hover:text-text-secondary"
-                aria-label={revealed ? 'Hide value' : 'Reveal value'}
+                onClick={onStartEdit}
+                disabled={disabled}
+                className={`flex min-h-9 min-w-0 flex-1 cursor-pointer items-center rounded-md border border-transparent px-2.5 py-1.5 text-left font-mono text-sm text-text-secondary transition-colors hover:border-border-default hover:bg-surface-hover hover:text-text-primary focus-visible:border-border-accent focus-visible:outline-none${disabledClass}`}
+                aria-label={`Edit ${setting.env_var}`}
               >
-                {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                <span className="truncate">
+                  {displayValue || <span className="italic text-text-tertiary">(empty)</span>}
+                </span>
               </button>
             )}
-          </SettingRowHeader>
-
-          {/* Value display */}
-          {setting.type === 'boolean' ? (
-            <div className="flex items-center gap-2">
-              <Switch
-                checked={setting.value === 'true'}
-                disabled={disabled || saving}
-                onCheckedChange={() => onBooleanToggle()}
-                aria-label={`Toggle ${setting.env_var}`}
-              />
-              <span className="font-mono text-xs text-text-secondary">
-                {setting.value === 'true' ? 'Enabled' : 'Disabled'}
-              </span>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={onStartEdit}
-              disabled={disabled}
-              className={`block max-w-full cursor-pointer ${isMultiline ? 'whitespace-pre-line break-words' : 'truncate'} rounded px-1 py-0.5 text-left font-mono text-sm text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary${disabledClass}`}
-              aria-label={`Edit ${setting.env_var}`}
-            >
-              {displayValue || <span className="italic text-text-tertiary">(empty)</span>}
-            </button>
-          )}
-
-          {/* The description lives in the label tooltip (#585): only the trap stays here. */}
-          {trap && <ValueTrap text={trap} />}
-          {hint && <p className="text-xs text-text-quaternary">{hint}</p>}
-
-          {/* Modified by info */}
-          {setting.source === 'db' && setting.updated_by && (
-            <p className="text-xs text-text-tertiary">
-              Modified by <span className="font-medium text-text-secondary">{setting.updated_by}</span>
-              {setting.updated_at && (
-                <> at <span className="font-medium text-text-secondary">{formatTimestamp(setting.updated_at)}</span></>
-              )}
-            </p>
-          )}
-
-          {/* History toggle & entries */}
-          {setting.source === 'db' && (
-            <HistoryToggle
-              settingKey={setting.key}
-              sensitive={setting.sensitive}
-              historyKey={historyKey}
-              history={history}
-              historyLoading={historyLoading}
-              onShowHistory={onShowHistory}
-            />
-          )}
-        </div>
-
-        {/* Right side: actions */}
-        <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-          {setting.type !== 'boolean' && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={onStartEdit}
-              disabled={disabled}
-              className="h-7 text-xs"
-            >
-              Edit
-            </Button>
-          )}
-          {setting.source === 'db' && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={onReset}
-                  disabled={resetting}
-                  className="h-7 text-xs text-text-tertiary hover:text-signal-red"
-                  aria-label={`Reset ${setting.env_var}`}
-                >
-                  {resetting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  )}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {setting.has_env_var
-                  ? `Restore from OS env ${setting.env_var}`
-                  : 'Reset to default'}
-              </TooltipContent>
-            </Tooltip>
-          )}
-        </div>
-      </div>
-    </div>
+            {revealButton}
+          </div>
+        )
+      }
+    />
   )
 }
 
@@ -3974,9 +4635,12 @@ function RestartBadge() {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span aria-label="Restart required" className="inline-flex cursor-help items-center gap-0.5 rounded-full bg-signal-orange/10 px-1.5 py-0.5 text-xs text-signal-orange">
-          <AlertTriangle className="h-3 w-3" />
-          ⚠️
+        <span
+          aria-label="Restart required"
+          className="inline-flex cursor-help items-center gap-1 rounded-full border border-signal-orange/30 bg-signal-orange/10 px-1.5 py-0.5 text-[10px] leading-tight font-medium text-signal-orange"
+        >
+          <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+          Restart
         </span>
       </TooltipTrigger>
       <TooltipContent>Requires restart to take effect</TooltipContent>
@@ -3989,13 +4653,19 @@ function RestartBadge() {
 // ---------------------------------------------------------------------------
 
 interface JiraAuthMethodControlProps {
+  setting: ServerSetting
+  highlighted?: boolean
   selected: JiraMethod | null
   saving: boolean
   pendingSwitch: JiraMethod | 'none' | null
   error: string | null
-  /** The jira_auth_mode row's own header: it has no row of its own (E2E-F33). */
-  header?: React.ReactNode
-  history?: React.ReactNode
+  saveToDbNode?: React.ReactNode
+  historyKey: string
+  history: HistoryEntry[]
+  historyLoading: boolean
+  onShowHistory: () => void
+  resetting: boolean
+  onReset: () => void
   /** null = no method: Jira is disabled. */
   onChange: (method: JiraMethod | null) => void
   onCancelSwitch: () => void
@@ -4011,7 +4681,7 @@ const ATLASSIAN_API_GATEWAY = 'https://api.atlassian.com/ex/jira'
 function JiraOauthUrlRow({ cloudId }: { cloudId: string }) {
   const derived = cloudId ? `${ATLASSIAN_API_GATEWAY}/${cloudId}` : ''
   return (
-    <div className="mb-3 space-y-1 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5">
+    <div className="my-3 space-y-1 rounded-md border border-border-default bg-surface-elevated px-3 py-2.5">
       <div className="flex items-center gap-2">
         <span className="font-mono text-xs font-semibold text-text-primary">JIRA_OAUTH_URL</span>
         <span className="rounded bg-surface-hover px-1.5 py-0.5 text-[10px] font-medium text-text-tertiary">derived</span>
@@ -4038,13 +4708,13 @@ function JiraOauthUrlRow({ cloudId }: { cloudId: string }) {
 const NO_JIRA_METHOD = 'none'
 
 // ---------------------------------------------------------------------------
-// Auth method selector card (shared by Jira and Greenwave): the searchable
-// picker, its save error and the one-line mode explanation — the first thing
-// an admin sees in the category.
+// Auth method setting row (shared by Jira and Greenwave): horizontal 2-column
+// row built on HorizontalSettingRow with the searchable picker, inline error,
+// optional footer note, metadata/history, and right-aligned reset button.
 // ---------------------------------------------------------------------------
 
-interface AuthMethodSelectCardProps<M extends string> {
-  settingKey?: string
+interface AuthMethodSettingRowProps<M extends string> {
+  setting: ServerSetting
   highlighted?: boolean
   /** Picker label — also its accessible name ("Select <label>"). */
   label: string
@@ -4054,16 +4724,21 @@ interface AuthMethodSelectCardProps<M extends string> {
   selected: M | null
   saving: boolean
   error: string | null
-  header?: React.ReactNode
-  history?: React.ReactNode
-  footer: string
+  footer?: string
   placeholder?: string
+  saveToDbNode?: React.ReactNode
+  historyKey: string
+  history: HistoryEntry[]
+  historyLoading: boolean
+  onShowHistory: () => void
+  resetting: boolean
+  onReset: () => void
   /** Raw picker choice: a method id or the noneChoice sentinel. */
   onSelect: (value: string) => void
 }
 
-function AuthMethodSelectCard<M extends string>({
-  settingKey,
+function AuthMethodSettingRow<M extends string>({
+  setting,
   highlighted,
   label,
   methods,
@@ -4071,70 +4746,106 @@ function AuthMethodSelectCard<M extends string>({
   selected,
   saving,
   error,
-  header,
-  history,
   footer,
   placeholder,
+  saveToDbNode,
+  historyKey,
+  history,
+  historyLoading,
+  onShowHistory,
+  resetting,
+  onReset,
   onSelect,
-}: AuthMethodSelectCardProps<M>) {
+}: AuthMethodSettingRowProps<M>) {
   // Same searchable picker as every other enumerated setting (E2E-F32).
   const choices = [
     ...methods.map(m => ({ value: m.id, label: m.label })),
     ...(noneChoice ? [noneChoice] : []),
   ]
-  return (
-    <div
-      data-setting-key={settingKey}
-      className={`mb-3 space-y-2 rounded-md border border-border-default ${highlighted ? HIGHLIGHT_BG_CLASS : 'bg-surface-elevated'} px-3 py-2.5`}
-    >
-      {header ?? <span className="text-xs font-semibold text-text-secondary">Auth method</span>}
-      <SearchableMultiSelect
-        label={label}
-        className="max-w-md"
-        multiple={false}
-        // With a None sentinel, unset displays as that choice (Jira); without
-        // one, unset is an empty picker plus the placeholder (Greenwave).
-        values={selected ? [selected] : noneChoice ? [noneChoice.value] : []}
-        options={choices}
-        disabled={saving}
-        placeholder={placeholder}
-        onChange={(next) => onSelect(next[0])}
-      />
+  const metaExtra = (footer || error) ? (
+    <>
+      {footer && <p className="text-xs text-text-tertiary">{footer}</p>}
       {error && (
         <p role="alert" className="flex items-center gap-1.5 text-xs text-signal-red">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           {error}
         </p>
       )}
-      <p className="text-xs text-text-quaternary">{footer}</p>
-      {history}
+    </>
+  ) : undefined
+
+  return (
+    <div
+      data-setting-key={setting.key}
+      className={highlighted ? `rounded-md ${HIGHLIGHT_BG_CLASS}` : undefined}
+    >
+      <HorizontalSettingRow
+        setting={setting}
+        saveToDbNode={saveToDbNode}
+        metaExtra={metaExtra}
+        historyKey={historyKey}
+        history={history}
+        historyLoading={historyLoading}
+        onShowHistory={onShowHistory}
+        resetting={resetting}
+        resetDisabled={saving}
+        resetAriaLabel={`Reset ${setting.label}`}
+        onReset={onReset}
+        control={
+          <SearchableMultiSelect
+            label={label}
+            multiple={false}
+            // With a None sentinel, unset displays as that choice (Jira); without
+            // one, unset is an empty picker plus the placeholder (Greenwave).
+            values={selected ? [selected] : noneChoice ? [noneChoice.value] : []}
+            options={choices}
+            disabled={saving || resetting}
+            placeholder={placeholder}
+            onChange={(next) => onSelect(next[0])}
+          />
+        }
+      />
     </div>
   )
 }
 
 function JiraAuthMethodControl({
+  setting,
+  highlighted,
   selected,
   saving,
   pendingSwitch,
   error,
-  header,
+  saveToDbNode,
+  historyKey,
   history,
+  historyLoading,
+  onShowHistory,
+  resetting,
+  onReset,
   onChange,
   onCancelSwitch,
   onConfirmSwitch,
 }: JiraAuthMethodControlProps) {
   return (
     <>
-      <AuthMethodSelectCard
+      <AuthMethodSettingRow
+        setting={setting}
+        highlighted={highlighted}
         label="Jira auth method"
         methods={JIRA_METHODS}
         noneChoice={{ value: NO_JIRA_METHOD, label: 'None — Jira disabled' }}
+        placeholder="Not set — Jira disabled"
         selected={selected}
         saving={saving}
         error={error}
-        header={header}
+        saveToDbNode={saveToDbNode}
+        historyKey={historyKey}
         history={history}
-        footer="Exactly one method is active. Choose None to disable Jira."
+        historyLoading={historyLoading}
+        onShowHistory={onShowHistory}
+        resetting={resetting}
+        onReset={onReset}
         onSelect={(value) => onChange(value === NO_JIRA_METHOD ? null : (value as JiraMethod))}
       />
       <AlertDialog open={pendingSwitch !== null} onOpenChange={(open) => { if (!open) onCancelSwitch() }}>

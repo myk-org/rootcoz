@@ -745,64 +745,39 @@ class Settings(BaseSettings):
     # Empty string means "not configured"; checked with `if not self.jenkins_url`.
     jenkins_url: str = Field(
         default="",
-        description=(
-            "Default Jenkins server URL, used when a request does not supply "
-            "one. Empty means every request must name its Jenkins."
-        ),
+        description="Default Jenkins URL when omitted from a request.",
     )
     jenkins_user: str = Field(
         default="",
-        description=(
-            "Username paired with jenkins_password for the Jenkins API. "
-            "Empty means unauthenticated Jenkins access."
-        ),
+        description="API username paired with password; empty uses unauthenticated access.",
     )
     jenkins_password: str = Field(
         default="",
         repr=False,
-        description=(
-            "Password or API token for jenkins_user. Empty means "
-            "unauthenticated Jenkins access."
-        ),
+        description="Password or API token paired with the Jenkins user.",
     )
     jenkins_ssl_verify: bool = Field(
         default=True,
-        description=(
-            "Verify TLS certificates for Jenkins connections. Turn off only "
-            "for a Jenkins with a self-signed certificate."
-        ),
+        description="Verify TLS certificates (disable only for self-signed certs).",
     )
     jenkins_timeout: int = Field(
         default=30,
         gt=0,
-        description=(
-            "Timeout for a single Jenkins API request, in seconds. Default 30. "
-            "Jenkins only."
-        ),
+        description="Timeout per API request in seconds (default 30).",
     )
 
     # Optional defaults (can be overridden per-request in webhook)
     tests_repo_url: str | None = Field(
         default=None,
-        description=(
-            "Repository cloned for the tests under analysis, and the issue "
-            "target for GitHub. Empty means a request must supply one."
-        ),
+        description="Default test repository to clone and target for GitHub issues.",
     )
     tests_repo_token: SecretStr | None = Field(
         default=None,
-        description=(
-            "GitHub token for the tests repository, used when a request does "
-            "not supply its own. Empty means a private repo needs a "
-            "per-request token."
-        ),
+        description="Default auth token for cloning a private tests repository.",
     )
     feedback_repo_url: str = Field(
         default=DEFAULT_FEEDBACK_REPO_URL,
-        description=(
-            "GitHub repository URL for user feedback issues "
-            f"(blank falls back to {DEFAULT_FEEDBACK_REPO_URL})."
-        ),
+        description=f"GitHub repo for user feedback (default {DEFAULT_FEEDBACK_REPO_URL}).",
     )
     # Jira integration (optional). Each auth method is a fully
     # self-contained definition — its own URL and TLS verification. The
@@ -810,77 +785,47 @@ class Settings(BaseSettings):
     # jira_max_results, jira_site_url, enable_jira, enable_jira_issues.
     jira_email: str | None = Field(
         default=None,
-        description=(
-            "Atlassian account email for the basic auth method, paired with "
-            "the API token. Empty means basic auth cannot be used."
-        ),
+        description="Atlassian account email for basic auth.",
     )
     jira_api_token: SecretStr | None = Field(
         default=None,
-        description=(
-            "Atlassian API token for the basic auth method, paired with the "
-            "email. Empty means basic auth cannot be used."
-        ),
+        description="Atlassian API token for basic auth.",
     )
     jira_pat: SecretStr | None = Field(
         default=None,
-        description=(
-            "Personal access token for Jira Server/Data Center (pat auth "
-            "method). Empty means pat auth cannot be used."
-        ),
+        description="Bearer personal access token for Jira Server/Data Center.",
     )
     jira_project_key: str | None = Field(
         default=None,
-        description=(
-            "Jira project new bug reports go to, and the scope of duplicate "
-            "search (e.g. OCPBUGS). Empty disables Jira."
-        ),
+        description="Target Jira project for bug filing and duplicate search (e.g. OCPBUGS).",
     )
     jira_max_results: int = Field(
         default=5,
         gt=0,
-        description=(
-            "How many candidate issues are fetched per search before relevance "
-            "is judged."
-        ),
+        description="Max candidate issues fetched per duplicate search.",
     )
     # basic method (Jira Cloud email + API token)
     jira_cloud_url: str = Field(
         default="",
-        description=(
-            "Jira Cloud site URL for the basic auth method (email + API token)."
-        ),
+        description="Jira Cloud base URL for basic auth.",
     )
     jira_cloud_ssl_verify: bool = Field(
         default=True,
-        description=(
-            "Verify TLS certificates for Jira Cloud basic-auth connections "
-            "(basic method). Set to False for self-signed certs."
-        ),
+        description="Verify TLS certificates for Jira Cloud (disable for self-signed certs).",
     )
     # pat method (Jira Server/DC bearer PAT)
     jira_server_url: str = Field(
         default="",
-        description=(
-            "Jira Server/Data Center base URL for the pat auth method "
-            "(bearer personal access token)."
-        ),
+        description="Jira Server/Data Center base URL for PAT auth.",
     )
     jira_server_ssl_verify: bool = Field(
         default=True,
-        description=(
-            "Verify TLS certificates for Jira Server/DC PAT connections "
-            "(pat method). Set to False for self-signed certs."
-        ),
+        description="Verify TLS certificates for Jira Server/DC (disable for self-signed certs).",
     )
     # oauth method (Atlassian OAuth 2.0 credential)
     jira_oauth_ssl_verify: bool = Field(
         default=True,
-        description=(
-            "Verify TLS certificates for Atlassian OAuth 2.0 connections "
-            "(oauth method: token minting and the api.atlassian.com "
-            "gateway)."
-        ),
+        description="Verify TLS certificates for Atlassian OAuth/ATST gateway calls.",
     )
     # Atlassian "OAuth 2.0 credential for service accounts" — a third,
     # additional connection method alongside Cloud basic auth and Server/DC
@@ -889,29 +834,17 @@ class Settings(BaseSettings):
     # client_credentials at auth.atlassian.com (see rootcoz.jira).
     jira_oauth_client_secret: SecretStr | None = Field(
         default=None,
-        description=(
-            "Permanent client secret (ATOA) of the Atlassian OAuth 2.0 "
-            "credential; access tokens are minted from it. Empty means oauth "
-            "auth cannot be used."
-        ),
+        description="Atlassian OAuth 2.0 client secret (ATOA) for minting access tokens.",
     )
     atlassian_oauth_cloud_id: str | None = Field(
         default=None,
-        description=(
-            "Atlassian cloud ID of the site — the sole API locator for the "
-            "oauth and atst methods, whose gateway URLs carry no site name. "
-            "Empty leaves both methods without an API endpoint."
-        ),
+        description="Atlassian site cloud ID for oauth/atst gateway API calls.",
     )
     # Client ID of the OAuth 2.0 credential — required together with the
     # client secret to mint access tokens for the oauth auth method.
     atlassian_oauth_client_id: str | None = Field(
         default=None,
-        description=(
-            "Client ID of the same OAuth 2.0 credential, required with its "
-            "secret to mint access tokens. Empty means oauth auth cannot be "
-            "used."
-        ),
+        description="Atlassian OAuth 2.0 client ID paired with the client secret.",
     )
     # atst method (Atlassian service-account scoped token, ATST-prefixed):
     # an already-minted access token sent as Bearer directly against the
@@ -920,21 +853,13 @@ class Settings(BaseSettings):
     # as the API locator and jira_oauth_ssl_verify for TLS.
     jira_atst_token: SecretStr | None = Field(
         default=None,
-        description=(
-            "Atlassian service-account scoped token (ATST) for the atst "
-            "auth method — sent as Bearer against the scoped "
-            "api.atlassian.com gateway."
-        ),
+        description="Bearer service-account scoped token (ATST) for the Atlassian gateway.",
     )
     # Site URL for browse links (shared across methods; the scoped
     # api.atlassian.com gateway URL of the oauth method cannot yield one).
     jira_site_url: str | None = Field(
         default=None,
-        description=(
-            "Jira site URL used for browse links in comments and issue bodies "
-            "— the oauth and atst gateway URLs cannot yield one. Empty leaves "
-            "links out."
-        ),
+        description="Jira web URL for browse links in comments and issues.",
     )
     # DB-only Jira auth method selection (Server Settings UI) — REQUIRED
     # for the Jira integration. When set, ONLY that method's fields are
@@ -943,81 +868,55 @@ class Settings(BaseSettings):
     # settings_customise_sources); set via PUT /api/admin/settings.
     jira_auth_mode: str | None = Field(
         default=None,
-        description=(
-            "Explicit Jira auth method: 'oauth', 'basic', 'pat', or 'atst' "
-            "(Server Settings only). Unset disables the Jira integration "
-            "(no auto-detection)."
-        ),
+        description="Jira auth method (oauth, basic, pat, atst); unset disables Jira.",
     )
 
     # Explicit Jira toggle (optional)
     enable_jira: bool | None = Field(
         default=None,
-        description=(
-            "Turn Jira on or off. Off disables every Jira read and write, "
-            "whatever the credentials."
-        ),
+        description="Enable Jira integration for reads and writes.",
     )
 
     # Explicit GitHub issue creation toggle (optional)
     enable_github_issues: bool | None = Field(
         default=None,
-        description=(
-            "Enable GitHub issue creation."
-            " When None, enabled if TESTS_REPO_URL and GITHUB_TOKEN are configured."
-        ),
+        description="Enable GitHub issue creation (auto-enabled when repo URL and token are set).",
     )
 
     # Explicit Jira issue creation toggle (optional)
     enable_jira_issues: bool | None = Field(
         default=None,
-        description="Enable Jira bug creation. When None, defaults to enabled. Independent of enable_jira.",
+        description="Allow Jira bug creation from reports.",
     )
 
     # AI timeout in minutes
     ai_call_timeout: int = Field(
         default=10,
         gt=0,
-        description=(
-            "Per-call limit in minutes (default 10). A slow call fails that "
-            "one failure, not the job."
-        ),
+        description="Timeout per AI call in minutes (default 10).",
     )
 
     # Max concurrent AI calls
     max_concurrent_ai_calls: int = Field(
         default=3,
         gt=0,
-        description=(
-            "How many failures are analysed in parallel. Higher is faster and "
-            "reaches provider rate limits sooner."
-        ),
+        description="Max failures analyzed in parallel per job.",
     )
 
     # Default AI provider (server-level default, can be overridden per-request)
     ai_provider: str = Field(
         default="",
-        description=(
-            "Default AI provider for analyses. Empty means every request must "
-            "name its own provider."
-        ),
+        description="Default AI provider when omitted from a request.",
     )
     # Default AI model (server-level default, can be overridden per-request)
     ai_model: str = Field(
         default="",
-        description=(
-            "Default AI model for analyses. Empty means every request must "
-            "name its own model."
-        ),
+        description="Default AI model when omitted from a request.",
     )
     # Default AI thinking level (server-level default, can be overridden per-request)
     ai_thinking_level: str = Field(
         default=DEFAULT_THINKING_LEVEL,
-        description=(
-            "Default thinking effort for reasoning models "
-            "(off, minimal, low, medium, high, xhigh, max). Non-reasoning "
-            "models clamp safely to off."
-        ),
+        description="Default reasoning effort for AI models (off to max).",
     )
 
     # pi-sidecar session transcript recording (sidecar >= 4.12.0).
@@ -1027,117 +926,68 @@ class Settings(BaseSettings):
     # DB value for the next boot.
     record_transcripts: bool = Field(
         default=False,
-        description=(
-            "Record pi-sidecar session transcripts (JSONL, redacted) under "
-            "/data for admin-only retrieval. Applies immediately via the "
-            "sidecar runtime toggle (pi-sidecar >= 4.14.0) — no restart "
-            "needed."
-        ),
+        description="Record redacted pi-sidecar session transcripts (JSONL) for admin review.",
     )
 
     # Peer analysis configuration
     peer_ai_configs: str = Field(
         default="",
-        description=(
-            "Second-opinion models as provider:model (optionally "
-            "provider:model:thinking=<level>), comma-separated. Each "
-            "peer reviews the failure and its verdict is shown beside the "
-            "primary analysis."
-        ),
+        description="Comma-separated peer models as provider:model[:thinking=<level>].",
     )
     peer_analysis_max_rounds: int = Field(
         default=3,
         ge=1,
         le=10,
-        description=(
-            "Maximum debate rounds between the primary analysis and the peer models."
-        ),
+        description="Max debate rounds between primary and peer models.",
     )
 
     # Additional repositories for AI analysis context
     additional_repos: str = Field(
         default="",
-        description=(
-            "Extra repositories cloned beside the test repository so the AI "
-            "can read the code under test, as name:URL entries — "
-            "comma-separated, with optional :ref and @token suffixes."
-        ),
+        description="Extra repos cloned for AI context (comma-separated name:URL[:ref][@token]).",
     )
     max_workspace_graph_mb: int = Field(
         default=1024,
         ge=16,
         le=1_048_576,
-        description=(
-            "Disk budget, in MB, for the code-graph indexes of one analysis"
-            " workspace (all cloned repositories together). The only graph size"
-            " cap: raise it for very large repositories."
-        ),
+        description="Total disk budget in MB for one workspace's code-graph indexes.",
     )
     graft_build_timeout_seconds: int = Field(
         default=120,
         ge=30,
         le=1800,
-        description=(
-            "Per-repository timeout in seconds for building a code graph "
-            "(starts after acquiring a build slot)."
-        ),
+        description="Per-repository timeout in seconds to build a code graph.",
     )
     max_concurrent_graft_builds: int = Field(
         default=4,
         ge=1,
         le=MAX_CONCURRENT_GRAFT_BUILDS_CEILING,
-        description=(
-            "Maximum number of code-graph builds running at once across "
-            "the whole server."
-        ),
+        description="Max code-graph builds running concurrently server-wide.",
     )
     max_concurrent_repo_clones: int = Field(
         default=10,
         gt=0,
-        description=(
-            "How many repository clones run at once across the whole server, "
-            "tests repository included: every analysis and chat shares this "
-            "one ceiling rather than each getting it."
-        ),
+        description="Max repository clones running at once server-wide.",
     )
     max_concurrent_analyses: int = Field(
         default=10,
         gt=0,
-        description=(
-            "Maximum number of analyses running at once (default 10). Further"
-            " submissions are accepted and queued as 'pending' until a slot frees."
-        ),
+        description="Max analyses running concurrently; extra jobs queue as pending (default 10).",
     )
     analysis_clone_depth: int = Field(
         default=1,
         ge=1,
-        description=(
-            "Commits cloned per repository for an analysis workspace (tests "
-            "repository and additional repositories). Defaults to 1 because "
-            "analysis reads the working tree and code graph rather than git "
-            "history; raise only if custom project tooling requires history."
-        ),
+        description="Git clone depth per repo for analysis workspaces (default 1).",
     )
     chat_clone_depth: int = Field(
         default=1,
         ge=1,
-        description=(
-            "Commits cloned per repository for a chat workspace. Smaller is "
-            "faster: the chat AI reads the working tree, not git history, so "
-            "extra commits only serve a session that runs git log or git show."
-        ),
+        description="Git clone depth per repo for chat workspaces.",
     )
     repo_clone_timeout_seconds: int = Field(
         default=900,
         gt=0,
-        description=(
-            "Wall-clock ceiling, in seconds, for one repository clone -- the whole"
-            " ladder (by-id fetch or clone, SSL retry, checkout) shares it. Both"
-            " the by-id fetch and clone run in their own process group and are"
-            " killed as a group at the ceiling, so a remote that accepts and then"
-            " never answers fails the clone with a reason instead of holding the"
-            " job. Raise this for a very large repository over a slow link."
-        ),
+        description="Max seconds allowed per repository clone before aborting.",
     )
 
     # Jenkins artifacts configuration
@@ -1145,11 +995,7 @@ class Settings(BaseSettings):
         default=500,
         gt=0,
         le=JENKINS_ARTIFACTS_MAX_SIZE_MB_MAX,
-        description=(
-            "Size cap, in MB, for one Jenkins artifact (1–2048). A larger "
-            "artifact is skipped, not truncated; total extracted artifact "
-            "disk usage for a build is cumulatively capped at 10x this limit."
-        ),
+        description="Max size per artifact in MB (1–2048); build total capped at 10x.",
     )
 
     @field_validator("jenkins_artifacts_max_size_mb", mode="before")
@@ -1182,65 +1028,50 @@ class Settings(BaseSettings):
     # Artifact download toggle
     get_job_artifacts: bool = Field(
         default=True,
-        description=(
-            "Download the build's artifacts (screenshots, logs, reports) into "
-            "the job workspace so the AI can read them. It applies to Jenkins "
-            "and Prow alike, which is why it lives with the analysis rather "
-            "than under one source."
-        ),
+        description="Download build artifacts into the workspace for AI inspection.",
     )
 
     # Prow configuration (optional; can be provided per-request via API body)
     prow_url: str = Field(
         default="",
-        description="Default Prow Deck URL (e.g. https://prow.ci.openshift.org)",
+        description="Default Prow Deck URL (e.g. https://prow.ci.openshift.org).",
     )
     gcs_bucket: str = Field(
         default="",
-        description="Default GCS bucket for Prow artifacts (e.g. test-platform-results)",
+        description="Default GCS bucket for artifacts (e.g. test-platform-results).",
     )
 
     # Prow artifact download limits (server-level deployment settings).
     prow_artifacts_max_size_mb: int = Field(
         default=PROW_ARTIFACTS_MAX_SIZE_MB,
         gt=0,
-        description="Total budget in MB for downloaded Prow artifacts",
+        description="Total download budget per build in MB.",
     )
     prow_artifact_max_file_size_mb: int = Field(
         default=PROW_ARTIFACT_MAX_FILE_SIZE_MB,
         gt=0,
-        description="Max size in MB of a single downloaded Prow artifact",
+        description="Max size per downloaded artifact file in MB.",
     )
     prow_artifacts_max_objects: int = Field(
         default=PROW_ARTIFACTS_MAX_OBJECTS,
         gt=0,
-        description="Max number of GCS objects listed per Prow build",
+        description="Max GCS objects listed per build.",
     )
 
     # Jenkins job monitoring (wait for completion before analysis)
     wait_for_completion: bool = Field(
         default=True,
-        description=(
-            "Poll the Jenkins build until it finishes before analysing it. "
-            "Off analyses the build in whatever state it is when the job is "
-            "submitted. Jenkins only."
-        ),
+        description="Poll running builds until completion before starting analysis.",
     )
     poll_interval_minutes: int = Field(
         default=2,
         gt=0,
-        description=(
-            "Minutes between build-status checks while waiting for a Jenkins "
-            "build. Jenkins only."
-        ),
+        description="Minutes between build-status polls while waiting.",
     )
     max_wait_minutes: int = Field(
         default=0,
         ge=0,
-        description=(
-            "Stop waiting after this many minutes and analyse what exists. "
-            "0 waits indefinitely. Jenkins only."
-        ),
+        description="Max minutes to wait for build completion (0 waits indefinitely).",
     )
 
     # Write allow-list — a layer ON TOP of roles, not a replacement for them:
@@ -1251,22 +1082,13 @@ class Settings(BaseSettings):
     # in Server Settings (registered in settings_registry.py).
     allowed_users: str = Field(
         default="",
-        description=(
-            "Write allow-list for deployments where a wide population can "
-            "authenticate (self-registration, or a trusted proxy/SSO): when "
-            "set, only these usernames may create or modify data. Empty = no "
-            "username restriction — each user's role decides what they may do. "
-            "It never grants a permission, and admins always bypass it."
-        ),
+        description="Usernames permitted to write data (empty = no limit; admins bypass).",
     )
 
     # Default role for new user registrations
     default_user_role: str = Field(
         default="reviewer",
-        description=(
-            "Default role assigned to new user registrations. "
-            "Must be 'viewer', 'reviewer', or 'operator'. Defaults to 'reviewer'."
-        ),
+        description="Role assigned to new users: viewer, reviewer, or operator (default reviewer).",
     )
 
     @classmethod
@@ -1415,18 +1237,11 @@ class Settings(BaseSettings):
     admin_key: str = Field(
         default="",
         repr=False,
-        description=(
-            "Bootstrap admin API key: signs in and authenticates as the admin "
-            "superuser. Comes from the ADMIN_KEY deployment env and cannot be "
-            "set here; empty means there is no bootstrap admin."
-        ),
+        description="Bootstrap superuser API key from deployment env (read-only).",
     )  # ROOTCOZ_ADMIN_KEY — bootstraps admin superuser
     secure_cookies: bool = Field(
         default=True,
-        description=(
-            "Mark session cookies Secure and HttpOnly. Turn off only for "
-            "plain-HTTP local access."
-        ),
+        description="Set Secure and HttpOnly on session cookies (disable only for local HTTP).",
     )  # Set to False for local HTTP dev
 
     # Trust reverse-proxy headers (e.g., X-Forwarded-User from OAuth proxy).
@@ -1434,11 +1249,7 @@ class Settings(BaseSettings):
     # Only enable behind a trusted reverse proxy (e.g., OpenShift oauth-proxy).
     trust_proxy_headers: bool = Field(
         default=False,
-        description=(
-            "Accept X-Forwarded-User as the authenticated identity. Enable "
-            "only behind a proxy that sets it, otherwise any caller can "
-            "claim any username."
-        ),
+        description="Trust X-Forwarded-User as identity (enable only behind a trusted proxy).",
     )
 
     # Trusted public base URL — used for result_url and tracker links.
@@ -1447,49 +1258,30 @@ class Settings(BaseSettings):
     # URLs only) — request Host / X-Forwarded-* headers are never trusted.
     public_base_url: str | None = Field(
         default=None,
-        description=(
-            "Origin used in links rootcoz posts (comments, issues, "
-            "pull-request notes). Must be reachable by whoever reads them."
-        ),
+        description="Public origin used for links posted in comments, issues, and PRs.",
     )
 
     # Admin-only Support Chat drawer (#752) — docs/source Q&A, diagnostics,
     # and opt-in setting proposals with explicit Apply/Cancel confirmation.
     enable_support_chat: bool = Field(
         default=False,
-        description=(
-            "Enable the admin-only Support Chat drawer for RootCoz documentation, "
-            "configuration diagnostics, and guided setting proposals."
-        ),
+        description="Enable the admin-only Support Chat drawer for docs and diagnostics.",
     )
     support_chat_provider: str = Field(
         default="",
-        description=(
-            "AI provider used by Support Chat (uses server credentials only; "
-            "never falls back to AI_PROVIDER)."
-        ),
+        description="AI provider for Support Chat (server credentials only; no fallback).",
     )
     support_chat_model: str = Field(
         default="",
-        description=(
-            "AI model used by Support Chat (paired with SUPPORT_CHAT_PROVIDER; "
-            "never falls back to AI_MODEL)."
-        ),
+        description="AI model for Support Chat (no fallback to analysis model).",
     )
     support_chat_thinking_level: str = Field(
         default=DEFAULT_THINKING_LEVEL,
-        description=(
-            "Thinking effort for Support Chat reasoning models "
-            "(off, minimal, low, medium, high, xhigh, max). Non-reasoning "
-            "models clamp safely to off."
-        ),
+        description="Reasoning effort for Support Chat models (off to max).",
     )
     support_chat_allow_writes: bool = Field(
         default=False,
-        description=(
-            "Allow Support Chat to propose server setting changes and resets "
-            "for explicit admin Apply/Cancel confirmation."
-        ),
+        description="Allow Support Chat to propose setting edits for admin confirmation.",
     )
 
     # first-party SSO (issue #197). A provider is offered only when both its id
@@ -1497,99 +1289,52 @@ class Settings(BaseSettings):
     # because the redirect must never be derived from request headers.
     sso_google_client_id: str = Field(
         default="",
-        description=(
-            "OAuth client id from the Google Cloud Console. Google sign-in is"
-            " offered only when this and the client secret are both set."
-        ),
+        description="Google Cloud OAuth client ID (requires client secret).",
     )
     sso_google_client_secret: SecretStr | None = Field(
         default=None,
-        description=(
-            "OAuth client secret for that client. Stored encrypted and masked;"
-            " clearing it hides the Google button."
-        ),
+        description="Google Cloud OAuth client secret.",
     )
 
     # GitHub is OAuth2, not OIDC: no issuer, and the email comes from its API.
     sso_github_client_id: str = Field(
         default="",
-        description=(
-            "OAuth App client id from GitHub. GitHub sign-in is offered only when"
-            " this and the client secret are both set; the app needs the"
-            " 'user:email' scope so a verified address is available."
-        ),
+        description="GitHub OAuth App client ID (requires user:email scope and secret).",
     )
     sso_github_client_secret: SecretStr | None = Field(
         default=None,
-        description=(
-            "OAuth App client secret from GitHub. Stored encrypted and masked."
-        ),
+        description="GitHub OAuth App client secret.",
     )
 
     # OpenShift needs two origins (its OAuth server and its API server), Red Hat
     # SSO one; both are per deployment rather than fixed like Google's.
     sso_openshift_client_id: str = Field(
         default="",
-        description=(
-            "OAuth client id from the cluster's OpenShift OAuth server."
-            " OpenShift sign-in is offered only when the id, the secret,"
-            " SSO_OPENSHIFT_ISSUER and SSO_OPENSHIFT_API_URL are all set."
-        ),
+        description="OpenShift OAuth client ID (requires secret, issuer, and API URL).",
     )
     sso_openshift_client_secret: SecretStr | None = Field(
         default=None,
-        description=(
-            "OAuth client secret for the OpenShift OAuth client. Stored encrypted"
-            " and masked."
-        ),
+        description="OpenShift OAuth client secret.",
     )
     sso_openshift_issuer: str = Field(
         default="",
-        description=(
-            "OAuth-server origin of the cluster, used for the code exchange, e.g."
-            " 'https://oauth-openshift.apps.example.com'. OpenShift issues opaque"
-            " access tokens and no ID token, so there is no 'iss' claim to match:"
-            " the account, its identities and the email are read from"
-            " SSO_OPENSHIFT_API_URL. No '/.well-known/...' path and no trailing"
-            " path. Must be https (http only for a loopback dev server); any other"
-            " value is refused, so a misconfiguration cannot silently hide the"
-            " button."
-        ),
+        description="OpenShift OAuth server origin (HTTPS, or HTTP on localhost/127.0.0.1/[::1]; no path).",
     )
     sso_openshift_api_url: str = Field(
         default="",
-        description=(
-            "URL of the cluster's API server, e.g. 'https://api.example.com:6443'."
-            " The OAuth server above serves only '/oauth/*', so the account and"
-            " identity reads go here. Must be https (http only for a loopback dev"
-            " server); any other value is refused, so a misconfiguration cannot"
-            " silently fail every login."
-        ),
+        description="OpenShift cluster API URL for identity lookups (HTTPS, or HTTP on localhost/127.0.0.1/[::1]).",
     )
     sso_redhat_client_id: str = Field(
         default="",
-        description=(
-            "Client id of the Red Hat SSO (Keycloak) realm client. Red Hat SSO"
-            " sign-in is offered only when the id, the secret and"
-            " SSO_REDHAT_ISSUER are all set."
-        ),
+        description="Red Hat SSO realm client ID (requires secret and issuer).",
     )
     sso_redhat_client_secret: SecretStr | None = Field(
         default=None,
-        description=(
-            "Client secret for the Red Hat SSO realm client. Stored encrypted and"
-            " masked."
-        ),
+        description="Red Hat SSO realm client secret.",
     )
     sso_redhat_issuer: str = Field(
         default="",
-        description=(
-            "Issuer of the Red Hat SSO realm — exactly the value it puts in its ID"
-            " token's 'iss' claim, e.g."
-            " 'https://sso.redhat.com/auth/realms/redhat-external'. Must be https"
-            " (http only for a loopback dev server); any other value is refused, so"
-            " a misconfiguration cannot silently hide the button."
-        ),
+        description="Red Hat SSO realm issuer URL matching the ID token iss claim (HTTPS, or HTTP on localhost/127.0.0.1/[::1]).",
     )
 
     #: Email domains allowed to sign in through any SSO provider, comma-separated.
@@ -1600,14 +1345,7 @@ class Settings(BaseSettings):
     #: the domain itself and its subdomains, never a look-alike suffix.
     sso_allowed_domains: str = Field(
         default="",
-        description=(
-            "Comma-separated email domains allowed to sign in with SSO, e.g."
-            " 'redhat.com,example.org' (a leading '@' is accepted). An entry"
-            " admits that domain and its real subdomains — 'redhat.com' allows"
-            " 'eng.redhat.com' but not 'notredhat.com'. Checked on every SSO"
-            " login; a login whose address is missing or unverified is refused"
-            " while this is set. Empty disables the check."
-        ),
+        description="Comma-separated verified email domains allowed for SSO; empty disables.",
     )
 
     @field_validator("sso_allowed_domains")
@@ -1631,177 +1369,120 @@ class Settings(BaseSettings):
     sso_state_ttl_seconds: int = Field(
         default=600,
         gt=0,
-        description="Lifetime of an SSO login attempt's state cookie, in seconds.",
+        description="SSO login state cookie lifetime in seconds.",
     )
     sso_device_code_ttl_seconds: int = Field(
         default=600,
         gt=0,
-        description=(
-            "Lifetime of a CLI device-authorization code, in seconds. The human "
-            "has this long to approve it in the browser."
-        ),
+        description="CLI device-login code lifetime in seconds.",
     )
     sso_device_poll_interval_seconds: int = Field(
         default=5,
         gt=0,
-        description=(
-            "Minimum interval the CLI must wait between device-code polls, in "
-            "seconds. The server refuses an earlier poll with 'slow_down'."
-        ),
+        description="Minimum seconds between CLI device-code polls.",
     )
 
     # GitHub (optional) -- for comment enrichment (PR status)
     github_token: SecretStr | None = Field(
         default=None,
-        description=(
-            "Server GitHub token for PR-status enrichment and issue creation. "
-            "Empty disables both."
-        ),
+        description="GitHub token for PR enrichment and issue lookups.",
     )
 
     # Report Portal integration (optional)
     # Flat fields for env var + settings UI compatibility; use `rp` property for typed access.
     reportportal_url: str | None = Field(
         default=None,
-        description=(
-            "Base URL of the ReportPortal instance. Empty disables ReportPortal."
-        ),
+        description="Base URL of the Report Portal instance.",
     )
     reportportal_api_token: SecretStr | None = Field(
         default=None,
-        description=(
-            "ReportPortal API token that authenticates the push. Empty "
-            "disables ReportPortal."
-        ),
+        description="API token authenticating Report Portal pushes.",
     )
     reportportal_project: str | None = Field(
         default=None,
-        description=(
-            "ReportPortal project that receives the pushes. Empty disables "
-            "ReportPortal."
-        ),
+        description="Target Report Portal project name.",
     )
     reportportal_verify_ssl: bool = Field(
         default=True,
-        description="Verify SSL certificates for Report Portal connections. Set to False for self-signed certs.",
+        description="Verify TLS certificates (disable for self-signed certs).",
     )
     enable_reportportal: bool | None = Field(
         default=None,
-        description=(
-            "Enable Report Portal integration."
-            " When None, enabled if REPORTPORTAL_URL, REPORTPORTAL_API_TOKEN,"
-            " and REPORTPORTAL_PROJECT are configured."
-        ),
+        description="Enable Report Portal exporter (auto-enabled when configured).",
     )
     rp_push_classifications: bool = Field(
         default=True,
-        description=(
-            "Include classification (defect type mapping) when pushing to Report Portal. "
-            "Maps rootcoz classifications to RP defect types (PRODUCT_BUG, AUTOMATION_BUG, SYSTEM_ISSUE)."
-        ),
+        description="Map RootCoz classifications to Report Portal defect types on push.",
     )
     rp_push_rootcoz_url: bool = Field(
         default=True,
-        description="Include rootcoz analysis URL as a comment on Report Portal test items.",
+        description="Add the RootCoz report URL as a test-item comment.",
     )
     rp_push_tracker_links: bool = Field(
         default=True,
-        description="Include Jira/GitHub issue links as external system issues on Report Portal test items.",
+        description="Attach Jira/GitHub issue links to pushed test items.",
     )
     rp_allow_unreviewed_push: bool = Field(
         default=False,
-        description=(
-            "Allow manual Report Portal pushes of jobs that still have unreviewed"
-            " failures. By default all failures must be reviewed before a manual push."
-        ),
+        description="Allow manual pushes for jobs with unreviewed failures.",
     )
 
     # Datadog Events integration (optional). Emits one event per failed
     # test when results are pushed to the 'datadog' exporter plugin.
     datadog_api_key: SecretStr | None = Field(
         default=None,
-        description=(
-            "Datadog API key that authenticates event submission. Empty "
-            "disables the Datadog exporter."
-        ),
+        description="API key authenticating event submission.",
     )
     datadog_app_key: SecretStr | None = Field(
         default=None,
-        description=(
-            "Datadog application key read by the events API. Empty disables "
-            "the Datadog exporter."
-        ),
+        description="Application key for the Datadog events API.",
     )
     datadog_site: str | None = Field(
         default=None,
-        description=(
-            "Datadog site hostname for the v2 event intake, e.g. datadoghq.eu."
-            " Required to enable the exporter."
-        ),
+        description="Datadog intake hostname (e.g. datadoghq.eu).",
     )
     datadog_service: str | None = Field(
         default=None,
-        description="Value of the service: tag on emitted Datadog events (optional).",
+        description="Optional service: tag added to emitted events.",
     )
     datadog_env: str | None = Field(
         default=None,
-        description="Value of the env: tag on emitted Datadog events (optional).",
+        description="Optional env: tag added to emitted events.",
     )
     enable_datadog: bool | None = Field(
         default=None,
-        description=(
-            "Push each analysis to Datadog as one event per failed test."
-            " When None, enabled if DATADOG_API_KEY, DATADOG_APP_KEY, and"
-            " DATADOG_SITE are configured."
-        ),
+        description="Push failed tests as Datadog events (auto-enabled when keys and site are set).",
     )
     dd_push_classifications: bool = Field(
         default=True,
-        description=(
-            "Include classification in Datadog events. Adds the tfa.classification tag,"
-            " the [classification] title prefix, and the classification line in the"
-            " event text."
-        ),
+        description="Include classification tag, title prefix, and summary in events.",
     )
     dd_push_rootcoz_url: bool = Field(
         default=True,
-        description=(
-            "Include the rootcoz report link in Datadog event text"
-            " (only when PUBLIC_BASE_URL is set)."
-        ),
+        description="Include the RootCoz report link in events (requires public base URL).",
     )
     dd_push_tracker_links: bool = Field(
         default=True,
-        description="Include tracked-in Jira/GitHub issue links in Datadog event text.",
+        description="Include Jira/GitHub issue links in event text.",
     )
     dd_allow_unreviewed_push: bool = Field(
         default=False,
-        description=(
-            "Allow manual Datadog pushes of jobs that still have unreviewed"
-            " failures. By default all failures must be reviewed before a manual push."
-        ),
+        description="Allow manual pushes for jobs with unreviewed failures.",
     )
 
     # Greenwave / WaiverDB exporter integration (optional, runtime-editable
     # via Server Settings — waiver metadata travels on each analysis request)
     enable_greenwave: bool = Field(
         default=False,
-        description=(
-            "Enable the Greenwave / WaiverDB exporter. Must be explicitly"
-            " turned on in addition to configuring GREENWAVE_URL and"
-            " selecting a Greenwave auth method in Server Settings."
-        ),
+        description="Enable WaiverDB exporter (also requires URL and selecting a Greenwave auth method in Server Settings).",
     )
     greenwave_url: str | None = Field(
         default=None,
-        description=(
-            "WaiverDB base URL (e.g. https://waiverdb.example.com "
-            "or https://waiverdb.example.com/api/v1.0)."
-        ),
+        description="WaiverDB base URL (e.g. https://waiverdb.example.com).",
     )
     greenwave_api_token: SecretStr | None = Field(
         default=None,
-        description="WaiverDB bearer auth token (bearer auth mode).",
+        description="WaiverDB bearer token.",
     )
     # DB-only Greenwave auth method selection (Server Settings UI) —
     # REQUIRED for the Greenwave exporter, mirroring jira_auth_mode. When
@@ -1811,90 +1492,71 @@ class Settings(BaseSettings):
     # PUT /api/admin/settings.
     greenwave_auth_mode: str | None = Field(
         default=None,
-        description=(
-            "Explicit Greenwave auth method: 'bearer', 'oidc', 'kerberos',"
-            " 'mtls', 'basic', 'none', or 'sso' (Server Settings only). Unset"
-            " disables the Greenwave exporter (no auto-detection)."
-        ),
+        description="WaiverDB auth method (unset disables exporter).",
     )
     # oidc mode: client-credentials grant against the token URL.
     greenwave_oidc_token_url: str | None = Field(
         default=None,
-        description="OIDC token endpoint URL for the oidc auth mode.",
+        description="OIDC token endpoint URL.",
     )
     greenwave_oidc_client_id: str | None = Field(
         default=None,
-        description="OIDC client ID for the oidc auth mode.",
+        description="OIDC client ID for client-credentials auth.",
     )
     greenwave_oidc_client_secret: SecretStr | None = Field(
         default=None,
-        description="OIDC client secret for the oidc auth mode.",
+        description="OIDC client secret for client-credentials auth.",
     )
     # kerberos mode: SPNEGO/Negotiate with a client keytab.
     greenwave_keytab_path: str | None = Field(
         default=None,
-        description="Kerberos keytab file path for the kerberos auth mode.",
+        description="Path to the Kerberos client keytab file.",
     )
     greenwave_keytab_principal: str | None = Field(
         default=None,
-        description="Kerberos client principal (user@REALM) for the keytab.",
+        description="Kerberos client principal (user@REALM).",
     )
     greenwave_krb5_realm: str | None = Field(
         default=None,
-        description=(
-            "Optional Kerberos service realm override for cross-realm SPN "
-            "pinning (e.g. 'EXAMPLE.COM'). Unset lets krb5.conf resolve the "
-            "service realm via hostbased service HTTP@host; setting "
-            "GREENWAVE_KRB5_REALM pins the exact Kerberos service principal "
-            "HTTP/host@REALM."
-        ),
+        description="Optional Kerberos realm override for SPN pinning (default: krb5.conf).",
     )
     greenwave_krb5_service: str = Field(
         default="HTTP",
-        description="Kerberos service class for the target SPN (default HTTP).",
+        description="Kerberos target SPN service class (default HTTP).",
     )
     # mtls mode: client certificate authentication at the TLS layer.
     greenwave_client_cert: str | None = Field(
         default=None,
-        description="Client certificate (PEM) path for the mtls auth mode.",
+        description="Path to the mTLS client certificate (PEM).",
     )
     greenwave_client_key: str | None = Field(
         default=None,
-        description="Client key (PEM) path for the mtls auth mode.",
+        description="Path to the mTLS client private key (PEM).",
     )
     # Optional CA bundle (PEM file or OpenSSL-hashed directory) trusted by
     # WaiverDB and the OIDC token endpoint in EVERY auth mode.
     greenwave_ca_bundle: str | None = Field(
         default=None,
-        description="CA bundle PEM file or OpenSSL-hashed CA directory (c_rehash) for WaiverDB and OIDC token endpoints (optional; falls back to GREENWAVE_VERIFY_SSL).",
+        description="Optional CA PEM file or hashed CA directory for WaiverDB/OIDC.",
     )
     # basic mode: HTTP Basic authentication.
     greenwave_basic_user: str | None = Field(
         default=None,
-        description="Username for the basic auth mode.",
+        description="Username for HTTP Basic auth.",
     )
     greenwave_basic_password: SecretStr | None = Field(
         default=None,
-        description="Password for the basic auth mode.",
+        description="Password for HTTP Basic auth.",
     )
     # sso mode: the requesting user's browser Red Hat SSO session token, with
     # an optional RFC 8693 audience exchange for WaiverDB.
     greenwave_sso_audience: str | None = Field(
         default=None,
-        description=(
-            "Optional target audience for RFC 8693 OIDC token exchange against "
-            "Red Hat SSO for WaiverDB pushes (unset forwards the user's "
-            "refreshed Red Hat SSO access token directly)."
-        ),
+        description="Optional RFC 8693 audience for Red Hat SSO token exchange.",
     )
     greenwave_default_waiver_comment: str = Field(
         default=DEFAULT_GREENWAVE_WAIVER_COMMENT,
-        description=(
-            "Admin-configured WaiverDB waiver comment template always rendered "
-            "on push (any optional waiver_comment is appended on a new line). "
-            "Supports {reviewed_by}, {waived_by}, {report_url}, "
-            "{classification}, {job_name}, and {build_number}."
-        ),
+        description="Waiver comment template ({reviewed_by}, {waived_by}, {report_url}, {classification}, {job_name}, {build_number}).",
     )
     greenwave_verify_ssl: bool = Field(
         default=True,
@@ -1904,25 +1566,16 @@ class Settings(BaseSettings):
     # Web Push (VAPID) configuration (optional, server-only)
     vapid_public_key: str = Field(
         default="",
-        description=(
-            "Web-push signing key (VAPID, public half) handed to the browser "
-            "subscription."
-        ),
+        description="VAPID public signing key for browser push subscriptions.",
     )
     vapid_private_key: str = Field(
         default="",
         repr=False,
-        description=(
-            "Web-push signing key (VAPID, private half); generated with the "
-            "public key when left empty."
-        ),
+        description="VAPID private signing key (auto-generated with public key when empty).",
     )
     vapid_claim_email: str = Field(
         default="",
-        description=(
-            "Web-push contact claim (VAPID). Leave the three VAPID settings "
-            "empty to disable browser push."
-        ),
+        description="Contact email for Web Push (leave all VAPID fields empty to disable).",
     )
 
     # Free AI models: when enabled, every user may run admin-declared free
@@ -1931,73 +1584,39 @@ class Settings(BaseSettings):
     # have the superset)
     enable_free_models: bool = Field(
         default=False,
-        description=(
-            "When enabled, all users may use the admin-declared free "
-            "provider+model pairs with server credentials. Free pairs are "
-            "managed on the Users page (Free AI models) or via "
-            "rootcoz admin models free-list."
-        ),
+        description="Allow all users to run admin-declared free models with server credentials.",
     )
     free_models_max_thinking_level: str = Field(
         default=DEFAULT_THINKING_LEVEL,
-        description=(
-            "Maximum thinking level allowed when users run admin-declared free "
-            "AI models without a full server-provider grant "
-            "(off, minimal, low, medium, high, xhigh, max). Defaults to off to "
-            "prevent unbounded server reasoning token spend."
-        ),
+        description="Max reasoning effort for free-model runs (off to max; default off).",
     )
 
     ambient_auth_providers: str = Field(
         default="google-vertex-claude",
-        description=(
-            "Comma-separated provider IDs that authenticate via ambient "
-            "credentials (ADC, OAuth, CLI login) and never consume per-session "
-            "user API keys. Excluded from the user credential flow regardless "
-            "of sidecar capability reporting; their models remain available "
-            "with server credentials."
-        ),
+        description="Providers using deployment credentials (ADC/OAuth) instead of user API keys.",
     )
 
     active_server_providers: str = Field(
         default="",
-        description=(
-            "Providers whose models run on the server's own credentials. "
-            "Empty means every provider is active. Uncheck a provider to stop "
-            "offering its models on server credentials — users who add their "
-            "own API key can still use those models. Providers that "
-            "authenticate through the deployment (ambient auth) have no "
-            "user-key fallback, so unchecking one hides it from users "
-            "entirely."
-        ),
+        description="Providers enabled for server-credential runs (empty enables all).",
     )
 
     # Auto-review: automatically mark failures as reviewed when they match
     # a previous human-reviewed failure with the same error signature
     enable_auto_review: bool = Field(
         default=True,
-        description=(
-            "When enabled, failures with the same job_name, test_name, and "
-            "error_signature as a previous human-reviewed failure are "
-            "automatically marked as reviewed."
-        ),
+        description="Auto-mark failures as reviewed when they match a prior reviewed failure.",
     )
 
     auto_push_exporters: str = Field(
         default="",
-        description=(
-            "Comma-separated list of exporter plugin names to auto-push to when all "
-            "failures are auto-reviewed (e.g. 'reportportal', 'datadog', 'greenwave'; "
-            "'greenwave' only auto-pushes for jobs with valid waiver metadata and a "
-            "non-'sso' auth mode). Empty string disables auto-push. Only takes effect "
-            "when enable_auto_review is also enabled."
-        ),
+        description="Comma-separated exporters to auto-push after auto-review; empty disables.",
     )
 
     # Metadata rules file path (optional, server-only)
     metadata_rules_file: str = Field(
         default="",
-        description="Path to a YAML/JSON file defining name-based metadata rules for auto-assignment",
+        description="YAML/JSON file with name-based metadata rules for auto-assignment.",
     )
 
     # Admin-defined tag facets (#658): JSON list grouping job tags into named
@@ -2006,10 +1625,7 @@ class Settings(BaseSettings):
     # an empty database.
     tag_facets: str = Field(
         default="[]",
-        description=(
-            "JSON array of admin-defined tag facets grouping existing job tags "
-            "into named filter dropdowns (e.g. Platform, Storage class)"
-        ),
+        description="JSON array grouping job tags into named filter dropdowns.",
     )
 
     @field_validator("tag_facets", mode="before")
@@ -2026,10 +1642,7 @@ class Settings(BaseSettings):
     # Empty = LOG_LEVEL env / library default.
     log_level: str = Field(
         default="",
-        description=(
-            "Logging level for rootcoz loggers (DEBUG, INFO, WARNING, ERROR, "
-            "CRITICAL). Applied at server startup — restart required."
-        ),
+        description="Server log level (DEBUG, INFO, WARNING, ERROR, CRITICAL).",
     )
 
     # Application log file bound and free-space floor (#481). ``0`` means
@@ -2038,29 +1651,17 @@ class Settings(BaseSettings):
     log_max_bytes: int = Field(
         default=0,
         ge=0,
-        description=(
-            "Bytes per application log file before rotation. 0 derives it from "
-            "the filesystem holding the data directory (1% of its capacity, "
-            "never above 104857600)."
-        ),
+        description="Bytes per log file before rotation (0 derives 1% of disk, max 100 MB).",
     )
     log_backup_count: int = Field(
         default=0,
         ge=0,
-        description=(
-            "Rotated log files kept on disk. 0 derives a count (4-20) from the "
-            "data filesystem's size."
-        ),
+        description="Rotated log files kept on disk (0 derives 4–20 from disk size).",
     )
     log_min_free_bytes: int = Field(
         default=0,
         ge=0,
-        description=(
-            "Free bytes below which the application log file stops accepting "
-            "records, on the filesystem holding the data directory. 0 derives "
-            "it (5% of capacity, 33554432-536870912). Console logging is "
-            "unaffected."
-        ),
+        description="Min free bytes before pausing file logging (0 derives 5% of disk).",
     )
 
     # --- Sidecar settings (#347) ---
@@ -2070,62 +1671,39 @@ class Settings(BaseSettings):
     # Restart required — the running processes keep their boot values.
     sidecar_host: str = Field(
         default="",
-        description=(
-            "Bind host for the pi-sidecar server (SIDECAR_HOST). Non-loopback "
-            "values are warned about on save — same trust class as "
-            "trust_proxy_headers. Restart required."
-        ),
+        description="Bind host for the pi-sidecar server (warned if non-loopback).",
     )
     sidecar_port: str = Field(
         default="",
-        description="Port for the pi-sidecar server (SIDECAR_PORT). Restart required.",
+        description="Port for the pi-sidecar server.",
     )
     sidecar_url: str = Field(
         default="",
-        description="Base URL rootcoz uses to reach the sidecar (SIDECAR_URL). Restart required.",
+        description="Base URL RootCoz uses to reach pi-sidecar.",
     )
     pi_sidecar_log_level: str = Field(
         default="",
-        description="Log level for the pi-sidecar server (PI_SIDECAR_LOG_LEVEL). Restart required.",
+        description="Log level for the pi-sidecar process.",
     )
     node_binary: str = Field(
         default="",
-        description=(
-            "Node binary used to launch the pi-sidecar process (NODE_BINARY). "
-            "Restart required. Controls the sidecar process only — nested "
-            "processes spawned inside pi-config follow the sidecar's own "
-            "binary (upstream behavior) and cannot be retargeted separately."
-        ),
+        description="Node binary used to launch the pi-sidecar process.",
     )
     pi_sidecar_transcripts_dir: str = Field(
         default="",
-        description=(
-            "Directory for pi-sidecar session transcripts "
-            "(PI_SIDECAR_TRANSCRIPTS_DIR). Restart required."
-        ),
+        description="Directory storing pi-sidecar session transcripts.",
     )
     pi_sidecar_transcripts_max_age_days: int = Field(
         default=0,
         ge=0,
         le=SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS,
-        description=(
-            "Delete recorded pi-sidecar session transcripts older than this "
-            "many days. 0 disables age-based pruning. Active sessions are "
-            "never deleted. A deployment env value that is not a whole number "
-            "in range is ignored with a warning and reads as 0. Restart required."
-        ),
+        description="Days to keep sidecar transcripts before pruning (0 disables).",
     )
     pi_sidecar_transcripts_max_size_mb: int = Field(
         default=0,
         ge=0,
         le=SIDECAR_TRANSCRIPTS_MAX_SIZE_MB,
-        description=(
-            "Maximum total size in MB for the pi-sidecar transcripts "
-            "directory; oldest files are deleted first when exceeded. "
-            "0 disables size-based pruning. Active sessions are never "
-            "deleted. A deployment env value that is not a whole number "
-            "in range is ignored with a warning and reads as 0. Restart required."
-        ),
+        description="Max transcripts directory size in MB; oldest pruned first (0 disables).",
     )
 
     @field_validator(
@@ -2171,28 +1749,24 @@ class Settings(BaseSettings):
 
     # --- Notifications (#347) ---
     smtp_host: str = Field(
-        default="", description="Hostname of the SMTP server that delivers alert email."
+        default="", description="SMTP server hostname for alert emails."
     )
     smtp_port: int = Field(
         default=587,
         gt=0,
-        description=(
-            "SMTP port. 587 also negotiates STARTTLS; every other port gets plain SMTP."
-        ),
+        description="SMTP port (587 uses STARTTLS; other ports use plain SMTP).",
     )
     smtp_user: str = Field(
-        default="", description="SMTP account username, usually the full email address."
+        default="", description="SMTP username (usually the full email address)."
     )
     smtp_password: SecretStr | None = Field(
         default=None,
-        description=(
-            "Password or app-specific token for the SMTP account above. "
-            "Stored encrypted."
-        ),
+        description="Password or app token for the SMTP account.",
         repr=False,
     )
     smtp_from: str = Field(
-        default="", description="From address for email alerts. Defaults to smtp_user."
+        default="",
+        description="Sender address for alert emails (defaults to SMTP user).",
     )
 
     @field_validator("smtp_port", mode="before")
@@ -2222,13 +1796,12 @@ class Settings(BaseSettings):
 
     slack_webhook_url: SecretStr | None = Field(
         default=None,
-        description=(
-            "Incoming-webhook URL alerts are posted to. Empty disables Slack alerts."
-        ),
+        description="Incoming webhook URL for Slack alerts; empty disables.",
         repr=False,
     )
     alert_email_to: str = Field(
-        default="", description="Recipient of alert email. Empty disables email alerts."
+        default="",
+        description="Recipient for alert emails; empty disables email alerts.",
     )
 
     # --- Built-in health monitor (#464) ---
@@ -2236,49 +1809,37 @@ class Settings(BaseSettings):
     # asked for. Applied at runtime by the monitor's own settings poll.
     enable_health_monitor: bool = Field(
         default=False,
-        description=(
-            "Watch three health conditions in process and alert on their "
-            "transitions. Applied without a restart."
-        ),
+        description="Monitor server health conditions and alert on transitions.",
     )
     health_monitor_interval_seconds: int = Field(
         default=60,
         ge=5,
         le=3600,
-        description=(
-            "How often the health monitor samples. Each tick runs the same probes "
-            "/api/health runs."
-        ),
+        description="Seconds between health-monitor probe checks.",
     )
     health_alert_unhealthy_seconds: int = Field(
         default=300,
         ge=1,
         le=604800,
-        description="How long the server must be unhealthy before Health down fires.",
+        description="Unhealthy duration in seconds before firing Health down.",
     )
     health_alert_error_rate_percent: int = Field(
         default=10,
         ge=1,
         le=100,
-        description=(
-            "Share of 5xx responses in the rolling window that raises the "
-            "error-rate alert."
-        ),
+        description="5xx response percentage threshold for Error rate alerts.",
     )
     health_alert_error_rate_seconds: int = Field(
         default=600,
         ge=1,
         le=604800,
-        description="How long the 5xx share must stay above the threshold before Error rate fires.",
+        description="Seconds above the 5xx threshold before firing Error rate.",
     )
     health_alert_stuck_analysis_seconds: int = Field(
         default=7200,
         ge=1,
         le=604800,
-        description=(
-            "How long a running analysis may run before Analysis stuck fires. "
-            "The age is the duration: no hold is added on top of it."
-        ),
+        description="Running analysis age in seconds before firing Analysis stuck.",
     )
 
     # --- Scheduled DB backups (#817) ---
@@ -2287,83 +1848,57 @@ class Settings(BaseSettings):
     # and surfaced automatically in Server Settings via settings_registry.
     db_backup_schedule_enabled: bool = Field(
         default=False,
-        description=(
-            "Enable automated scheduled SQLite database backups. Applied at "
-            "runtime without a restart."
-        ),
+        description="Enable automated scheduled SQLite database backups.",
     )
     db_backup_destination: str = Field(
         default="local",
-        description=(
-            "Destination plugin for scheduled and manual stored backups (e.g. 'local')."
-        ),
+        description="Storage plugin for scheduled and manual backups (e.g. local).",
     )
     db_backup_schedule_mode: str = Field(
         default="daily",
-        description=(
-            "Structured backup cadence: 'minutes', 'hourly', 'daily', or 'weekly' (UTC)."
-        ),
+        description="Backup cadence: minutes, hourly, daily, or weekly (UTC).",
     )
     db_backup_interval_minutes: int = Field(
         default=30,
         ge=1,
         le=59,
-        description=(
-            "Minutes between scheduled backups when schedule mode is 'minutes' (1-59)."
-        ),
+        description="Minutes between backups in minutes mode (1–59).",
     )
     db_backup_interval_hours: int = Field(
         default=6,
         ge=1,
         le=168,
-        description=(
-            "Hours between scheduled backups when schedule mode is 'hourly' (1-168)."
-        ),
+        description="Hours between backups in hourly mode (1–168).",
     )
     db_backup_interval_days: int = Field(
         default=1,
         ge=1,
         le=30,
-        description=(
-            "Days between scheduled backups when schedule mode is 'daily' (1-30)."
-        ),
+        description="Days between backups in daily mode (1–30).",
     )
     db_backup_schedule_weekday: str = Field(
         default="sun",
-        description=(
-            "UTC weekday for 'weekly' backups (mon, tue, wed, thu, fri, sat, sun)."
-        ),
+        description="UTC weekday for weekly backups (mon–sun).",
     )
     db_backup_schedule_time: str = Field(
         default="02:00",
-        description=(
-            "UTC time of day (HH:MM, 24-hour) for 'daily' and 'weekly' backups."
-        ),
+        description="24-hour UTC time (HH:MM) for daily and weekly backups.",
     )
     db_backup_retention_count: int = Field(
         default=7,
         ge=1,
         le=365,
-        description=(
-            "Number of newest verified backups to retain at the destination (1-365). "
-            "Older backups are pruned only after a new backup succeeds."
-        ),
+        description="Verified backups to keep (1–365); older ones pruned after success.",
     )
     db_backup_io_timeout_seconds: int = Field(
         default=60,
         ge=5,
         le=3600,
-        description=(
-            "Hard timeout in seconds for destination I/O operations (5-3600) so "
-            "slow or wedged mounts cannot hang the server."
-        ),
+        description="Hard timeout in seconds for backup destination I/O (5–3600).",
     )
     db_backup_dir: str = Field(
         default="",
-        description=(
-            "Absolute target directory for the 'local' backup destination "
-            "(local PVC, NFS mount, Docker volume, or host bind mount)."
-        ),
+        description="Absolute target directory for local database backups.",
     )
 
     @field_validator("db_backup_destination", mode="before")
@@ -2411,7 +1946,7 @@ class Settings(BaseSettings):
         default=720,
         ge=1,
         le=87600,
-        description="Login session lifetime in hours (SESSION_TTL_HOURS).",
+        description="Login session lifetime in hours.",
     )
 
     @field_validator("session_ttl_hours", mode="before")
@@ -2439,10 +1974,7 @@ class Settings(BaseSettings):
     # this is true AND the threshold below is > 0.
     login_lockout_enabled: bool = Field(
         default=True,
-        description=(
-            "Lock an account after too many consecutive failed logins. "
-            "Off means no counting and no lock, whatever the threshold."
-        ),
+        description="Lock accounts after repeated consecutive failed logins.",
     )
 
     # Consecutive failed logins before the account is locked (#379 §I.1).
@@ -2452,12 +1984,7 @@ class Settings(BaseSettings):
     login_lockout_threshold: int = Field(
         default=5,
         ge=0,
-        description=(
-            "Lock an account after this many consecutive failed logins. "
-            "0 also disables lockout. A locked account can only be "
-            "unlocked by an admin — there is no automatic expiry. A lock "
-            "blocks new logins; existing sessions and API keys keep working."
-        ),
+        description="Consecutive failed logins before admin-only lockout (0 disables).",
     )
 
     # How long the audit trail is kept. 0 = keep every event forever.
@@ -2465,23 +1992,14 @@ class Settings(BaseSettings):
         default=90,
         ge=0,
         le=36500,
-        description=(
-            "How many days of audit events to keep on this server. "
-            "0 keeps them forever. Older events are deleted at most once "
-            "a day."
-        ),
+        description="Days to keep audit events before daily pruning (0 keeps forever).",
     )
 
     # Size ceiling for the audit trail. 0 = no row cap.
     audit_max_rows: int = Field(
         default=0,
         ge=0,
-        description=(
-            "Maximum number of audit events to keep on this server. "
-            "0 keeps every row. When set, the oldest rows beyond the cap "
-            "are deleted at most once a day, together with retention "
-            "pruning."
-        ),
+        description="Max audit rows kept; oldest pruned daily (0 = no limit).",
     )
 
     # Retention for stored analysis results (#455). Both 0 = keep every job, so
@@ -2490,24 +2008,13 @@ class Settings(BaseSettings):
         default=0,
         ge=0,
         le=RESULTS_RETENTION_DAYS_MAX,
-        description=(
-            "Delete analysed jobs older than this many days — the result payload, "
-            "its test entries, its discussion and its failure history. 0 keeps them "
-            "forever. A job still being analysed is never deleted. Runs at most once "
-            "a day; a pass that failed retries on the next hourly check."
-        ),
+        description="Days to keep analyzed jobs before daily pruning (0 keeps forever).",
     )
     results_max_rows: int = Field(
         default=0,
         ge=0,
         le=SQLITE_INT_MAX,  # must fit a bound SQLite INTEGER
-        description=(
-            "Keep at most this many analysed jobs, deleting the oldest first. 0 keeps "
-            "every job. The two limits are alternatives, not a floor: a job older than "
-            "results_retention_days is deleted even when it is inside this cap. A job "
-            "still being analysed is never deleted. Runs at most once a day, with "
-            "retention; a pass that failed retries on the next hourly check."
-        ),
+        description="Max analyzed jobs kept; oldest pruned daily (0 = no limit).",
     )
 
     # Volume guard for failed/blocked logins (#379). A brute-force run would
@@ -2515,36 +2022,17 @@ class Settings(BaseSettings):
     audit_auth_failure_max_per_minute: int = Field(
         default=20,
         ge=0,
-        description=(
-            "How many rows from the unauthenticated, per-request audit "
-            "actions (failed or blocked logins, SSO refusals, an anonymous "
-            "device-flow start, a refused proxy provisioning) may be recorded "
-            "per minute — "
-            "per username N, N×10 server-wide, plus at most "
-            "N rescued rows per window for attempts against existing accounts. "
-            "Cycling names does not reset the budget, no flood of junk "
-            "usernames can starve the target's rows, and the total per window "
-            "never exceeds N×11 rows however many accounts exist. Attempts "
-            "beyond the limit are still logged and counted in health, but not "
-            "stored as rows. 0 disables the limit."
-        ),
+        description="Max auth audit rows per minute per user (10x server-wide; 0 = no limit).",
     )
 
     # Admin approval for new user registrations
     require_approval: bool = Field(
         default=True,
-        description=(
-            "When True, new user registrations require admin approval. "
-            "Users are created with 'pending' status and cannot access "
-            "protected endpoints until approved."
-        ),
+        description="Hold new user registrations in pending status until an admin approves them.",
     )
     admin_wait_approve_msg: str = Field(
         default="",
-        description=(
-            "Custom message appended to admin approval notices. "
-            "Used to tell users how to get approved (e.g., 'Contact @admin in Slack')."
-        ),
+        description="Custom note appended to pending-approval notices (e.g. contact info).",
     )
 
     @model_validator(mode="after")

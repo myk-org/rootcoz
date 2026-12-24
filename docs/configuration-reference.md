@@ -59,7 +59,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Fields marked `after login: yes (restart)` are settable in Server Settings but only take effect after a server restart. `DB_PATH` and `DEBUG` remain env-only (`PUT /api/admin/settings` rejects them — they are process bootstrap with no Settings field). `ADMIN_KEY` is env-only too: it has a Settings field for read-only display, but every write path (`PUT`, persist, reset) rejects it — it is a server-only bootstrap secret, never settable at runtime.
 
-3. **Jenkins settings (CI Sources tab, Jenkins section).**
+3. **Jenkins settings (CI Sources tab, Jenkins sub-tab).**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -161,7 +161,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
 7. **Report Portal category.**
 
-   The three exporter categories — `Report Portal`, `Datadog` and `Greenwave` — are one Server Settings tab, `Results exporters`, holding them as three collapsible sections collapsed by default and in alphabetical order (`Datadog`, `Greenwave`, `Report Portal`). Each section carries its own `Test connection` button.
+   The three exporter categories — `Report Portal`, `Datadog` and `Greenwave` — are one Server Settings tab, `Results exporters`, holding them as three horizontal sub-tabs in alphabetical order (`Datadog`, `Greenwave`, `Report Portal`). Each sub-tab carries its own `Test connection` button below the sub-tab bar.
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -221,7 +221,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `GREENWAVE_DEFAULT_WAIVER_COMMENT` | built-in template (see below) | string | no | no | yes |
    | `GREENWAVE_VERIFY_SSL` | `true` | boolean | no | no | yes |
 
-   The Greenwave exporter is **WaiverDB-only**: it submits waivers to `POST <GREENWAVE_URL>/api/v1.0/waivers/` to lift failed gating testcases (CI owns ResultsDB results). Every Greenwave setting is editable at runtime through Server Settings — none are server-only or restart-required. The Greenwave section of `Results exporters` holds 19 settings — 18 env-backed settings plus the DB-only `greenwave_auth_mode`, which has no environment variable. `GREENWAVE_SSO_AUDIENCE` is visible and editable only while `sso` is the selected auth mode, and each auth mode exposes only its own credential fields.
+   The Greenwave exporter is **WaiverDB-only**: it submits waivers to `POST <GREENWAVE_URL>/api/v1.0/waivers/` to lift failed gating testcases (CI owns ResultsDB results). Every Greenwave setting is editable at runtime through Server Settings — none are server-only or restart-required. The Greenwave sub-tab of `Results exporters` holds 19 settings — 18 env-backed settings plus the DB-only `greenwave_auth_mode`, which has no environment variable. `GREENWAVE_SSO_AUDIENCE` is visible and editable only while `sso` is the selected auth mode, and each auth mode exposes only its own credential fields.
 
    **Enable Greenwave first.** `ENABLE_GREENWAVE` is a plain boolean, default `false`: the exporter is off until it is explicitly set to `true`, and it must be turned on together with `GREENWAVE_URL` and a selected auth method whose required fields are configured. `ENABLE_GREENWAVE=true` never bypasses a missing prerequisite — when the selected method's fields, the URL scheme, or the token shape are still bad, the server logs a warning and the exporter stays off (a push or test-connection is refused with the reason, and the exporter is reported as not enabled).
 
@@ -288,7 +288,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    The audit trail also records the events an operator needs to explain a job or an account after the fact, each as its own id: `analysis.rerun` (target `job`, details `provider`, `model`, `trigger`, and `previous_classification` when the job already had a classified failure), `auth.logout`, `comment.delete` (target `comment`, details `job_id`), and `user.tracker_token_set` / `user.tracker_token_delete` (details name the tracker — `jira` or `github` — never the token). Comment edits are not audited because no comment-edit endpoint exists, and there is no session-revocation endpoint to audit: sessions end by logging out, rotating a key, or deleting the account, and each of those is recorded.
 
-11. **Prow settings (CI Sources tab, Prow section).**
+11. **Prow settings (CI Sources tab, Prow sub-tab).**
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |

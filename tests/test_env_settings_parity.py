@@ -1292,13 +1292,13 @@ def test_feedback_repo_url_blank_coercion_and_userinfo_strip(client, monkeypatch
 # --- Server Settings reorganisation (#585) ---------------------------------
 
 
-def test_results_exporters_tab_holds_three_ordered_collapsible_sections():
+def test_results_exporters_tab_holds_three_ordered_sub_tabs():
     """One "Results exporters" tab, three exporter sections (#183).
 
     The tab sits right after "GitHub issues" (the other push target) and its
     sections are alphabetical so the page order is predictable: Datadog,
-    Greenwave, Report Portal. Every exporter row is collapsible section
-    content, never an SSO provider section.
+    Greenwave, Report Portal. Every exporter row is sub-tab content, never an
+    SSO provider section.
     """
     expected_sections = [
         ("datadog", "Datadog", 10),

@@ -113,7 +113,7 @@ const FIXTURE_CATEGORY_ORDER = [
   'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
 ]
 
-// The consolidated Results exporters tab: one collapsible section per exporter,
+// The consolidated Results exporters tab: one sub-tab section per exporter,
 // shipped alphabetically. The frontend never enumerates them — the server sends
 // the `section` metadata the fixture mirrors here.
 const EXPORTERS_CATEGORY = 'Results exporters'
@@ -302,11 +302,45 @@ const section = (id: string) => document.querySelector(`[data-setting-section="$
 const shown = (key: string) => row(key) !== null
 const waitForRow = (key: string) => waitFor(() => expect(shown(key)).toBe(true))
 const waitForSection = (id: string) => waitFor(() => expect(section(id)).not.toBeNull())
-async function expandSection(id: string, label: string) {
+const firePageshow = (persisted: boolean) => {
+  const event = new Event('pageshow')
+  Object.defineProperty(event, 'persisted', { value: persisted })
+  fireEvent(window, event)
+}
+
+/** Open the deep-linked Jenkins sub-tab's JENKINS_URL editor with a draft value. */
+async function openJenkinsEditor(value: string) {
+  const rendered = renderRouted('/admin/settings?tab=CI+Sources&subtab=jenkins')
+  await waitForSection('jenkins')
+
+  fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_URL' }))
+  fireEvent.change(screen.getByLabelText('Edit JENKINS_URL'), {
+    target: { value },
+  })
+  return rendered
+}
+
+/** Open the deep-linked Prow editor with a draft value, then switch to Jira. */
+async function openProwEditor(value: string) {
+  const rendered = renderRouted('/admin/settings?tab=Prow')
+  await waitForSection('prow')
+
+  fireEvent.click(screen.getByRole('button', { name: 'Edit PROW_URL' }))
+  fireEvent.change(screen.getByLabelText('Edit PROW_URL'), {
+    target: { value },
+  })
+  expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+  await waitForRow('jira_project_key')
+  return rendered
+}
+
+async function selectSubtab(id: string, label: string) {
+  const tab = await screen.findByRole('tab', { name: new RegExp(`^${label}\\b`, 'i') })
+  if (tab.getAttribute('aria-selected') !== 'true') fireEvent.click(tab)
   await waitForSection(id)
-  const btn = within(section(id)!).getByRole('button', { name: new RegExp(`^${label}\\b`, 'i') })
-  if (btn.getAttribute('aria-expanded') !== 'true') fireEvent.click(btn)
-  return btn
+  return tab
 }
 
 // jsdom has no layout, so scrolling a row into view is a no-op that must still
@@ -580,7 +614,7 @@ describe('ServerSettingsPage tabs, search & URL state', () => {
 
     // Clicking another tab before HIGHLIGHT_MS expires must NOT yank the admin back
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForSection('prow')
+    await waitForSection('jenkins')
     expect(shown('admin_key')).toBe(false)
   })
 
@@ -615,43 +649,351 @@ describe('ServerSettingsPage tabs, search & URL state', () => {
   })
 
   it.each([
-    { label: '?tab=Jenkins', entry: '/admin/settings?tab=Jenkins', stored: null, openSection: 'jenkins', openLabel: 'Jenkins', openKey: 'jenkins_url', closedSection: 'prow', closedKey: 'prow_url' },
-    { label: '?tab=Prow', entry: '/admin/settings?tab=Prow', stored: null, openSection: 'prow', openLabel: 'Prow', openKey: 'prow_url', closedSection: 'jenkins', closedKey: 'jenkins_url' },
-    { label: 'localStorage=Jenkins', entry: '/admin/settings', stored: 'Jenkins', openSection: 'jenkins', openLabel: 'Jenkins', openKey: 'jenkins_url', closedSection: 'prow', closedKey: 'prow_url' },
-    { label: 'localStorage=Prow', entry: '/admin/settings', stored: 'Prow', openSection: 'prow', openLabel: 'Prow', openKey: 'prow_url', closedSection: 'jenkins', closedKey: 'jenkins_url' },
-  ])('resolves legacy $label to CI Sources, auto-expands only $openSection, and stays manually collapsible', async ({ entry, stored, openSection, openLabel, openKey, closedSection, closedKey }) => {
+    { label: '?tab=Jenkins', entry: '/admin/settings?tab=Jenkins', stored: null, openSection: 'jenkins', openLabel: 'Jenkins', openKey: 'jenkins_url', otherSection: 'prow', otherLabel: 'Prow', otherKey: 'prow_url' },
+    { label: '?tab=Prow', entry: '/admin/settings?tab=Prow', stored: null, openSection: 'prow', openLabel: 'Prow', openKey: 'prow_url', otherSection: 'jenkins', otherLabel: 'Jenkins', otherKey: 'jenkins_url' },
+    { label: 'localStorage=Jenkins', entry: '/admin/settings', stored: 'Jenkins', openSection: 'jenkins', openLabel: 'Jenkins', openKey: 'jenkins_url', otherSection: 'prow', otherLabel: 'Prow', otherKey: 'prow_url' },
+    { label: 'localStorage=Prow', entry: '/admin/settings', stored: 'Prow', openSection: 'prow', openLabel: 'Prow', openKey: 'prow_url', otherSection: 'jenkins', otherLabel: 'Jenkins', otherKey: 'jenkins_url' },
+  ])('resolves legacy $label to CI Sources and selects only the $openSection sub-tab', async ({ entry, stored, openSection, openLabel, openKey, otherSection, otherLabel, otherKey }) => {
     if (stored) localStorage.setItem('rootcoz_settings_tab', stored)
     renderRouted(entry)
     await waitForRow(openKey)
 
     expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
-    const openBtn = within(section(openSection)!).getByRole('button', { name: new RegExp(`^${openLabel}\\b`, 'i') })
-    expect(openBtn).toHaveAttribute('aria-expanded', 'true')
-    expect(shown(closedKey)).toBe(false)
-    expect(within(section(closedSection)!).getByRole('button', { name: /^(Jenkins|Prow)\b/i })).toHaveAttribute('aria-expanded', 'false')
+    const openTab = screen.getByRole('tab', { name: new RegExp(`^${openLabel}\\b`, 'i') })
+    const otherTab = screen.getByRole('tab', { name: new RegExp(`^${otherLabel}\\b`, 'i') })
+    expect(openTab).toHaveAttribute('aria-selected', 'true')
+    expect(otherTab).toHaveAttribute('aria-selected', 'false')
+    expect(section(openSection)).not.toBeNull()
+    expect(shown(otherKey)).toBe(false)
 
-    // User can still collapse the auto-expanded section manually
-    fireEvent.click(openBtn)
-    expect(openBtn).toHaveAttribute('aria-expanded', 'false')
+    // User can freely switch to the sibling sub-tab afterwards
+    fireEvent.click(otherTab)
+    await waitForRow(otherKey)
+    expect(otherTab).toHaveAttribute('aria-selected', 'true')
+    expect(section(otherSection)).not.toBeNull()
     expect(shown(openKey)).toBe(false)
   })
 
   it.each([
-    { key: 'jenkins_url', openSection: 'jenkins', openLabel: 'Jenkins', closedKey: 'prow_url' },
-    { key: 'prow_url', openSection: 'prow', openLabel: 'Prow', closedKey: 'jenkins_url' },
-  ])('?highlight=$key activates CI Sources, auto-expands only $openSection, and allows collapsing during the highlight window', async ({ key, openSection, openLabel, closedKey }) => {
+    { entry: '/admin/settings?tab=Prow&subtab=jenkins', openSection: 'prow', openLabel: 'Prow', openKey: 'prow_url', otherKey: 'jenkins_url' },
+    { entry: '/admin/settings?tab=Jenkins&subtab=prow', openSection: 'jenkins', openLabel: 'Jenkins', openKey: 'jenkins_url', otherKey: 'prow_url' },
+  ])('prefers the explicit legacy alias in $entry over its conflicting ?subtab=', async ({ entry, openSection, openLabel, openKey, otherKey }) => {
+    renderRouted(entry)
+    await waitForRow(openKey)
+
+    expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
+    expect(screen.getByRole('tab', { name: new RegExp(`^${openLabel}\\b`, 'i') })).toHaveAttribute('aria-selected', 'true')
+    expect(section(openSection)).not.toBeNull()
+    expect(shown(otherKey)).toBe(false)
+  })
+
+  it.each([
+    { key: 'jenkins_url', openSection: 'jenkins', openLabel: 'Jenkins', otherLabel: 'Prow', otherKey: 'prow_url' },
+    { key: 'prow_url', openSection: 'prow', openLabel: 'Prow', otherLabel: 'Jenkins', otherKey: 'jenkins_url' },
+  ])('?highlight=$key activates CI Sources and selects the $openSection sub-tab without overriding manual sub-tab switches', async ({ key, openSection, openLabel, otherLabel, otherKey }) => {
     renderRouted(`/admin/settings?highlight=${key}`)
     await waitForRow(key)
 
     expect(screen.getByRole('tab', { name: 'CI Sources' })).toHaveAttribute('data-state', 'active')
+    expect(screen.getByRole('tab', { name: new RegExp(`^${openLabel}\\b`, 'i') })).toHaveAttribute('aria-selected', 'true')
+    expect(section(openSection)).not.toBeNull()
     expect(shown(key)).toBe(true)
-    expect(shown(closedKey)).toBe(false)
+    expect(shown(otherKey)).toBe(false)
 
-    // Clicking the header while the highlight is still active collapses it and stays collapsed
-    const toggle = within(section(openSection)!).getByRole('button', { name: new RegExp(`^${openLabel}\\b`, 'i') })
-    fireEvent.click(toggle)
-    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    // Switching sub-tabs manually while the highlight is still active sticks
+    const otherTab = screen.getByRole('tab', { name: new RegExp(`^${otherLabel}\\b`, 'i') })
+    fireEvent.click(otherTab)
+    await waitForRow(otherKey)
+    expect(otherTab).toHaveAttribute('aria-selected', 'true')
     expect(shown(key)).toBe(false)
+  })
+
+  it('persists non-default ?subtab= in URL, omits default sub-tab, falls back on invalid ?subtab=, and remembers last sub-tab per category', async () => {
+    const { router } = renderRouted('/admin/settings?tab=CI+Sources&subtab=bogus')
+    await waitForRow('jenkins_url')
+    // Invalid ?subtab= falls back safely to the first sub-tab
+    expect(screen.getByRole('tab', { name: /^Jenkins\b/ })).toHaveAttribute('aria-selected', 'true')
+
+    // Selecting non-default sub-tab writes ?subtab=prow
+    fireEvent.click(screen.getByRole('tab', { name: /^Prow\b/ }))
+    await waitForRow('prow_url')
+    expect(router.state.location.search).toBe('?tab=CI+Sources&subtab=prow')
+
+    // Switching to another primary tab clears ?subtab= for flat/default tabs
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    await waitForRow('jira_project_key')
+    expect(router.state.location.search).toBe('?tab=Jira')
+
+    // Returning to CI Sources restores the remembered Prow sub-tab in URL and UI
+    fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
+    await waitForRow('prow_url')
+    expect(router.state.location.search).toBe('?tab=CI+Sources&subtab=prow')
+    expect(screen.getByRole('tab', { name: /^Prow\b/ })).toHaveAttribute('aria-selected', 'true')
+
+    // Selecting the default (first) sub-tab omits ?subtab= from URL
+    fireEvent.click(screen.getByRole('tab', { name: /^Jenkins\b/ }))
+    await waitForRow('jenkins_url')
+    expect(router.state.location.search).toBe('?tab=CI+Sources')
+  })
+
+  it('restores default sub-tab on browser Back even while lastSubtabByCategory remembers another, lets explicit ?tab=Prow win over remembered sub-tab, and ignores Object.prototype keys', async () => {
+    const { router } = renderRouted('/admin/settings?tab=CI+Sources')
+    await waitForRow('jenkins_url')
+
+    // Push ?tab=CI+Sources&subtab=prow onto router history and record prow in lastSubtabByCategory
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=CI+Sources&subtab=prow')
+    })
+    await waitForRow('prow_url')
+    fireEvent.click(screen.getByRole('tab', { name: /^Prow\b/ }))
+    expect(router.state.location.search).toBe('?tab=CI+Sources&subtab=prow')
+
+    // Browser Back to ?tab=CI+Sources restores default sub-tab (jenkins) even though
+    // lastSubtabByCategory still remembers prow.
+    await act(async () => {
+      await router.navigate(-1)
+    })
+    await waitForRow('jenkins_url')
+    expect(router.state.location.search).toBe('?tab=CI+Sources')
+    expect(screen.getByRole('tab', { name: /^Jenkins\b/ })).toHaveAttribute('aria-selected', 'true')
+    expect(shown('prow_url')).toBe(false)
+
+    // Explicit legacy ?tab=Prow deep link wins over remembered jenkins sub-tab.
+    fireEvent.click(screen.getByRole('tab', { name: /^Prow\b/ }))
+    await waitForRow('prow_url')
+    fireEvent.click(screen.getByRole('tab', { name: /^Jenkins\b/ }))
+    await waitForRow('jenkins_url')
+
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=Prow')
+    })
+    await waitForRow('prow_url')
+    expect(screen.getByRole('tab', { name: /^Prow\b/ })).toHaveAttribute('aria-selected', 'true')
+    expect(shown('jenkins_url')).toBe(false)
+
+    // Object.prototype keys like toString must never resolve as a legacy alias.
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=toString')
+    })
+    await waitForRow('public_base_url')
+    expect(screen.getByRole('tab', { name: 'Server' })).toHaveAttribute('data-state', 'active')
+  })
+
+  it('cancels a hidden editor when the sub-tab changes via URL/history, not just clicks', async () => {
+    const { router } = await openJenkinsEditor('https://stale.example.com')
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeDisabled()
+
+    // Direct URL navigation bypasses handleSubtabChange.
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=CI+Sources&subtab=prow')
+    })
+    await waitForSection('prow')
+
+    // Browser Back must not restore the unmounted editor's stale draft.
+    await act(async () => {
+      await router.navigate(-1)
+    })
+    await waitForSection('jenkins')
+    expect(screen.queryByDisplayValue('https://stale.example.com')).toBeNull()
+    expect(within(row('jenkins_url')!).getByRole('button', { name: 'Edit JENKINS_URL' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
+  })
+
+  it('cancels an open editor when a persisted pageshow restores the page from bfcache', async () => {
+    await openJenkinsEditor('https://stale.example.com')
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeDisabled()
+
+    // Browser Back can restore the full React tree from bfcache without
+    // re-running effects, so simulate the persisted pageshow event directly.
+    firePageshow(true)
+
+    expect(screen.queryByDisplayValue('https://stale.example.com')).toBeNull()
+    expect(within(row('jenkins_url')!).getByRole('button', { name: 'Edit JENKINS_URL' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
+  })
+
+  it('keeps an open editor and its draft when a non-persisted pageshow fires', async () => {
+    await openJenkinsEditor('https://draft.example.com')
+
+    // A normal load/reload fires pageshow with persisted=false; the bfcache
+    // cancellation must not touch the editor in that case.
+    firePageshow(false)
+
+    expect(screen.getByDisplayValue('https://draft.example.com')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeDisabled()
+  })
+
+  it('keeps an editor whose save is in flight when a persisted pageshow fires', async () => {
+    let resolveSave!: (value: unknown) => void
+    put.mockReturnValueOnce(new Promise((resolve) => { resolveSave = resolve }) as never)
+    await openJenkinsEditor('https://inflight.example.com')
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByRole('button', { name: /saving/i })).toBeDisabled()
+
+    firePageshow(true)
+
+    // The save owns the editor until it settles.
+    expect(screen.getByDisplayValue('https://inflight.example.com')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /saving/i })).toBeDisabled()
+
+    resolveSave({})
+    await waitFor(() => expect(screen.queryByRole('button', { name: /saving/i })).toBeNull())
+  })
+
+  it('keeps a failed-save editor and its error when a persisted pageshow fires', async () => {
+    put.mockRejectedValueOnce(new Error('write rejected') as never)
+    await openJenkinsEditor('https://failed.example.com')
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    const jenkinsRow = row('jenkins_url')!
+    await waitFor(() => expect(within(jenkinsRow).getByRole('alert')).toHaveTextContent('Failed to save'))
+
+    firePageshow(true)
+
+    // CANCEL_EDIT would clear saveError/saveErrorKey and hide the feedback.
+    expect(screen.getByDisplayValue('https://failed.example.com')).toBeInTheDocument()
+    expect(within(jenkinsRow).getByRole('alert')).toHaveTextContent('Failed to save')
+  })
+
+  it('does not cancel a deep-linked non-default sub-tab editor when switching primary tabs', async () => {
+    // Switching primary tabs must not resolve CI Sources' hidden sub-tab and
+    // cancel the deep-linked Prow editor.
+    const { router } = await openProwEditor('https://draft.example.com')
+
+    // Returning to the deep link shows the editor and draft still intact.
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=Prow')
+    })
+    await waitForSection('prow')
+    expect(screen.getByDisplayValue('https://draft.example.com')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
+  })
+
+  it('keeps a deep-linked cross-tab editor and its draft when a persisted pageshow fires', async () => {
+    const { router } = await openProwEditor('https://draft.example.com')
+
+    // The Prow editor lives on a hidden primary tab, which the URL/history
+    // effect deliberately preserves; a bfcache restore must not cancel it.
+    firePageshow(true)
+
+    await act(async () => {
+      await router.navigate('/admin/settings?tab=Prow')
+    })
+    await waitForSection('prow')
+    expect(screen.getByDisplayValue('https://draft.example.com')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
+  })
+
+  it('keeps an editor and its draft in search results when a persisted pageshow fires', async () => {
+    await openJenkinsEditor('https://draft.example.com')
+
+    const search = screen.getByLabelText('Search settings')
+    fireEvent.change(search, { target: { value: 'jenkins_url' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+    expect(screen.getByDisplayValue('https://draft.example.com')).toBeInTheDocument()
+
+    // Search results are flat, so no hidden sub-tab can justify cancelling.
+    firePageshow(true)
+
+    expect(screen.getByDisplayValue('https://draft.example.com')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument()
+  })
+
+  it('keeps a failed boolean-toggle save error when a persisted pageshow fires with no editor open', async () => {
+    get.mockResolvedValue([
+      mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
+      mk('db_backup_schedule_enabled', 'Server', 'false', { type: 'boolean' }),
+    ] as never)
+    const switchErr = new ApiError(0, '', null)
+    switchErr.status = 400
+    switchErr.body = { detail: 'db_backup_dir must be set first' }
+    put.mockRejectedValueOnce(switchErr as never)
+
+    renderPage()
+    await waitForRow('public_base_url')
+
+    fireEvent.click(screen.getByRole('switch', { name: 'Toggle DB_BACKUP_SCHEDULE_ENABLED' }))
+    const topAlert = await screen.findByRole('alert')
+    expect(topAlert).toHaveTextContent('db_backup_dir must be set first')
+
+    // No editor is open, so CANCEL_EDIT must not clear the toggle's feedback.
+    firePageshow(true)
+
+    expect(screen.getByRole('alert')).toHaveTextContent('db_backup_dir must be set first')
+    expect(screen.getByRole('button', { name: 'Dismiss error' })).toBeInTheDocument()
+  })
+
+  it('keeps an open editor and a different setting\'s failed toggle error when a persisted pageshow fires', async () => {
+    get.mockResolvedValue([
+      mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
+      mk('db_backup_schedule_enabled', 'Server', 'false', { type: 'boolean' }),
+      mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', {
+        section: 'jenkins', section_label: 'Jenkins', section_collapsible: true,
+      }),
+    ] as never)
+    const switchErr = new ApiError(0, '', null)
+    switchErr.status = 400
+    switchErr.body = { detail: 'db_backup_dir must be set first' }
+    put.mockRejectedValueOnce(switchErr as never)
+
+    await openJenkinsEditor('https://draft.example.com')
+
+    fireEvent.click(screen.getByRole('tab', { name: /^Server\b/ }))
+    await waitForRow('db_backup_schedule_enabled')
+    fireEvent.click(screen.getByRole('switch', { name: 'Toggle DB_BACKUP_SCHEDULE_ENABLED' }))
+    const topAlert = await screen.findByRole('alert')
+    expect(topAlert).toHaveTextContent('db_backup_dir must be set first')
+
+    // Return to the editor's tab before the restore.
+    fireEvent.click(screen.getByRole('tab', { name: /^CI Sources\b/ }))
+    await waitForSection('jenkins')
+    expect(screen.getByDisplayValue('https://draft.example.com')).toBeInTheDocument()
+
+    firePageshow(true)
+
+    expect(screen.getByDisplayValue('https://draft.example.com')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('db_backup_dir must be set first')
+    expect(screen.getByRole('button', { name: 'Dismiss error' })).toBeInTheDocument()
+  })
+
+  it('keeps a different setting\'s failed toggle error when a sub-tab click cancels the hidden editor', async () => {
+    get.mockResolvedValue([
+      mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
+      mk('db_backup_schedule_enabled', 'Server', 'false', { type: 'boolean' }),
+      mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', {
+        section: 'jenkins', section_label: 'Jenkins', section_collapsible: true,
+      }),
+      mk('prow_url', 'CI Sources', 'https://prow.example.com', {
+        section: 'prow', section_label: 'Prow', section_collapsible: true,
+      }),
+    ] as never)
+    const switchErr = new ApiError(0, '', null)
+    switchErr.status = 400
+    switchErr.body = { detail: 'db_backup_dir must be set first' }
+    put.mockRejectedValueOnce(switchErr as never)
+
+    await openJenkinsEditor('https://draft.example.com')
+
+    fireEvent.click(screen.getByRole('tab', { name: /^Server\b/ }))
+    await waitForRow('db_backup_schedule_enabled')
+    fireEvent.click(screen.getByRole('switch', { name: 'Toggle DB_BACKUP_SCHEDULE_ENABLED' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('db_backup_dir must be set first')
+
+    fireEvent.click(screen.getByRole('tab', { name: /^CI Sources\b/ }))
+    await waitForSection('jenkins')
+    fireEvent.click(screen.getByRole('tab', { name: /^Prow\b/ }))
+    await waitForSection('prow')
+
+    expect(screen.getByRole('alert')).toHaveTextContent('db_backup_dir must be set first')
+    expect(screen.getByRole('button', { name: 'Dismiss error' })).toBeInTheDocument()
+
+    // The sub-tab click cancelled the hidden Jenkins editor, not the toggle error.
+    fireEvent.click(screen.getByRole('tab', { name: /^Jenkins\b/ }))
+    await waitForSection('jenkins')
+    expect(screen.queryByDisplayValue('https://draft.example.com')).toBeNull()
+    expect(within(row('jenkins_url')!).getByRole('button', { name: 'Edit JENKINS_URL' })).toBeInTheDocument()
   })
 })
 
@@ -681,16 +1023,17 @@ describe('ServerSettingsPage test connection buttons', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForSection('jenkins')
-    // Uniquely addressable by accessible name without scoping to a section container
+    // Uniquely addressable by accessible name inside each sub-tab panel
     const jenkinsBtn = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
-    const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
     expect(jenkinsBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
-    expect(prowBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
     expect(section('jenkins')!).toContainElement(jenkinsBtn)
+    await selectSubtab('prow', 'Prow')
+    const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
+    expect(prowBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
     expect(section('prow')!).toContainElement(prowBtn)
 
-    // The three exporters each own a test button inside their (collapsed)
-    // section header, and each calls its own integration.
+    // The three exporters each own a test button inside their sub-tab panel,
+    // and each calls its own integration.
     fireEvent.click(screen.getByRole('tab', { name: 'Results exporters' }))
     await waitForSection('datadog')
     for (const [integration, secId, label] of [
@@ -698,6 +1041,7 @@ describe('ServerSettingsPage test connection buttons', () => {
       ['greenwave', 'greenwave', 'Greenwave'],
       ['reportportal', 'reportportal', 'Report Portal'],
     ] as const) {
+      await selectSubtab(secId, label)
       const btn = screen.getByRole('button', { name: `Test connection (${label})` })
       expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
       expect(section(secId)!).toContainElement(btn)
@@ -713,6 +1057,38 @@ describe('ServerSettingsPage test connection buttons', () => {
         expect(screen.queryByRole('button', { name: /^Test connection \(.+\)$/ })).toBeNull(),
       )
     }
+  })
+
+  it('renders search-result test buttons in a strip below the header instead of on its right', async () => {
+    renderPage()
+    await waitForRow('public_base_url')
+    const search = screen.getByLabelText('Search settings')
+
+    // Sectioned search card: the CI Sources › Jenkins test button sits in its
+    // own strip under the title header.
+    fireEvent.change(search, { target: { value: 'jenkins' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+    const jenkinsButton = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
+    const strips = document.querySelectorAll('[data-setting-test-strip]')
+    expect(strips).toHaveLength(1)
+    const jenkinsStrip = strips[0]
+    const jenkinsHeader = screen.getByText(/CI Sources/)
+    expect(
+      jenkinsStrip.compareDocumentPosition(jenkinsHeader) & Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy()
+    expect(jenkinsHeader).not.toContainElement(jenkinsButton)
+
+    // Flat search card: Jira's category-level test button uses the same strip.
+    fireEvent.change(search, { target: { value: 'jira_project_key' } })
+    const jiraButton = await screen.findByRole('button', { name: 'Test connection (Jira)' })
+    const jiraStrips = document.querySelectorAll('[data-setting-test-strip]')
+    expect(jiraStrips).toHaveLength(1)
+    const jiraStrip = jiraStrips[0]
+    const jiraHeader = screen.getByText('Jira')
+    expect(
+      jiraStrip.compareDocumentPosition(jiraHeader) & Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy()
+    expect(jiraHeader).not.toContainElement(jiraButton)
   })
 
   it('shows a success banner with message and details, dismissed on tab change', async () => {
@@ -752,9 +1128,10 @@ describe('ServerSettingsPage test connection buttons', () => {
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForSection('jenkins')
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
+    await selectSubtab('prow', 'Prow')
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Prow)' }))
 
-    // Switch tabs while both tests are still in flight
+    // Switch primary tabs while both tests are still in flight
     fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
     await act(async () => {
       resolveJenkins({ ok: true, message: 'late jenkins success' })
@@ -762,15 +1139,17 @@ describe('ServerSettingsPage test connection buttons', () => {
     })
     await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
 
-    // Returning to the tab must not show either stale result and both buttons are re-enabled
+    // Returning to CI Sources must not show either stale result and both buttons are re-enabled
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await waitForSection('jenkins')
-    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
+    await waitForSection('prow')
     expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
+    expect(screen.queryByRole('status')).toBeNull()
+    await selectSubtab('jenkins', 'Jenkins')
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
     expect(screen.queryByRole('status')).toBeNull()
   })
 
-  it('runs concurrent Jenkins and Prow tests independently, blocks duplicate probes, and renders both banners in either resolution order', async () => {
+  it('runs concurrent Jenkins and Prow tests independently, blocks duplicate probes, and preserves each sub-tab banner in either resolution order', async () => {
     const resolvers: Record<string, Array<(value: { ok: boolean; message: string }) => void>> = {
       jenkins: [],
       prow: [],
@@ -785,21 +1164,21 @@ describe('ServerSettingsPage test connection buttons', () => {
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
     await waitForSection('jenkins')
 
-    const jenkinsBtn = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
-    const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
-
     // Synchronous double-click on Jenkins must only fire one probe
+    const jenkinsBtn = screen.getByRole('button', { name: 'Test connection (Jenkins)' })
     fireEvent.click(jenkinsBtn)
     fireEvent.click(jenkinsBtn)
     expect(testIntegration).toHaveBeenCalledTimes(1)
     expect(testIntegration).toHaveBeenCalledWith('jenkins')
+    expect(jenkinsBtn).toBeDisabled()
+    expect(jenkinsBtn).toHaveAccessibleName('Testing… (Jenkins)')
 
-    // Starting Prow while Jenkins is still in-flight keeps BOTH spinners active
+    // Switch to Prow sub-tab while Jenkins is in-flight and start Prow probe
+    await selectSubtab('prow', 'Prow')
+    const prowBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
     fireEvent.click(prowBtn)
     expect(testIntegration).toHaveBeenCalledTimes(2)
     expect(testIntegration).toHaveBeenLastCalledWith('prow')
-    expect(jenkinsBtn).toBeDisabled()
-    expect(jenkinsBtn).toHaveAccessibleName('Testing… (Jenkins)')
     expect(prowBtn).toBeDisabled()
     expect(prowBtn).toHaveAccessibleName('Testing… (Prow)')
 
@@ -808,40 +1187,42 @@ describe('ServerSettingsPage test connection buttons', () => {
       resolvers.prow.shift()!({ ok: false, message: 'Prow timeout' })
     })
     expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
-    expect(prowBtn).toBeEnabled()
-    expect(jenkinsBtn).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
 
-    // Jenkins resolves second → BOTH banners are visible simultaneously
+    await selectSubtab('jenkins', 'Jenkins')
+    expect(within(section('jenkins')!).getByRole('button', { name: /\(Jenkins\)$/ })).toBeDisabled()
+
+    // Jenkins resolves second → Jenkins banner renders and Prow banner stays intact on its sub-tab
     await act(async () => {
       resolvers.jenkins.shift()!({ ok: true, message: 'Jenkins healthy' })
     })
     expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins healthy')
-    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
-    expect(jenkinsBtn).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
 
-    // Order 2: Re-run both concurrently, Jenkins resolves first then Prow.
-    // Retesting Jenkins clears only Jenkins's banner, leaving Prow's result intact.
-    fireEvent.click(jenkinsBtn)
+    // Order 2: Retesting Jenkins clears only Jenkins's banner, leaving Prow's result intact.
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
     expect(within(section('jenkins')!).queryByRole('status')).toBeNull()
-    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
 
-    fireEvent.click(prowBtn)
-    expect(jenkinsBtn).toBeDisabled()
-    expect(prowBtn).toBeDisabled()
+    await selectSubtab('prow', 'Prow')
+    expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow timeout')
+    const prowRetryBtn = screen.getByRole('button', { name: 'Test connection (Prow)' })
+    fireEvent.click(prowRetryBtn)
+    expect(prowRetryBtn).toBeDisabled()
 
     await act(async () => {
       resolvers.jenkins.shift()!({ ok: true, message: 'Jenkins second pass' })
     })
-    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins second pass')
-    expect(jenkinsBtn).toBeEnabled()
-    expect(prowBtn).toBeDisabled()
+    expect(prowRetryBtn).toBeDisabled()
 
     await act(async () => {
       resolvers.prow.shift()!({ ok: true, message: 'Prow recovered' })
     })
-    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins second pass')
     expect(within(section('prow')!).getByRole('status')).toHaveTextContent('Prow recovered')
-    expect(prowBtn).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
+
+    await selectSubtab('jenkins', 'Jenkins')
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins second pass')
+    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
   })
 })
 
@@ -891,8 +1272,9 @@ describe('ServerSettingsPage Jira auth', () => {
       for (const key of ALWAYS_VISIBLE) expect(shown(key)).toBe(true)
       expect(within(row('enable_jira')!).getByRole('switch')).toBeInTheDocument()
       expect(within(row('enable_jira_issues')!).getByRole('switch')).toBeInTheDocument()
-      expect(row('jira_auth_mode')).toBeNull()
-      expect(jiraAuthSelect()).toBeInTheDocument()
+      expect(document.querySelectorAll('[data-setting-key="jira_auth_mode"]')).toHaveLength(1)
+      expect(within(row('jira_auth_mode')!).getByRole('combobox', { name: 'Select Jira auth method' })).toBeInTheDocument()
+      expect(screen.getByText(`${mode.toUpperCase()} authentication`)).toBeInTheDocument()
 
       // The two Atlassian gateway methods cross-hint their shared fields
       if (mode === 'oauth' || mode === 'atst') {
@@ -903,6 +1285,34 @@ describe('ServerSettingsPage Jira auth', () => {
       }
     },
   )
+
+  it('renders Enable Jira and general Jira rows above Jira auth method, mode-scoped rows below it, and keeps the auth selector when searching Jira settings', async () => {
+    mockJiraModeSettings('basic')
+    await openJiraTab()
+
+    const enableRow = row('enable_jira')!
+    const authSelect = jiraAuthSelect()
+    const emailRow = row('jira_email')!
+    expect(enableRow.compareDocumentPosition(authSelect) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(authSelect.compareDocumentPosition(emailRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    // The selector belongs to the Jira category, so it stays while any Jira
+    // setting matches, even one that is not tied to the selected auth mode.
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'jira_project_key' } })
+    await screen.findByText('Search results')
+    await waitFor(() => expect(shown('jira_email')).toBe(false))
+    expect(jiraAuthSelect()).toBeInTheDocument()
+  })
+
+  it('keeps the Jira auth selector when search matches a mode-specific field', async () => {
+    mockJiraModeSettings('basic')
+    renderPage()
+    await waitForRow('public_base_url')
+
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'jira_email' } })
+    await waitFor(() => expect(shown('jira_email')).toBe(true))
+    expect(jiraAuthSelect()).toBeInTheDocument()
+  })
 
   it('shows no conditional field while no mode is selected; selecting one then applies without confirmation', async () => {
     mockJiraModeSettings('')
@@ -1328,8 +1738,7 @@ describe('ServerSettingsPage Jira auth', () => {
     // Search shows every matching Jira field regardless of method hiding
     fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'jira_pat' } })
     await waitForRow('jira_pat')
-    // Header count matches the visible rows
-    expect(screen.getByText('(1 setting)')).toBeInTheDocument()
+    expect(screen.getByText('Jira')).toBeInTheDocument()
   })
 
   it('cancels an open edit on a field hidden by the newly selected method', async () => {
@@ -1405,7 +1814,7 @@ describe('ServerSettingsPage Jira auth', () => {
     expect(put).toHaveBeenCalledTimes(2)
   })
 
-  it('edits jira_auth_mode through the card selector only — label, env var, source, history and reset live in the card (E2E-F33)', async () => {
+  it('edits jira_auth_mode through a single horizontal setting row — label, env var, source, metadata, history, right-aligned reset, and mode divider (E2E-F33)', async () => {
     const settings = baseSettings()
     Object.assign(settings.find((s) => s.key === 'jira_auth_mode')!, {
       value: 'pat',
@@ -1420,19 +1829,31 @@ describe('ServerSettingsPage Jira auth', () => {
     fireEvent.click(await screen.findByRole('tab', { name: 'Jira' }))
     await waitForRow('jira_project_key')
 
-    // The selector is the single editor: no row, no "Managed via …" echo.
-    expect(jiraAuthSelect()).toHaveTextContent('PAT (Bearer)')
-    expect(row('jira_auth_mode')).toBeNull()
+    // Single horizontal row inside the shared stack (zero nested sub-card).
+    expect(document.querySelectorAll('[data-setting-key="jira_auth_mode"]')).toHaveLength(1)
+    const authRow = row('jira_auth_mode')!
+    expect(authRow.parentElement).toBe(row('enable_jira')!.parentElement)
+    expect(within(authRow).getByRole('combobox', { name: 'Select Jira auth method' })).toHaveTextContent('PAT (Bearer)')
     expect(screen.queryByText(/Managed via/)).toBeNull()
 
-    // Everything the row used to carry now lives in the card.
-    expect(screen.getByText('Jira auth method')).toBeInTheDocument()
+    // Header, metadata, history, and right-aligned reset live in the horizontal row.
+    expect(within(authRow).getByText('Jira auth method')).toBeInTheDocument()
     expect(await envVarTooltip('Jira auth method')).toBe('JIRA_AUTH_MODE')
-    expect(screen.getByText('db')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Show history' })).toBeInTheDocument()
+    expect(within(authRow).getByText('DB')).toBeInTheDocument()
+    expect(within(authRow).getByText(/Modified by/)).toHaveTextContent('Modified by admin')
+    expect(within(authRow).getByRole('button', { name: 'Show history' })).toBeInTheDocument()
+
+    const selectEl = within(authRow).getByRole('combobox', { name: 'Select Jira auth method' })
+    const resetBtn = within(authRow).getByRole('button', { name: 'Reset Jira auth method' })
+    expect(selectEl.compareDocumentPosition(resetBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    // Mode-group divider appears between the auth row and the mode-specific rows.
+    const modeDivider = screen.getByText('PAT authentication')
+    expect(authRow.compareDocumentPosition(modeDivider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(modeDivider.compareDocumentPosition(row('jira_pat')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     del.mockResolvedValue({} as never)
-    fireEvent.click(screen.getByRole('button', { name: 'Reset Jira auth method' }))
+    fireEvent.click(resetBtn)
     await waitFor(() => expect(del).toHaveBeenCalledWith('/api/admin/settings/jira_auth_mode'))
   })
 })
@@ -1457,7 +1878,7 @@ describe('ServerSettingsPage Greenwave auth mode selection', () => {
   async function openGreenwaveTab() {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'Results exporters' }))
-    fireEvent.click(await screen.findByRole('button', { name: /^Greenwave/ }))
+    await selectSubtab('greenwave', 'Greenwave')
     await waitForRow('greenwave_url')
   }
 
@@ -1495,7 +1916,7 @@ describe('ServerSettingsPage Greenwave auth mode selection', () => {
     expect(greenwaveAuthSelect()).toHaveTextContent('Not set — exporter disabled')
     expect(
       screen.getByText(
-        'Unset disables the exporter. None is an active mode: it sends no credentials (and is the only mode that may use a loopback http:// URL).',
+        'None is an active mode: it sends no credentials (and is the only mode that may use a loopback http:// URL).',
       ),
     ).toBeInTheDocument()
 
@@ -1644,20 +2065,58 @@ describe('ServerSettingsPage Greenwave auth mode selection', () => {
     expect(testIntegration).not.toHaveBeenCalled()
   })
 
-  it('renders Enable Greenwave above Greenwave auth method in DOM order', async () => {
+  it('renders general Greenwave settings before Greenwave auth method and mode-specific fields after (with a mode-group divider and zero nested sub-card)', async () => {
     mockGreenwaveModeSettings('bearer')
     await openGreenwaveTab()
 
-    const enableEl = screen.getByText(/enable greenwave/i)
-    const authEl = greenwaveAuthSelect()
+    const enableEl = row('enable_greenwave')!
     const urlEl = row('greenwave_url')!
+    const verifySslEl = row('greenwave_verify_ssl')!
+    const caBundleEl = row('greenwave_ca_bundle')!
+    const authEl = row('greenwave_auth_mode')!
+    const tokenEl = row('greenwave_api_token')!
+    const modeDivider = screen.getByText('BEARER authentication')
 
+    expect(screen.queryByText(/Shared settings/i)).toBeNull()
+    expect(authEl.parentElement).toBe(enableEl.parentElement)
+    for (const generalEl of [enableEl, urlEl, verifySslEl, caBundleEl]) {
+      expect(
+        generalEl.compareDocumentPosition(authEl) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy()
+    }
     expect(
-      enableEl.compareDocumentPosition(authEl) & Node.DOCUMENT_POSITION_FOLLOWING,
+      authEl.compareDocumentPosition(modeDivider) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy()
     expect(
-      authEl.compareDocumentPosition(urlEl) & Node.DOCUMENT_POSITION_FOLLOWING,
+      modeDivider.compareDocumentPosition(tokenEl) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy()
+  })
+
+  it('renders greenwave_auth_mode as a horizontal row with DB metadata, history, and right-aligned reset', async () => {
+    const settings = baseSettings()
+    Object.assign(settings.find((s) => s.key === 'greenwave_auth_mode')!, {
+      value: 'bearer',
+      label: 'Greenwave auth method',
+      is_set: true,
+      source: 'db',
+      updated_by: 'admin',
+      updated_at: '2025-01-01 00:00:00',
+    })
+    get.mockResolvedValue(settings as never)
+    await openGreenwaveTab()
+
+    const authRow = row('greenwave_auth_mode')!
+    expect(within(authRow).getByText('DB')).toBeInTheDocument()
+    expect(within(authRow).getByText(/Modified by/)).toHaveTextContent('Modified by admin')
+    expect(within(authRow).getByRole('button', { name: 'Show history' })).toBeInTheDocument()
+
+    const selectEl = within(authRow).getByRole('combobox', { name: 'Select Greenwave auth method' })
+    const resetBtn = within(authRow).getByRole('button', { name: 'Reset Greenwave auth method' })
+    expect(selectEl.compareDocumentPosition(resetBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    del.mockResolvedValue({} as never)
+    fireEvent.click(resetBtn)
+    await waitFor(() => expect(del).toHaveBeenCalledWith('/api/admin/settings/greenwave_auth_mode'))
   })
 })
 
@@ -1673,7 +2132,7 @@ describe('ServerSettingsPage secrets & reveal cache', () => {
   async function openTab(name: string, markerKey: string, sectionToExpand?: [string, string]) {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name }))
-    if (sectionToExpand) await expandSection(sectionToExpand[0], sectionToExpand[1])
+    if (sectionToExpand) await selectSubtab(sectionToExpand[0], sectionToExpand[1])
     await waitForRow(markerKey)
   }
 
@@ -1797,7 +2256,7 @@ describe('ServerSettingsPage secrets & reveal cache', () => {
 
     // Save jenkins_password — an unrelated key — on another tab
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
-    await expandSection('jenkins', 'Jenkins')
+    await selectSubtab('jenkins', 'Jenkins')
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_PASSWORD' }))
     fireEvent.change(screen.getByLabelText('Edit JENKINS_PASSWORD'), {
       target: { value: 'new-pass' },
@@ -1918,8 +2377,7 @@ describe('ServerSettingsPage secrets & reveal cache', () => {
       get.mockResolvedValue([...baseSettings(), ...ssoSettings()] as never)
       renderPage()
       fireEvent.click(await screen.findByRole('tab', { name: 'Auth & Security' }))
-      // Expand the Google provider section to see its fields.
-      fireEvent.click(await screen.findByRole('button', { name: /Google/ }))
+      await selectSubtab('google', 'Google')
       await waitForRow('sso_google_client_secret')
     }
 
@@ -1964,7 +2422,7 @@ describe('ServerSettingsPage secrets & reveal cache', () => {
       })
       renderPage()
       fireEvent.click(await screen.findByRole('tab', { name: 'Auth & Security' }))
-      fireEvent.click(await screen.findByRole('button', { name: /Google/ }))
+      await selectSubtab('google', 'Google')
       await waitForRow('sso_google_client_secret')
 
       // Reveal the secret first
@@ -2157,7 +2615,7 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
     expect(screen.getByText(/none of the listed providers currently holds a credential/)).toBeInTheDocument()
     expect(screen.queryByText(/No server providers configured/)).not.toBeInTheDocument()
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
-    expect(screen.getByText('Modified by admin')).toBeInTheDocument()
+    expect(row('active_server_providers')!).toHaveTextContent('Modified by admin')
     expect(screen.getByRole('button', { name: 'Show history' })).toBeInTheDocument()
 
     del.mockResolvedValue({} as never)
@@ -2302,6 +2760,32 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
         expect(del).not.toHaveBeenCalled()
       }
     })
+
+    it('resets an AI setting directly from the display-mode reset button and reflects in-flight resetting state', async () => {
+      let resolveDel!: () => void
+      del.mockImplementationOnce(() => new Promise<void>((r) => { resolveDel = r }) as never)
+      get.mockResolvedValue([
+        mk('ai_provider', 'Analysis', 'openai', { source: 'db', env_var: 'AI_PROVIDER' }),
+        mk('ai_model', 'Analysis', 'gpt-4o', { source: 'default', env_var: 'AI_MODEL' }),
+      ] as never)
+
+      renderPage()
+      fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+      await waitForRow('ai_provider')
+
+      const providerRow = row('ai_provider')!
+      // Stay in display mode (Configure provider button is visible)
+      expect(within(providerRow).getByRole('button', { name: 'Configure provider' })).toBeInTheDocument()
+
+      const resetBtn = within(providerRow).getByRole('button', { name: 'Reset AI_PROVIDER' })
+      fireEvent.click(resetBtn)
+      expect(del).toHaveBeenCalledWith('/api/admin/settings/ai_provider')
+      expect(resetBtn).toBeDisabled()
+      expect(resetBtn).toHaveAttribute('aria-busy', 'true')
+
+      await act(async () => { resolveDel() })
+      await waitFor(() => expect(get).toHaveBeenCalledTimes(2))
+    })
   })
 })
 
@@ -2415,7 +2899,7 @@ describe('ServerSettingsPage enumerated setting pickers', () => {
     // datadog_site is a published list with allow_custom: a newly released
     // region must be typable, not only pickable from the list.
     fireEvent.click(await screen.findByRole('tab', { name: 'Results exporters' }))
-    fireEvent.click(await screen.findByRole('button', { name: /^Datadog/ }))
+    await selectSubtab('datadog', 'Datadog')
     fireEvent.click(await screen.findByRole('combobox', { name: 'Select DATADOG_SITE' }))
     fireEvent.change(searchBox('DATADOG_SITE'), { target: { value: 'us5.datadoghq.com' } })
     fireEvent.mouseDown(screen.getByRole('option', { name: 'Add "us5.datadoghq.com"' }))
@@ -2639,12 +3123,9 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
     expect(envVar?.className).toContain('font-mono')
     expect(envVar?.className).toContain('select-text')
 
-    // An env-var-less row gets a description-only tooltip — no empty env-var slot.
-    const descriptionOnly = await labelTooltip('Session lifetime')
-    expect(descriptionOnly.querySelector('[data-setting-description]')?.textContent).toBe(
-      'Description for session_ttl_hours',
-    )
-    expect(descriptionOnly.querySelector('[data-setting-env-var]')).toBeNull()
+    // An env-var-less row renders its description inline and has no dead hover tooltip.
+    expect(without.textContent).toContain('Description for session_ttl_hours')
+    expect(without.querySelector('[data-setting-title]')).not.toHaveAttribute('tabindex')
   })
 
   it('finds a row by its env var as well as by its label', async () => {
@@ -2676,7 +3157,7 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
     expect(shown('ai_call_timeout')).toBe(false)
   })
 
-  it('serves the description from the label tooltip on hover and on keyboard focus', async () => {
+  it('renders the description inline and serves only the copyable env var from the label tooltip on hover and keyboard focus', async () => {
     const DESCRIPTION = 'Timeout for a single Jenkins API request, in seconds. Default 30. Jenkins only.'
     get.mockResolvedValue([
       mk('jenkins_timeout', 'CI Sources', '30', {
@@ -2694,12 +3175,14 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
       expect(found).not.toBeNull()
       return found as HTMLElement
     })
-    // The row collapses to title + control: no inline description paragraph.
-    expect(settingsRow.textContent).not.toContain(DESCRIPTION)
-    expect(settingsRow.querySelector('[data-setting-description]')).toBeNull()
+    // Description is immediately scannable inline, while the env var stays in the tooltip.
+    expect(settingsRow.textContent).toContain(DESCRIPTION)
+    expect(settingsRow.textContent).not.toContain('JENKINS_TIMEOUT')
+    // No standalone Edit button on scalar rows — clicking the value slot opens inline editing.
+    expect(within(settingsRow).queryByRole('button', { name: 'Edit' })).toBeNull()
 
     const tooltip = await labelTooltip('Jenkins timeout')
-    expect(tooltip.querySelector('[data-setting-description]')?.textContent).toBe(DESCRIPTION)
+    expect(tooltip.querySelector('[data-setting-description]')).toBeNull()
     expect(tooltip.querySelector('[data-setting-env-var]')?.textContent).toBe('JENKINS_TIMEOUT')
 
     // Keyboard entry — no hover anywhere in this half.
@@ -2708,7 +3191,7 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
     act(() => trigger.focus())
     expect(trigger).toHaveFocus()
     const focusedTooltip = await screen.findByRole('tooltip')
-    expect(focusedTooltip.querySelector('[data-setting-description]')?.textContent).toBe(DESCRIPTION)
+    expect(focusedTooltip.querySelector('[data-setting-env-var]')?.textContent).toBe('JENKINS_TIMEOUT')
   })
 
   it('renders the "0 waits forever" trap beside the control, following the draft without saving', async () => {
@@ -2750,10 +3233,8 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
     get.mockResolvedValue(waitSettings('0') as never)
     await openCiSourcesTab()
     expect(row('max_wait_minutes')!.querySelector('[data-setting-trap]')?.textContent).toContain(TRAP)
-    // ... and the description (which also warns) is available on the label.
-    expect(
-      (await labelTooltip('Max wait (minutes)')).querySelector('[data-setting-description]')?.textContent,
-    ).toBe(DESCRIPTION)
+    // ... and the description (which also warns) is rendered inline on the row.
+    expect(row('max_wait_minutes')!.textContent).toContain(DESCRIPTION)
   })
 })
 
@@ -2927,7 +3408,7 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
     await waitForRow(AGE_KEY)
   }
 
-  it('renders both budgets as restart rows with the 0-disables description in the tooltip', async () => {
+  it('renders both budgets as restart rows with the 0-disables description inline and the env var in the label tooltip', async () => {
     get.mockResolvedValue(retentionSettings() as never)
     await openRetentionTab()
 
@@ -2937,11 +3418,10 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
     ] as const) {
       const settingRow = row(key)!
       expect(within(settingRow).getByLabelText('Restart required')).toBeInTheDocument()
-      // The description and env var are tooltips now, not permanent row text.
-      expect(settingRow.textContent).not.toContain('0 disables')
+      expect(settingRow.textContent).toContain('0 disables')
       expect(settingRow.textContent).not.toContain(envVar)
       const tooltip = await labelTooltip(label)
-      expect(tooltip.querySelector('[data-setting-description]')?.textContent).toContain('0 disables')
+      expect(tooltip.querySelector('[data-setting-description]')).toBeNull()
       expect(tooltip.querySelector('[data-setting-env-var]')?.textContent).toBe(envVar)
     }
   })
@@ -2968,9 +3448,9 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
     await waitFor(() =>
       expect(put).toHaveBeenCalledWith('/api/admin/settings', { settings: { [AGE_KEY]: '14' } }),
     )
-    // The refetched row is a DB override: shown as saved, with the db badge.
+    // The refetched row is a DB override: shown as saved, with the DB badge.
     await waitFor(() => expect(row(AGE_KEY)!.textContent).toContain('14'))
-    expect(within(row(AGE_KEY)!).getByText('db')).toBeInTheDocument()
+    expect(within(row(AGE_KEY)!).getByText('DB')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: `Edit ${AGE_ENV}` }))
     del.mockResolvedValue({} as never)
@@ -3099,52 +3579,64 @@ describe('ServerSettingsPage transcript retention (#570)', () => {
 // ---------------------------------------------------------------------------
 
 describe('ServerSettingsPage Results exporters sections', () => {
-  const sectionButtons = () =>
-    screen.getAllByRole('button', { name: /^(Datadog|Greenwave|Report Portal)/ })
+  const exporterSubtabs = () =>
+    within(screen.getByRole('tablist', { name: 'Results exporters sections' })).getAllByRole('tab')
 
   async function openExportersTab() {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'Results exporters' }))
-    await waitFor(() => expect(sectionButtons()).toHaveLength(3))
+    await waitFor(() => expect(exporterSubtabs()).toHaveLength(3))
   }
 
-  it('renders the three exporters alphabetically, all collapsed by default', async () => {
+  it('renders the three exporters as horizontal sub-tabs with Datadog selected first and Enabled/Off status badges', async () => {
+    const settings = [
+      ...baseSettings(),
+      mk('auto_push_exporters', 'Server', '', {
+        options_source: 'exporters',
+        multiple: true,
+      }),
+    ]
+    settings.find((s) => s.key === 'enable_datadog')!.value = 'true'
+    get.mockImplementation(async (url: unknown) => {
+      if (String(url) === '/api/exporters') {
+        return [
+          { name: 'datadog', enabled: true },
+          { name: 'greenwave', enabled: false },
+          { name: 'reportportal', enabled: false },
+        ] as never
+      }
+      return settings as never
+    })
     await openExportersTab()
 
-    const labels = sectionButtons().map((b) =>
-      b.textContent?.replace(/\s*\(\d+ settings?\)/, '').trim(),
-    )
-    expect(labels).toEqual(['Datadog', 'Greenwave', 'Report Portal'])
-    for (const btn of sectionButtons()) {
-      expect(btn).toHaveAttribute('aria-expanded', 'false')
-      expect(within(btn).queryByText(/Configured|Partial|Not configured/)).toBeNull()
-    }
+    const tabs = exporterSubtabs()
+    expect(tabs.map((t) => t.getAttribute('data-subtab'))).toEqual([
+      'datadog',
+      'greenwave',
+      'reportportal',
+    ])
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
+    expect(tabs[0]).toHaveTextContent('Datadog')
+    await waitFor(() => expect(within(tabs[0]).getByText('Enabled')).toBeInTheDocument())
+    expect(within(tabs[1]).getByText('Off')).toBeInTheDocument()
 
-    // Nothing of an exporter is rendered until its section is opened — not
-    // even the Greenwave auth method card, which owns its own setting.
-    for (const key of ['datadog_api_key', 'greenwave_url', 'reportportal_url']) {
-      expect(shown(key)).toBe(false)
-    }
-    expect(screen.queryByRole('combobox', { name: /Greenwave auth method/ })).toBeNull()
-  })
-
-  it('expanding one section reveals only that exporter', async () => {
-    await openExportersTab()
-
-    fireEvent.click(sectionButtons()[0])
-    expect(sectionButtons()[0]).toHaveAttribute('aria-expanded', 'true')
+    // Only the active sub-tab's settings are rendered
     expect(shown('datadog_api_key')).toBe(true)
     expect(shown('greenwave_url')).toBe(false)
     expect(shown('reportportal_url')).toBe(false)
+    expect(screen.queryByRole('combobox', { name: /Greenwave auth method/ })).toBeNull()
+  })
 
-    fireEvent.click(sectionButtons()[1])
-    expect(sectionButtons()[1]).toHaveAttribute('aria-expanded', 'true')
+  it('switching exporter sub-tabs reveals only that exporter', async () => {
+    await openExportersTab()
+
+    fireEvent.click(exporterSubtabs()[1])
+    expect(exporterSubtabs()[1]).toHaveAttribute('aria-selected', 'true')
     expect(shown('greenwave_url')).toBe(true)
     expect(greenwaveAuthSelect()).toBeInTheDocument()
-    const authCard = row('greenwave_auth_mode')!
-    expect(authCard.className).toContain('bg-surface-elevated')
-    expect(authCard.className).not.toContain('bg-signal-blue/10')
-    expect(authCard.closest('.divide-y')).toBeNull()
+    const authRow = row('greenwave_auth_mode')!
+    expect(authRow.parentElement).toBe(row('greenwave_url')!.parentElement)
+    expect(shown('datadog_api_key')).toBe(false)
     expect(shown('reportportal_url')).toBe(false)
   })
 
@@ -3155,29 +3647,24 @@ describe('ServerSettingsPage Results exporters sections', () => {
       target: { value: 'greenwave_auth_mode' },
     })
 
-    // The mode has no row of its own, so it must open its section and render
-    // its card instead of leaving an empty exporter card behind.
-    const greenwave = await screen.findByRole('button', { name: /^Greenwave/ })
-    expect(greenwave).toHaveAttribute('aria-expanded', 'true')
+    // The mode has no row of its own, so search renders its section directly
+    // with the Category › Sub-tab header and its auth card.
+    await waitForSection('greenwave')
+    expect(section('greenwave')!).toHaveTextContent(/Results exporters\s*›\s*Greenwave/)
     expect(greenwaveAuthSelect()).toBeInTheDocument()
     expect(shown('greenwave_url')).toBe(false)
-    expect(greenwave).toHaveTextContent('(1 setting)')
   })
 
-  it('counts only the settings in view on the section header', async () => {
+  it('does not render the auth card when search matches only another Greenwave row', async () => {
     renderPage()
     await waitForRow('public_base_url')
     fireEvent.change(screen.getByLabelText('Search settings'), {
       target: { value: 'greenwave_url' },
     })
 
-    // The auth mode owns a card, not a row: when the search does not match it,
-    // the section header must count the one row the search produced.
-    const section = await screen.findByRole('button', { name: /^Greenwave/ })
-    expect(shown('greenwave_url')).toBe(true)
+    await waitForRow('greenwave_url')
+    expect(section('greenwave')!).toHaveTextContent(/Results exporters\s*›\s*Greenwave/)
     expect(screen.queryByRole('combobox', { name: /Greenwave auth method/ })).toBeNull()
-    expect(section).toHaveTextContent('(1 setting)')
-    expect(section).not.toHaveTextContent('(2 settings)')
   })
 
   it('keeps the section order when the search matches the auth mode plus another exporter', async () => {
@@ -3201,11 +3688,12 @@ describe('ServerSettingsPage Results exporters sections', () => {
       target: { value: 'exporter' },
     })
 
-    await waitFor(() => expect(sectionButtons()).toHaveLength(2))
-    const labels = sectionButtons().map((b) =>
-      b.textContent?.replace(/\s*\(\d+ settings?\)/, '').trim(),
+    await waitForSection('greenwave')
+    await waitForSection('reportportal')
+    const sectionIds = Array.from(document.querySelectorAll('[data-setting-section]')).map((el) =>
+      el.getAttribute('data-setting-section'),
     )
-    expect(labels).toEqual(['Greenwave', 'Report Portal'])
+    expect(sectionIds).toEqual(['greenwave', 'reportportal'])
   })
 
   it('opens, highlights, and scrolls to greenwave_auth_mode from ?highlight=', async () => {
@@ -3218,11 +3706,9 @@ describe('ServerSettingsPage Results exporters sections', () => {
       return found as HTMLElement
     })
     expect(screen.getByRole('tab', { name: 'Results exporters' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByRole('button', { name: /^Greenwave/ })).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('tab', { name: /^Greenwave\b/ })).toHaveAttribute('aria-selected', 'true')
     expect(within(target).getByRole('combobox', { name: /Greenwave auth method/ })).toBeInTheDocument()
-    expect(target.className).toContain('bg-signal-blue/10')
-    expect(target.className).not.toContain('bg-surface-elevated')
-    expect(target.closest('.divide-y')).toBeNull()
+    expect(target.parentElement).toBe(row('greenwave_url')!.parentElement)
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }))
     expect(scrollIntoView.mock.contexts.at(-1)).toBe(target)
     expect(localStorage.getItem('rootcoz_settings_tab')).toBe('Server')
@@ -3249,7 +3735,7 @@ describe('ServerSettingsPage save flows, reset gating & env persistence', () => 
   it('keeps controls disabled until the post-save refetch resolves', async () => {
     renderPage()
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
-    await expandSection('jenkins', 'Jenkins')
+    await selectSubtab('jenkins', 'Jenkins')
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
 
     // The post-save silent refetch stays pending until we resolve it
@@ -3425,7 +3911,7 @@ describe('ServerSettingsPage save flows, reset gating & env persistence', () => 
     renderPage()
 
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
-    await expandSection('jenkins', 'Jenkins')
+    await selectSubtab('jenkins', 'Jenkins')
     await waitForRow('jenkins_url')
     expect(screen.getAllByRole('button', { name: 'Save to DB' })).toHaveLength(1)
 
@@ -3457,10 +3943,10 @@ describe('ServerSettingsPage save flows, reset gating & env persistence', () => 
     await waitFor(() => expect(persistSetting).toHaveBeenCalledWith('jenkins_url'))
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2))
 
-    // Silent refetch rendered the db-sourced row: button gone, both badges now db
+    // Silent refetch rendered the db-sourced row: button gone, both badges now DB
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Save to DB' })).toBeNull())
-    expect(screen.getAllByText('db')).toHaveLength(2)
-    expect(screen.queryByText('env')).toBeNull()
+    expect(screen.getAllByText('DB')).toHaveLength(2)
+    expect(screen.queryByText('Env')).toBeNull()
   })
 
   it('surfaces the error banner when persist fails with 400 and keeps the env source', async () => {
@@ -3736,7 +4222,7 @@ describe('ServerSettingsPage export and import settings', () => {
 
     // Reveal a sensitive value, then open its editor with a stale draft
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
-    await expandSection('jenkins', 'Jenkins')
+    await selectSubtab('jenkins', 'Jenkins')
     await waitForRow('jenkins_password')
     fireEvent.click(screen.getByRole('button', { name: 'Reveal value' }))
     await waitFor(() =>
@@ -3770,7 +4256,7 @@ describe('ServerSettingsPage export and import settings', () => {
 
     // Open an editor on a setting the import document will not contain
     fireEvent.click(await screen.findByRole('tab', { name: 'CI Sources' }))
-    await expandSection('jenkins', 'Jenkins')
+    await selectSubtab('jenkins', 'Jenkins')
     await waitForRow('jenkins_user')
     fireEvent.click(screen.getByRole('button', { name: 'Edit JENKINS_USER' }))
     fireEvent.change(screen.getByLabelText('Edit JENKINS_USER'), {
@@ -3983,63 +4469,66 @@ describe('ServerSettingsPage SSO sections under Auth & Security', () => {
     await waitForRow('admin_key')
   }
 
-  it('groups SSO under Auth & Security: no SSO tab, generic rows above and outside the provider sections', async () => {
+  it('groups SSO under Auth & Security: no top-level SSO category tab, General & SSO sub-tabs carry no provider attribute', async () => {
     await openAuthTab()
 
-    expect(screen.queryByRole('tab', { name: 'SSO' })).not.toBeInTheDocument()
+    const primaryTabs = screen.getByRole('tablist', { name: 'Setting categories' })
+    expect(within(primaryTabs).queryByRole('tab', { name: 'SSO' })).not.toBeInTheDocument()
 
-    // admin_key is an ungrouped Auth & Security row — the SSO heading follows it.
-    const generalRow = row('admin_key')!
-    const ssoHeading = screen.getByRole('heading', { name: 'SSO' })
-    expect(generalRow.compareDocumentPosition(ssoHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // Default sub-tab is General (ungrouped Auth & Security settings)
+    const authSubtabs = screen.getByRole('tablist', { name: 'Auth & Security sections' })
+    expect(within(authSubtabs).getByRole('tab', { name: 'General' })).toHaveAttribute('aria-selected', 'true')
+    expect(row('admin_key')).not.toBeNull()
+    expect(row('admin_key')!.closest('[data-sso-provider]')).toBeNull()
 
-    // SSO generic row is above the first provider section and inside no provider block.
-    const ssoRow = row('sso_allowed_domains')!
-    const googleProvider = document.querySelector('[data-sso-provider="google"]')!
-    expect(ssoRow.compareDocumentPosition(googleProvider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    for (const key of ['sso_state_ttl_seconds', 'sso_device_code_ttl_seconds', 'sso_device_poll_interval_seconds']) {
+    // Switching to the generic SSO policy sub-tab renders its rows without data-sso-provider
+    fireEvent.click(within(authSubtabs).getByRole('tab', { name: 'SSO' }))
+    await waitForRow('sso_allowed_domains')
+    for (const key of ['sso_allowed_domains', 'sso_state_ttl_seconds', 'sso_device_code_ttl_seconds', 'sso_device_poll_interval_seconds']) {
       expect(row(key)!.closest('[data-sso-provider]')).toBeNull()
     }
   })
 
-  it('keeps provider sections collapsed by default with status badges, expanding reveals only their own fields', async () => {
+  it('renders SSO provider sub-tabs with text-only status badges and switches cleanly between providers', async () => {
     await openAuthTab()
 
-    // All provider sections have aria-expanded="false" and show a status badge.
+    const authSubtabs = screen.getByRole('tablist', { name: 'Auth & Security sections' })
     for (const name of ['Google', 'GitHub', 'OpenShift', 'Red Hat SSO']) {
-      const btn = screen.getByRole('button', { name: new RegExp(name) })
-      expect(btn).toHaveAttribute('aria-expanded', 'false')
-      expect(within(btn).getByText(/Configured|Partial|Not configured/)).toBeInTheDocument()
+      const tab = within(authSubtabs).getByRole('tab', { name: new RegExp(`^${name}\\b`) })
+      expect(tab).toHaveAttribute('aria-selected', 'false')
+      expect(within(tab).getByText(/Configured|Partial|Not configured/)).toBeInTheDocument()
     }
-    // Provider fields are not in the DOM while collapsed.
+    // Provider fields are not in the DOM while General is selected
     expect(row('sso_google_client_id')).toBeNull()
     expect(row('sso_github_client_id')).toBeNull()
 
-    const googleBtn = screen.getByRole('button', { name: /Google/ })
-    fireEvent.click(googleBtn)
-    expect(googleBtn).toHaveAttribute('aria-expanded', 'true')
+    const googleTab = within(authSubtabs).getByRole('tab', { name: /^Google\b/ })
+    fireEvent.click(googleTab)
+    expect(googleTab).toHaveAttribute('aria-selected', 'true')
+    expect(document.querySelector('[data-sso-provider="google"]')).not.toBeNull()
     expect(row('sso_google_client_id')).not.toBeNull()
     expect(row('sso_google_client_secret')).not.toBeNull()
-    // Other providers stay collapsed.
     expect(row('sso_github_client_id')).toBeNull()
 
-    // Click again to collapse.
-    fireEvent.click(googleBtn)
-    expect(googleBtn).toHaveAttribute('aria-expanded', 'false')
+    // Switching to GitHub hides Google and shows GitHub
+    const githubTab = within(authSubtabs).getByRole('tab', { name: /^GitHub\b/ })
+    fireEvent.click(githubTab)
+    expect(githubTab).toHaveAttribute('aria-selected', 'true')
     expect(row('sso_google_client_id')).toBeNull()
+    expect(row('sso_github_client_id')).not.toBeNull()
   })
 
-  it('search auto-expands matching provider sections', async () => {
+  it('search shows matching provider settings rendered directly with Category › Sub-tab header', async () => {
     await openAuthTab()
 
     // Type a search term that matches a Google SSO setting.
     fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'sso_google_client_id' } })
     await waitForRow('sso_google_client_id')
-    // The Google row is visible (auto-expanded by search).
+    expect(section('google')!).toHaveTextContent(/Auth & Security\s*›\s*Google/)
     expect(row('sso_google_client_id')).not.toBeNull()
   })
 
-  it('gives an unknown provider its own collapsible section with zero frontend provider list', async () => {
+  it('gives an unknown provider its own sub-tab with zero frontend provider list', async () => {
     await openAuthTab([
       mk('sso_keycloak_client_id', 'Auth & Security', 'kid', {
         section: 'keycloak',
@@ -4048,12 +4537,11 @@ describe('ServerSettingsPage SSO sections under Auth & Security', () => {
       }),
     ])
 
-    const keycloakBtn = screen.getByRole('button', { name: /Keycloak/ })
-    expect(keycloakBtn).toHaveAttribute('aria-expanded', 'false')
+    const keycloakTab = screen.getByRole('tab', { name: /^Keycloak\b/ })
+    expect(keycloakTab).toHaveAttribute('aria-selected', 'false')
 
-    // Expand it.
-    fireEvent.click(keycloakBtn)
-    expect(keycloakBtn).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(keycloakTab)
+    expect(keycloakTab).toHaveAttribute('aria-selected', 'true')
     const keycloak = document.querySelector('[data-sso-provider="keycloak"]')
     expect(keycloak).not.toBeNull()
     expect(keycloak!.contains(row('sso_keycloak_client_id'))).toBe(true)
@@ -4064,8 +4552,8 @@ describe('ServerSettingsPage SSO sections under Auth & Security', () => {
       mk('sso_empty_client_id', 'Auth & Security', '', providerSection('empty', 'Empty Provider')),
     ])
 
-    const emptyBtn = screen.getByRole('button', { name: /Empty Provider/ })
-    expect(within(emptyBtn).getByText('Not configured')).toBeInTheDocument()
+    const emptyTab = screen.getByRole('tab', { name: /^Empty Provider\b/ })
+    expect(within(emptyTab).getByText('Not configured')).toBeInTheDocument()
   })
 })
 
@@ -4074,8 +4562,8 @@ describe('ServerSettingsPage SSO sections under Auth & Security', () => {
 // ---------------------------------------------------------------------------
 
 describe('ServerSettingsPage tab taxonomy & backend-driven metadata', () => {
-  // Exactly the tabs _SETTINGS_CATEGORIES declares, in its order
-  // (src/rootcoz/main.py) — the backend is authoritative, the page mirrors it.
+  // Exactly the tabs SETTINGS_CATEGORIES declares, in its order
+  // (src/rootcoz/settings_registry.py) — the backend is authoritative, the page mirrors it.
   const SHIPPED_CATEGORIES = [
     'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
     'Results exporters', 'Auth & Security', 'Notifications',
@@ -4104,6 +4592,147 @@ describe('ServerSettingsPage tab taxonomy & backend-driven metadata', () => {
     await waitForRow('zeta_setting')
 
     expect(screen.getAllByRole('tab').map((t) => t.textContent)).toEqual(['Zeta', 'Alpha', 'Beta'])
+  })
+
+  it.each([
+    {
+      category: 'Data & retention',
+      settings: [
+        mk('job_retention_days', 'Data & retention', '30'),
+        mk('db_backup_enabled', 'Data & retention', 'false', {
+          type: 'boolean',
+          section: 'db_backup',
+          section_label: 'Scheduled DB backups',
+        }),
+      ],
+      expectedSubtabs: ['Retention', 'Scheduled DB backups Off'],
+      firstKey: 'job_retention_days',
+      secondKey: 'db_backup_enabled',
+    },
+    {
+      category: 'Server',
+      settings: [
+        mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
+        mk('enable_support_chat', 'Server', 'false', {
+          type: 'boolean',
+          section: 'support_chat',
+          section_label: 'Support Chat',
+        }),
+      ],
+      expectedSubtabs: ['General', 'Support Chat Off'],
+      firstKey: 'public_base_url',
+      secondKey: 'enable_support_chat',
+    },
+    {
+      category: 'Git providers',
+      settings: [
+        mk('gitlab_url', 'Git providers', 'https://gitlab.example.com', {
+          section: 'gitlab',
+          section_label: 'GitLab',
+          section_collapsible: true,
+        }),
+        mk('bitbucket_url', 'Git providers', 'https://bitbucket.example.com', {
+          section: 'bitbucket',
+          section_label: 'Bitbucket',
+          section_collapsible: true,
+        }),
+      ],
+      expectedSubtabs: ['GitLab', 'Bitbucket'],
+      firstKey: 'gitlab_url',
+      secondKey: 'bitbucket_url',
+    },
+  ])('builds horizontal sub-tabs dynamically for $category without hardcoding providers', async ({ category, settings, expectedSubtabs, firstKey, secondKey }) => {
+    get.mockResolvedValue(settings as never)
+    renderPage()
+    await waitForRow(firstKey)
+
+    const subtabList = screen.getByRole('tablist', { name: `${category} sections` })
+    const tabs = within(subtabList).getAllByRole('tab')
+    expect(tabs.map((t) => t.textContent?.trim())).toEqual(expectedSubtabs)
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
+    expect(shown(secondKey)).toBe(false)
+
+    fireEvent.click(tabs[1])
+    await waitForRow(secondKey)
+    expect(tabs[1]).toHaveAttribute('aria-selected', 'true')
+    expect(shown(firstKey)).toBe(false)
+  })
+
+  it('supports WAI-ARIA sub-tab keyboard navigation (ArrowRight, ArrowLeft, Home, End), roving tabIndex, and aria-controls/aria-labelledby linkage', async () => {
+    get.mockResolvedValue([
+      mk('gitlab_url', 'Git providers', 'https://gitlab.example.com', {
+        section: 'gitlab',
+        section_label: 'GitLab',
+        section_collapsible: true,
+      }),
+      mk('bitbucket_url', 'Git providers', 'https://bitbucket.example.com', {
+        section: 'bitbucket',
+        section_label: 'Bitbucket',
+        section_collapsible: true,
+      }),
+      mk('gitea_url', 'Git providers', 'https://gitea.example.com', {
+        section: 'gitea',
+        section_label: 'Gitea',
+        section_collapsible: true,
+      }),
+    ] as never)
+    renderPage()
+    await waitForRow('gitlab_url')
+
+    const subtabList = screen.getByRole('tablist', { name: 'Git providers sections' })
+    const tabs = within(subtabList).getAllByRole('tab')
+    expect(tabs).toHaveLength(3)
+
+    const assertActive = (activeIdx: number, expectedKey: string) => {
+      const panel = screen.getByRole('tabpanel', { name: tabs[activeIdx].textContent?.trim() })
+      tabs.forEach((tab, idx) => {
+        expect(tab).toHaveAttribute('aria-selected', idx === activeIdx ? 'true' : 'false')
+        expect(tab).toHaveAttribute('tabindex', idx === activeIdx ? '0' : '-1')
+        expect(tab.id).toBeTruthy()
+        if (idx === activeIdx) {
+          expect(tab).toHaveAttribute('aria-controls', panel.id)
+        } else {
+          expect(tab).not.toHaveAttribute('aria-controls')
+        }
+      })
+      expect(panel.getAttribute('aria-labelledby')).toBe(tabs[activeIdx].id)
+      expect(shown(expectedKey)).toBe(true)
+    }
+
+    assertActive(0, 'gitlab_url')
+
+    act(() => tabs[0].focus())
+    expect(tabs[0]).toHaveFocus()
+
+    // ArrowRight -> tab 1 (Bitbucket)
+    fireEvent.keyDown(tabs[0], { key: 'ArrowRight' })
+    await waitForRow('bitbucket_url')
+    assertActive(1, 'bitbucket_url')
+    expect(tabs[1]).toHaveFocus()
+
+    // End -> tab 2 (Gitea)
+    fireEvent.keyDown(tabs[1], { key: 'End' })
+    await waitForRow('gitea_url')
+    assertActive(2, 'gitea_url')
+    expect(tabs[2]).toHaveFocus()
+
+    // ArrowRight wraps -> tab 0 (GitLab)
+    fireEvent.keyDown(tabs[2], { key: 'ArrowRight' })
+    await waitForRow('gitlab_url')
+    assertActive(0, 'gitlab_url')
+    expect(tabs[0]).toHaveFocus()
+
+    // ArrowLeft wraps -> tab 2 (Gitea)
+    fireEvent.keyDown(tabs[0], { key: 'ArrowLeft' })
+    await waitForRow('gitea_url')
+    assertActive(2, 'gitea_url')
+    expect(tabs[2]).toHaveFocus()
+
+    // Home -> tab 0 (GitLab)
+    fireEvent.keyDown(tabs[2], { key: 'Home' })
+    await waitForRow('gitlab_url')
+    assertActive(0, 'gitlab_url')
+    expect(tabs[0]).toHaveFocus()
   })
 
   it('renders backend-supplied hint and value_traps for any setting key (#663)', async () => {
@@ -4141,82 +4770,74 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     expect(within(row('metadata_rules_file')!).getByLabelText('Restart required')).toBeInTheDocument()
   })
 
-  it('renders Jenkins and Prow sections collapsed by default under CI Sources, toggles independently, and scopes test buttons/banners/edit-disable per section', async () => {
+  it('renders Jenkins and Prow as horizontal sub-tabs under CI Sources with Configured/Default badges, scoped test buttons, and edit-cancel on sub-tab switch', async () => {
     renderPage()
     await waitForRow('public_base_url')
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForSection('jenkins')
 
-    const jenkinsSection = section('jenkins')!
-    const prowSection = section('prow')!
-    expect(jenkinsSection).not.toBeNull()
-    expect(prowSection).not.toBeNull()
+    const ciSubtabs = screen.getByRole('tablist', { name: 'CI Sources sections' })
+    const jenkinsTab = within(ciSubtabs).getByRole('tab', { name: /^Jenkins\b/i })
+    const prowTab = within(ciSubtabs).getByRole('tab', { name: /^Prow\b/i })
+    expect(jenkinsTab).toHaveAttribute('aria-selected', 'true')
+    expect(prowTab).toHaveAttribute('aria-selected', 'false')
+    // Text-only status badges (Configured when URL/config is set), zero setting counts
+    expect(within(jenkinsTab).getByText('Configured')).toBeInTheDocument()
+    expect(jenkinsTab.textContent).not.toMatch(/\(\d+ settings?\)/)
+    expect(prowTab.textContent).not.toMatch(/\(\d+ settings?\)/)
 
-    // Non-SSO collapsible sections never carry SSO-only attributes or status badges
-    expect(jenkinsSection.hasAttribute('data-sso-provider')).toBe(false)
-    expect(prowSection.hasAttribute('data-sso-provider')).toBe(false)
-    expect(within(jenkinsSection).queryByText(/Configured|Partial|Not configured/)).toBeNull()
-    expect(within(prowSection).queryByText(/Configured|Partial|Not configured/)).toBeNull()
-
-    // Both sections start collapsed with accessible buttons and setting counts
-    const jenkinsToggle = within(jenkinsSection).getByRole('button', { name: /^Jenkins\b/i })
-    const prowToggle = within(prowSection).getByRole('button', { name: /^Prow\b/i })
-    expect(jenkinsToggle).toHaveAttribute('aria-expanded', 'false')
-    expect(prowToggle).toHaveAttribute('aria-expanded', 'false')
-    expect(jenkinsToggle).toHaveTextContent('(3 settings)')
-    expect(prowToggle).toHaveTextContent('(1 setting)')
-    expect(shown('jenkins_url')).toBe(false)
+    // Non-SSO sections never carry data-sso-provider
+    expect(section('jenkins')!.hasAttribute('data-sso-provider')).toBe(false)
+    expect(shown('jenkins_url')).toBe(true)
     expect(shown('prow_url')).toBe(false)
 
-    // Independent Test connection calls and section-scoped banners work even while collapsed
+    // Independent Test connection calls and section-scoped banners
     testIntegration.mockResolvedValueOnce({ ok: true, message: 'Jenkins OK' } as never)
     fireEvent.click(screen.getByRole('button', { name: 'Test connection (Jenkins)' }))
-    const jenkinsBanner = await within(jenkinsSection).findByRole('status')
+    const jenkinsBanner = await within(section('jenkins')!).findByRole('status')
     expect(testIntegration).toHaveBeenCalledWith('jenkins')
     expect(jenkinsBanner).toHaveTextContent('Jenkins OK')
-    expect(within(prowSection).queryByRole('status')).toBeNull()
-    expect(jenkinsToggle).toHaveAttribute('aria-expanded', 'false')
 
-    testIntegration.mockResolvedValueOnce({ ok: false, message: 'Prow unreachable' } as never)
-    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Prow)' }))
-    const prowBanner = await within(prowSection).findByRole('status')
-    expect(testIntegration).toHaveBeenCalledWith('prow')
-    expect(prowBanner).toHaveTextContent('Prow unreachable')
-    expect(within(jenkinsSection).getByRole('status')).toHaveTextContent('Jenkins OK')
-
-    // Expanding Prow reveals only Prow rows (Jenkins stays collapsed), and toggling closes it again
-    fireEvent.click(prowToggle)
-    expect(prowToggle).toHaveAttribute('aria-expanded', 'true')
-    expect(jenkinsToggle).toHaveAttribute('aria-expanded', 'false')
+    // Switch to Prow sub-tab
+    fireEvent.click(prowTab)
+    await waitForSection('prow')
+    expect(section('prow')!.hasAttribute('data-sso-provider')).toBe(false)
     expect(shown('prow_url')).toBe(true)
     expect(shown('jenkins_url')).toBe(false)
 
-    // Editing a Prow setting disables only Prow's Test connection button (Jenkins stays enabled)
-    fireEvent.click(within(prowSection).getByRole('button', { name: 'Edit PROW_URL' }))
-    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeEnabled()
+    testIntegration.mockResolvedValueOnce({ ok: false, message: 'Prow unreachable' } as never)
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (Prow)' }))
+    const prowBanner = await within(section('prow')!).findByRole('status')
+    expect(testIntegration).toHaveBeenCalledWith('prow')
+    expect(prowBanner).toHaveTextContent('Prow unreachable')
 
-    // Hovering disabled Prow test button surfaces the save-before-testing tooltip
+    // Editing a Prow setting disables Prow's Test connection button and surfaces the tooltip
+    fireEvent.click(within(section('prow')!).getByRole('button', { name: 'Edit PROW_URL' }))
+    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
     const user = userEvent.setup()
     await user.hover(screen.getByRole('button', { name: 'Test connection (Prow)' }).parentElement!)
     expect(await screen.findByRole('tooltip')).toHaveTextContent('Save changes before testing')
 
-    // Collapsing Prow mid-edit cancels the hidden edit and immediately re-enables Prow's test button
-    fireEvent.click(prowToggle)
-    expect(prowToggle).toHaveAttribute('aria-expanded', 'false')
-    expect(shown('prow_url')).toBe(false)
+    // Switching away mid-edit cancels the edit so returning to Prow re-enables Test connection
+    fireEvent.click(jenkinsTab)
+    await waitForSection('jenkins')
+    expect(within(section('jenkins')!).getByRole('status')).toHaveTextContent('Jenkins OK')
+    fireEvent.click(prowTab)
+    await waitForSection('prow')
     expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
 
-    // Collapsing Jenkins while a save PUT is still in flight keeps Test connection disabled until save finishes
-    const jenkinsToggle2 = within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })
-    fireEvent.click(jenkinsToggle2)
+    // Switching sub-tabs while a save PUT is still in flight keeps Test connection disabled until save finishes
+    fireEvent.click(jenkinsTab)
+    await waitForSection('jenkins')
     fireEvent.click(within(section('jenkins')!).getByRole('button', { name: 'Edit JENKINS_USER' }))
     let resolvePut!: () => void
     put.mockImplementationOnce(() => new Promise<void>((r) => { resolvePut = r }) as never)
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    fireEvent.click(jenkinsToggle2)
-    expect(jenkinsToggle2).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(prowTab)
+    await waitForSection('prow')
+    fireEvent.click(jenkinsTab)
+    await waitForSection('jenkins')
     expect(screen.getByRole('button', { name: 'Test connection (Jenkins)' })).toBeDisabled()
     await act(async () => { resolvePut() })
     await waitFor(() =>
@@ -4224,7 +4845,7 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
     )
   })
 
-  it('auto-expands matching collapsible CI Sources sections when searching by section_label, allows collapsing during search without leaking post-search state, and cancels filtered-out edits on collapse', async () => {
+  it('shows matching CI Sources sections rendered directly with Category › Sub-tab headers when searching by section_label', async () => {
     get.mockResolvedValue([
       mk('wait_for_completion', 'CI Sources', 'true', {
         type: 'boolean',
@@ -4237,6 +4858,7 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       mk('prow_url', 'CI Sources', 'https://prow.example.com', {
         label: 'Prow Deck URL',
         description: 'Deck endpoint.',
+        default: 'https://prow.example.com',
         section: 'prow',
         section_label: 'Prow',
         section_collapsible: true,
@@ -4244,6 +4866,7 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
       mk('gcs_bucket', 'CI Sources', 'test-bucket', {
         label: 'GCS bucket',
         description: 'Bucket storing CI job logs.',
+        default: 'test-bucket',
         section: 'prow',
         section_label: 'Prow',
         section_collapsible: true,
@@ -4252,41 +4875,24 @@ describe('ServerSettingsPage Dashboard and CI Sources tabs (#749)', () => {
 
     renderPage()
     await waitForSection('jenkins')
-    expect(shown('wait_for_completion')).toBe(false)
+    // Prow has all default values -> Default badge
+    const prowTab = screen.getByRole('tab', { name: /^Prow\b/i })
+    expect(within(prowTab).getByText('Default')).toBeInTheDocument()
+    expect(shown('wait_for_completion')).toBe(true)
     expect(shown('gcs_bucket')).toBe(false)
     const search = screen.getByLabelText('Search settings')
 
     fireEvent.change(search, { target: { value: 'jenkins' } })
     await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+    expect(section('jenkins')!).toHaveTextContent(/CI Sources\s*›\s*Jenkins/)
     expect(shown('wait_for_completion')).toBe(true)
     expect(shown('gcs_bucket')).toBe(false)
 
-    // Clicking an auto-opened section during search collapses it without leaking into post-search state
-    const jenkinsSearchToggle = within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })
-    expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'true')
-    fireEvent.click(jenkinsSearchToggle)
-    expect(jenkinsSearchToggle).toHaveAttribute('aria-expanded', 'false')
-    expect(shown('wait_for_completion')).toBe(false)
-
-    // Clearing search returns Jenkins to its collapsed default (never flipped open by search)
+    // Clearing search returns to the tabbed CI Sources view
     fireEvent.change(search, { target: { value: '' } })
     await waitForSection('jenkins')
-    expect(within(section('jenkins')!).getByRole('button', { name: /^Jenkins\b/i })).toHaveAttribute('aria-expanded', 'false')
-    expect(shown('wait_for_completion')).toBe(false)
-
-    // Editing a Prow field, filtering it out via search, and collapsing Prow still cancels it and re-enables Test connection
-    await expandSection('prow', 'Prow')
-    fireEvent.click(within(section('prow')!).getByRole('button', { name: 'Edit PROW_URL' }))
-    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeDisabled()
-
-    fireEvent.change(search, { target: { value: 'gcs_bucket' } })
-    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
-    expect(shown('gcs_bucket')).toBe(true)
-    expect(shown('prow_url')).toBe(false)
-
-    fireEvent.click(within(section('prow')!).getByRole('button', { name: /^Prow\b/i }))
+    expect(shown('wait_for_completion')).toBe(true)
     expect(shown('gcs_bucket')).toBe(false)
-    expect(screen.getByRole('button', { name: 'Test connection (Prow)' })).toBeEnabled()
   })
 })
 
@@ -4692,10 +5298,11 @@ describe('ServerSettingsPage multiline string settings', () => {
     })
 
     renderPage()
-    fireEvent.click(await screen.findByRole('button', { name: /^Greenwave/ }))
     await waitForRow('greenwave_default_waiver_comment')
     const settingRow = row('greenwave_default_waiver_comment')!
 
+    // Multiline row stays stacked without a standalone Edit button
+    expect(within(settingRow).queryByRole('button', { name: 'Edit' })).toBeNull()
     const displayBtn = within(settingRow).getByRole('button', {
       name: 'Edit GREENWAVE_DEFAULT_WAIVER_COMMENT',
     })
@@ -4726,5 +5333,437 @@ describe('ServerSettingsPage multiline string settings', () => {
       })
       expect(refreshedBtn.textContent).toBe(updated)
     })
+  })
+})
+
+describe('ServerSettingsPage audit polish & behavioral invariants', () => {
+  it.each([
+    {
+      category: 'Server',
+      section: 'support_chat',
+      sectionLabel: 'Support Chat',
+      toggleKey: 'enable_support_chat',
+      value: 'false',
+      expectedBadge: 'Off',
+    },
+    {
+      category: 'Server',
+      section: 'support_chat',
+      sectionLabel: 'Support Chat',
+      toggleKey: 'enable_support_chat',
+      value: 'true',
+      expectedBadge: 'Enabled',
+    },
+    {
+      category: 'Data & retention',
+      section: 'db_backup',
+      sectionLabel: 'Scheduled DB backups',
+      toggleKey: 'db_backup_schedule_enabled',
+      value: 'false',
+      expectedBadge: 'Off',
+    },
+    {
+      category: 'Data & retention',
+      section: 'db_backup',
+      sectionLabel: 'Scheduled DB backups',
+      toggleKey: 'db_backup_schedule_enabled',
+      value: 'true',
+      expectedBadge: 'Enabled',
+    },
+  ])(
+    'shows $expectedBadge sub-tab badge for $sectionLabel when $toggleKey=$value',
+    async ({ category, section: sectionId, sectionLabel, toggleKey, value, expectedBadge }) => {
+      get.mockResolvedValue([
+        mk('anchor_setting', category, '1'),
+        mk(toggleKey, category, value, {
+          type: 'boolean',
+          section: sectionId,
+          section_label: sectionLabel,
+        }),
+      ] as never)
+
+      renderPage()
+      await waitForRow('anchor_setting')
+
+      const tab = within(screen.getByRole('tablist', { name: `${category} sections` })).getByRole(
+        'tab',
+        { name: new RegExp(`^${sectionLabel}\\b`) },
+      )
+      expect(within(tab).getByText(expectedBadge)).toBeInTheDocument()
+    },
+  )
+
+  it('marks an enabled exporter Incomplete when /api/exporters reports enabled=false, re-fetches /api/exporters after mutation, and updates both badge and Auto push exporters', async () => {
+    let greenwaveReady = false
+    let exporterCalls = 0
+    const settings = [
+      mk('auto_push_exporters', 'Server', '', {
+        options_source: 'exporters',
+        multiple: true,
+      }),
+      mk('enable_greenwave', EXPORTERS_CATEGORY, 'true', {
+        type: 'boolean',
+        ...GREENWAVE_SECTION,
+      }),
+      mk('greenwave_url', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+    ]
+    get.mockImplementation(async (url: unknown) => {
+      if (String(url) === '/api/exporters') {
+        exporterCalls += 1
+        return [{ name: 'greenwave', enabled: greenwaveReady }] as never
+      }
+      return settings.map((s) => ({ ...s })) as never
+    })
+    put.mockImplementation(async (_url: string, body?: unknown) => {
+      const updates = (body as { settings?: Record<string, string> }).settings ?? {}
+      if (updates.greenwave_url) {
+        settings.find((s) => s.key === 'greenwave_url')!.value = updates.greenwave_url
+        greenwaveReady = true
+      }
+      return {} as never
+    })
+
+    renderPage()
+    await waitForRow('auto_push_exporters')
+    await waitFor(() => expect(exporterCalls).toBe(1))
+
+    // Switch to Results exporters -> Greenwave badge reflects incomplete readiness
+    fireEvent.click(screen.getByRole('tab', { name: EXPORTERS_CATEGORY }))
+    const greenwaveTab = () =>
+      within(screen.getByRole('tablist', { name: `${EXPORTERS_CATEGORY} sections` })).getByRole(
+        'tab',
+        { name: /^Greenwave\b/ },
+      )
+    await waitFor(() => expect(within(greenwaveTab()).getByText('Incomplete')).toBeInTheDocument())
+
+    // Configure greenwave_url -> triggers silent refetch + /api/exporters re-fetch
+    fireEvent.click(screen.getByRole('button', { name: 'Edit GREENWAVE_URL' }))
+    fireEvent.change(screen.getByLabelText('Edit GREENWAVE_URL'), {
+      target: { value: 'https://greenwave.example.com' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(exporterCalls).toBe(2))
+    await waitFor(() => expect(within(greenwaveTab()).getByText('Enabled')).toBeInTheDocument())
+
+    // Auto push exporters picker reflects the refreshed readiness without page reload
+    fireEvent.click(screen.getByRole('tab', { name: 'Server' }))
+    await waitForRow('auto_push_exporters')
+    fireEvent.click(screen.getByRole('combobox', { name: 'Add AUTO_PUSH_EXPORTERS' }))
+    const option = screen.getByRole('option', { name: /greenwave/ })
+    expect(option).not.toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it('renders server_only settings (admin_key) as non-editable static text while keeping secret reveal working and non-server_only derived rows editable', async () => {
+    const settings = baseSettings()
+    settings.push(
+      mk('sidecar_url', 'Advanced', 'http://127.0.0.1:9100', {
+        source: 'env',
+        server_only: false,
+        persistable: false,
+        derived: true,
+      }),
+    )
+    get.mockImplementation(async (url: unknown) => {
+      if (String(url).includes('reveal_key=admin_key')) {
+        return settings.map((s) =>
+          s.key === 'admin_key' ? { ...s, value: 'revealed-admin-secret' } : s,
+        ) as never
+      }
+      return settings as never
+    })
+
+    renderPage()
+    fireEvent.click(await screen.findByRole('tab', { name: 'Auth & Security' }))
+    await waitForRow('admin_key')
+
+    const adminRow = row('admin_key')!
+    expect(within(adminRow).queryByRole('button', { name: 'Edit ADMIN_KEY' })).toBeNull()
+    expect(within(adminRow).getByText('••••••••')).toBeInTheDocument()
+
+    // Clicking static value must not open an inline editor
+    fireEvent.click(within(adminRow).getByText('••••••••'))
+    expect(within(adminRow).queryByLabelText('Edit ADMIN_KEY')).toBeNull()
+
+    // Secret reveal button remains available and reveals value
+    fireEvent.click(within(adminRow).getByRole('button', { name: 'Reveal value' }))
+    await waitFor(() =>
+      expect(within(adminRow).getByText('revealed-admin-secret')).toBeInTheDocument(),
+    )
+
+    // Non-server_only derived setting (sidecar_url) stays editable
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+    await waitForRow('sidecar_url')
+    expect(screen.getByRole('button', { name: 'Edit SIDECAR_URL' })).toBeInTheDocument()
+  })
+
+  it('renders inline save validation errors inside the edited row with aria-invalid and renders dismissible top alert for switch errors', async () => {
+    get.mockResolvedValue([
+      mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
+      mk('db_backup_schedule_enabled', 'Server', 'false', { type: 'boolean' }),
+    ] as never)
+
+    const inlineErr = new ApiError(0, '', null)
+    inlineErr.status = 400
+    inlineErr.body = { detail: 'public_base_url must be a valid URL' }
+    put.mockRejectedValueOnce(inlineErr as never)
+
+    renderPage()
+    await waitForRow('public_base_url')
+
+    // Inline row save failure renders directly inside that row and marks input invalid
+    fireEvent.click(screen.getByRole('button', { name: 'Edit PUBLIC_BASE_URL' }))
+    fireEvent.change(screen.getByLabelText('Edit PUBLIC_BASE_URL'), { target: { value: 'not-a-url' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    const urlRow = row('public_base_url')!
+    await waitFor(() =>
+      expect(within(urlRow).getByRole('alert')).toHaveTextContent('public_base_url must be a valid URL'),
+    )
+    expect(within(urlRow).getByLabelText('Edit PUBLIC_BASE_URL')).toHaveAttribute('aria-invalid', 'true')
+    // Must not duplicate the same error in the top alert banner
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+
+    // Cancel edit -> inline error clears
+    fireEvent.click(within(urlRow).getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Non-row save error (boolean switch toggle) renders top alert with Dismiss button
+    const switchErr = new ApiError(0, '', null)
+    switchErr.status = 400
+    switchErr.body = { detail: 'db_backup_dir must be set first' }
+    put.mockRejectedValueOnce(switchErr as never)
+
+    fireEvent.click(screen.getByRole('switch', { name: 'Toggle DB_BACKUP_SCHEDULE_ENABLED' }))
+    const topAlert = await screen.findByRole('alert')
+    expect(topAlert).toHaveTextContent('db_backup_dir must be set first')
+    expect(within(topAlert).getByRole('button', { name: 'Dismiss error' })).toBeInTheDocument()
+
+    fireEvent.click(within(topAlert).getByRole('button', { name: 'Dismiss error' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('preserves total category count in page subtitle during search, clears search via clear button, and omits standalone cards from search results', async () => {
+    renderPage()
+    await waitForRow('public_base_url')
+
+    const totalCategories = new Set(baseSettings().map((s) => s.category)).size
+    const subtitlePattern = new RegExp(
+      `${baseSettings().length} settings across ${totalCategories} categories`,
+    )
+    expect(screen.getByText(subtitlePattern)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull()
+
+    const search = screen.getByLabelText('Search settings')
+    fireEvent.change(search, { target: { value: 'ai_provider' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+
+    // Subtitle keeps total category count instead of filtered count (1)
+    expect(screen.getByText(subtitlePattern)).toBeInTheDocument()
+    // Standalone ServerProvidersCard is not injected into search results
+    expect(screen.queryByTestId('server-providers-card')).toBeNull()
+
+    // Clear button clears search immediately and restores tabbed view
+    const clearBtn = screen.getByRole('button', { name: 'Clear search' })
+    fireEvent.click(clearBtn)
+    expect(search).toHaveValue('')
+    await waitFor(() => expect(screen.queryByText('Search results')).toBeNull())
+    expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull()
+  })
+
+  it('renders RestartBadge with an accessible label', async () => {
+    get.mockResolvedValue([
+      mk('metadata_rules_file', 'Dashboard', '/etc/rules.yaml', { restart_required: true }),
+    ] as never)
+
+    renderPage()
+    await waitForRow('metadata_rules_file')
+
+    expect(within(row('metadata_rules_file')!).getByLabelText('Restart required')).toBeInTheDocument()
+  })
+
+  it('shows Enabled for an auto-enabled exporter (empty toggle) once /api/exporters is ready and never flashes Enabled while loading', async () => {
+    let resolveExporters!: (value: { name: string; enabled: boolean }[]) => void
+    const exportersPromise = new Promise<{ name: string; enabled: boolean }[]>((resolve) => {
+      resolveExporters = resolve
+    })
+    const settings = [
+      mk('auto_push_exporters', 'Server', '', {
+        options_source: 'exporters',
+        multiple: true,
+      }),
+      mk('enable_datadog', EXPORTERS_CATEGORY, '', {
+        type: 'boolean',
+        ...DATADOG_SECTION,
+      }),
+      mk('datadog_api_key', EXPORTERS_CATEGORY, 'dd-key', {
+        sensitive: true,
+        is_set: true,
+        ...DATADOG_SECTION,
+      }),
+      mk('enable_greenwave', EXPORTERS_CATEGORY, 'true', {
+        type: 'boolean',
+        ...GREENWAVE_SECTION,
+      }),
+      mk('greenwave_url', EXPORTERS_CATEGORY, '', GREENWAVE_SECTION),
+    ]
+    get.mockImplementation(async (url: unknown) => {
+      if (String(url) === '/api/exporters') return exportersPromise as never
+      return settings as never
+    })
+
+    renderPage()
+    await waitForRow('auto_push_exporters')
+    fireEvent.click(screen.getByRole('tab', { name: EXPORTERS_CATEGORY }))
+
+    const subtabList = () =>
+      within(screen.getByRole('tablist', { name: `${EXPORTERS_CATEGORY} sections` }))
+    const datadogTab = () => subtabList().getByRole('tab', { name: /^Datadog\b/ })
+    const greenwaveTab = () => subtabList().getByRole('tab', { name: /^Greenwave\b/ })
+
+    // While /api/exporters is loading, neither tab may falsely flash Enabled, Off, or Incomplete.
+    expect(within(datadogTab()).queryByText('Enabled')).toBeNull()
+    expect(within(datadogTab()).queryByText('Off')).toBeNull()
+    expect(within(greenwaveTab()).queryByText('Enabled')).toBeNull()
+    expect(within(greenwaveTab()).queryByText('Incomplete')).toBeNull()
+
+    await act(async () => {
+      resolveExporters([
+        { name: 'datadog', enabled: true },
+        { name: 'greenwave', enabled: false },
+      ])
+    })
+
+    // Auto-enabled Datadog (empty enable_datadog) resolves to Enabled; unready Greenwave resolves to Incomplete.
+    await waitFor(() => expect(within(datadogTab()).getByText('Enabled')).toBeInTheDocument())
+    await waitFor(() => expect(within(greenwaveTab()).getByText('Incomplete')).toBeInTheDocument())
+  })
+
+  it('renders a failed switchAuthMode error once inline in the auth row and clears it on reset', async () => {
+    const settings = baseSettings()
+    Object.assign(settings.find((s) => s.key === 'greenwave_auth_mode')!, {
+      value: 'basic',
+      label: 'Greenwave auth method',
+      is_set: true,
+      source: 'db',
+    })
+    get.mockResolvedValue(settings as never)
+
+    const modeErr = new ApiError(0, '', null)
+    modeErr.status = 400
+    modeErr.body = { detail: 'Greenwave auth mode rejected' }
+    put.mockRejectedValueOnce(modeErr as never)
+    del.mockResolvedValueOnce({} as never)
+
+    renderPage()
+    fireEvent.click(await screen.findByRole('tab', { name: EXPORTERS_CATEGORY }))
+    await selectSubtab('greenwave', 'Greenwave')
+
+    chooseGreenwaveMethod('Bearer token')
+
+    const authRow = row('greenwave_auth_mode')!
+    await waitFor(() =>
+      expect(within(authRow).getByRole('alert')).toHaveTextContent('Greenwave auth mode rejected'),
+    )
+    // Error renders once inline — never duplicated in the top alert banner.
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+
+    fireEvent.click(within(authRow).getByRole('button', { name: 'Reset Greenwave auth method' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  })
+
+  it('does not render AuthModeGroupHeader during cross-tab search', async () => {
+    const settings = baseSettings()
+    settings.find((s) => s.key === 'jira_auth_mode')!.value = 'pat'
+    settings.find((s) => s.key === 'greenwave_auth_mode')!.value = 'bearer'
+    get.mockResolvedValue(settings as never)
+
+    renderPage()
+    fireEvent.click(await screen.findByRole('tab', { name: 'Jira' }))
+    await waitForRow('jira_pat')
+    expect(screen.getByText('PAT authentication')).toBeInTheDocument()
+
+    const search = screen.getByLabelText('Search settings')
+    fireEvent.change(search, { target: { value: 'jira_pat' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+    expect(shown('jira_pat')).toBe(true)
+    expect(document.querySelector('[data-auth-mode-group]')).toBeNull()
+    expect(screen.queryByText('PAT authentication')).toBeNull()
+
+    fireEvent.change(search, { target: { value: 'greenwave_api_token' } })
+    await waitForRow('greenwave_api_token')
+    expect(document.querySelector('[data-auth-mode-group]')).toBeNull()
+    expect(screen.queryByText('BEARER authentication')).toBeNull()
+  })
+
+  it('renders PrimaryTabsScrollButton when category tabs overflow and updates overflow on fallback scroll', async () => {
+    renderPage()
+    await waitForRow('public_base_url')
+
+    const tablist = screen.getByRole('tablist', { name: 'Setting categories' })
+    let scrollLeft = 0
+    Object.defineProperty(tablist, 'scrollWidth', { configurable: true, value: 1000 })
+    Object.defineProperty(tablist, 'clientWidth', { configurable: true, value: 300 })
+    Object.defineProperty(tablist, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (v: number) => {
+        scrollLeft = Math.max(0, Math.min(700, v))
+      },
+    })
+    Object.defineProperty(tablist, 'scrollBy', { configurable: true, value: undefined })
+
+    fireEvent.scroll(tablist)
+
+    const rightBtn = await screen.findByRole('button', { name: 'Scroll categories right' })
+    expect(screen.queryByRole('button', { name: 'Scroll categories left' })).toBeNull()
+
+    fireEvent.click(rightBtn)
+    expect(scrollLeft).toBe(240)
+    const leftBtn = await screen.findByRole('button', { name: 'Scroll categories left' })
+
+    fireEvent.click(leftBtn)
+    expect(scrollLeft).toBe(0)
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Scroll categories left' })).toBeNull(),
+    )
+  })
+
+  it('links inline validation errors to Input and Textarea via aria-describedby', async () => {
+    get.mockResolvedValue([
+      mk('max_retries', 'Server', '3', { type: 'integer', min: 1, max: 10 }),
+      mk('custom_prompt', 'Server', 'hello', { type: 'string', multiline: true }),
+    ] as never)
+
+    renderPage()
+    await waitForRow('max_retries')
+
+    // Numeric client-side validation on Input
+    fireEvent.click(screen.getByRole('button', { name: 'Edit MAX_RETRIES' }))
+    const numericInput = screen.getByLabelText('Edit MAX_RETRIES')
+    fireEvent.change(numericInput, { target: { value: '99' } })
+
+    const numericErrorEl = within(row('max_retries')!).getByRole('alert')
+    expect(numericErrorEl).toHaveAttribute('id', 'max_retries-error')
+    expect(numericInput).toHaveAttribute('aria-invalid', 'true')
+    expect(numericInput).toHaveAttribute('aria-describedby', 'max_retries-error')
+
+    fireEvent.click(within(row('max_retries')!).getByRole('button', { name: 'Cancel' }))
+
+    // Server-side inline validation on Textarea
+    const textareaErr = new ApiError(0, '', null)
+    textareaErr.status = 400
+    textareaErr.body = { detail: 'Prompt template is invalid' }
+    put.mockRejectedValueOnce(textareaErr as never)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit CUSTOM_PROMPT' }))
+    const textarea = screen.getByLabelText('Edit CUSTOM_PROMPT')
+    fireEvent.change(textarea, { target: { value: 'bad template' } })
+    fireEvent.click(within(row('custom_prompt')!).getByRole('button', { name: 'Save' }))
+
+    const textareaErrorEl = await within(row('custom_prompt')!).findByRole('alert')
+    expect(textareaErrorEl).toHaveAttribute('id', 'custom_prompt-error')
+    expect(textarea).toHaveAttribute('aria-invalid', 'true')
+    expect(textarea).toHaveAttribute('aria-describedby', 'custom_prompt-error')
   })
 })

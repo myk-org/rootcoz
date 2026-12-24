@@ -189,22 +189,35 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     }
     assert "value_traps" not in by_key["jenkins_timeout"]
 
-    for section, first_key in (
-        ("datadog", "enable_datadog"),
-        ("greenwave", "enable_greenwave"),
-        ("reportportal", "enable_reportportal"),
+    for category, section, first_key in (
+        ("Server", "support_chat", "enable_support_chat"),
+        ("Jira", None, "enable_jira"),
+        ("GitHub issues", None, "enable_github_issues"),
+        ("Results exporters", "datadog", "enable_datadog"),
+        ("Results exporters", "greenwave", "enable_greenwave"),
+        ("Results exporters", "reportportal", "enable_reportportal"),
+        ("Data & retention", "db_backup", "db_backup_schedule_enabled"),
     ):
         section_specs = [
             spec
             for spec in settings_registry.SETTINGS_SPECS
-            if spec.category == "Results exporters" and spec.section == section
+            if spec.category == category and spec.section == section
         ]
-        assert section_specs[0].key == first_key, section
+        assert section_specs[0].key == first_key, (category, section)
 
-    greenwave_specs = [
-        spec for spec in settings_registry.SETTINGS_SPECS if spec.section == "greenwave"
+    greenwave_keys = [
+        spec.key
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.section == "greenwave"
     ]
-    assert greenwave_specs[-1].key == "greenwave_default_waiver_comment"
+    assert greenwave_keys[:6] == [
+        "enable_greenwave",
+        "greenwave_url",
+        "greenwave_verify_ssl",
+        "greenwave_ca_bundle",
+        "greenwave_default_waiver_comment",
+        "greenwave_auth_mode",
+    ]
 
     comment_meta = by_key["greenwave_default_waiver_comment"]
     assert comment_meta["section"] == "greenwave"
