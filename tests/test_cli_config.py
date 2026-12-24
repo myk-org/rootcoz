@@ -248,11 +248,16 @@ class TestServerLookup:
         ) == (None, 0, 0)
         assert prod.greenwave_waiver_comment == ""
         assert (
-            prod.additional_repos,
+            prod.analysis_repos,
+            prod.fix_target_repos,
+            prod.fix_target_include_analysis_repos,
+            prod.issue_repo_url,
             prod.labels,
             prod.peers,
             prod.peer_analysis_max_rounds,
-        ) == ("", "", "", 0)
+        ) == (None, None, None, "", "", "", 0)
+        assert not hasattr(prod, "pr_repo_url")
+        assert not hasattr(prod, "pr_repos")
 
     @pytest.mark.parametrize(
         ("name", "config"),
@@ -299,9 +304,79 @@ class TestServerFieldParsing:
         ("source", "attr", "expected"),
         [
             (
-                'additional_repos = "infra:https://github.com/org/infra,product:https://github.com/org/product"\n',
-                "additional_repos",
-                "infra:https://github.com/org/infra,product:https://github.com/org/product",
+                'analysis_repos = "infra:https://github.com/org/infra,product:https://github.com/org/product"\n',
+                "analysis_repos",
+                [
+                    {"name": "infra", "url": "https://github.com/org/infra", "ref": ""},
+                    {
+                        "name": "product",
+                        "url": "https://github.com/org/product",
+                        "ref": "",
+                    },
+                ],
+            ),
+            (
+                'additional_repos = "infra:https://github.com/org/infra"\n',
+                "analysis_repos",
+                [{"name": "infra", "url": "https://github.com/org/infra", "ref": ""}],
+            ),
+            (
+                (
+                    'analysis_repos = "canon:https://github.com/org/canon"\n'
+                    'additional_repos = "legacy:https://github.com/org/legacy"\n'
+                ),
+                "analysis_repos",
+                [{"name": "canon", "url": "https://github.com/org/canon", "ref": ""}],
+            ),
+            (
+                (
+                    'analysis_repos = ""\n'
+                    'additional_repos = "legacy:https://github.com/org/legacy"\n'
+                ),
+                "analysis_repos",
+                [],
+            ),
+            (
+                'analysis_repos = [{name = "infra", url = "https://github.com/org/infra", ref = "main"}]\n',
+                "analysis_repos",
+                [
+                    {
+                        "name": "infra",
+                        "url": "https://github.com/org/infra",
+                        "ref": "main",
+                    }
+                ],
+            ),
+            (
+                'fix_target_repos = "app:https://gitlab.example.com/team/app:main"\n',
+                "fix_target_repos",
+                [
+                    {
+                        "name": "app",
+                        "url": "https://gitlab.example.com/team/app",
+                        "ref": "main",
+                    }
+                ],
+            ),
+            (
+                'fix_target_repos = [{name = "q", url = "https://github.com/org/q"}]\n',
+                "fix_target_repos",
+                [{"name": "q", "url": "https://github.com/org/q", "ref": ""}],
+            ),
+            (
+                "fix_target_include_analysis_repos = true\n",
+                "fix_target_include_analysis_repos",
+                True,
+            ),
+            (
+                "fix_target_include_analysis_repos = false\n",
+                "fix_target_include_analysis_repos",
+                False,
+            ),
+            (
+                {"fix_target_include_analysis_repos": None},
+                "fix_target_include_analysis_repos",
+                None,
             ),
             ('labels = "Nightly,CNV"\n', "labels", "Nightly,CNV"),
             ('metadata_labels = "Nightly,CNV"\n', "labels", "Nightly,CNV"),
@@ -318,7 +393,16 @@ class TestServerFieldParsing:
             ({"peer_analysis_max_rounds": None}, "peer_analysis_max_rounds", 0),
         ],
         ids=[
-            "additional_repos",
+            "analysis_repos_str",
+            "legacy_additional_repos_fallback",
+            "analysis_repos_beats_additional_repos",
+            "empty_analysis_repos_no_fallback",
+            "analysis_repos_toml_list",
+            "fix_target_repos_str",
+            "fix_target_repos_toml_list",
+            "fix_target_include_analysis_repos_true",
+            "fix_target_include_analysis_repos_false",
+            "fix_target_include_analysis_repos_none",
             "labels",
             "legacy_metadata_labels",
             "empty_labels_no_fallback",
@@ -347,9 +431,24 @@ class TestServerFieldParsing:
         ("extra_toml", "exc", "match"),
         [
             (
+                "analysis_repos = 42\n",
+                TypeError,
+                r"analysis_repos.*must be a string or list",
+            ),
+            (
                 "additional_repos = 42\n",
                 TypeError,
-                r"additional_repos.*must be a string",
+                r"additional_repos.*must be a string or list",
+            ),
+            (
+                "fix_target_repos = 42\n",
+                TypeError,
+                r"fix_target_repos.*must be a string or list",
+            ),
+            (
+                'fix_target_include_analysis_repos = "true"\n',
+                TypeError,
+                r"fix_target_include_analysis_repos.*must be a boolean",
             ),
             ('labels = ["Nightly"]\n', TypeError, r"labels.*must be a string"),
             ("peers = 42\n", TypeError, r"peers.*must be a string"),
@@ -390,7 +489,10 @@ class TestServerFieldParsing:
             ),
         ],
         ids=[
+            "analysis_repos_int",
             "additional_repos_int",
+            "fix_target_repos_int",
+            "fix_target_include_analysis_repos_str",
             "labels_list",
             "peers_int",
             "peer_rounds_str",

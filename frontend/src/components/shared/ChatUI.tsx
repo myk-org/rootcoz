@@ -9,7 +9,7 @@ import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
 import { formatProviderModelLabel, isAnalysisAiAvailable, isModelReasoningSupported, useAiSelection, useCatalogProviderLabels } from '@/lib/providerCatalog'
 import { CredentialAccessNotice } from '@/components/shared/CredentialAccessNotice'
 import { useAuth } from '@/lib/auth'
-import { formatDuration, formatTimestamp, parseApiTimestamp, INVALID_DATE_FALLBACK } from '@/lib/utils'
+import { formatDuration, formatTimestamp, parseApiTimestamp, repoNameFromUrl, INVALID_DATE_FALLBACK } from '@/lib/utils'
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { Textarea } from '@/components/ui/textarea'
@@ -17,7 +17,8 @@ import { LinkedText } from '@/components/shared/LinkedText'
 import { ChatMarkdown } from '@/components/shared/ChatMarkdown'
 import type { RepoUrl } from '@/lib/autoLink'
 import type { ChatMessage } from '@/types'
-import { Send, Loader2, Bot, User, Copy, Check, Info } from 'lucide-react'
+import { Send, Loader2, Bot, User, Copy, Check, Info, X, GitPullRequest } from 'lucide-react'
+import { CHAT_CONSENT_REJECT_MESSAGE, parseChatConsentNotice, prDiffReviewPath } from '@/lib/chatConsent'
 
 export type { ChatMessage } from '@/types'
 
@@ -114,6 +115,12 @@ const PREP_STEPS = [
 type ChatHistory = { messages: ChatMessage[]; total?: number; active_session_version: string; active_session?: { ai_provider: string; ai_model: string; credential_source: string; thinking_level?: string } | null; preparing?: { phase: string; detail: string } | null }
 type SessionChoice = { provider: string; model: string; credentialSource: string; thinkingLevel?: string }
 
+export interface PrWorkContext {
+  target: 'github' | 'gitlab' | 'auto'
+  targetRepo: string
+  jobId: string
+}
+
 interface ChatUIProps {
   /** API base path — e.g. '/api/chat/job123' or '/api/admin/chat' */
   apiBasePath: string
@@ -141,6 +148,14 @@ interface ChatUIProps {
   messagesFooter?: ReactNode
   /** Called whenever history loads or refreshes with the full payload */
   onHistoryLoaded?: (payload: Record<string, unknown>) => void
+  /** Extra fields merged into POST `${apiBasePath}/init`. */
+  initExtraBody?: Record<string, unknown>
+  /** When set and `key` has not yet been sent, ensures a session is active and sends `message`. */
+  autoStartAndSend?: { key: string; message: string } | null
+  /** Optional PR/MR assistant context for displaying the working/review status banner. */
+  prWorkContext?: PrWorkContext | null
+  /** Optional override for the in-chat thinking/busy indicator label. */
+  busyLabel?: string
 }
 
 function StepIndicator({ label, done, active }: { label: string; done: boolean; active: boolean }) {
@@ -225,11 +240,18 @@ export function ChatUI({
   renderMessageExtras,
   messagesFooter,
   onHistoryLoaded,
+  initExtraBody,
+  autoStartAndSend,
+  prWorkContext = null,
+  busyLabel,
 }: ChatUIProps) {
   const isDrawer = variant === 'drawer'
   const onHistoryLoadedRef = useLatestRef(onHistoryLoaded)
+  const initExtraBodyRef = useLatestRef(initExtraBody)
   const serverConfigured = !disabledNotice && Boolean(defaultProvider && defaultModel)
   const serverAutoInitKeyRef = useRef<string | null>(null)
+  const autoInitKeyRef = useRef<string | null>(null)
+  const autoSentKeyRef = useRef<string | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [error, setError] = useState('')
@@ -256,8 +278,10 @@ export function ChatUI({
   // Remembered chat pair; the props only seed the very first use (or when no
   // chat selection is remembered/available). Chat picks stay scoped to chat and
   // Support Chat (serverManagedModel) never reads or writes remembered pairs.
+  // An explicit pair launched via autoStartAndSend also overrides any remembered pick.
+  const useExplicitDefault = Boolean(defaultProvider && defaultModel && autoStartAndSend)
   const { aiProvider, aiModel, setAiPair } = useAiSelection(defaultProvider, defaultModel, {
-    remember: !serverManagedModel,
+    remember: !serverManagedModel && !useExplicitDefault,
     respectCleared: false,
   })
   const { username: authUsername, canUseServerProviders, canUseFreeProviders, role } = useAuth()
@@ -305,6 +329,46 @@ export function ChatUI({
   )
   const hasPending = pendingAssistantMsg !== null
   const sendBusy = sending || recoveringSend || hasPending
+  const derivedJobId =
+    prWorkContext?.jobId ??
+    (apiBasePath.startsWith('/api/chat/') ? apiBasePath.slice('/api/chat/'.length) : '')
+
+  const prProposalState = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const consent = parseChatConsentNotice(messages[i])
+      if (!consent?.isPrProposal) continue
+      const answered = messages.some((m, idx) => idx > i && m.role === 'user')
+      return { latestAny: consent, latestUnanswered: answered ? null : consent }
+    }
+    return { latestAny: null, latestUnanswered: null }
+  }, [messages])
+
+  const proposalTarget: 'github' | 'gitlab' | null = prProposalState.latestAny
+    ? prProposalState.latestAny.kind === 'GitLab merge request'
+      ? 'gitlab'
+      : 'github'
+    : null
+  const prTarget: 'github' | 'gitlab' | 'auto' | null =
+    prWorkContext?.target === 'auto'
+      ? (proposalTarget ?? 'auto')
+      : (prWorkContext?.target ?? proposalTarget)
+  const prForgeLabel =
+    prTarget === 'gitlab'
+      ? 'GitLab MR'
+      : prTarget === 'github'
+        ? 'GitHub PR'
+        : 'PR / MR'
+  const prTargetRepo = prWorkContext?.targetRepo || prProposalState.latestAny?.targetRepo || ''
+  const prActiveBusyLabel =
+    busyLabel ??
+    (prWorkContext || prProposalState.latestAny ? `Working on ${prForgeLabel}…` : null)
+  const thinkingBusyLabel = prActiveBusyLabel ?? 'Thinking...'
+  const sendingBusyLabel = prActiveBusyLabel ?? 'Sending...'
+  const showPrReadyBanner = Boolean(prProposalState.latestUnanswered && !sendBusy && derivedJobId)
+  const showPrWorkingBanner =
+    !showPrReadyBanner &&
+    Boolean(prWorkContext || prProposalState.latestAny) &&
+    (sendBusy || Boolean(prWorkContext && !prProposalState.latestUnanswered))
   const messagesRef = useRef<ChatMessage[]>(messages)
   messagesRef.current = messages
   const pendingAssistantRef = useRef<ChatMessage | null>(pendingAssistantMsg)
@@ -717,6 +781,7 @@ export function ChatUI({
         ai_model?: string
         active_session_version?: string
       }>(`${apiBasePath}/init`, {
+        ...(initExtraBodyRef.current ?? {}),
         ai_provider: defaultProvider,
         ai_model: defaultModel,
         credential_source: 'server',
@@ -747,7 +812,7 @@ export function ChatUI({
       startInFlightRef.current = false
       if (mountedRef.current) setStarting(false)
     }
-  }, [apiBasePath, defaultModel, defaultProvider, serverConfigured, serverManagedModel])
+  }, [apiBasePath, defaultModel, defaultProvider, initExtraBodyRef, serverConfigured, serverManagedModel])
 
   // Auto-initialize once per configured server pair after initial history loads.
   useEffect(() => {
@@ -793,6 +858,7 @@ export function ChatUI({
         session_id?: string
         preparing?: { phase: string; detail: string } | null
       }>(`${apiBasePath}/init`, {
+        ...(initExtraBodyRef.current ?? {}),
         ai_provider: aiProvider,
         ai_model: aiModel,
         thinking_level: effectiveThinkingLevel,
@@ -860,6 +926,47 @@ export function ChatUI({
       if (mountedRef.current && !prepRunningRef.current) setStarting(false)
     }
   }
+
+  const handleStartRef = useLatestRef(handleStart)
+
+  // Re-invoke POST /init on an already-active session when autoStartAndSend carries
+  // initExtraBody so the server applies extra context before sending.
+  const syncExtraInit = useCallback(async (choice: SessionChoice, key: string) => {
+    if (startInFlightRef.current) return
+    startInFlightRef.current = true
+    setStarting(true)
+    setError('')
+    const startGeneration = historyGenerationRef.current
+    const startSettleMarker = settleMarkerRef.current
+    try {
+      const result = await api.post<{
+        ready?: boolean
+        session_id?: string
+        preparing?: { phase: string; detail: string } | null
+      }>(`${apiBasePath}/init`, {
+        ...(initExtraBodyRef.current ?? {}),
+        ai_provider: choice.provider,
+        ai_model: choice.model,
+        thinking_level: choice.thinkingLevel || 'off',
+      })
+      if (!mountedRef.current) return
+      if (!result.ready && result.preparing) {
+        if (settleMarkerRef.current === startSettleMarker) prepRunningRef.current = true
+        if (historyGenerationRef.current === startGeneration) {
+          setPrepPhase(result.preparing)
+          setInitStepIndex(0)
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      autoSentKeyRef.current = key
+      logChatTransportError('Chat init sync', err, choice, null)
+      setError(formatChatError(err, 'Failed to prepare chat session', GATEWAY_ACTION_ERROR))
+    } finally {
+      startInFlightRef.current = false
+      if (mountedRef.current && !prepRunningRef.current) setStarting(false)
+    }
+  }, [apiBasePath, initExtraBodyRef])
 
   // Cleanup repos when leaving chat (keep sessions). Server-managed support chat has no /close endpoint.
   useEffect(() => {
@@ -991,9 +1098,11 @@ export function ChatUI({
     scrollToBottom()
   }, [messages, sending, recoveringSend, streamTexts, loadingHistory, scrollToBottom])
 
-  const handleSend = useCallback(async (e?: FormEvent) => {
-    e?.preventDefault()
-    const trimmed = input.trim()
+  const sendMessage = useCallback(async (
+    rawText: string,
+    { clearComposer = false }: { clearComposer?: boolean } = {},
+  ) => {
+    const trimmed = rawText.trim()
     if (serverManagedModel) {
       if (!trimmed || !serverConfigured || clearing || sendBusy || starting || sendInFlightRef.current) return
     } else if (!trimmed || !sessionStarted || clearing || sendBusy || sendInFlightRef.current) {
@@ -1021,7 +1130,7 @@ export function ChatUI({
     console.info('[ChatUI] Sending message')
     setError('')
     setTransientNotice('')
-    setInput('')
+    if (clearComposer) setInput('')
 
     try {
       const sendPayload = serverManagedModel
@@ -1102,14 +1211,70 @@ export function ChatUI({
         return
       }
       setError(formatChatError(err, 'Failed to send message', GATEWAY_ACTION_ERROR))
-      setInput(trimmed)
+      if (clearComposer) setInput(trimmed)
     } finally {
       sendInFlightRef.current = false
       if (mountedRef.current) setSending(false)
     }
 
-    inputRef.current?.focus()
-  }, [input, apiBasePath, authUsername, defaultModel, defaultProvider, initServerSession, serverConfigured, serverManagedModel, sessionChoice, sessionStarted, clearing, sendBusy, starting, startPollForResponse])
+    if (clearComposer) inputRef.current?.focus()
+  }, [apiBasePath, authUsername, defaultModel, defaultProvider, initServerSession, serverConfigured, serverManagedModel, sessionChoice, sessionStarted, clearing, sendBusy, starting, startPollForResponse])
+
+  const handleSend = useCallback((e?: FormEvent) => {
+    e?.preventDefault()
+    void sendMessage(input, { clearComposer: true })
+  }, [input, sendMessage])
+
+  // Auto-initialize (if needed) and send a structured launch message once per key.
+  useEffect(() => {
+    if (!autoStartAndSend) return
+    const { key, message } = autoStartAndSend
+    const trimmed = message.trim()
+    if (!trimmed || autoSentKeyRef.current === key) return
+    if (loadingHistory || historyFailed || clearing || sendBusy || starting || Boolean(prepPhase)) return
+
+    if (!sessionStarted) {
+      if (autoInitKeyRef.current === key || startInFlightRef.current) return
+      if (serverManagedModel) {
+        if (!serverConfigured) return
+        autoInitKeyRef.current = key
+        void initServerSession()
+      } else if (validPair) {
+        autoInitKeyRef.current = key
+        void handleStartRef.current()
+      }
+      return
+    }
+
+    const extra = initExtraBodyRef.current
+    const hasExtraInit = Boolean(extra && Object.keys(extra).length > 0)
+    if (hasExtraInit && !serverManagedModel && sessionChoice && autoInitKeyRef.current !== key && !startInFlightRef.current) {
+      autoInitKeyRef.current = key
+      void syncExtraInit(sessionChoice, key)
+      return
+    }
+
+    autoSentKeyRef.current = key
+    void sendMessage(trimmed)
+  }, [
+    autoStartAndSend,
+    clearing,
+    handleStartRef,
+    historyFailed,
+    initExtraBodyRef,
+    initServerSession,
+    loadingHistory,
+    prepPhase,
+    sendBusy,
+    sendMessage,
+    serverConfigured,
+    serverManagedModel,
+    sessionChoice,
+    sessionStarted,
+    starting,
+    syncExtraInit,
+    validPair,
+  ])
 
   const copyMessage = useCallback(async (content: string, msgId: number) => {
     try {
@@ -1329,6 +1494,50 @@ export function ChatUI({
           <StepIndicator label="Ready" done={initStepIndex > 2} active={initStepIndex === 2} />
         </div>}
 
+        {/* PR / MR working & review-ready status banner */}
+        {showPrReadyBanner && prProposalState.latestUnanswered && (
+          <div className={`shrink-0 border-b border-signal-green/30 bg-glow-green ${isDrawer ? 'px-4 py-2' : 'px-6 py-2.5'}`}>
+            <a
+              href={prDiffReviewPath(derivedJobId, prProposalState.latestUnanswered.proposalId)}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="chat-pr-review-banner"
+              className="flex items-center justify-between gap-2 rounded-md text-xs font-medium text-text-primary hover:underline"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <GitPullRequest className="h-4 w-4 shrink-0 text-signal-green" aria-hidden="true" />
+                <span className="truncate">
+                  PR / MR changes ready — Review diff &amp; comment
+                  {prProposalState.latestUnanswered.diffSummary
+                    ? ` (${prProposalState.latestUnanswered.diffSummary.files} ${prProposalState.latestUnanswered.diffSummary.files === 1 ? 'file' : 'files'}, +${prProposalState.latestUnanswered.diffSummary.additions} -${prProposalState.latestUnanswered.diffSummary.deletions})`
+                    : ''}{' '}
+                  ↗
+                </span>
+              </span>
+            </a>
+          </div>
+        )}
+        {showPrWorkingBanner && (
+          <div
+            role="status"
+            data-testid="chat-pr-working-banner"
+            className={`shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-border-accent bg-glow-blue text-xs text-text-primary ${isDrawer ? 'px-4 py-2' : 'px-6 py-2.5'}`}
+          >
+            <span className="flex items-center gap-2 font-medium">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-signal-blue shrink-0" aria-hidden="true" />
+              <span>Working on {prForgeLabel}…</span>
+            </span>
+            {prTargetRepo && (
+              <span
+                title={prTargetRepo}
+                className="inline-flex max-w-xs truncate rounded-full border border-border-default bg-surface-elevated px-2.5 py-0.5 font-mono text-[11px] text-text-secondary"
+              >
+                {repoNameFromUrl(prTargetRepo)}
+              </span>
+            )}
+          </div>
+        )}
+
         {/* State transitions only — never the ticking label, which would re-announce every second. */}
         <span className="sr-only" role="status">
           {sending ? 'Sending message' : recoveringSend ? 'Reconnecting to check your message' : hasPending ? 'Waiting for the reply' : ''}
@@ -1349,12 +1558,12 @@ export function ChatUI({
               {emptySubtitle && <p className="text-xs mt-1">{emptySubtitle}</p>}
             </div>
           )}
-          {messages.map(msg => {
+          {messages.map((msg, idx) => {
             if (msg.status === 'pending') {
               return (
                 <ChatBusyRow
                   key={msg.id}
-                  label="Thinking..."
+                  label={thinkingBusyLabel}
                   since={parseApiTimestamp(msg.created_at)}
                   canStop={canStop}
                   onStop={handleAbort}
@@ -1363,8 +1572,29 @@ export function ChatUI({
               )
             }
             if (msg.role === 'system') {
-              // Server-written notice (an issue preview the user is asked to
-              // confirm): rendered verbatim, not as the assistant's words.
+              // Server-written notice (an issue or PR/MR preview the user is asked
+              // to confirm): rendered verbatim, never as the assistant's words.
+              const consent = parseChatConsentNotice(msg)
+              const hasLaterUserMessage = consent
+                ? messages.some((m, i) => i > idx && m.role === 'user')
+                : false
+              const showConsentActions = Boolean(consent && !hasLaterUserMessage && !sending && !clearing)
+              const consentActionDisabled = serverManagedModel
+                ? !serverConfigured || sendBusy || starting
+                : !sessionStarted || sendBusy || starting
+              const openDiffLink =
+                consent?.isPrProposal && derivedJobId ? (
+                  <Button asChild variant="outline" size="sm">
+                    <a
+                      href={prDiffReviewPath(derivedJobId, consent.proposalId)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid={`chat-open-diff-${consent.proposalId}`}
+                    >
+                      Open Diff &amp; Comment ↗
+                    </a>
+                  </Button>
+                ) : null
               return (
                 <div
                   key={msg.id}
@@ -1377,6 +1607,37 @@ export function ChatUI({
                   <div className="mt-2 whitespace-pre-wrap break-words">
                     <LinkedText text={msg.content} repoUrls={EMPTY_REPO_URLS} />
                   </div>
+                  {showConsentActions && consent ? (
+                    <div
+                      data-testid={`chat-consent-actions-${consent.proposalId}`}
+                      className="mt-3 flex flex-wrap items-center gap-2 border-t border-border-muted pt-3"
+                    >
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={consentActionDisabled}
+                        onClick={() => void sendMessage(consent.code)}
+                      >
+                        <Check className="h-3.5 w-3.5 mr-1" />
+                        Approve
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={consentActionDisabled}
+                        onClick={() => void sendMessage(CHAT_CONSENT_REJECT_MESSAGE)}
+                      >
+                        <X className="h-3.5 w-3.5 mr-1" />
+                        Reject
+                      </Button>
+                      {openDiffLink}
+                    </div>
+                  ) : openDiffLink ? (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border-muted pt-3">
+                      {openDiffLink}
+                    </div>
+                  ) : null}
                   <div className="mt-2 text-[10px] text-text-tertiary">
                     {formatTimestamp(msg.created_at)}
                   </div>
@@ -1457,7 +1718,7 @@ export function ChatUI({
           })}
           {/* Below the thread. Rendering here does not by itself keep it visible:
               the sticky-bottom scroll effect keys on `sending` and `recoveringSend` too. */}
-          {sending && !hasPending && <ChatBusyRow label="Sending..." canStop={false} onStop={handleAbort} />}
+          {sending && !hasPending && <ChatBusyRow label={sendingBusyLabel} canStop={false} onStop={handleAbort} />}
           {recoveringSend && !sending && !hasPending && (
             <ChatBusyRow
               label="Reconnecting..."

@@ -158,6 +158,7 @@ from rootcoz.config import (
     invalid_token_result,
     jira_availability,
     jira_unavailable_reason,
+    normalize_gitlab_url,
     normalize_greenwave_auth_mode,
     normalize_jira_auth_mode,
     parse_peer_configs,
@@ -196,6 +197,7 @@ from rootcoz.engine.chat_runtime import (
 )
 from rootcoz.engine.core import (
     ROOTCOZ_ISSUE_PROMPT_FILENAME,
+    ROOTCOZ_PR_PROMPT_FILENAME,
     RepoTarget,
     _failed_group_analyses,
     analyze_failure_group,
@@ -265,10 +267,12 @@ from rootcoz.github_issues import (
 from rootcoz.gitlab import (
     GitLabDeploymentCredentialRefused,
     create_gitlab_issue,
+    fetch_gitlab_raw_file,
     is_ssl_error,
     parse_gitlab_repo_url,
     prepare_gitlab_issue_target,
     probe_gitlab_token,
+    require_caller_gitlab_token,
     search_gitlab_duplicates,
 )
 from rootcoz.health_monitor import run_health_monitor
@@ -313,6 +317,8 @@ from rootcoz.models import (
     ChatIssueProposeRequest,
     ChatIssueRequest,
     ChatMessageRequest,
+    ChatPrCreateRequest,
+    ChatPrProposeRequest,
     ChildJobAnalysis,
     ClassifyTestRequest,
     CreateFilterPresetRequest,
@@ -334,6 +340,7 @@ from rootcoz.models import (
     OverrideClassificationRequest,
     OverridePatternRequest,
     PreviewIssueRequest,
+    PrFileChange,
     ProductBugReport,
     PushSubscriptionRequest,
     ReAnalyzeFailureRequest,
@@ -359,6 +366,8 @@ from rootcoz.models import (
     _validate_repo_slug,
     coerce_stored_additional_repos,
     is_failed_analysis,
+    resolve_effective_fix_target_repos,
+    stored_analysis_repos,
 )
 from rootcoz.monitoring import (
     ERROR_RATE_MIN_REQUESTS,
@@ -377,6 +386,17 @@ from rootcoz.monitoring import (
     validate_startup_config,
 )
 from rootcoz.notifications import send_mention_notifications
+from rootcoz.pr_creation import (
+    SIMILAR_PRS_LIMIT,
+    GitHubDeploymentCredentialRefused,
+    PreparedPrPlan,
+    create_github_pr,
+    create_gitlab_mr,
+    prepare_github_pr,
+    prepare_gitlab_mr,
+    require_caller_github_token,
+    validate_branch_name,
+)
 from rootcoz.repository import (
     RepositoryManager,
     clone_failure_reason,
@@ -468,10 +488,12 @@ from rootcoz.transcripts import (
 )
 from rootcoz.url_utils import (
     _parse_valid_url,
+    canonical_repo_url_key,
     is_same_origin,
     mask_url_value,
     redact_urls_in_text,
     sanitize_http_href,
+    sanitize_sidecar_placeholder,
     strip_nonprintable,
     strip_url_userinfo,
 )
@@ -666,10 +688,17 @@ _chat_runtime = ChatRuntime(
         account_has_profile=lambda username: _account_has_profile(username),
         build_internal_server_url=lambda: _build_internal_server_url(),
         chat_tracker_state=lambda *args, **kwargs: _chat_tracker_state(*args, **kwargs),
+        chat_pr_state=lambda *args, **kwargs: _chat_pr_state(*args, **kwargs),
         settings_github_repo_available=lambda settings: _settings_github_repo_available(
             settings
         ),
         job_issue_repo_slugs=lambda params: _job_issue_repo_slugs(params),
+        job_gitlab_repo_slugs=lambda params, gitlab_url, **kwargs: (
+            _job_gitlab_repo_slugs(params, gitlab_url, **kwargs)
+        ),
+        job_pr_repo_slugs=lambda params, settings, target: _job_pr_repo_slugs(
+            params, settings, target
+        ),
         issue_blocked_notice=lambda **kwargs: _issue_blocked_notice(**kwargs),
         post_server_notice=lambda **kwargs: _post_server_notice(**kwargs),
         validate_catalog_selection=lambda provider, model, *, username=None: (
@@ -2175,12 +2204,16 @@ def _validate_decrypted_sensitive_fields(decrypted_params: dict[str, Any]) -> No
                 status_code=400,
                 detail=f"Cannot re-analyze: stored {key} could not be decrypted",
             )
-    for repo in decrypted_params.get("additional_repos") or []:
-        if isinstance(repo, dict) and _is_encrypted_value(repo.get("token")):
-            raise HTTPException(
-                status_code=400,
-                detail="Cannot re-analyze: stored additional_repos token could not be decrypted",
-            )
+    for repo_label, repos in (
+        ("analysis_repos", stored_analysis_repos(decrypted_params) or []),
+        ("fix_target_repos", decrypted_params.get("fix_target_repos") or []),
+    ):
+        for repo in repos:
+            if isinstance(repo, dict) and _is_encrypted_value(repo.get("token")):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cannot re-analyze: stored {repo_label} token could not be decrypted",
+                )
 
 
 _ANALYSIS_SETTINGS_FIELDS = (
@@ -2188,6 +2221,9 @@ _ANALYSIS_SETTINGS_FIELDS = (
     "ai_model",
     "raw_prompt",
     "issue_prompt",
+    "pr_prompt",
+    "issue_repo_url",
+    "fix_target_include_analysis_repos",
     "tests_repo_url",
     "tests_repo_token",
     "ai_thinking_level",
@@ -2220,12 +2256,15 @@ def _copy_analysis_settings(
 
     if "peer_ai_configs" in decrypted_params:
         unified_fields["peer_ai_configs"] = decrypted_params["peer_ai_configs"]
+    raw_analysis = stored_analysis_repos(decrypted_params)
+    if raw_analysis is not None:
+        unified_fields["analysis_repos"] = coerce_stored_additional_repos(raw_analysis)
     if (
-        "additional_repos" in decrypted_params
-        and decrypted_params["additional_repos"] is not None
+        "fix_target_repos" in decrypted_params
+        and decrypted_params["fix_target_repos"] is not None
     ):
-        unified_fields["additional_repos"] = coerce_stored_additional_repos(
-            decrypted_params["additional_repos"]
+        unified_fields["fix_target_repos"] = coerce_stored_additional_repos(
+            decrypted_params["fix_target_repos"]
         )
 
     # Legacy fallback: old stored params may use metadata_labels instead of labels
@@ -2257,16 +2296,21 @@ def _reconstruct_from_params(
             raise ValueError(
                 f"Cannot resume waiting job: stored {_key} could not be decrypted"
             )
-    for _repo in params.get("additional_repos") or []:
-        if isinstance(_repo, dict):
-            _token = _repo.get("token")
-            if _is_encrypted_value(_token):
-                raise ValueError(
-                    "Cannot resume waiting job: stored additional_repos token "
-                    "could not be decrypted"
-                )
+    for _repo_label, _repos in (
+        ("analysis_repos", stored_analysis_repos(params) or []),
+        ("fix_target_repos", params.get("fix_target_repos") or []),
+    ):
+        for _repo in _repos:
+            if isinstance(_repo, dict):
+                _token = _repo.get("token")
+                if _is_encrypted_value(_token):
+                    raise ValueError(
+                        f"Cannot resume waiting job: stored {_repo_label} token "
+                        "could not be decrypted"
+                    )
 
     analysis_type = params.get("analysis_type", "jenkins")
+    raw_analysis = stored_analysis_repos(params)
     unified_fields: dict[str, Any] = {
         "type": analysis_type,
         "job_name": result_data.get("job_name") or params.get("job_name"),
@@ -2281,16 +2325,26 @@ def _reconstruct_from_params(
         "enable_jira": params.get("enable_jira"),
         "raw_prompt": params.get("raw_prompt") or None,
         "issue_prompt": params.get("issue_prompt") or None,
+        "pr_prompt": params.get("pr_prompt") or None,
+        "issue_repo_url": params.get("issue_repo_url") or None,
         "tests_repo_url": _recompose_repo_spec(
             params.get("tests_repo_url", ""), params.get("tests_repo_ref", "")
         )
         or None,
         "peer_ai_configs": params.get("peer_ai_configs", []),
         "peer_analysis_max_rounds": params.get("peer_analysis_max_rounds", 3),
-        "additional_repos": (
-            coerce_stored_additional_repos(params["additional_repos"])
-            if params.get("additional_repos") is not None
+        "analysis_repos": (
+            coerce_stored_additional_repos(raw_analysis)
+            if raw_analysis is not None
             else None
+        ),
+        "fix_target_repos": (
+            coerce_stored_additional_repos(params["fix_target_repos"])
+            if params.get("fix_target_repos") is not None
+            else None
+        ),
+        "fix_target_include_analysis_repos": params.get(
+            "fix_target_include_analysis_repos"
         ),
         "tests_repo_token": params.get("tests_repo_token", None),
         "team": params.get("team") or None,
@@ -4079,10 +4133,16 @@ async def _record_account_blocked(
     )
 
 
-#: Chat issue endpoints whose every attempt is audited (#407, row G2). The auth
-#: layer can refuse one before the handler runs, and that refusal is an attempt
-#: the trail promises a row for — no other action names it.
-_AUDITED_ISSUE_PATHS = frozenset({"/api/chat-issue", "/api/chat-issue/propose"})
+#: Chat write endpoints (issues and PRs/MRs) whose every attempt is audited
+#: (#407, row G2; #829). The auth layer and 422 validation can refuse one before
+#: the handler runs, and that refusal is an attempt the trail promises a row for.
+_AUDITED_CHAT_WRITE_PATHS: dict[str, str] = {
+    "/api/chat-issue": "issue.create",
+    "/api/chat-issue/propose": "issue.create",
+    "/api/chat-pr": "pr.create",
+    "/api/chat-pr/propose": "pr.create",
+}
+_AUDITED_ISSUE_PATHS = frozenset(_AUDITED_CHAT_WRITE_PATHS)
 
 
 async def _audit_refused_issue_call(
@@ -4091,7 +4151,7 @@ async def _audit_refused_issue_call(
     reason: str,
     details: dict[str, Any] | None = None,
 ) -> None:
-    """One ``issue.create`` row for an issue attempt refused before its handler.
+    """One audit row for a chat write attempt refused before its handler.
 
     Two layers can refuse one: the auth layer, and request-model validation
     (``422``), which raises before the handler body runs. Neither is seen by
@@ -4108,12 +4168,13 @@ async def _audit_refused_issue_call(
     ``anonymous``, and the forged name reaches neither the row nor the message.
     """
     path = request.url.path.rstrip("/")
-    if path not in _AUDITED_ISSUE_PATHS:
+    action = _AUDITED_CHAT_WRITE_PATHS.get(path)
+    if action is None:
         return
     step = "propose" if path.endswith("propose") else "create"
     subject = f"'{username}'" if username else "an unauthenticated caller"
     await record_audit(
-        action="issue.create",
+        action=action,
         actor=username,
         message=f"Refused {step} {path} for {subject} (denied: {reason})",
         target_type="chat",
@@ -4632,10 +4693,13 @@ _BODY_LOGGING_SKIP_PATHS = frozenset(
         "/api/feedback/create",
         "/analyze",
         "/submit",
-        # Chat text is not structurally secret, so key-based masking misses a
-        # pasted credential — the same reason the chat prefix is skipped.
+        # Chat text and PR diffs are not structurally secret, so key-based
+        # masking misses a pasted credential — the same reason the chat prefix
+        # is skipped.
         "/api/chat-issue",
         "/api/chat-issue/propose",
+        "/api/chat-pr",
+        "/api/chat-pr/propose",
     }
 )
 
@@ -6864,7 +6928,7 @@ def _build_base_request_params(
             c.model_dump(exclude_none=True) if hasattr(c, "model_dump") else c
             for c in (peer_ai_configs_resolved or [])
         ],
-        "additional_repos": [
+        "analysis_repos": [
             ar.model_dump(mode="json") if hasattr(ar, "model_dump") else ar
             for ar in additional_repos
         ]
@@ -6954,6 +7018,17 @@ def _apply_base_analysis_overrides(
             params[meta_key] = meta_val
     if "labels" in body.model_fields_set or body.labels:
         params["labels"] = list(body.labels)
+    if body.issue_repo_url:
+        params["issue_repo_url"] = body.issue_repo_url
+    if body.fix_target_repos is not None:
+        params["fix_target_repos"] = [
+            ar.model_dump(mode="json") if hasattr(ar, "model_dump") else ar
+            for ar in body.fix_target_repos
+        ]
+    if body.fix_target_include_analysis_repos is not None:
+        params["fix_target_include_analysis_repos"] = (
+            body.fix_target_include_analysis_repos
+        )
 
 
 def _stamp_reanalysis_metadata(
@@ -7251,22 +7326,26 @@ async def _finish_ci_ingest(
     notify_job_status_changed(job_id)
 
 
-def _resolve_additional_repos_validated(
-    request: BaseAnalysisRequest, settings: Settings
+def _resolve_repos_validated(
+    resolver: Callable[[BaseAnalysisRequest, Settings], list[AdditionalRepo]],
+    request: BaseAnalysisRequest,
+    settings: Settings,
 ) -> list[AdditionalRepo]:
-    """Additional repos from the request or the stored server setting.
-
-    A duplicate name inherited from a setting written before the write path
-    validated it must be refused with the same 422 a duplicate in the request
-    body gets — not escape as a server error (#402).
-    """
+    """Resolve a repo list from request or server setting, raising 422 on malformed input."""
     try:
-        return resolve_additional_repos(request, settings)
+        return resolver(request, settings)
     except ValidationError as exc:
         # No ``input_value``: it can be a credential.
         raise HTTPException(status_code=422, detail=_replay_shortfall(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=mask_url_value(str(exc))) from exc
+
+
+def _resolve_additional_repos_validated(
+    request: BaseAnalysisRequest, settings: Settings
+) -> list[AdditionalRepo]:
+    """Analysis repos from the request or the stored server setting (#402)."""
+    return _resolve_repos_validated(resolve_additional_repos, request, settings)
 
 
 async def _enqueue_ci_source_analysis(
@@ -7357,6 +7436,7 @@ async def _enqueue_ci_source_analysis(
     )
     base_params["raw_prompt"] = body.raw_prompt or ""
     base_params["issue_prompt"] = body.issue_prompt or ""
+    base_params["pr_prompt"] = body.pr_prompt or ""
     base_params["analysis_type"] = analysis_type
     base_params["original_name"] = body.name or ""
     _apply_base_analysis_overrides(base_params, body, persist_merged)
@@ -10377,7 +10457,7 @@ async def _reanalyze_failure_background(
         shim_data["max_concurrent_ai_calls"] = max_concurrent_ai_calls
         # Preserve [] (explicit disable) vs None (unset / inherit settings.json)
         if additional_repos_list is not None:
-            shim_data["additional_repos"] = additional_repos_list
+            shim_data["analysis_repos"] = additional_repos_list
         shim = BaseAnalysisRequest.model_validate(
             shim_data, context={"stored_replay": True}
         )
@@ -10828,18 +10908,13 @@ async def re_analyze_failure(
         finally:
             ai_username.reset(token)
 
-        if "additional_repos" not in decrypted_params:
+        raw_stored_analysis = stored_analysis_repos(decrypted_params)
+        if raw_stored_analysis is None:
             additional_repos_list: list[AdditionalRepo] | None = None
         else:
-            additional_repos_list_raw = decrypted_params.get("additional_repos")
-            if additional_repos_list_raw is None:
-                additional_repos_list = None
-            else:
-                additional_repos_list = coerce_stored_additional_repos(
-                    additional_repos_list_raw
-                )
-        if overrides.additional_repos is not None:
-            additional_repos_list = list(overrides.additional_repos)
+            additional_repos_list = coerce_stored_additional_repos(raw_stored_analysis)
+        if overrides.analysis_repos is not None:
+            additional_repos_list = list(overrides.analysis_repos)
 
         max_concurrent_ai_calls = decrypted_params.get("max_concurrent_ai_calls", 3)
 
@@ -12146,8 +12221,11 @@ def _resolve_gitlab_repo_url(
     request_params = (result_data or {}).get("request_params") or {}
     if not isinstance(request_params, Mapping):
         request_params = {}
-    candidates: list[str] = [str(request_params.get("tests_repo_url", "") or "")]
-    raw_additional = request_params.get("additional_repos")
+    candidates: list[str] = [
+        str(request_params.get("issue_repo_url", "") or ""),
+        str(request_params.get("tests_repo_url", "") or ""),
+    ]
+    raw_additional = stored_analysis_repos(request_params)
     if isinstance(raw_additional, list):
         for entry in raw_additional:
             if isinstance(entry, Mapping):
@@ -12219,6 +12297,253 @@ async def _load_effective_failure(
     return failure, result_data, matched_child
 
 
+async def _fetch_rootcoz_prompt_file(
+    settings: Settings,
+    result_data: dict[str, Any],
+    filename: str,
+    *,
+    repo_url_override: str = "",
+    include_fix_target_repos: bool = False,
+    user_tokens: Mapping[str, str] | None = None,
+) -> str:
+    """Fetch ``.rootcoz/{filename}`` from GitHub or GitLab.
+
+    Tries *repo_url_override* first when set, then the analyzed test repository,
+    and (when *include_fix_target_repos* is True) each configured fix-target repository.
+    Deployment read tokens (``settings.github_token`` / ``settings.gitlab_token``)
+    and per-repo stored tokens are ONLY attached when fetching from the run's
+    own ``tests_repo_url``, ``analysis_repos``, or ``fix_target_repos``. An unrelated
+    override repo uses ONLY the requesting caller's personal token for that
+    forge (or an unauthenticated fetch) so a submitter cannot exfiltrate
+    ``.rootcoz/*`` from an unrelated private repo using deployment credentials.
+
+    Returns the file contents, or ``""`` when unavailable or on error.
+    """
+    tests_repo_url, tests_repo_ref, tests_repo_token = _resolve_analyzed_repo(
+        settings, result_data
+    )
+
+    run_repo_tokens: dict[str, str] = {}
+    if tests_repo_url:
+        tests_key = canonical_repo_url_key(tests_repo_url)
+        if tests_key:
+            run_repo_tokens[tests_key] = tests_repo_token
+
+    request_params = result_data.get("request_params") or {}
+    decrypted_params: dict[str, Any] = request_params
+    if stored_analysis_repos(request_params) or request_params.get("fix_target_repos"):
+        try:
+            decrypted_params = decrypt_sensitive_fields(request_params)
+        except Exception:  # noqa: BLE001 - fallback to raw params if decrypt fails
+            decrypted_params = request_params
+
+    for repo in coerce_stored_additional_repos(
+        stored_analysis_repos(decrypted_params) or []
+    ):
+        repo_key = canonical_repo_url_key(str(repo.url))
+        if repo_key:
+            run_repo_tokens.setdefault(repo_key, str(repo.token or ""))
+
+    fix_target_repos_list: list[dict[str, Any]] = (
+        resolve_effective_fix_target_repos(decrypted_params, settings)
+        if include_fix_target_repos
+        else []
+    )
+    for fix_target_repo in fix_target_repos_list:
+        repo_key = canonical_repo_url_key(str(fix_target_repo.get("url") or ""))
+        if repo_key:
+            run_repo_tokens.setdefault(
+                repo_key, str(fix_target_repo.get("token") or "")
+            )
+
+    # Tuple shape: (url, ref, per_repo_token, allow_deploy_fallback)
+    candidates: list[tuple[str, str, str, bool]] = []
+    seen: set[tuple[str, str]] = set()
+
+    override_raw = (repo_url_override or "").strip()
+    if override_raw:
+        override_url, override_ref = safe_parse_repo_ref(override_raw)
+        if override_url:
+            seen.add((override_url, override_ref))
+            override_key = canonical_repo_url_key(override_url)
+            is_run_repo = bool(override_key and override_key in run_repo_tokens)
+            override_token = run_repo_tokens[override_key] if is_run_repo else ""
+            candidates.append((override_url, override_ref, override_token, is_run_repo))
+
+    if tests_repo_url and (tests_repo_url, tests_repo_ref) not in seen:
+        seen.add((tests_repo_url, tests_repo_ref))
+        candidates.append((tests_repo_url, tests_repo_ref, tests_repo_token, True))
+
+    for fix_target_repo in fix_target_repos_list:
+        fix_url, parsed_ref = safe_parse_repo_ref(str(fix_target_repo.get("url") or ""))
+        fix_ref = str(fix_target_repo.get("ref") or parsed_ref or "").strip()
+        if fix_url and (fix_url, fix_ref) not in seen:
+            seen.add((fix_url, fix_ref))
+            candidates.append(
+                (fix_url, fix_ref, str(fix_target_repo.get("token") or ""), True)
+            )
+
+    if not candidates:
+        return ""
+
+    github_read_token = (
+        settings.github_token.get_secret_value() if settings.github_token else ""
+    )
+    gitlab_url = str(settings.gitlab_url or "")
+    gitlab_read_token = (
+        settings.gitlab_token.get_secret_value() if settings.gitlab_token else ""
+    )
+    user_github_token = str((user_tokens or {}).get("github_token") or "").strip()
+    user_gitlab_token = str((user_tokens or {}).get("gitlab_token") or "").strip()
+
+    for (
+        candidate_url,
+        candidate_ref,
+        per_repo_token,
+        allow_deploy_fallback,
+    ) in candidates:
+        try:
+            owner, repo_name = parse_github_repo_url(candidate_url)
+        except ValueError:
+            owner = repo_name = ""
+
+        if owner and repo_name:
+            api_url = (
+                f"https://api.github.com/repos/{owner}/{repo_name}"
+                f"/contents/.rootcoz/{filename}"
+            )
+            if candidate_ref:
+                api_url += f"?ref={_urlquote(candidate_ref, safe='')}"
+
+            headers: dict[str, str] = {"Accept": "application/vnd.github.raw+json"}
+            token = (
+                (per_repo_token or github_read_token)
+                if allow_deploy_fallback
+                else user_github_token
+            )
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+
+            logger.debug(
+                "Fetching .rootcoz/%s from GitHub %s/%s ref=%s",
+                filename,
+                owner,
+                repo_name,
+                candidate_ref or "(default)",
+            )
+            try:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    resp = await client.get(api_url, headers=headers)
+                if resp.status_code == 200:
+                    return resp.text
+                if resp.status_code == 404:
+                    logger.debug(
+                        "No .rootcoz/%s file in GitHub %s/%s",
+                        filename,
+                        owner,
+                        repo_name,
+                    )
+                else:
+                    logger.warning(
+                        "Failed to fetch .rootcoz/%s from GitHub %s/%s: HTTP %d",
+                        filename,
+                        owner,
+                        repo_name,
+                        resp.status_code,
+                    )
+            except httpx.TimeoutException:
+                logger.warning(
+                    "Timeout fetching .rootcoz/%s from GitHub %s/%s",
+                    filename,
+                    owner,
+                    repo_name,
+                )
+            except Exception:  # never crash; empty prompt is safe
+                logger.warning(
+                    "Failed to fetch .rootcoz/%s from GitHub %s/%s",
+                    filename,
+                    owner,
+                    repo_name,
+                    exc_info=True,
+                )
+            continue
+
+        if gitlab_url:
+            try:
+                parse_gitlab_repo_url(candidate_url, gitlab_url)
+                is_gitlab = True
+            except ValueError:
+                is_gitlab = False
+            if is_gitlab:
+                token = (
+                    (per_repo_token or gitlab_read_token)
+                    if allow_deploy_fallback
+                    else user_gitlab_token
+                )
+                content = await fetch_gitlab_raw_file(
+                    candidate_url,
+                    f".rootcoz/{filename}",
+                    gitlab_url,
+                    token,
+                    ref=candidate_ref,
+                    verify_ssl=settings.gitlab_ssl_verify,
+                )
+                if content is not None:
+                    return content
+                continue
+
+        logger.warning(
+            "Cannot parse GitHub or GitLab repo URL for .rootcoz/%s: %s",
+            filename,
+            redact_url(candidate_url),
+        )
+
+    return ""
+
+
+async def _get_job_rootcoz_prompt(
+    job_id: str,
+    settings: Settings,
+    *,
+    stored_prompt_key: str,
+    repo_override_key: str,
+    prompt_filename: str,
+    include_fix_target_repos: bool = False,
+    user_tokens: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve a stored or repo-level ``.rootcoz/`` prompt for a job."""
+    stored = await storage.get_result(job_id, strip_sensitive=False)
+    if not stored or not stored.get("result"):
+        return {"prompt": ""}
+
+    result_data = stored["result"]
+    request_params = result_data.get("request_params") or {}
+    stored_prompt = (request_params.get(stored_prompt_key) or "").strip()
+    if stored_prompt:
+        logger.debug(
+            "Using stored %s (%d chars) for job %s",
+            stored_prompt_key,
+            len(stored_prompt),
+            job_id,
+        )
+        return {"prompt": stored_prompt}
+
+    repo_override = (
+        str(request_params.get(repo_override_key) or "").strip()
+        if repo_override_key
+        else ""
+    )
+    content = await _fetch_rootcoz_prompt_file(
+        settings,
+        result_data,
+        prompt_filename,
+        repo_url_override=repo_override,
+        include_fix_target_repos=include_fix_target_repos,
+        user_tokens=user_tokens,
+    )
+    return {"prompt": content}
+
+
 @app.get("/results/{job_id}/issue-prompt", operation_id="getIssuePrompt")
 async def get_issue_prompt(
     job_id: str,
@@ -12230,93 +12555,50 @@ async def get_issue_prompt(
 
     Resolution order:
     1. Stored ``issue_prompt`` from analysis request params (if provided at submission time)
-    2. ``.rootcoz/ROOTCOZ_ISSUE_PROMPT.md`` fetched from the test repo via GitHub Contents API
+    2. ``.rootcoz/ROOTCOZ_ISSUE_PROMPT.md`` fetched from ``issue_repo_url`` (if set) or the test repo (GitHub or GitLab)
 
     Returns ``{"prompt": ""}`` when no prompt is available.
     """
     _check_allow_list(request)
-
-    stored = await storage.get_result(job_id, strip_sensitive=False)
-    if not stored or not stored.get("result"):
-        return {"prompt": ""}
-
-    result_data = stored["result"]
-
-    # Check for stored issue_prompt from analysis request first
-    request_params = result_data.get("request_params") or {}
-    stored_issue_prompt = (request_params.get("issue_prompt") or "").strip()
-    if stored_issue_prompt:
-        logger.debug(
-            "Using stored issue_prompt (%d chars) for job %s",
-            len(stored_issue_prompt),
-            job_id,
-        )
-        return {"prompt": stored_issue_prompt}
-
-    tests_repo_url, tests_repo_ref, tests_repo_token = _resolve_analyzed_repo(
-        settings, result_data
-    )
-    if not tests_repo_url:
-        return {"prompt": ""}
-
-    try:
-        owner, repo = parse_github_repo_url(tests_repo_url)
-    except ValueError:
-        logger.warning(
-            "Cannot parse GitHub repo URL for issue prompt: %s",
-            redact_url(tests_repo_url),
-        )
-        return {"prompt": ""}
-
-    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/.rootcoz/{ROOTCOZ_ISSUE_PROMPT_FILENAME}"
-    if tests_repo_ref:
-        api_url += f"?ref={tests_repo_ref}"
-
-    headers: dict[str, str] = {"Accept": "application/vnd.github.raw+json"}
-    if tests_repo_token:
-        headers["Authorization"] = f"Bearer {tests_repo_token}"
-
-    logger.debug(
-        "Fetching issue prompt from %s/%s ref=%s",
-        owner,
-        repo,
-        tests_repo_ref or "(default)",
+    username = auth_principal.get_principal(request).username
+    user_tokens = await storage.get_user_tokens(username) if username else {}
+    return await _get_job_rootcoz_prompt(
+        job_id,
+        settings,
+        stored_prompt_key="issue_prompt",
+        repo_override_key="issue_repo_url",
+        prompt_filename=ROOTCOZ_ISSUE_PROMPT_FILENAME,
+        user_tokens=user_tokens,
     )
 
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(api_url, headers=headers)
 
-        if resp.status_code == 200:
-            content = resp.text
-            logger.debug(
-                "Issue prompt found (%d chars) for job %s", len(content), job_id
-            )
-            return {"prompt": content}
+@app.get("/results/{job_id}/pr-prompt", operation_id="getPrPrompt")
+async def get_pr_prompt(
+    job_id: str,
+    request: Request,
+    settings: Settings = _SETTINGS_DEP,
+    _: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Return the PR/MR creation prompt for a job.
 
-        if resp.status_code == 404:
-            logger.debug("No issue prompt file in %s/%s", owner, repo)
-            return {"prompt": ""}
+    Resolution order:
+    1. Stored ``pr_prompt`` from analysis request params (if provided at submission time)
+    2. ``.rootcoz/ROOTCOZ_PR_PROMPT.md`` fetched from ``tests_repo_url`` or configured ``fix_target_repos`` (GitHub or GitLab)
 
-        logger.warning(
-            "Failed to fetch issue prompt from %s/%s: HTTP %d",
-            owner,
-            repo,
-            resp.status_code,
-        )
-        return {"prompt": ""}
-
-    except httpx.TimeoutException:
-        logger.warning("Timeout fetching issue prompt from %s/%s", owner, repo)
-        return {"prompt": ""}
-    except Exception:  # never crash; empty prompt is safe
-        logger.warning(
-            "Failed to fetch issue prompt from %s/%s",
-            owner,
-            repo,
-            exc_info=True,
-        )
-        return {"prompt": ""}
+    Returns ``{"prompt": ""}`` when no prompt is available.
+    """
+    _check_allow_list(request)
+    username = auth_principal.get_principal(request).username
+    user_tokens = await storage.get_user_tokens(username) if username else {}
+    return await _get_job_rootcoz_prompt(
+        job_id,
+        settings,
+        stored_prompt_key="pr_prompt",
+        repo_override_key="",
+        include_fix_target_repos=True,
+        prompt_filename=ROOTCOZ_PR_PROMPT_FILENAME,
+        user_tokens=user_tokens,
+    )
 
 
 async def _read_user_tokens_for_preview(username: str, job_id: str) -> dict[str, str]:
@@ -12846,6 +13128,7 @@ def _build_capabilities(settings: Settings) -> dict[str, Any]:
     return {
         "github_issues_enabled": github_on,
         "gitlab_issues_enabled": gitlab_on,
+        "llm_assisted_fix_enabled": settings.llm_assisted_fix_enabled,
         "gitlab_url": settings.gitlab_url or "",
         "jira_issues_enabled": jira_on,
         "server_github_token": bool(
@@ -13289,7 +13572,15 @@ def _map_create_refusal(
             )
         return HTTPException(
             status_code=400,
-            detail=f"Invalid {repo_setting}: {exc}" if github else str(exc),
+            detail=(
+                f"Invalid {repo_setting}: {exc}"
+                if (
+                    github
+                    and repo_setting
+                    and not isinstance(exc, GitHubDeploymentCredentialRefused)
+                )
+                else str(exc)
+            ),
         )
     if github and isinstance(exc, (httpx.HTTPStatusError, httpx.RequestError)):
         return _github_issue_refusal(exc, subject=subject, repo=repo)
@@ -13322,7 +13613,7 @@ def _require_tracker_enabled(
             raise _tracker_refusal(target, "server_disabled")
         return
     if target == "gitlab":
-        if settings.enable_gitlab_issues is False:
+        if getattr(settings, "enable_gitlab_issues", None) is False:
             raise _tracker_refusal(target, "server_disabled")
         return
     if not _jira_issue_creation_enabled(settings):
@@ -13392,6 +13683,7 @@ def _chat_tracker_gate(
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool = True,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
 ) -> tuple[str, HTTPException | None]:
     """``(reason, refusal)``: why chat cannot file in ``target``, else ``('', None)``.
@@ -13400,12 +13692,12 @@ def _chat_tracker_gate(
     the create endpoints (:func:`_require_tracker_can_file`) both read it, so a
     tool is advertised exactly when the endpoint would file.
 
-    A GitHub ``no_token`` is corrected here: the credential is read before the
-    destination, so the pair (no token, no repository) says nothing about the
-    token — the blocker is the deployment's repository set (or the run's own),
-    which no token can add. Jira never needs that correction: its answer comes
-    from :func:`_jira_unavailable`, which asks what the deployment can serve
-    before it asks what this caller supplied.
+    A GitHub/GitLab ``no_token`` is corrected here: the credential is read
+    before the destination, so the pair (no token, no repository) says nothing
+    about the token — the blocker is the deployment's repository set (or the
+    run's own), which no token can add. Jira never needs that correction: its
+    answer comes from :func:`_jira_unavailable`, which asks what the deployment
+    can serve before it asks what this caller supplied.
 
     Never silent: a reason from here always has a server-authored sentence.
     """
@@ -13414,9 +13706,13 @@ def _chat_tracker_gate(
         settings,
         user_tokens,
         github_repo_available=github_repo_available,
+        gitlab_repo_available=gitlab_repo_available,
         job_chat=job_chat,
     )
     if target == "github" and reason == "no_token" and not github_repo_available:
+        reason = "no_run_repository" if job_chat else "no_repository"
+        return reason, _tracker_refusal(target, reason)
+    if target == "gitlab" and reason == "no_token" and not gitlab_repo_available:
         reason = "no_run_repository" if job_chat else "no_repository"
         return reason, _tracker_refusal(target, reason)
     return reason, refusal
@@ -13428,14 +13724,15 @@ def _chat_tracker_gate_uncorrected(
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool = True,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
 ) -> tuple[str, HTTPException | None]:
     """The endpoint's own order, without :func:`_chat_tracker_gate`'s correction.
 
     Two different orders, because the two trackers ask different questions:
 
-    - GitHub: the deployment switch, then the caller's own token, then the
-      destination. That is why :func:`_chat_tracker_gate` corrects the pair
+    - GitHub/GitLab: the deployment switch, then the caller's own token, then
+      the destination. That is why :func:`_chat_tracker_gate` corrects the pair
       (no token, no repository) — nothing in it is the token's fault.
     - Jira: the deployment switch, then the legacy service-account refusal,
       then :func:`_jira_unavailable`, which asks what the DEPLOYMENT can serve
@@ -13443,12 +13740,13 @@ def _chat_tracker_gate_uncorrected(
       already means a credential this account could save would file, so
       :func:`_chat_tracker_gate` never re-classifies one.
 
-    ``github_repo_available`` answers "is there a repository this caller may
-    file in?". The tool list knows its run's repos and says so; a create request
-    keeps the default, because it resolves its destination itself and its own
-    refusal names the run, the allow-list or ``TESTS_REPO_URL``. ``job_chat``
-    says the caller is a run's chat, whose empty repo set has its own reason: a
-    job chat never files in ``TESTS_REPO_URL``, so no setting can fix it.
+    ``github_repo_available`` / ``gitlab_repo_available`` answer "is there a
+    repository this caller may file in?". The tool list knows its run's repos
+    and says so; a create request keeps the default, because it resolves its
+    destination itself and its own refusal names the run, the allow-list or
+    ``TESTS_REPO_URL``. ``job_chat`` says the caller is a run's chat, whose
+    empty repo set has its own reason: a job chat never files in
+    ``TESTS_REPO_URL``, so no setting can fix it.
     """
     try:
         _require_tracker_enabled(target, settings)
@@ -13462,12 +13760,15 @@ def _chat_tracker_gate_uncorrected(
             return reason, _tracker_refusal("github", reason)
         return "", None
     if target == "gitlab":
-        if not settings.gitlab_url:
+        if not getattr(settings, "gitlab_url", ""):
             return "server_unconfigured", _tracker_refusal(
                 "gitlab", "server_unconfigured"
             )
         if not (user_tokens.get("gitlab_token") or "").strip():
             return "no_token", None
+        if not gitlab_repo_available:
+            reason = "no_run_repository" if job_chat else "no_repository"
+            return reason, _tracker_refusal("gitlab", reason)
         return "", None
     jira_token = user_tokens.get("jira_token", "")
     jira_sa_token = user_tokens.get("jira_sa_token", "")
@@ -13587,12 +13888,13 @@ def _chat_tracker_state(
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool,
+    gitlab_repo_available: bool | None = None,
     has_profile: bool = True,
     job_chat: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """``(trackers chat may offer this user, why each other tracker is absent)``.
 
-    Reads :func:`_chat_tracker_gate` for both trackers, so a chat tool is
+    Reads :func:`_chat_tracker_gate` for enabled trackers, so a chat tool is
     advertised only when ``POST /api/chat-issue`` would actually file.
     ``user_tokens`` is the caller's own ``storage.get_user_tokens`` row — never
     a deployment credential.
@@ -13607,12 +13909,21 @@ def _chat_tracker_state(
     """
     targets: list[str] = []
     unavailable: dict[str, str] = {}
-    for target in ("github", "jira"):
+    check_targets: tuple[Literal["github", "gitlab", "jira"], ...] = (
+        ("github", "gitlab", "jira")
+        if (getattr(settings, "gitlab_url", "") or gitlab_repo_available)
+        else ("github", "jira")
+    )
+    effective_gitlab_repo_ok = (
+        True if gitlab_repo_available is None else gitlab_repo_available
+    )
+    for target in check_targets:
         reason, _refusal = _chat_tracker_gate(
             target,
             settings,
             user_tokens,
             github_repo_available=github_repo_available,
+            gitlab_repo_available=effective_gitlab_repo_ok,
             job_chat=job_chat,
         )
         if reason:
@@ -13638,11 +13949,70 @@ def _chat_tracker_targets(
     )[0]
 
 
+def _chat_pr_state(
+    settings: Settings,
+    user_tokens: dict[str, str],
+    *,
+    github_repo_available: bool,
+    gitlab_repo_available: bool = False,
+    has_profile: bool = True,
+    job_chat: bool = False,
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """``(pr_targets chat may offer this user, why each other forge is absent)``.
+
+    Mirrors ``_require_pr_can_create`` + repo availability so ``propose_pr`` /
+    ``create_pr`` are advertised only when the server endpoint would accept
+    creating a PR/MR for this caller and run.
+    """
+    targets: list[str] = []
+    unavailable: dict[str, str] = {}
+    gitlab_url = getattr(settings, "gitlab_url", "")
+    llm_assisted_fix_enabled = bool(getattr(settings, "enable_llm_assisted_fix", False))
+    check_targets: tuple[Literal["github", "gitlab"], ...] = (
+        ("github", "gitlab") if (gitlab_url or gitlab_repo_available) else ("github",)
+    )
+    for target in check_targets:
+        if not llm_assisted_fix_enabled:
+            unavailable[target] = "server_disabled"
+            continue
+        if target == "github":
+            repo_ok = github_repo_available
+            has_token = bool((user_tokens.get("github_token") or "").strip())
+        else:
+            if not gitlab_url:
+                unavailable[target] = "server_unconfigured"
+                continue
+            repo_ok = gitlab_repo_available
+            has_token = bool((user_tokens.get("gitlab_token") or "").strip())
+        if not repo_ok:
+            unavailable[target] = "no_fix_target_repo"
+        elif not has_token:
+            unavailable[target] = (
+                _CHAT_NO_PROFILE_REASON if not has_profile else "no_token"
+            )
+        else:
+            targets.append(target)
+    return tuple(targets), unavailable
+
+
 def _chat_tool_fingerprint(
-    targets: tuple[str, ...], tools: list[dict[str, Any]]
+    targets: tuple[str, ...],
+    tools: list[dict[str, Any]],
+    *,
+    pr_targets: tuple[str, ...] = (),
+    pr_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
+    pr_prompt_paths: tuple[Path | str, ...] = (),
 ) -> tuple[str, ...]:
     """The creation-time tool set a resumed chat session has to match."""
-    return _chat_runtime.chat_tool_fingerprint(targets, tools)
+    return _chat_runtime.chat_tool_fingerprint(
+        targets,
+        tools,
+        pr_targets=pr_targets,
+        pr_repos=pr_repos,
+        gitlab_issue_repos=gitlab_issue_repos,
+        pr_prompt_paths=pr_prompt_paths,
+    )
 
 
 def _enable_tools_for_session(
@@ -13705,21 +14075,12 @@ def _replay_shortfall(exc: Exception) -> str:
     return "; ".join(parts) or str(exc)
 
 
-def _job_issue_repo_slugs(
-    params: dict[str, Any], *, refuse_invalid_repos: bool = False
-) -> tuple[str, frozenset[str]]:
-    """``(the run's test repo slug, every slug a job chat may file into)``.
-
-    Only the run's stored ``tests_repo_url`` and ``additional_repos``, resolved
-    by the same helpers the analysis itself used, so the allow-list cannot
-    drift from the repos the run actually had. The deployment's own
-    ``TESTS_REPO_URL`` is deliberately absent: a job chat is bounded by its
-    run, and a default changed after the analysis must not widen that set.
-
-    A run whose stored params cannot be replayed yields ``('', frozenset())``
-    (logged with the field that stopped it), so such a chat cannot choose a
-    repository.
-    """
+def _job_repo_urls(
+    params: dict[str, Any],
+    *,
+    refuse_invalid_repos: bool = False,
+) -> tuple[str, str, list[str]]:
+    """Replay stored run params to collect ``(preferred_url, tests_url, analysis_urls)``."""
     try:
         body, merged = _reconstruct_from_params(
             {
@@ -13730,47 +14091,139 @@ def _job_issue_repo_slugs(
         )
     except Exception as exc:  # noqa: BLE001 - a run that cannot replay is logged, not raised
         logger.warning(
-            "Chat issue: cannot replay stored params to build the repo allow-list: %s",
+            "Chat: cannot replay stored params to build the repo allow-list: %s",
             _replay_shortfall(exc),
         )
-        return "", frozenset()
-    default = _github_repo_slug(resolve_tests_repo_url(body, merged))
-    slugs: set[str] = set()
-    if default:
-        slugs.add(default)
+        return "", "", []
+    preferred = str(
+        body.issue_repo_url or params.get("issue_repo_url", "") or ""
+    ).strip()
+    tests_url = str(resolve_tests_repo_url(body, merged) or "").strip()
     try:
-        resolved = _resolve_additional_repos_validated(body, merged)
+        resolved_analysis = _resolve_additional_repos_validated(body, merged)
     except HTTPException:
         if refuse_invalid_repos:
             raise
         # Chat must still start: a malformed stored setting is one repo fewer,
         # logged without the value (Rule 2 of #562).
         logger.warning(
-            "Chat issue: ignoring the run's malformed additional_repos for the "
-            "repo allow-list"
+            "Chat: ignoring the run's malformed analysis_repos for the repo allow-list"
         )
-        return default, frozenset(slugs)
-    for repo in resolved:
-        slug = _github_repo_slug(repo.url)
+        resolved_analysis = []
+    return preferred, tests_url, [str(repo.url) for repo in resolved_analysis]
+
+
+def _job_forge_repo_slugs(
+    params: dict[str, Any],
+    slug_fn: Callable[[str], str],
+    *,
+    refuse_invalid_repos: bool = False,
+) -> tuple[str, frozenset[str]]:
+    """``(default repo slug, every repo slug a job chat may target on a forge)``."""
+    preferred, tests_url, analysis_urls = _job_repo_urls(
+        params,
+        refuse_invalid_repos=refuse_invalid_repos,
+    )
+    preferred_slug = slug_fn(preferred)
+    tests_slug = slug_fn(tests_url)
+    slugs: set[str] = set()
+    for candidate in (preferred_slug, tests_slug):
+        if candidate:
+            slugs.add(candidate)
+    for url in analysis_urls:
+        slug = slug_fn(url)
         if slug:
             slugs.add(slug)
+    default = preferred_slug or tests_slug
     return default, frozenset(slugs)
 
 
-async def _chat_issue_repo_slugs(job_id: str) -> tuple[str, frozenset[str]]:
-    """The allow-list of the run a chat issue names (see _job_issue_repo_slugs)."""
+def _job_issue_repo_slugs(
+    params: dict[str, Any],
+    *,
+    refuse_invalid_repos: bool = False,
+) -> tuple[str, frozenset[str]]:
+    """``(default GitHub slug, every GitHub slug a job chat may file issues in)``.
+
+    ``issue_repo_url``, ``tests_repo_url``, and ``analysis_repos`` contribute.
+    """
+    return _job_forge_repo_slugs(
+        params,
+        _github_repo_slug,
+        refuse_invalid_repos=refuse_invalid_repos,
+    )
+
+
+def _job_gitlab_repo_slugs(
+    params: dict[str, Any],
+    gitlab_url: str,
+    *,
+    refuse_invalid_repos: bool = False,
+) -> tuple[str, frozenset[str]]:
+    """``(default GitLab project path, every GitLab project path a job chat may file issues in)``."""
+    if not gitlab_url:
+        return "", frozenset()
+    return _job_forge_repo_slugs(
+        params,
+        lambda url: _gitlab_repo_slug(url, gitlab_url),
+        refuse_invalid_repos=refuse_invalid_repos,
+    )
+
+
+def _job_pr_repo_slugs(
+    params: Mapping[str, Any] | None,
+    settings: Settings,
+    target: Literal["github", "gitlab"],
+) -> tuple[str, ...]:
+    """Ordered allowed PR/MR target slugs for *target*, exclusively from ``fix_target_repos``."""
+    entries = resolve_effective_fix_target_repos(params, settings)
+    if target == "github":
+        slug_fn: Callable[[str], str] = _github_repo_slug
+    else:
+        gitlab_url = str(getattr(settings, "gitlab_url", "") or "").strip()
+        if not gitlab_url:
+            return ()
+
+        def slug_fn(url: str) -> str:
+            return _gitlab_repo_slug(url, gitlab_url)
+
+    slugs: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        slug = slug_fn(str(entry.get("url") or ""))
+        if slug and slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return tuple(slugs)
+
+
+async def _load_job_params(
+    job_id: str, *, refused_prefix: str = "No issue was filed"
+) -> dict[str, Any]:
+    """Load raw stored ``request_params`` for *job_id* or raise 400."""
     # The raw stored value: an API response masks credentials inside a repo URL,
-    # and a masked URL no longer parses back to an ``owner/name`` slug.
+    # and a masked URL no longer parses back to a repo slug.
     stored = await storage.get_result(job_id, strip_sensitive=False)
-    params = ((stored or {}).get("result") or {}).get("request_params") or {}
+    result = (stored or {}).get("result") or {}
+    params = result.get("request_params") or {}
     if not params:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"No issue was filed: job '{job_id}' has no stored run to take "
+                f"{refused_prefix}: job '{job_id}' has no stored run to take "
                 "repositories from."
             ),
         )
+    if "job_name" not in params and result.get("job_name"):
+        params = {**params, "job_name": result["job_name"]}
+    if "build_number" not in params and result.get("build_number") is not None:
+        params = {**params, "build_number": result["build_number"]}
+    return params
+
+
+async def _chat_issue_repo_slugs(job_id: str) -> tuple[str, frozenset[str]]:
+    """The allow-list of the run a chat issue names (see _job_issue_repo_slugs)."""
+    params = await _load_job_params(job_id, refused_prefix="No issue was filed")
     return _job_issue_repo_slugs(params, refuse_invalid_repos=True)
 
 
@@ -13791,53 +14244,186 @@ def _require_repo_slug(repo: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-async def _chat_issue_github_repo(
-    request: Request,
-    body: ChatIssueRequest | ChatIssueProposeRequest,
-) -> str:
-    """The repo URL this chat issue files into (``''`` = the server's own).
+def _parse_gitlab_repo_input(raw_repo: str, gitlab_url: str) -> tuple[str, str]:
+    """Parse a GitLab project URL or ``group/project`` slug bounded to *gitlab_url*.
 
-    A job chat is bounded by that run: its test repo plus its additional repos.
-    An admin is not — an administrator may name any GitHub repo.
+    Returns ``(full_repo_url, project_path)``, or ``('', '')`` when empty.
     """
-    repo = _require_repo_slug(body.repo)
+    cleaned = _sanitize_sidecar_placeholder(raw_repo or "").strip()
+    if not cleaned:
+        return "", ""
+    try:
+        base_url = normalize_gitlab_url(gitlab_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not base_url:
+        raise _tracker_refusal("gitlab", "server_unconfigured")
+    try:
+        if "://" in cleaned:
+            parsed_base, project_path = parse_gitlab_repo_url(cleaned, base_url)
+        else:
+            if any(ch in cleaned for ch in ("?", "#", "@")) or any(
+                ch.isspace() or not ch.isprintable() for ch in cleaned
+            ):
+                raise ValueError("Invalid GitLab repository path")
+            parsed_base, project_path = parse_gitlab_repo_url(
+                f"{base_url}/{cleaned.lstrip('/')}", base_url
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return f"{parsed_base}/{project_path}", project_path
+
+
+async def _resolve_chat_forge_repo_slug(
+    request: Request,
+    *,
+    explicit_slug: str,
+    job_id: str,
+    forge_label: str,
+    job_slugs_fn: Callable[[dict[str, Any], bool], tuple[str, frozenset[str]]],
+    refused_prefix: str,
+    subject_phrase: str,
+) -> str:
+    """Resolve an allowed forge repo slug for chat issue/PR requests (``''`` = admin fallback)."""
     if _chat_issue_is_admin(request):
-        return f"https://github.com/{repo}" if repo else ""
-    if not body.job_id:
+        if explicit_slug:
+            return explicit_slug
+        if job_id:
+            stored = await storage.get_result(job_id, strip_sensitive=False)
+            params = ((stored or {}).get("result") or {}).get("request_params") or {}
+            if params:
+                default, _allowed = job_slugs_fn(params, False)
+                if default:
+                    return default
+        return ""
+
+    if not job_id:
         raise HTTPException(
             status_code=400,
             detail=(
-                "No issue was filed: an issue from job chat must be tied to a "
+                f"{refused_prefix}: {subject_phrase} from job chat must be tied to a "
                 "run, because only that run's repos may receive it. Open the "
                 "chat from a job analysis and ask again."
             ),
         )
-    default, allowed = await _chat_issue_repo_slugs(body.job_id)
-    if not repo:
-        # An empty repo is the run's test repo — never the deployment default,
+    params = await _load_job_params(job_id, refused_prefix=refused_prefix)
+    default, allowed = job_slugs_fn(params, True)
+    if not explicit_slug:
+        # An empty repo is the run's repo — never the deployment default,
         # which is not part of this run and would escape the allow-list.
         if default:
-            return f"https://github.com/{default}"
-        names = ", ".join(sorted(allowed)) or "none (this run has no GitHub repo)"
+            return default
+        names = (
+            ", ".join(sorted(allowed)) or f"none (this run has no {forge_label} repo)"
+        )
         raise HTTPException(
             status_code=400,
             detail=(
-                "No issue was filed: this run has no GitHub test repository to "
-                "file in by default, and an issue from job chat may only go to "
+                f"{refused_prefix}: this run has no {forge_label} test repository to "
+                f"target by default, and {subject_phrase} from job chat may only go to "
                 f"this run's test repo and additional repos: {names}."
             ),
         )
-    if repo not in allowed:
-        names = ", ".join(sorted(allowed)) or "none (this run has no GitHub repo)"
+    if explicit_slug not in allowed:
+        names = (
+            ", ".join(sorted(allowed)) or f"none (this run has no {forge_label} repo)"
+        )
         raise HTTPException(
             status_code=400,
             detail=(
-                f"No issue was filed: '{repo}' is not available to this chat — "
-                "an issue from job chat may only go to this run's test repo and "
+                f"{refused_prefix}: '{explicit_slug}' is not available to this chat — "
+                f"{subject_phrase} from job chat may only go to this run's test repo and "
                 f"additional repos: {names}."
             ),
         )
-    return f"https://github.com/{repo}"
+    return explicit_slug
+
+
+async def _resolve_chat_github_repo(
+    request: Request,
+    *,
+    repo: str,
+    job_id: str,
+    refused_prefix: str,
+    subject_phrase: str,
+) -> str:
+    """Resolve the allowed GitHub repo URL (``''`` = server default for admin)."""
+    clean_repo = _require_repo_slug(repo)
+    resolved_slug = await _resolve_chat_forge_repo_slug(
+        request,
+        explicit_slug=clean_repo,
+        job_id=job_id,
+        forge_label="GitHub",
+        job_slugs_fn=lambda params, refuse: _job_issue_repo_slugs(
+            params, refuse_invalid_repos=refuse
+        ),
+        refused_prefix=refused_prefix,
+        subject_phrase=subject_phrase,
+    )
+    return f"https://github.com/{resolved_slug}" if resolved_slug else ""
+
+
+async def _resolve_chat_gitlab_repo(
+    request: Request,
+    *,
+    repo: str,
+    job_id: str,
+    settings: Settings,
+    refused_prefix: str,
+    subject_phrase: str,
+) -> tuple[str, str]:
+    """Resolve ``(full_repo_url, project_path)`` bounded to ``settings.gitlab_url``.
+
+    Admin callers may name any project on ``settings.gitlab_url``. Non-admin
+    callers are unconditionally restricted to the run's GitLab repositories
+    (``issue_repo_url`` / ``tests_repo_url`` / ``analysis_repos``) — matching
+    ``_resolve_chat_github_repo``.
+    """
+    gitlab_url = str(getattr(settings, "gitlab_url", "") or "").strip()
+    if not gitlab_url:
+        raise _tracker_refusal("gitlab", "server_unconfigured")
+    base_url = normalize_gitlab_url(gitlab_url)
+    _explicit_url, explicit_slug = _parse_gitlab_repo_input(repo, base_url)
+    resolved_slug = await _resolve_chat_forge_repo_slug(
+        request,
+        explicit_slug=explicit_slug,
+        job_id=job_id,
+        forge_label="GitLab",
+        job_slugs_fn=lambda params, refuse: _job_gitlab_repo_slugs(
+            params,
+            base_url,
+            refuse_invalid_repos=refuse,
+        ),
+        refused_prefix=refused_prefix,
+        subject_phrase=subject_phrase,
+    )
+    if resolved_slug:
+        return f"{base_url}/{resolved_slug}", resolved_slug
+    fallback = _resolve_gitlab_repo_url(settings)
+    fallback_slug = _gitlab_repo_slug(fallback, base_url)
+    if fallback_slug:
+        return f"{base_url}/{fallback_slug}", fallback_slug
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"{refused_prefix}: no GitLab repository is available on "
+            f"{base_url}. Provide a GitLab project URL or path."
+        ),
+    )
+
+
+async def _chat_issue_github_repo(
+    request: Request,
+    body: ChatIssueRequest | ChatIssueProposeRequest,
+) -> str:
+    """The GitHub repo URL this chat issue files into (``''`` = server default)."""
+    return await _resolve_chat_github_repo(
+        request,
+        repo=body.repo,
+        job_id=body.job_id,
+        refused_prefix="No issue was filed",
+        subject_phrase="an issue",
+    )
 
 
 # Pending chat issue drafts, keyed by their single-use confirmation id.
@@ -13850,35 +14436,75 @@ _ISSUE_DRAFTS_PER_USER = 5
 #: Live previews the process keeps for every account together.
 _ISSUE_DRAFTS_MAX = 200
 _chat_issue_drafts: dict[str, dict[str, Any]] = {}
+_chat_pr_drafts: dict[str, dict[str, Any]] = {}
+_consumed_pr_drafts: dict[str, dict[str, Any]] = {}
+
+
+def _record_consumed_pr_draft(confirmation_id: str, draft: dict[str, Any]) -> None:
+    """Keep a bounded TTL-cleaned record of a consumed PR/MR draft for owner reads."""
+    now = _time.monotonic()
+    _prune_drafts(_consumed_pr_drafts, now)
+    while len(_consumed_pr_drafts) >= _ISSUE_DRAFTS_MAX:
+        _consumed_pr_drafts.pop(next(iter(_consumed_pr_drafts)), None)
+    _consumed_pr_drafts[confirmation_id] = draft
+
+
+def _serialize_pr_draft_payload(
+    *,
+    confirmation_id: str,
+    confirmation_code: str,
+    plan: PreparedPrPlan,
+    draft: bool,
+    title: str,
+    body: str,
+    commit_message: str,
+) -> dict[str, Any]:
+    """Serialize the shared PR/MR draft metadata and diff fields."""
+    return {
+        "confirmation_id": confirmation_id,
+        "confirmation_code": confirmation_code,
+        "target": plan.target,
+        "target_repo": plan.target_repo,
+        "head_repo": plan.head_repo,
+        "base_branch": plan.base_branch,
+        "head_branch": plan.head_branch,
+        "using_fork": plan.using_fork,
+        "fork_exists": plan.fork_exists,
+        "draft": bool(draft),
+        "title": title,
+        "body": body,
+        "commit_message": commit_message,
+        "unified_diff": plan.unified_diff,
+        "similar_prs": list(plan.similar_prs),
+    }
+
+
+def _prune_drafts(store: dict[str, dict[str, Any]], now: float) -> None:
+    """Drop every draft past its expiry from *store*, so the map cannot outgrow its use."""
+    for draft_id, draft in list(store.items()):
+        if draft["expires_at"] <= now:
+            store.pop(draft_id, None)
+
+
+def _release_draft(
+    store: dict[str, dict[str, Any]],
+    confirmation_id: str,
+    draft: dict[str, Any],
+) -> None:
+    """Hand a claimed draft back to *store*, so a refused or failed create can retry."""
+    now = _time.monotonic()
+    if draft["expires_at"] <= now or confirmation_id in store:
+        return
+    _prune_drafts(store, now)
+    mine = [held for held in store.values() if held["username"] == draft["username"]]
+    if len(store) >= _ISSUE_DRAFTS_MAX or len(mine) >= _ISSUE_DRAFTS_PER_USER:
+        return
+    store[confirmation_id] = draft
 
 
 def _release_issue_draft(confirmation_id: str, draft: dict[str, Any]) -> None:
-    """Hand a claimed draft back, so a refused or failed create can be retried.
-
-    The claim is single use, not single attempt: only a create that FILED
-    something uses the draft up. An outage, an upstream refusal or a bad
-    request leaves the user's confirmation intact instead of asking them to
-    approve the same text again.
-
-    Bounded like a proposal: the claim freed a slot, and a proposal made since
-    then keeps it. Restoring on top of that one would hold more drafts than the
-    caps allow, so the caps win and this draft is dropped instead.
-    """
-    now = _time.monotonic()
-    if draft["expires_at"] <= now or confirmation_id in _chat_issue_drafts:
-        return
-    _prune_issue_drafts(now)
-    mine = [
-        held
-        for held in _chat_issue_drafts.values()
-        if held["username"] == draft["username"]
-    ]
-    if (
-        len(_chat_issue_drafts) >= _ISSUE_DRAFTS_MAX
-        or len(mine) >= _ISSUE_DRAFTS_PER_USER
-    ):
-        return
-    _chat_issue_drafts[confirmation_id] = draft
+    """Hand a claimed issue draft back, so a refused or failed create can be retried."""
+    _release_draft(_chat_issue_drafts, confirmation_id, draft)
 
 
 def _create_may_have_filed(exc: BaseException) -> bool:
@@ -13914,14 +14540,12 @@ def _create_may_have_filed(exc: BaseException) -> bool:
 
 def _prune_issue_drafts(now: float) -> None:
     """Drop every draft past its expiry, so the map cannot outgrow its use."""
-    for draft_id, draft in list(_chat_issue_drafts.items()):
-        if draft["expires_at"] <= now:
-            _chat_issue_drafts.pop(draft_id, None)
+    _prune_drafts(_chat_issue_drafts, now)
 
 
 def _issue_destination(
     *,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     repo: str = "",
     job_id: str = "",
     jira_project_key: str = "",
@@ -13937,7 +14561,7 @@ def _issue_destination(
     value here is already resolved: an omitted field is shown and bound as the
     default it falls back to, never as "".
     """
-    if target == "github":
+    if target in ("github", "gitlab"):
         return {"repo": repo, "job_id": job_id}
     return {
         "jira_project_key": jira_project_key,
@@ -13962,12 +14586,13 @@ _ISSUE_CODE_LENGTH = 6
 def _new_issue_code(*, conversation: str) -> str:
     """A short code the user replies with, unique among this chat's live drafts.
 
-    Two open drafts of one conversation must not share a code, so a reply can
-    only ever confirm the draft it was shown for.
+    Two open drafts of one conversation (issues or PRs/MRs) must not share a
+    code, so a reply can only ever confirm the draft it was shown for.
     """
     live = {
         draft["code"]
-        for draft in _chat_issue_drafts.values()
+        for store in (_chat_issue_drafts, _chat_pr_drafts)
+        for draft in store.values()
         if draft["conversation"] == conversation
     }
     while True:
@@ -14027,6 +14652,7 @@ async def _issue_blocked_notice(
     username: str,
     settings: Settings,
     github_repo_available: bool,
+    gitlab_repo_available: bool | None = None,
     job_chat: bool = False,
 ) -> str:
     """Why the issue this message asks for cannot be filed, ``""`` when it can.
@@ -14057,6 +14683,7 @@ async def _issue_blocked_notice(
             settings,
             await storage.get_user_tokens(username),
             github_repo_available=github_repo_available,
+            gitlab_repo_available=gitlab_repo_available,
             has_profile=await _account_has_profile(username),
             job_chat=job_chat,
         )
@@ -14163,63 +14790,189 @@ async def _user_replied_with_code(
         limit *= 2
 
 
+async def _reserve_chat_draft_slot(
+    store: dict[str, dict[str, Any]],
+    *,
+    username: str,
+    conversation: str,
+    subject_noun: str,
+    subject_plural: str,
+) -> tuple[str, str, int, float]:
+    """Reserve a bounded draft slot in *store* and return ``(draft_id, code, watermark, now)``."""
+    now = _time.monotonic()
+    # Read the watermark FIRST: everything that can fail or wait happens before
+    # the caps are applied, so a failed read evicts nothing — and the check,
+    # the eviction and the insert below are one block with no ``await`` between
+    # them, which the event loop cannot interleave (#416).
+    watermark = await _chat_last_message_id(conversation, username)
+    _prune_drafts(store, now)
+    if len(store) >= _ISSUE_DRAFTS_MAX:
+        # Checked before evicting: a full store must not cost this user a draft.
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"No {subject_noun} was drafted: this server is holding too many "
+                f"unconfirmed {subject_noun} previews right now. Wait a few minutes for "
+                f"the older ones to expire, then propose the {subject_noun} again."
+            ),
+        )
+    mine = sorted(
+        (
+            (draft_id, draft)
+            for draft_id, draft in store.items()
+            if draft["username"] == username
+        ),
+        key=lambda item: item[1]["expires_at"],
+    )
+    for draft_id, _draft in mine[: max(len(mine) - _ISSUE_DRAFTS_PER_USER + 1, 0)]:
+        store.pop(draft_id, None)
+    code = _new_issue_code(conversation=conversation)
+    draft_id = uuid.uuid4().hex
+    return draft_id, code, watermark, now
+
+
+async def _post_chat_consent_notice(
+    store: dict[str, dict[str, Any]],
+    draft_id: str,
+    draft: dict[str, Any],
+    *,
+    conversation: str,
+    username: str,
+    post_fn: Callable[[], Awaitable[int]],
+    subject_noun: str,
+    subject_plural: str,
+) -> None:
+    """Post a server-authored consent notice to *conversation* and bind its id as watermark."""
+    if not conversation:
+        return
+    try:
+        message_id = await post_fn()
+        if not message_id:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"No {subject_noun} was drafted: the preview could not be "
+                    f"recorded in this chat. Propose the {subject_noun} again."
+                ),
+            )
+        if store.get(draft_id) is not draft:
+            try:
+                await storage.delete_chat_message_by_id(message_id)
+            except Exception:
+                logger.warning(
+                    "Could not delete the evicted %s preview %s for %s",
+                    subject_noun,
+                    message_id,
+                    username,
+                    exc_info=True,
+                )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"No {subject_noun} was drafted: this account proposed too many "
+                    f"{subject_plural} at once, so this preview was replaced by a "
+                    f"newer one. Propose the {subject_noun} again."
+                ),
+            )
+        draft["watermark"] = message_id
+    except BaseException:
+        store.pop(draft_id, None)
+        raise
+
+
+async def _claim_chat_draft(
+    store: dict[str, dict[str, Any]],
+    confirmation_id: str,
+    *,
+    code: str,
+    username: str,
+    verify: Callable[[dict[str, Any]], None],
+    refused_prefix: str,
+    propose: str,
+    subject_article: str,
+    subject_noun: str,
+    action_verb: str = "create",
+) -> dict[str, Any]:
+    """Atomically pop, verify, and confirm a draft from *store*, releasing on failure."""
+    if not confirmation_id:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{refused_prefix}: a confirmation id is required. To {action_verb} "
+                f"{subject_article}, {propose}. Creating without a confirmation "
+                "id always fails."
+            ),
+        )
+    draft = store.pop(confirmation_id, None)
+    expired = draft is not None and draft["expires_at"] <= _time.monotonic()
+    if draft is None or expired:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{refused_prefix}: that confirmation id is unknown, expired "
+                f"or already used. To proceed, {propose} again."
+            ),
+        )
+    try:
+        if draft["username"] != username:
+            # Never a 404 and never a success: the id is real but not this caller's.
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{refused_prefix}: that confirmation id belongs to another "
+                    f"account. To {action_verb} {subject_article}, {propose} for "
+                    "this account."
+                ),
+            )
+        if (code or "").strip().upper() != draft["code"]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{refused_prefix}: the confirmation code is missing or does "
+                    f"not match this draft. To {action_verb} the {subject_noun}, "
+                    f"{propose} and pass the code it returned — {_CONFIRM_STEP}."
+                ),
+            )
+        verify(draft)
+        if draft["conversation"] and not await _user_replied_with_code(
+            conversation=draft["conversation"],
+            username=username,
+            code=draft["code"],
+            after_id=draft["watermark"],
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{refused_prefix}: nobody confirmed this draft — "
+                    f"{_CONFIRM_STEP}. Show the user the preview and wait for "
+                    "that reply before calling create again; you cannot confirm "
+                    "it for them."
+                ),
+            )
+    except BaseException:
+        _release_draft(store, confirmation_id, draft)
+        raise
+    return draft
+
+
 async def _store_issue_draft(
     *,
     username: str,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     title: str,
     body: str,
     destination: dict[str, str],
     conversation: str = "",
     attachment_manifest: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str, str]:
-    """Store a scrubbed draft and return ``(confirmation_id, code, preview)``.
-
-    The preview states the tracker, the RESOLVED destination, the exact title and
-    body, and the code the user has to reply with — what is shown is what would
-    be filed. For a chat draft (``conversation`` non-empty) the same words are
-    also stored IN that chat by this server, and that message — not the model's
-    echo of this text — is what the user approves: the draft's watermark is its
-    id, so only a user message newer than it can confirm. ``""`` is a direct,
-    non-chat call (the CLI), where the human typing the code is the confirmation.
-
-    Bounded: a proposal is title and body held until it expires, so this
-    account's oldest draft is evicted before it exceeds
-    ``_ISSUE_DRAFTS_PER_USER``, and a store already at ``_ISSUE_DRAFTS_MAX``
-    refuses the new draft instead of growing.
-    """
-    now = _time.monotonic()
-    # Read the watermark FIRST: everything that can fail or wait happens before
-    # the caps are applied, so a failed read evicts nothing — and the check,
-    # the eviction and the insert below are one block with no ``await`` between
-    # them, which the event loop cannot interleave. Two concurrent proposals
-    # therefore cannot both pass the checks (#416).
-    watermark = await _chat_last_message_id(conversation, username)
-    _prune_issue_drafts(now)
-    if len(_chat_issue_drafts) >= _ISSUE_DRAFTS_MAX:
-        # Checked before evicting: a full store must not cost this user a draft.
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "No issue was drafted: this server is holding too many "
-                "unconfirmed issue previews right now. Wait a few minutes for "
-                "the older ones to expire, then propose the issue again."
-            ),
-        )
-    # ``expires_at`` is a fixed TTL from a monotonic clock, so sorting by it is
-    # sorting by age: the oldest draft of this account goes first.
-    mine = sorted(
-        (
-            (draft_id, draft)
-            for draft_id, draft in _chat_issue_drafts.items()
-            if draft["username"] == username
-        ),
-        key=lambda item: item[1]["expires_at"],
+    """Store a scrubbed issue draft and return ``(confirmation_id, code, preview)``."""
+    draft_id, code, watermark, now = await _reserve_chat_draft_slot(
+        _chat_issue_drafts,
+        username=username,
+        conversation=conversation,
+        subject_noun="issue",
+        subject_plural="issues",
     )
-    for draft_id, _draft in mine[: max(len(mine) - _ISSUE_DRAFTS_PER_USER + 1, 0)]:
-        _chat_issue_drafts.pop(draft_id, None)
-    code = _new_issue_code(conversation=conversation)
-    draft_id = uuid.uuid4().hex
     manifest = list(attachment_manifest or [])
     draft: dict[str, Any] = {
         "username": username,
@@ -14234,9 +14987,9 @@ async def _store_issue_draft(
         "expires_at": now + _ISSUE_DRAFT_TTL_SECONDS,
     }
     _chat_issue_drafts[draft_id] = draft
-    kind = "GitHub" if target == "github" else "Jira"
-    if target == "github":
-        where = f"Destination: GitHub repository {destination['repo']}"
+    kind = _TRACKER_LABELS[target]
+    if target in ("github", "gitlab"):
+        where = f"Destination: {kind} repository {destination['repo']}"
     else:
         where = (
             f"Destination: Jira project {destination['jira_project_key']}, "
@@ -14269,14 +15022,13 @@ async def _store_issue_draft(
         "unchanged."
     )
     if conversation:
-        try:
-            # The text the user approves is written by THIS server into the chat
-            # itself, and its id becomes the draft's watermark. Consent is
-            # therefore bound to what was posted here, never to the model's
-            # narration of it. Written on the draft object, not via the map: a
-            # concurrent proposal may evict this draft while the message is
-            # being stored, and that must not turn into a 500 after the fact.
-            message_id = await _post_issue_consent_request(
+        await _post_chat_consent_notice(
+            _chat_issue_drafts,
+            draft_id,
+            draft,
+            conversation=conversation,
+            username=username,
+            post_fn=lambda: _post_issue_consent_request(
                 conversation=conversation,
                 username=username,
                 confirmation_id=draft_id,
@@ -14284,35 +15036,10 @@ async def _store_issue_draft(
                 shown=shown,
                 code=code,
                 minutes=minutes,
-            )
-            if _chat_issue_drafts.get(draft_id) is not draft:
-                # A proposal in between evicted this draft (the per-user cap), so
-                # the notice just written authorises nothing: take it back and
-                # refuse, instead of returning a code that only answers "unknown
-                # or already used".
-                try:
-                    await storage.delete_chat_message_by_id(message_id)
-                except Exception:
-                    logger.warning(
-                        "Could not delete the evicted issue preview %s for %s",
-                        message_id,
-                        username,
-                        exc_info=True,
-                    )
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "No issue was drafted: this account proposed too many "
-                        "issues at once, so this preview was replaced by a newer "
-                        "one. Propose the issue again."
-                    ),
-                )
-            draft["watermark"] = message_id
-        except BaseException:
-            # Without the recorded preview there is nothing to consent to, so the
-            # draft must not linger as a code the user never saw.
-            _chat_issue_drafts.pop(draft_id, None)
-            raise
+            ),
+            subject_noun="issue",
+            subject_plural="issues",
+        )
     return draft_id, code, preview
 
 
@@ -14321,132 +15048,50 @@ async def _consume_issue_draft(
     *,
     code: str,
     username: str,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     title: str,
     body: str,
     destination: dict[str, str],
     attachment_manifest: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Claim a draft for this caller, once, or refuse with the next step.
-
-    This is the consent gate, and consent is something the model cannot supply:
-    a create call without a live draft of its own files nothing, the code must
-    match the one the server posted, and a chat draft is only live once a
-    USER-authored message newer than the server's own consent message carries
-    the code. A model that proposes and creates in one turn therefore gets a
-    refusal naming the step it skipped. The draft also binds the destination, so
-    an approved "this text for this repo" cannot authorise another repo, run or
-    Jira project.
-
-    The claim is atomic: the draft is popped before the first ``await``, so of
-    two concurrent creates with the same id exactly one wins it and the other
-    reads it as already used. A refusal OR a failure while checking the claim
-    hands it back (:func:`_release_issue_draft`) — only a create that files
-    something, or a failure after it (:func:`create_chat_issue`), spends it.
-    Returns the claimed draft.
-    """
+    """Claim an issue draft for this caller, once, or refuse with the next step."""
     propose = (
         "call propose_tracker_issue first, show the user the preview and file "
         "only after they approve it"
     )
-    if not confirmation_id:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No issue was filed: a confirmation id is required. To file an "
-                f"issue, {propose}. Creating without a confirmation id always "
-                "fails."
-            ),
-        )
-    draft = _chat_issue_drafts.pop(confirmation_id, None)
-    expired = draft is not None and draft["expires_at"] <= _time.monotonic()
-    if draft is None or expired:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No issue was filed: that confirmation id is unknown, expired "
-                f"or already used. To file the issue, {propose} again."
-            ),
-        )
-    try:
-        _require_draft_matches(
+    return await _claim_chat_draft(
+        _chat_issue_drafts,
+        confirmation_id,
+        code=code,
+        username=username,
+        verify=lambda draft: _require_draft_matches(
             draft,
-            code=code,
-            username=username,
             target=target,
             title=title,
             body=body,
             destination=destination,
             propose=propose,
             attachment_manifest=attachment_manifest,
-        )
-        if draft["conversation"] and not await _user_replied_with_code(
-            conversation=draft["conversation"],
-            username=username,
-            code=draft["code"],
-            after_id=draft["watermark"],
-        ):
-            # The structural half: the code alone proves nothing, because the
-            # model reads it in the proposal result. Only a stored USER message
-            # newer than the server's own preview counts.
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "No issue was filed: nobody confirmed this draft — "
-                    f"{_CONFIRM_STEP}. Show the user the preview and wait for "
-                    "that reply before calling create again; you cannot confirm "
-                    "it for them."
-                ),
-            )
-    except BaseException:
-        # A refused or failed attempt is not a use: a code mismatch, an
-        # unanswered confirmation and a storage read that raised all hand the
-        # draft back, so it is still retryable and the user need not approve
-        # the same text again. Re-raised unchanged either way.
-        _release_issue_draft(confirmation_id, draft)
-        raise
-    return draft
+        ),
+        refused_prefix="No issue was filed",
+        propose=propose,
+        subject_article="an issue",
+        subject_noun="issue",
+        action_verb="file",
+    )
 
 
 def _require_draft_matches(
     draft: dict[str, Any],
     *,
-    code: str,
-    username: str,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     title: str,
     body: str,
     destination: dict[str, str],
     propose: str,
     attachment_manifest: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Refuse a claim whose caller, code, text or destination is not the draft's.
-
-    Echoing the title and body EXACTLY is required on purpose: that is what
-    binds the filed text to the approved text, so a paraphrase is refused and
-    has to be proposed and approved again. The draft is process state (a restart
-    drops it), but the proposal id, the code and the exact text stay in the
-    chat's consent message, so a rebuilt AI session can still read them back from
-    the history.
-    """
-    if draft["username"] != username:
-        # Never a 404 and never a success: the id is real but not this caller's.
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No issue was filed: that confirmation id belongs to another "
-                f"account. To file an issue, {propose} for this account."
-            ),
-        )
-    if (code or "").strip().upper() != draft["code"]:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No issue was filed: the confirmation code is missing or does "
-                f"not match this draft. To file the issue, {propose} and pass "
-                f"the code it returned — {_CONFIRM_STEP}."
-            ),
-        )
+    """Refuse a claim whose text, tracker, destination or attachments differ from the draft's."""
     if (
         draft["target"] != target
         or draft["title"] != title
@@ -14471,6 +15116,226 @@ def _require_draft_matches(
                 "issue again to change attachments."
             ),
         )
+
+
+def _changes_digest(changes: Sequence[PrFileChange]) -> str:
+    """Deterministic SHA-256 digest of a PR/MR file-changes payload."""
+    canonical = json.dumps(
+        [c.model_dump(mode="json") for c in changes],
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _format_pr_consent_shown(
+    *,
+    plan: PreparedPrPlan,
+    title: str,
+    body: str,
+    commit_message: str,
+    draft: bool,
+    code: str,
+) -> str:
+    """Format the structured PR/MR summary shown in both preview and server chat notice."""
+    kind = _TRACKER_LABELS[plan.target]
+    pr_abbrev = "PR" if plan.target == "github" else "MR"
+    if plan.using_fork:
+        head_mode = "fork" if plan.fork_exists else "fork (will be created)"
+    else:
+        head_mode = "direct"
+    similar_block = ""
+    if plan.similar_prs:
+        lines = "\n".join(
+            f"- #{item['number']} {item['title']} ({item['url']})"
+            for item in plan.similar_prs
+        )
+        similar_block = (
+            f"\n\nOpen {pr_abbrev}s on {plan.target_repo} "
+            f"(showing up to {SIMILAR_PRS_LIMIT}):\n{lines}"
+        )
+    return (
+        f"Forge: {kind}\n"
+        f"Target repository: {plan.target_repo}\n"
+        f"Head repository: {plan.head_repo} ({head_mode})\n"
+        f"Branches: {plan.head_branch} -> {plan.base_branch}\n"
+        f"Draft: {'yes' if draft else 'no'}\n"
+        f"Commit message: {commit_message}\n"
+        f"Title: {title}\n\n"
+        f"Description:\n{body}\n\n"
+        f"Diff:\n```diff\n{plan.unified_diff}```"
+        f"{similar_block}\n\n"
+        f"Confirmation code: {code}"
+    )
+
+
+async def _store_pr_draft(
+    *,
+    username: str,
+    plan: PreparedPrPlan,
+    title: str,
+    body: str,
+    commit_message: str,
+    draft_flag: bool,
+    job_id: str,
+    changes_digest: str,
+    requested_use_fork: bool = False,
+    requested_fork_repo_url: str = "",
+    conversation: str = "",
+) -> tuple[str, str, str]:
+    """Store a prepared PR/MR draft and return ``(confirmation_id, code, preview)``."""
+    pr_noun = "pull request" if plan.target == "github" else "merge request"
+    pr_plural = "pull requests" if plan.target == "github" else "merge requests"
+    kind = _TRACKER_LABELS[plan.target]
+    draft_id, code, watermark, now = await _reserve_chat_draft_slot(
+        _chat_pr_drafts,
+        username=username,
+        conversation=conversation,
+        subject_noun=pr_noun,
+        subject_plural=pr_plural,
+    )
+    entry: dict[str, Any] = {
+        "username": username,
+        "target": plan.target,
+        "plan": plan,
+        "title": title,
+        "body": body,
+        "commit_message": commit_message,
+        "requested_use_fork": requested_use_fork,
+        "requested_fork_repo_url": requested_fork_repo_url,
+        "draft": draft_flag,
+        "job_id": job_id,
+        "changes_digest": changes_digest,
+        "conversation": conversation,
+        "code": code,
+        "watermark": watermark,
+        "expires_at": now + _ISSUE_DRAFT_TTL_SECONDS,
+    }
+    _chat_pr_drafts[draft_id] = entry
+    minutes = _ISSUE_DRAFT_TTL_SECONDS // 60
+    shown = _format_pr_consent_shown(
+        plan=plan,
+        title=title,
+        body=body,
+        commit_message=commit_message,
+        draft=draft_flag,
+        code=code,
+    )
+    preview = (
+        f"Proposed {kind} {pr_noun} — nothing has been pushed or opened yet.\n\n"
+        f"{shown}\n\n"
+        f"To create exactly this {pr_noun}, the user has to reply in this chat "
+        f"with the confirmation code {code} within {minutes} minutes. The server "
+        "has posted this preview to the chat itself: show it to the user and wait "
+        "for their reply. Nothing is pushed or opened until that reply arrives, "
+        "and the code has to come from the user.\n\n"
+        f"Then call POST /api/chat-pr with confirmation_id {draft_id} and "
+        f"confirmation_code {code}, with the title, description, branches and "
+        "target repository above unchanged."
+    )
+    if conversation:
+        consent_content = (
+            f"Proposed {kind} {pr_noun} — nothing has been pushed or opened yet.\n\n"
+            f"{shown}\n\n"
+            f"To create exactly this {pr_noun}, reply in this chat with the "
+            f"confirmation code {code} within {minutes} minutes. Nothing is "
+            "pushed or opened until that reply arrives, and only a reply from "
+            "you can confirm it.\n\n"
+            f"Proposal id: {draft_id}"
+        )
+        await _post_chat_consent_notice(
+            _chat_pr_drafts,
+            draft_id,
+            entry,
+            conversation=conversation,
+            username=username,
+            post_fn=lambda: _post_server_notice(
+                conversation=conversation,
+                username=username,
+                content=consent_content,
+            ),
+            subject_noun=pr_noun,
+            subject_plural=pr_plural,
+        )
+    return draft_id, code, preview
+
+
+async def _consume_pr_draft(
+    confirmation_id: str,
+    *,
+    code: str,
+    username: str,
+    target: Literal["github", "gitlab"],
+    title: str,
+    body: str,
+    target_repo: str,
+    head_branch: str,
+    base_branch: str,
+    commit_message: str,
+    draft_flag: bool | None,
+    use_fork: bool | None,
+    fork_repo_url: str,
+    job_id: str,
+    changes_digest: str | None = None,
+) -> dict[str, Any]:
+    """Claim a confirmed PR/MR draft once, or refuse with the next step."""
+    pr_noun = "pull request" if target == "github" else "merge request"
+    refused_prefix = f"No {pr_noun} was created"
+    propose = (
+        "propose the change first, show the user the diff preview and create "
+        "only after they approve it"
+    )
+
+    def _verify(entry: dict[str, Any]) -> None:
+        plan: PreparedPrPlan = entry["plan"]
+        base_ok = not base_branch or base_branch == plan.base_branch
+        commit_ok = not commit_message or commit_message == entry["commit_message"]
+        fork_flag_ok = use_fork is None or use_fork in (
+            entry["requested_use_fork"],
+            plan.using_fork,
+        )
+        fork_url_ok = (
+            not fork_repo_url or fork_repo_url == entry["requested_fork_repo_url"]
+        )
+        draft_ok = draft_flag is None or draft_flag == entry["draft"]
+        if (
+            entry["target"] != target
+            or entry["title"] != title
+            or entry["body"] != body
+            or plan.target_repo != target_repo
+            or plan.head_branch != head_branch
+            or not base_ok
+            or not commit_ok
+            or not fork_flag_ok
+            or not fork_url_ok
+            or not draft_ok
+            or entry["job_id"] != job_id
+            or (
+                changes_digest is not None and changes_digest != entry["changes_digest"]
+            )
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{refused_prefix}: the title, description, repository, "
+                    "branches, draft flag or file changes differ from what the "
+                    f"user was shown. To create the edited {pr_noun}, {propose} "
+                    "again and approve the new preview."
+                ),
+            )
+
+    return await _claim_chat_draft(
+        _chat_pr_drafts,
+        confirmation_id,
+        code=code,
+        username=username,
+        verify=_verify,
+        refused_prefix=refused_prefix,
+        propose=propose,
+        subject_article=f"a {pr_noun}",
+        subject_noun=pr_noun,
+        action_verb="create",
+    )
 
 
 def _build_attachment_manifest(
@@ -15354,6 +16219,24 @@ def _audit_url_host(url: str) -> str:
 _JIRA_PROJECT_KEY_RE = re.compile(r"\A(?:[A-Za-z][A-Za-z0-9_]{0,15}|[0-9]{1,10})\Z")
 
 
+_GITLAB_SAFE_SLUG_RE = re.compile(r"\A[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\Z")
+
+
+def _safe_audit_repo_slug(repo: str, target: str) -> str:
+    """Return a destination repo slug safe to store in refusal audit rows, else ``''``."""
+    raw = (repo or "").strip()
+    if not raw:
+        return ""
+    if target == "github":
+        return raw if _REPO_SLUG_RE.fullmatch(raw) else ""
+    if target == "gitlab":
+        if "://" in raw:
+            gitlab_url = str(getattr(get_settings(), "gitlab_url", "") or "")
+            return _gitlab_repo_slug(raw, gitlab_url)
+        return raw if _GITLAB_SAFE_SLUG_RE.fullmatch(raw) else ""
+    return ""
+
+
 def _refused_issue_details(
     body: ChatIssueRequest | ChatIssueProposeRequest, tracker: str, step: str
 ) -> dict[str, Any]:
@@ -15372,11 +16255,7 @@ def _refused_issue_details(
         "result": "refused",
         "step": step,
         "job_id": body.job_id if _is_audit_safe_job_id(body.job_id) else "",
-        "repo": (
-            body.repo
-            if tracker == "github" and _REPO_SLUG_RE.fullmatch(body.repo)
-            else ""
-        ),
+        "repo": _safe_audit_repo_slug(body.repo, tracker),
         # Not ``jira_project_key``: a detail named ``*_key`` is dropped as
         # credential-shaped by ``_redact_details``, and a project key is not one.
         "jira_project": (
@@ -15391,7 +16270,7 @@ def _refused_issue_details(
 
 async def _chat_issue_tracker_tokens(
     username: str,
-    tracker: Literal["github", "jira"],
+    tracker: Literal["github", "gitlab", "jira"],
     settings: Settings,
 ) -> dict[str, str]:
     """The caller's own tokens, once the shared tracker gate says it can file.
@@ -15402,11 +16281,6 @@ async def _chat_issue_tracker_tokens(
     fallback and no bootstrap-``admin`` exception. Access control
     (``_require_reviewer``/``_check_allow_list``) stays in each handler so it
     runs before anything else there.
-
-    The repo question (``github_repo_available``) is deliberately not asked
-    here: :func:`_chat_issue_github_repo` resolves this request's destination and
-    refuses with a wording that names the run, the allow-list or
-    ``TESTS_REPO_URL``, which a yes/no could not.
     """
     user_tokens = await storage.get_user_tokens(username)
     return await _require_tracker_can_file(
@@ -15420,19 +16294,7 @@ async def _chat_issue_resolved_destination(
     settings: Settings,
     user_tokens: dict[str, str],
 ) -> tuple[dict[str, str], str]:
-    """``(destination the issue would land in, GitHub repo URL)``, resolved now.
-
-    Both steps resolve it from the same request and the same settings, so the
-    preview states the real destination (an omitted ``repo`` is the run's test
-    repo, or ``TESTS_REPO_URL`` for an admin's chat with no run; an omitted
-    Jira project is the configured one) and the create call can only file in
-    the one the user approved. A change to a default between the two steps
-    therefore lands as a mismatch, not as a silently different destination.
-
-    The refusals are the create call's own (this chat may not use that repo,
-    nowhere to file, no Jira project), moved to the proposal so they arrive
-    before the user is asked to approve anything.
-    """
+    """``(destination the issue would land in, repo URL)``, resolved now."""
     if body.target == "github":
         repo_url = await _chat_issue_github_repo(request, body)
         # An empty ``repo_url`` stays empty: the create call falls back to
@@ -15443,6 +16305,19 @@ async def _chat_issue_resolved_destination(
             raise _tracker_refusal("github", "no_repository")
         return (
             _issue_destination(target="github", repo=slug, job_id=body.job_id),
+            repo_url,
+        )
+    if body.target == "gitlab":
+        repo_url, slug = await _resolve_chat_gitlab_repo(
+            request,
+            repo=body.repo,
+            job_id=body.job_id,
+            settings=settings,
+            refused_prefix="No issue was filed",
+            subject_phrase="an issue",
+        )
+        return (
+            _issue_destination(target="gitlab", repo=slug, job_id=body.job_id),
             repo_url,
         )
     effective = _build_effective_jira_settings(
@@ -15468,6 +16343,29 @@ async def _chat_issue_resolved_destination(
             jira_issue_type=body.jira_issue_type,
         ),
         "",
+    )
+
+
+def _require_chat_tool_conversation(request: Request, conversation: str) -> None:
+    """Defense-in-depth: sidecar chat-tool proposals must carry a conversation id."""
+    if (
+        request.headers.get("x-rootcoz-chat-tool") == "1"
+        and not (conversation or "").strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Chat tool proposals must include a conversation id so user "
+                "confirmation can be verified in the chat."
+            ),
+        )
+
+
+def _is_deployment_credential_denial(exc: BaseException) -> bool:
+    """True when *exc* wraps a deployment-credential write refusal."""
+    return isinstance(
+        exc.__cause__,
+        (GitHubDeploymentCredentialRefused, GitLabDeploymentCredentialRefused),
     )
 
 
@@ -15501,6 +16399,7 @@ async def propose_chat_issue(
         await _reject_model_chat_tool_attachments(
             request, body.attachments, conversation=body.conversation
         )
+        _require_chat_tool_conversation(request, body.conversation)
         if tracker == "github":
             _require_repo_slug(body.repo)
         user_tokens = await _chat_issue_tracker_tokens(username, tracker, settings)
@@ -15614,7 +16513,7 @@ async def create_chat_issue(
         issue_body = scrub_sensitive_data(body.body)
         # Resolved exactly as the proposal resolved it, so the draft has to name
         # the same destination and the issue is filed where it was approved.
-        destination, github_repo_url = await _chat_issue_resolved_destination(
+        destination, repo_url = await _chat_issue_resolved_destination(
             request, body, settings, user_tokens
         )
         manifest: list[dict[str, Any]] = []
@@ -15644,13 +16543,15 @@ async def create_chat_issue(
                 username=username,
                 settings=settings,
                 github_token=user_tokens.get("github_token", ""),
+                gitlab_token=user_tokens.get("gitlab_token", ""),
                 jira_token=user_tokens.get("jira_token", ""),
                 jira_email=user_tokens.get("jira_email", ""),
                 jira_sa_token=user_tokens.get("jira_sa_token", ""),
                 jira_project_key=destination.get("jira_project_key", ""),
                 jira_security_level=destination.get("jira_security_level", ""),
                 jira_issue_type=destination.get("jira_issue_type", "Bug"),
-                github_repo_url=github_repo_url,
+                github_repo_url=repo_url if tracker == "github" else "",
+                gitlab_repo_url=repo_url if tracker == "gitlab" else "",
                 via="rootcoz chat",
                 subject="issue",
                 attachments=body.attachments,
@@ -15667,15 +16568,17 @@ async def create_chat_issue(
                 _release_issue_draft(body.confirmation_id, draft)
             raise
     except HTTPException as exc:
+        is_deployment_denial = _is_deployment_credential_denial(exc)
         details: dict[str, Any] = _refused_issue_details(body, tracker, "create")
         upstream_status = _upstream_status(exc)
-        if upstream_status is not None:
+        if upstream_status is not None and not is_deployment_denial:
             # The number that tells an outage from a lost token; never the
             # upstream message, which can echo the submitted text.
             details["upstream_status"] = upstream_status
         await _record_refused_attempt(
             action="issue.create",
             request=request,
+            denied=is_deployment_denial,
             message=message,
             target_type="chat",
             exc=exc,
@@ -15706,6 +16609,476 @@ async def create_chat_issue(
             result,
             job_id=body.job_id,
         ),
+        request=request,
+    )
+    return strip_sensitive_from_response(result)
+
+
+async def _require_pr_can_create(
+    target: Literal["github", "gitlab"],
+    settings: Settings,
+    user_tokens: dict[str, str],
+    *,
+    username: str,
+) -> dict[str, str]:
+    """Enforce LLM-Assisted Fix toggle and caller-only personal token."""
+    if not getattr(settings, "enable_llm_assisted_fix", False):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "LLM-Assisted Fix (PR/MR creation) is disabled on this server. "
+                "An administrator has to enable 'Enable LLM-Assisted Fix' in "
+                "Server Settings → AI & Workflows → LLM-Assisted Fix."
+            ),
+        )
+    if target == "github":
+        if not (user_tokens.get("github_token") or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail=await _require_user_tracker_credential(username, "GitHub"),
+            )
+        return user_tokens
+    if not getattr(settings, "gitlab_url", ""):
+        raise _tracker_refusal("gitlab", "server_unconfigured")
+    if not (user_tokens.get("gitlab_token") or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail=await _require_user_tracker_credential(username, "GitLab"),
+        )
+    return user_tokens
+
+
+class _FixTargetRepoDenied(HTTPException):
+    """403 refusal when a PR/MR target repo is outside ``fix_target_repos``."""
+
+    audit_reason = "repo_not_in_fix_target_repos"
+
+    def __init__(self, repo_label: str) -> None:
+        detail = (
+            f"Repository '{repo_label}' is not in fix_target_repos. "
+            "PRs/MRs can only be opened on repositories configured in "
+            "fix_target_repos (or enable fix_target_include_analysis_repos)."
+            if repo_label
+            else (
+                "No repository is configured in fix_target_repos. "
+                "PRs/MRs can only be opened on repositories configured in "
+                "fix_target_repos (or enable fix_target_include_analysis_repos)."
+            )
+        )
+        super().__init__(status_code=403, detail=detail)
+
+
+async def _resolve_chat_pr_repo(
+    request: Request,
+    body: ChatPrProposeRequest | ChatPrCreateRequest,
+    settings: Settings,
+) -> tuple[str, str, tuple[str, ...]]:
+    """Strictly resolve ``(repo_url, repo_slug, allowed_slugs)`` against ``fix_target_repos``.
+
+    ZERO bypasses (even for admins): PRs/MRs may ONLY target repositories
+    returned by :func:`resolve_effective_fix_target_repos`. Rejects any other
+    repository (or an empty allow-list) with HTTP 403 and audit reason
+    ``repo_not_in_fix_target_repos``.
+    """
+    pr_noun = "pull request" if body.target == "github" else "merge request"
+    refused_prefix = f"No {pr_noun} was created"
+    if body.target == "github":
+        explicit_slug = _require_repo_slug(body.repo)
+        base_url = "https://github.com"
+    else:
+        gitlab_url = str(getattr(settings, "gitlab_url", "") or "").strip()
+        if not gitlab_url:
+            raise _tracker_refusal("gitlab", "server_unconfigured")
+        base_url = normalize_gitlab_url(gitlab_url)
+        _explicit_url, explicit_slug = _parse_gitlab_repo_input(body.repo, base_url)
+
+    params: dict[str, Any] = {}
+    if body.job_id:
+        stored = await storage.get_result(body.job_id, strip_sensitive=False)
+        result = (stored or {}).get("result") or {}
+        stored_params = result.get("request_params")
+        if stored_params:
+            params = stored_params
+        elif not _chat_issue_is_admin(request):
+            params = await _load_job_params(body.job_id, refused_prefix=refused_prefix)
+
+    allowed_slugs = _job_pr_repo_slugs(params, settings, body.target)
+    if not allowed_slugs:
+        raise _FixTargetRepoDenied(explicit_slug)
+
+    if explicit_slug:
+        if explicit_slug not in allowed_slugs:
+            raise _FixTargetRepoDenied(explicit_slug)
+        resolved_slug = explicit_slug
+    else:
+        resolved_slug = allowed_slugs[0]
+
+    return f"{base_url}/{resolved_slug}", resolved_slug, allowed_slugs
+
+
+def _safe_audit_branch(branch: str) -> str:
+    """Return *branch* if it is a valid git branch name (and not secret-shaped), else ``''``."""
+    try:
+        clean = validate_branch_name(branch)
+    except ValueError:
+        return ""
+    return clean if _AUDIT_SECRET_RE.search(clean) is None else ""
+
+
+def _refused_pr_details(
+    body: ChatPrProposeRequest | ChatPrCreateRequest,
+    target: Literal["github", "gitlab"],
+    step: str,
+) -> dict[str, Any]:
+    """Audit details for a refused PR/MR attempt: metadata only, never contents/tokens."""
+    return {
+        "target": target,
+        "result": "refused",
+        "step": step,
+        "job_id": body.job_id if _is_audit_safe_job_id(body.job_id) else "",
+        "repo": _safe_audit_repo_slug(body.repo, target),
+        "head_branch": _safe_audit_branch(body.head_branch),
+        "draft": bool(body.draft),
+        "use_fork": bool(body.use_fork),
+    }
+
+
+def _created_pr_details(
+    target: Literal["github", "gitlab"],
+    result: dict[str, Any],
+    *,
+    job_id: str = "",
+) -> dict[str, Any]:
+    """Audit details for a created PR/MR: metadata and link only, never body/diffs."""
+    return {
+        "target": target,
+        "result": "success",
+        "url": str(result.get("url", "")),
+        "number": result.get("number", 0),
+        "repo": str(result.get("target_repo", "")),
+        "head_repo": str(result.get("head_repo", "")),
+        "head_branch": str(result.get("head_branch", "")),
+        "base_branch": str(result.get("base_branch", "")),
+        "using_fork": bool(result.get("using_fork", False)),
+        "draft": bool(result.get("draft", False)),
+        "job_id": job_id if _is_audit_safe_job_id(job_id) else "",
+    }
+
+
+@app.post("/api/chat-pr/propose", status_code=201, operation_id="proposeChatPr")
+async def propose_chat_pr(
+    request: Request,
+    body: ChatPrProposeRequest,
+    settings: Settings = _SETTINGS_DEP,
+) -> dict[str, Any]:
+    """Prepare a read-only PR/MR diff preview and hold a single-use draft for user approval."""
+    username = auth_principal.get_principal(request).username
+    target = body.target
+    pr_noun = "pull request" if target == "github" else "merge request"
+    message = f"User '{username}' proposed a {target} {pr_noun} from chat"
+    try:
+        _require_reviewer(request)
+        _check_allow_list(request)
+        _require_chat_tool_conversation(request, body.conversation)
+        user_tokens = await storage.get_user_tokens(username)
+        await _require_pr_can_create(target, settings, user_tokens, username=username)
+        repo_url, repo_slug, _allowed_slugs = await _resolve_chat_pr_repo(
+            request, body, settings
+        )
+        try:
+            if target == "github":
+                require_caller_github_token(user_tokens.get("github_token", ""))
+                plan = await prepare_github_pr(
+                    repo_url=repo_url,
+                    head_branch=body.head_branch,
+                    changes=body.changes,
+                    github_token=user_tokens.get("github_token", ""),
+                    base_branch=body.base_branch,
+                    use_fork=body.use_fork,
+                    fork_repo_url=body.fork_repo_url,
+                )
+            else:
+                require_caller_gitlab_token(
+                    user_tokens.get("gitlab_token", ""), resource="merge request"
+                )
+                plan = await prepare_gitlab_mr(
+                    repo_url=repo_url,
+                    gitlab_url=settings.gitlab_url,
+                    head_branch=body.head_branch,
+                    changes=body.changes,
+                    gitlab_token=user_tokens.get("gitlab_token", ""),
+                    base_branch=body.base_branch,
+                    use_fork=body.use_fork,
+                    fork_repo_url=body.fork_repo_url,
+                    verify_ssl=settings.gitlab_ssl_verify,
+                )
+        except _ISSUE_CREATE_REFUSALS as exc:
+            raise _map_create_refusal(
+                target, exc, subject=pr_noun, repo=repo_slug, repo_setting=""
+            ) from exc
+
+        title = scrub_sensitive_data(body.title)
+        pr_body = scrub_sensitive_data(body.body)
+        commit_message = scrub_sensitive_data(body.commit_message or body.title)
+        confirmation_id, code, preview = await _store_pr_draft(
+            username=username,
+            plan=plan,
+            title=title,
+            body=pr_body,
+            commit_message=commit_message,
+            draft_flag=body.draft,
+            job_id=body.job_id,
+            changes_digest=_changes_digest(body.changes),
+            requested_use_fork=body.use_fork,
+            requested_fork_repo_url=body.fork_repo_url,
+            conversation=body.conversation,
+        )
+    except HTTPException as exc:
+        logger.info("Chat PR/MR draft refused for %s: %s", username, exc.detail)
+        is_fix_target_denial = isinstance(exc, _FixTargetRepoDenied)
+        await _record_refused_attempt(
+            action="pr.create",
+            request=request,
+            denied=_is_deployment_credential_denial(exc) or is_fix_target_denial,
+            reason=exc.audit_reason if is_fix_target_denial else None,
+            message=message,
+            target_type="chat",
+            exc=exc,
+            details=_refused_pr_details(body, target, "propose"),
+        )
+        raise
+    except Exception:
+        await _record_failed_attempt(
+            action="pr.create",
+            request=request,
+            message=message,
+            target_type="chat",
+            details={"target": target, "step": "propose"},
+        )
+        raise
+
+    await record_audit(
+        action="pr.create",
+        actor=username,
+        message=(
+            f"{message}: {plan.target_repo} ({plan.head_branch} -> {plan.base_branch})"
+        ),
+        target_type="chat",
+        target_id=None,
+        details={
+            "step": "propose",
+            "target": target,
+            "repo": plan.target_repo,
+            "head_repo": plan.head_repo,
+            "base_branch": plan.base_branch,
+            "head_branch": plan.head_branch,
+            "using_fork": plan.using_fork,
+            "draft": body.draft,
+            "job_id": body.job_id if _is_audit_safe_job_id(body.job_id) else "",
+        },
+        request=request,
+    )
+
+    logger.info(
+        "Chat PR/MR draft %s prepared for %s (%s, repo=%s, branch=%s->%s, fork=%s)",
+        confirmation_id,
+        username,
+        target,
+        plan.target_repo,
+        plan.head_branch,
+        plan.base_branch,
+        plan.using_fork,
+    )
+    return strip_sensitive_from_response(
+        {
+            **_serialize_pr_draft_payload(
+                confirmation_id=confirmation_id,
+                confirmation_code=code,
+                plan=plan,
+                draft=body.draft,
+                title=title,
+                body=pr_body,
+                commit_message=commit_message,
+            ),
+            "preview": preview,
+            "expires_in_seconds": _ISSUE_DRAFT_TTL_SECONDS,
+        }
+    )
+
+
+@app.get("/api/chat-pr/drafts/{confirmation_id}", operation_id="getChatPrDraft")
+async def get_chat_pr_draft(
+    confirmation_id: str,
+    request: Request,
+) -> dict[str, Any]:
+    """Return an owned PR/MR draft preview (pending, expired, or consumed)."""
+    _require_reviewer(request)
+    _check_allow_list(request)
+    username = auth_principal.get_principal(request).username
+
+    draft = _chat_pr_drafts.get(confirmation_id)
+    if draft is not None:
+        if draft.get("username") != username:
+            raise HTTPException(
+                status_code=404,
+                detail="PR draft not found or has expired.",
+            )
+        status = "expired" if draft["expires_at"] <= _time.monotonic() else "pending"
+    else:
+        draft = _consumed_pr_drafts.get(confirmation_id)
+        if draft is None or draft.get("username") != username:
+            raise HTTPException(
+                status_code=404,
+                detail="PR draft not found or has expired.",
+            )
+        status = "consumed"
+
+    plan: PreparedPrPlan = draft["plan"]
+    return strip_sensitive_from_response(
+        {
+            **_serialize_pr_draft_payload(
+                confirmation_id=confirmation_id,
+                confirmation_code=draft["code"] if status == "pending" else "",
+                plan=plan,
+                draft=draft["draft"],
+                title=draft["title"],
+                body=draft["body"],
+                commit_message=draft["commit_message"],
+            ),
+            "status": status,
+            "job_id": draft.get("job_id", ""),
+        }
+    )
+
+
+@app.post("/api/chat-pr", status_code=201, operation_id="createChatPr")
+async def create_chat_pr(
+    request: Request,
+    body: ChatPrCreateRequest,
+    settings: Settings = _SETTINGS_DEP,
+) -> dict[str, Any]:
+    """Commit approved changes to a branch and open a GitHub PR or GitLab MR."""
+    username = auth_principal.get_principal(request).username
+    target = body.target
+    pr_noun = "pull request" if target == "github" else "merge request"
+    message = f"User '{username}' created a {target} {pr_noun} from chat"
+    try:
+        _require_reviewer(request)
+        _check_allow_list(request)
+        user_tokens = await storage.get_user_tokens(username)
+        await _require_pr_can_create(target, settings, user_tokens, username=username)
+        _repo_url, repo_slug, allowed_slugs = await _resolve_chat_pr_repo(
+            request, body, settings
+        )
+        pending_draft = _chat_pr_drafts.get(body.confirmation_id)
+        if pending_draft is not None and pending_draft.get("username") == username:
+            pending_plan: PreparedPrPlan = pending_draft["plan"]
+            if pending_plan.target_repo not in allowed_slugs:
+                raise _FixTargetRepoDenied(pending_plan.target_repo)
+        title = scrub_sensitive_data(body.title)
+        pr_body = scrub_sensitive_data(body.body)
+        commit_message = (
+            scrub_sensitive_data(body.commit_message) if body.commit_message else ""
+        )
+        draft_entry = await _consume_pr_draft(
+            body.confirmation_id,
+            code=body.confirmation_code,
+            username=username,
+            target=target,
+            title=title,
+            body=pr_body,
+            target_repo=repo_slug,
+            head_branch=body.head_branch,
+            base_branch=body.base_branch,
+            commit_message=commit_message,
+            draft_flag=body.draft,
+            use_fork=body.use_fork,
+            fork_repo_url=body.fork_repo_url,
+            job_id=body.job_id,
+            changes_digest=(
+                _changes_digest(body.changes) if body.changes is not None else None
+            ),
+        )
+        plan: PreparedPrPlan = draft_entry["plan"]
+        if plan.target_repo not in allowed_slugs:
+            _release_draft(_chat_pr_drafts, body.confirmation_id, draft_entry)
+            raise _FixTargetRepoDenied(plan.target_repo)
+        _record_consumed_pr_draft(body.confirmation_id, draft_entry)
+        effective_commit_message = draft_entry["commit_message"]
+        effective_draft = bool(draft_entry["draft"])
+        body_with_reporter = (
+            f"{pr_body}\n\n---\n_Opened by: {username} via rootcoz chat_"
+            if username
+            else pr_body
+        )
+        try:
+            try:
+                if target == "github":
+                    result = await create_github_pr(
+                        plan=plan,
+                        title=title,
+                        body=body_with_reporter,
+                        github_token=user_tokens.get("github_token", ""),
+                        commit_message=effective_commit_message,
+                        draft=effective_draft,
+                        attribution=AiProvenance(ai_used=True),
+                    )
+                else:
+                    result = await create_gitlab_mr(
+                        plan=plan,
+                        gitlab_url=settings.gitlab_url,
+                        title=title,
+                        body=body_with_reporter,
+                        gitlab_token=user_tokens.get("gitlab_token", ""),
+                        commit_message=effective_commit_message,
+                        draft=effective_draft,
+                        verify_ssl=settings.gitlab_ssl_verify,
+                        attribution=AiProvenance(ai_used=True),
+                    )
+            except _ISSUE_CREATE_REFUSALS as exc:
+                raise _map_create_refusal(
+                    target, exc, subject=pr_noun, repo=repo_slug, repo_setting=""
+                ) from exc
+        except Exception as exc:
+            if not _create_may_have_filed(exc):
+                _consumed_pr_drafts.pop(body.confirmation_id, None)
+                _release_draft(_chat_pr_drafts, body.confirmation_id, draft_entry)
+            raise
+    except HTTPException as exc:
+        is_fix_target_denial = isinstance(exc, _FixTargetRepoDenied)
+        is_deployment_denial = _is_deployment_credential_denial(exc)
+        details: dict[str, Any] = _refused_pr_details(body, target, "create")
+        upstream_status = _upstream_status(exc)
+        if upstream_status is not None and not is_deployment_denial:
+            details["upstream_status"] = upstream_status
+        await _record_refused_attempt(
+            action="pr.create",
+            request=request,
+            denied=is_deployment_denial or is_fix_target_denial,
+            reason=exc.audit_reason if is_fix_target_denial else None,
+            message=message,
+            target_type="chat",
+            exc=exc,
+            details=details,
+        )
+        raise
+    except Exception:
+        await _record_failed_attempt(
+            action="pr.create",
+            request=request,
+            message=message,
+            target_type="chat",
+            details={"target": target, "step": "create"},
+        )
+        raise
+
+    await record_audit(
+        action="pr.create",
+        actor=username,
+        message=f"{message}: {result['url']}",
+        target_type="chat",
+        target_id=None,
+        details=_created_pr_details(target, result, job_id=body.job_id),
         request=request,
     )
     return strip_sensitive_from_response(result)
@@ -19123,20 +20496,7 @@ async def validate_token(
             return invalid_token_result("Could not reach Jira API")
 
 
-def _sanitize_sidecar_placeholder(value: str) -> str:
-    """Clear unsubstituted sidecar placeholders (e.g. ``{job_name}`` → ``\"\"``).
-
-    When the model omits an optional tool arg, the sidecar may leave the
-    literal ``{param}`` string in query/body fields. Treat that as empty.
-    """
-    if not value:
-        return ""
-    stripped = value.strip()
-    if stripped.startswith("{") and stripped.endswith("}") and len(stripped) > 2:
-        inner = stripped[1:-1]
-        if inner.isidentifier():
-            return ""
-    return value
+_sanitize_sidecar_placeholder = sanitize_sidecar_placeholder
 
 
 @app.get("/history/failures", operation_id="getAllFailuresEndpoint")

@@ -1183,11 +1183,16 @@ async def dd_events(request: Request, ns: str = Depends(datadog_ns)) -> Response
 # ---------------------------------------------------------------------------
 
 GITHUB_REPO = "acme-org/demo-repo"
+GITHUB_READONLY_REPO = "acme-org/readonly-repo"
+GITHUB_SEEDED_REPOS = frozenset({GITHUB_REPO, GITHUB_READONLY_REPO})
 GITHUB_RELEASE_REPOS = frozenset({GITHUB_REPO, "myk-org/rootcoz"})
 GITHUB_ISSUES: list[dict[str, Any]] = _fixture_json("github", "issues.json")
 GITHUB_CONTENTS = FIXTURES / "github" / "contents"
 # Derived from fixture JSON so wiring code never contains a bare host literal.
 GITHUB_HTML_BASE = GITHUB_ISSUES[0]["html_url"].rsplit("/issues/", 1)[0]
+GITHUB_ORIGIN = GITHUB_HTML_BASE.rsplit("/", 2)[0]
+GITHUB_BASE_SHA = "1111111111111111111111111111111111111111"
+GITHUB_BASE_TREE_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 GITHUB_SAMPLE_DIFF = (
     "diff --git a/app.py b/app.py\n"
     "index 1111111..2222222 100644\n"
@@ -1209,6 +1214,53 @@ github = APIRouter(tags=["mount:github"])
 def _github_repo(owner: str, repo: str) -> None:
     if f"{owner}/{repo}" != GITHUB_REPO:
         raise HTTPException(status_code=404, detail="Not Found")
+
+
+def _github_repo_info(owner: str, repo: str, ns: str | None) -> dict[str, Any]:
+    full_name = f"{owner}/{repo}"
+    if full_name == GITHUB_REPO:
+        return {
+            "full_name": full_name,
+            "default_branch": "main",
+            "permissions": {"push": True, "pull": True},
+        }
+    if full_name == GITHUB_READONLY_REPO:
+        return {
+            "full_name": full_name,
+            "default_branch": "main",
+            "permissions": {"push": False, "pull": True},
+        }
+    state = _touch_ns(ns)
+    forks = (state["objects"].get("github:forks") or {}) if state else {}
+    if full_name in forks:
+        return forks[full_name]
+    raise HTTPException(status_code=404, detail="Not Found")
+
+
+def _github_repo_refs(ns: str | None, full_name: str) -> dict[str, str]:
+    if ns is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    state = _ensure_ns(ns)
+    by_repo: dict[str, dict[str, str]] = state["objects"].setdefault("github:refs", {})
+    return by_repo.setdefault(full_name, {"main": GITHUB_BASE_SHA})
+
+
+def _github_repo_commits(ns: str | None, full_name: str) -> dict[str, dict[str, Any]]:
+    if ns is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    state = _ensure_ns(ns)
+    by_repo: dict[str, dict[str, dict[str, Any]]] = state["objects"].setdefault(
+        "github:commits_by_repo", {}
+    )
+    return by_repo.setdefault(
+        full_name,
+        {
+            GITHUB_BASE_SHA: {
+                "sha": GITHUB_BASE_SHA,
+                "tree": {"sha": GITHUB_BASE_TREE_SHA},
+            }
+        },
+    )
 
 
 def _github_issue(number: int) -> dict[str, Any]:
@@ -1341,11 +1393,277 @@ async def github_get_issue(
     return _github_issue(number)
 
 
+@github.get("/repos/{owner}/{repo}")
+async def github_get_repo(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/repo")
+    return _github_repo_info(owner, repo, ns)
+
+
+@github.get("/repos/{owner}/{repo}/pulls")
+async def github_list_pulls(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/pulls")
+    full_name = info["full_name"]
+    state = _touch_ns(ns)
+    created = (
+        list(
+            reversed(
+                (state["objects"].get("github:pulls_by_repo") or {}).get(full_name, [])
+            )
+        )
+        if state
+        else []
+    )
+    seeded = [
+        {
+            "number": 42,
+            "state": "open",
+            "draft": False,
+            "title": "Seeded sample pull request",
+            "html_url": f"{GITHUB_ORIGIN}/{full_name}/pull/42",
+        }
+    ]
+    items = [*created, *seeded]
+    pr_state = (request.query_params.get("state") or "open").strip().lower()
+    if pr_state != "all":
+        items = [item for item in items if item.get("state") == pr_state]
+    per_page = max(0, _int_param(request.query_params.get("per_page"), 30))
+    return items[:per_page]
+
+
+@github.post("/repos/{owner}/{repo}/pulls")
+async def github_create_pull(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/pull-create")
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad JSON") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="bad JSON")
+    title = str(payload.get("title") or "").strip()
+    head = str(payload.get("head") or "").strip()
+    base = str(payload.get("base") or "").strip()
+    if not title or not head or not base:
+        raise HTTPException(
+            status_code=422, detail="title, head, and base are required"
+        )
+    full_name = info["full_name"]
+    state = _ensure_ns(ns)
+    _reserve(ns, "github:pulls", 1)
+    by_repo: dict[str, list[dict[str, Any]]] = state["objects"].setdefault(
+        "github:pulls_by_repo", {}
+    )
+    repo_pulls = by_repo.setdefault(full_name, [])
+    number = 100 + len(repo_pulls) + 1
+    pr_obj = {
+        "number": number,
+        "title": title,
+        "body": str(payload.get("body") or ""),
+        "state": "open",
+        "draft": bool(payload.get("draft", False)),
+        "head": {"ref": head},
+        "base": {"ref": base},
+        "html_url": f"{GITHUB_ORIGIN}/{full_name}/pull/{number}",
+    }
+    repo_pulls.append(pr_obj)
+    LOG.info(
+        "github: created PR %s#%d (head=%s -> base=%s)", full_name, number, head, base
+    )
+    return JSONResponse(status_code=201, content=pr_obj)
+
+
+@github.post("/repos/{owner}/{repo}/forks")
+async def github_create_fork(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/forks")
+    login = f"e2e-{ns}"
+    fork_full_name = f"{login}/{repo}"
+    state = _ensure_ns(ns)
+    forks: dict[str, dict[str, Any]] = state["objects"].setdefault("github:forks", {})
+    fork_obj = {
+        "full_name": fork_full_name,
+        "default_branch": info["default_branch"],
+        "permissions": {"push": True, "pull": True},
+        "parent": {"full_name": info["full_name"]},
+    }
+    forks[fork_full_name] = fork_obj
+    _github_repo_refs(ns, fork_full_name)
+    _github_repo_commits(ns, fork_full_name)
+    return JSONResponse(status_code=201, content=fork_obj)
+
+
+@github.post("/repos/{owner}/{repo}/merge-upstream")
+async def github_merge_upstream(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/merge-upstream")
+    return {
+        "message": "Successfully fetched and fast-forwarded from upstream.",
+        "merge_type": "fast-forward",
+    }
+
+
+@github.get("/repos/{owner}/{repo}/git/ref/heads/{branch:path}")
+async def github_get_git_ref(
+    owner: str, repo: str, branch: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/git-ref")
+    refs = _github_repo_refs(ns, info["full_name"])
+    sha = refs.get(branch)
+    if not sha:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return {"ref": f"refs/heads/{branch}", "object": {"sha": sha, "type": "commit"}}
+
+
+@github.get("/repos/{owner}/{repo}/git/commits/{sha}")
+async def github_get_git_commit(
+    owner: str, repo: str, sha: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/git-commits")
+    commits = _github_repo_commits(ns, info["full_name"])
+    commit = commits.get(sha)
+    if commit is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return commit
+
+
+@github.get("/repos/{owner}/{repo}/git/trees/{tree_sha:path}")
+async def github_get_git_tree(
+    owner: str,
+    repo: str,
+    tree_sha: str,
+    request: Request,
+    ns: str = Depends(github_ns),
+) -> Any:
+    _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/git-trees")
+    root = GITHUB_CONTENTS.resolve()
+    entries: list[dict[str, Any]] = []
+    for item in sorted(root.rglob("*")):
+        rel = item.relative_to(root).as_posix()
+        if item.is_file():
+            mode = "100755" if os.access(item, os.X_OK) else "100644"
+            entries.append(
+                {
+                    "path": rel,
+                    "mode": mode,
+                    "type": "blob",
+                    "sha": hashlib.sha1(item.read_bytes()).hexdigest(),
+                }
+            )
+    return {"sha": tree_sha, "tree": entries, "truncated": False}
+
+
+@github.post("/repos/{owner}/{repo}/git/trees")
+async def github_create_git_tree(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/git-trees")
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad JSON") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("tree"), list):
+        raise HTTPException(status_code=422, detail="tree list is required")
+    _reserve(ns, "github:trees", 1)
+    tree_sha = hashlib.sha1(
+        f"{ns}:{info['full_name']}:{json.dumps(payload, sort_keys=True)}".encode()
+    ).hexdigest()
+    return JSONResponse(
+        status_code=201,
+        content={"sha": tree_sha, "tree": payload["tree"]},
+    )
+
+
+@github.post("/repos/{owner}/{repo}/git/commits")
+async def github_create_git_commit(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/git-commits")
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad JSON") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="bad JSON")
+    message = str(payload.get("message") or "").strip()
+    tree_sha = str(payload.get("tree") or "").strip()
+    parents = payload.get("parents")
+    if not message or not tree_sha or not isinstance(parents, list):
+        raise HTTPException(
+            status_code=422, detail="message, tree, and parents are required"
+        )
+    _reserve(ns, "github:commits", 1)
+    commit_sha = hashlib.sha1(
+        f"{ns}:{info['full_name']}:{tree_sha}:{message}:{time.time_ns()}".encode()
+    ).hexdigest()
+    commit_obj = {
+        "sha": commit_sha,
+        "message": message,
+        "tree": {"sha": tree_sha},
+        "parents": [{"sha": p} for p in parents],
+    }
+    _github_repo_commits(ns, info["full_name"])[commit_sha] = commit_obj
+    return JSONResponse(status_code=201, content=commit_obj)
+
+
+@github.post("/repos/{owner}/{repo}/git/refs")
+async def github_create_git_ref(
+    owner: str, repo: str, request: Request, ns: str = Depends(github_ns)
+) -> Any:
+    info = _github_repo_info(owner, repo, ns)
+    _record(ns, request.url.path, request)
+    _apply_fail(ns, "/github/git-refs")
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad JSON") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="bad JSON")
+    ref = str(payload.get("ref") or "").strip()
+    sha = str(payload.get("sha") or "").strip()
+    if not ref.startswith("refs/heads/") or not sha:
+        raise HTTPException(status_code=422, detail="ref and sha are required")
+    branch = ref.removeprefix("refs/heads/")
+    refs = _github_repo_refs(ns, info["full_name"])
+    if branch in refs:
+        raise HTTPException(status_code=422, detail="Reference already exists")
+    refs[branch] = sha
+    return JSONResponse(
+        status_code=201,
+        content={"ref": ref, "object": {"sha": sha, "type": "commit"}},
+    )
+
+
 @github.get("/repos/{owner}/{repo}/pulls/{number}")
 async def github_get_pull(
     owner: str, repo: str, number: int, request: Request, ns: str = Depends(github_ns)
 ) -> Any:
-    _github_repo(owner, repo)
+    info = _github_repo_info(owner, repo, ns)
     _record(ns, request.url.path, request)
     _apply_fail(ns, "/github/pull")
     if (
@@ -1360,7 +1678,7 @@ async def github_get_pull(
         "state": "open",
         "merged": False,
         "title": "e2e pull request",
-        "html_url": f"{GITHUB_HTML_BASE}/pull/{number}",
+        "html_url": f"{GITHUB_ORIGIN}/{info['full_name']}/pull/{number}",
     }
 
 
@@ -1368,13 +1686,23 @@ async def github_get_pull(
 async def github_contents(
     owner: str, repo: str, path: str, request: Request, ns: str = Depends(github_ns)
 ) -> Any:
-    _github_repo(owner, repo)
+    _github_repo_info(owner, repo, ns)
     _record(ns, request.url.path, request)
     _apply_fail(ns, "/github/contents")
     root = GITHUB_CONTENTS.resolve()
     target = (root / path).resolve()
     if not target.is_relative_to(root) or not target.is_file():
         raise HTTPException(status_code=404, detail="Not Found")
+    accept = (request.headers.get("accept") or "").lower()
+    if "application/vnd.github+json" in accept and ".raw" not in accept:
+        raw_bytes = target.read_bytes()
+        return {
+            "type": "file",
+            "path": path,
+            "size": len(raw_bytes),
+            "encoding": "base64",
+            "content": base64.b64encode(raw_bytes).decode("ascii"),
+        }
     return PlainTextResponse(
         target.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
     )
@@ -3361,6 +3689,407 @@ async def gitlab_create_issue(project_path: str, request: Request) -> Response:
     project_issues.append(issue)
     LOG.info("gitlab: created %s#%d", decoded, iid)
     return JSONResponse(status_code=201, content=issue)
+
+
+GITLAB_BASE_SHA = "2222222222222222222222222222222222222222"
+
+
+def _gitlab_mr_url(request: Request, project_path: str, iid: int) -> str:
+    return f"{request.url.scheme}://{request.url.netloc}/gitlab/{project_path}/-/merge_requests/{iid}"
+
+
+def _gitlab_projects_state(token: str) -> dict[str, Any]:
+    state = _ensure_ns(token)
+    return state["objects"].setdefault(
+        "gitlab:projects",
+        {"by_path": {}, "by_id": {}, "next_id": 100},
+    )
+
+
+def _gitlab_resolve_project(token: str, project_ref: str) -> dict[str, Any] | None:
+    decoded = _gitlab_project_path(project_ref)
+    if not decoded:
+        return None
+    store = _gitlab_projects_state(token)
+    if decoded.isdigit():
+        return store["by_id"].get(int(decoded))
+    existing = store["by_path"].get(decoded)
+    if existing is not None:
+        return existing
+    # Only auto-seed generic org/* projects; personal namespace forks must be
+    # created via POST .../fork so fork existence checks return 404 beforehand.
+    if not decoded.startswith("org/") or "missing" in decoded:
+        return None
+    proj_id = int(store["next_id"])
+    store["next_id"] = proj_id + 1
+    access_level = 20 if "readonly" in decoded else 40
+    proj = {
+        "id": proj_id,
+        "default_branch": "main",
+        "path_with_namespace": decoded,
+        "namespace": {"path": decoded.split("/", 1)[0]},
+        "permissions": {
+            "project_access": {"access_level": access_level},
+            "group_access": None,
+        },
+        "branches": {"main": GITLAB_BASE_SHA},
+        "forks": [],
+    }
+    store["by_path"][decoded] = proj
+    store["by_id"][proj_id] = proj
+    return proj
+
+
+def _gitlab_project_payload(proj: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": proj["id"],
+        "default_branch": proj["default_branch"],
+        "path_with_namespace": proj["path_with_namespace"],
+        "namespace": proj["namespace"],
+        "permissions": proj["permissions"],
+    }
+    if "forked_from_project" in proj:
+        payload["forked_from_project"] = proj["forked_from_project"]
+    if "import_status" in proj:
+        payload["import_status"] = proj["import_status"]
+    return payload
+
+
+@gitlab.get("/api/v4/projects/{project_ref:path}/forks")
+async def gitlab_list_forks(project_ref: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/forks", "gitlab")
+    store = _gitlab_projects_state(token)
+    fork_items = [
+        _gitlab_project_payload(store["by_id"][fid])
+        for fid in proj.get("forks", [])
+        if fid in store["by_id"]
+    ]
+    return JSONResponse(fork_items)
+
+
+@gitlab.post("/api/v4/projects/{project_ref:path}/fork")
+async def gitlab_create_fork(project_ref: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/fork", "gitlab")
+    store = _gitlab_projects_state(token)
+    project_name = proj["path_with_namespace"].rsplit("/", 1)[-1]
+    fork_path = f"mock-gitlab-user/{project_name}"
+    existing = store["by_path"].get(fork_path)
+    if existing is not None:
+        return JSONResponse(status_code=201, content=_gitlab_project_payload(existing))
+    fork_id = int(store["next_id"])
+    store["next_id"] = fork_id + 1
+    fork_proj = {
+        "id": fork_id,
+        "default_branch": proj["default_branch"],
+        "path_with_namespace": fork_path,
+        "namespace": {"path": "mock-gitlab-user"},
+        "permissions": {
+            "project_access": {"access_level": 40},
+            "group_access": None,
+        },
+        "forked_from_project": {"id": proj["id"]},
+        "import_status": "finished",
+        "branches": dict(proj["branches"]),
+        "forks": [],
+    }
+    store["by_path"][fork_path] = fork_proj
+    store["by_id"][fork_id] = fork_proj
+    proj.setdefault("forks", []).append(fork_id)
+    return JSONResponse(status_code=201, content=_gitlab_project_payload(fork_proj))
+
+
+@gitlab.get("/api/v4/projects/{project_ref:path}/repository/branches/{branch:path}")
+async def gitlab_get_branch(
+    project_ref: str, branch: str, request: Request
+) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/branches", "gitlab")
+    decoded_branch = unquote(branch).strip("/")
+    sha = proj["branches"].get(decoded_branch)
+    if not sha:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Branch Not Found"}
+        )
+    return JSONResponse({"name": decoded_branch, "commit": {"id": sha}})
+
+
+@gitlab.get("/api/v4/projects/{project_ref:path}/repository/tree")
+async def gitlab_get_repository_tree(project_ref: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/tree", "gitlab")
+    rel_dir = unquote(str(request.query_params.get("path") or "")).strip("/")
+    root = GITHUB_CONTENTS.resolve()
+    target_dir = (root / rel_dir).resolve() if rel_dir else root
+    if not target_dir.is_relative_to(root) or not target_dir.is_dir():
+        return JSONResponse(status_code=404, content={"message": "404 Tree Not Found"})
+    entries: list[dict[str, Any]] = []
+    for item in sorted(target_dir.iterdir(), key=lambda p: p.name):
+        rel_posix = item.relative_to(root).as_posix()
+        if item.is_symlink():
+            mode = "120000"
+            entry_type = "blob"
+        elif item.is_dir():
+            mode = "040000"
+            entry_type = "tree"
+        else:
+            mode = "100755" if os.access(item, os.X_OK) else "100644"
+            entry_type = "blob"
+        entries.append(
+            {
+                "id": hashlib.sha1(rel_posix.encode("utf-8")).hexdigest(),
+                "name": item.name,
+                "type": entry_type,
+                "path": rel_posix,
+                "mode": mode,
+            }
+        )
+    return JSONResponse(entries)
+
+
+@gitlab.get("/api/v4/projects/{project_ref:path}/repository/files/{file_path:path}/raw")
+async def gitlab_get_raw_file(
+    project_ref: str, file_path: str, request: Request
+) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/files", "gitlab")
+    decoded_file = unquote(file_path).lstrip("/")
+    root = GITHUB_CONTENTS.resolve()
+    target = (root / decoded_file).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        return JSONResponse(status_code=404, content={"message": "404 File Not Found"})
+    return PlainTextResponse(
+        target.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8"
+    )
+
+
+@gitlab.post("/api/v4/projects/{project_ref:path}/repository/commits")
+async def gitlab_create_commit(project_ref: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/commits", "gitlab")
+    try:
+        payload = await request.json()
+    except ValueError:
+        return JSONResponse(status_code=400, content={"message": "Invalid JSON body"})
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=400, content={"message": "Request body must be a JSON object"}
+        )
+    branch = str(payload.get("branch") or "").strip()
+    start_branch = str(payload.get("start_branch") or "").strip()
+    start_sha = str(payload.get("start_sha") or "").strip()
+    commit_message = str(payload.get("commit_message") or "").strip()
+    actions = payload.get("actions")
+    if (
+        not branch
+        or (not start_branch and not start_sha)
+        or not commit_message
+        or not isinstance(actions, list)
+        or not actions
+    ):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "message": "branch, start_branch or start_sha, commit_message, and non-empty actions are required"
+            },
+        )
+    for action in actions:
+        if not isinstance(action, dict) or action.get("action") not in (
+            "create",
+            "update",
+            "delete",
+        ):
+            return JSONResponse(
+                status_code=400, content={"message": "Invalid commit action"}
+            )
+    if branch in proj["branches"]:
+        return JSONResponse(
+            status_code=400, content={"message": f"Branch '{branch}' already exists"}
+        )
+    _reserve(token, "gitlab:commits", 1)
+    commit_sha = hashlib.sha1(
+        f"{token}:{proj['id']}:{branch}:{commit_message}:{time.time_ns()}".encode()
+    ).hexdigest()
+    proj["branches"][branch] = commit_sha
+    return JSONResponse(
+        status_code=201,
+        content={
+            "id": commit_sha,
+            "short_id": commit_sha[:8],
+            "title": commit_message,
+        },
+    )
+
+
+@gitlab.get("/api/v4/projects/{project_ref:path}/merge_requests")
+async def gitlab_list_merge_requests(project_ref: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/merge-requests", "gitlab")
+    state = _touch_ns(token)
+    project_path = proj["path_with_namespace"]
+    created = (
+        list(
+            reversed(
+                (state["objects"].get("gitlab:mrs_by_project") or {}).get(
+                    project_path, []
+                )
+            )
+        )
+        if state
+        else []
+    )
+    seeded = [
+        {
+            "id": 2001,
+            "iid": 1,
+            "title": "Seeded sample merge request",
+            "state": "opened",
+            "web_url": _gitlab_mr_url(request, project_path, 1),
+        }
+    ]
+    items = [*created, *seeded]
+    mr_state = (request.query_params.get("state") or "").strip().lower()
+    if mr_state and mr_state != "all":
+        items = [item for item in items if item.get("state") == mr_state]
+    per_page = max(0, _int_param(request.query_params.get("per_page"), 20))
+    return JSONResponse(items[:per_page])
+
+
+@gitlab.post("/api/v4/projects/{project_ref:path}/merge_requests")
+async def gitlab_create_merge_request(project_ref: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    source_proj = _gitlab_resolve_project(token, project_ref)
+    if source_proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/merge-request-create", "gitlab")
+    try:
+        payload = await request.json()
+    except ValueError:
+        return JSONResponse(status_code=400, content={"message": "Invalid JSON body"})
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=400, content={"message": "Request body must be a JSON object"}
+        )
+    title = str(payload.get("title") or "").strip()
+    source_branch = str(payload.get("source_branch") or "").strip()
+    target_branch = str(payload.get("target_branch") or "").strip()
+    if not title or not source_branch or not target_branch:
+        return JSONResponse(
+            status_code=400,
+            content={"message": "title, source_branch, and target_branch are required"},
+        )
+    target_project_id = payload.get("target_project_id")
+    if target_project_id is not None:
+        target_proj = _gitlab_resolve_project(token, str(target_project_id))
+        if target_proj is None:
+            return JSONResponse(
+                status_code=404, content={"message": "404 Target Project Not Found"}
+            )
+    else:
+        target_proj = source_proj
+
+    state = _ensure_ns(token)
+    _reserve(token, "gitlab:mrs", 1)
+    by_project: dict[str, list[dict[str, Any]]] = state["objects"].setdefault(
+        "gitlab:mrs_by_project", {}
+    )
+    target_path = target_proj["path_with_namespace"]
+    project_mrs = by_project.setdefault(target_path, [])
+    iid = len(project_mrs) + 2
+    mr_id = 2001 + int(state["objects"]["gitlab:mrs"])
+    mr = {
+        "id": mr_id,
+        "iid": iid,
+        "title": title,
+        "description": str(payload.get("description") or ""),
+        "state": "opened",
+        "draft": title.lower().startswith("draft:"),
+        "source_branch": source_branch,
+        "target_branch": target_branch,
+        "source_project_id": source_proj["id"],
+        "target_project_id": target_proj["id"],
+        "web_url": _gitlab_mr_url(request, target_path, iid),
+    }
+    project_mrs.append(mr)
+    LOG.info("gitlab: created MR %s!%d", target_path, iid)
+    return JSONResponse(status_code=201, content=mr)
+
+
+@gitlab.get("/api/v4/projects/{project_ref:path}")
+async def gitlab_get_project(project_ref: str, request: Request) -> Response:
+    token = _gitlab_token(request)
+    if token is None:
+        return _gitlab_unauthorized()
+    proj = _gitlab_resolve_project(token, project_ref)
+    if proj is None:
+        return JSONResponse(
+            status_code=404, content={"message": "404 Project Not Found"}
+        )
+    _record(token, request.url.path, request)
+    await _apply_fail_async(token, "/gitlab/project", "gitlab")
+    return JSONResponse(_gitlab_project_payload(proj))
 
 
 # ---------------------------------------------------------------------------

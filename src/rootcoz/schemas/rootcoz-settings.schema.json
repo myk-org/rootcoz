@@ -2,7 +2,7 @@
   "$defs": {
     "RootcozAdditionalRepo": {
       "additionalProperties": false,
-      "description": "Additional repo entry for ``.rootcoz/settings.json`` (no secrets).",
+      "description": "Analysis repo entry for ``.rootcoz/settings.json`` (no secrets, HTTPS only).",
       "properties": {
         "name": {
           "minLength": 1,
@@ -25,6 +25,33 @@
         "url"
       ],
       "title": "RootcozAdditionalRepo",
+      "type": "object"
+    },
+    "RootcozFixTargetRepo": {
+      "additionalProperties": false,
+      "description": "PR/MR fix-target repo entry for ``.rootcoz/settings.json`` (no secrets; allows http://).",
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "url": {
+          "minLength": 1,
+          "title": "Url",
+          "type": "string"
+        },
+        "ref": {
+          "default": "",
+          "title": "Ref",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "url"
+      ],
+      "title": "RootcozFixTargetRepo",
       "type": "object"
     },
     "RootcozPeerConfig": {
@@ -173,7 +200,7 @@
       "default": null,
       "title": "Peer Analysis Max Rounds"
     },
-    "additional_repos": {
+    "analysis_repos": {
       "anyOf": [
         {
           "items": {
@@ -186,7 +213,46 @@
         }
       ],
       "default": null,
-      "title": "Additional Repos"
+      "title": "Analysis Repos"
+    },
+    "fix_target_repos": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/RootcozFixTargetRepo"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Fix Target Repos"
+    },
+    "fix_target_include_analysis_repos": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Fix Target Include Analysis Repos"
+    },
+    "issue_repo_url": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Issue Repo Url"
     }
   },
   "title": "rootcoz .rootcoz/settings.json",

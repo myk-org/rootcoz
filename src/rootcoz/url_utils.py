@@ -12,7 +12,8 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
-from urllib.parse import ParseResult, urlparse, urlunparse
+from typing import Any
+from urllib.parse import ParseResult, urlparse, urlsplit, urlunparse
 
 # Fallback for values urlparse rejects (e.g. an unmatched "[" in the
 # netloc): the userinfo-shaped prefix before the path is dropped/masked —
@@ -90,6 +91,40 @@ def validate_http_url(
     if _parse_valid_url(raw, allowed_schemes=allowed_schemes) is None:
         schemes = " or ".join(f"{scheme}://" for scheme in allowed_schemes)
         raise ValueError(f"{field_name} must be a valid {schemes} URL")
+    return raw
+
+
+def validate_https_repo_url(
+    value: str | None,
+    *,
+    field_name: str,
+    allow_http: bool = False,
+) -> str | None:
+    """Validate an optional repository URL without embedded credentials.
+
+    Strips whitespace and normalizes ``None`` / empty strings to ``None``.
+    Accepts ``https://`` (and ``http://`` only when *allow_http* is True, e.g.
+    for self-hosted/dev GitLab instances). Rejects other schemes, malformed
+    hosts or ports, whitespace or control characters, embedded
+    userinfo/credentials, and query/fragment components. Never echoes the raw
+    input in error messages.
+    """
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    allowed_schemes = ("https", "http") if allow_http else ("https",)
+    if (
+        _parse_valid_url(
+            raw,
+            allowed_schemes=allowed_schemes,
+            reject_userinfo=True,
+            reject_query_fragment=True,
+        )
+        is None
+    ):
+        raise ValueError(f"invalid {field_name} url")
     return raw
 
 
@@ -552,3 +587,47 @@ def mask_stored_url(text: str) -> str:
         # whitespace, so it still survives untouched.
         head = _AT_TOKEN_SUFFIX.sub("@***", head)
     return mask_url_value(head if head_end == len(text) else f"{head}?***")
+
+
+def is_sidecar_placeholder(value: Any) -> bool:
+    """True when *value* is an unsubstituted sidecar ``{param}`` template placeholder."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return (
+        len(stripped) > 2
+        and stripped.startswith("{")
+        and stripped.endswith("}")
+        and stripped[1:-1].isidentifier()
+    )
+
+
+def sanitize_sidecar_placeholder(value: str) -> str:
+    """Clear unsubstituted sidecar placeholders (e.g. ``{job_name}`` → ``""``).
+
+    When the model omits an optional tool arg, the sidecar may leave the
+    literal ``{param}`` string in query/body fields. Treat that as empty.
+    """
+    if not value:
+        return ""
+    return "" if is_sidecar_placeholder(value) else value
+
+
+def canonical_repo_url_key(url: str) -> str:
+    """Canonical key for comparing/deduplicating repo clone URLs across ``.git`` / userinfo / default ports."""
+    cleaned = strip_url_credentials(url).strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return cleaned.rstrip("/").removesuffix(".git").lower()
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    norm_port = normalize_default_port(scheme, port)
+    netloc = f"{host}:{norm_port}" if norm_port is not None else host
+    path = parsed.path.rstrip("/").removesuffix(".git")
+    return f"{scheme}://{netloc}{path}"

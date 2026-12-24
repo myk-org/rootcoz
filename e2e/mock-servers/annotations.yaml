@@ -289,13 +289,49 @@ routes:
     served: GET /repos/{owner}/{repo}/issues/{number}
     fixture: github/issues.json
   - mount: github
+    key: /github/repo
+    served: GET /repos/{owner}/{repo}
+    fixture: seeded acme-org/demo-repo (push=true), acme-org/readonly-repo (push=false), and namespace forks
+  - mount: github
+    key: /github/pulls
+    served: GET /repos/{owner}/{repo}/pulls
+    fixture: seeded + namespace-created open pull requests
+  - mount: github
+    key: /github/pull-create
+    served: POST /repos/{owner}/{repo}/pulls
+    fixture: creates namespace-scoped PR (draft + direct/fork head) -> 201
+  - mount: github
+    key: /github/forks
+    served: POST /repos/{owner}/{repo}/forks
+    fixture: creates namespace-scoped caller fork e2e-{ns}/{repo} -> 201
+  - mount: github
+    key: /github/merge-upstream
+    served: POST /repos/{owner}/{repo}/merge-upstream
+    fixture: fast-forwards namespace fork -> 200
+  - mount: github
+    key: /github/git-ref
+    served: GET /repos/{owner}/{repo}/git/ref/heads/{branch}
+    fixture: resolves branch head SHA
+  - mount: github
+    key: /github/git-refs
+    served: POST /repos/{owner}/{repo}/git/refs
+    fixture: creates new branch ref (422 if exists) -> 201
+  - mount: github
+    key: /github/git-trees
+    served: GET /repos/{owner}/{repo}/git/trees/{tree_sha}, POST /repos/{owner}/{repo}/git/trees
+    fixture: lists or creates git tree object -> 200 / 201
+  - mount: github
+    key: /github/git-commits
+    served: GET /repos/{owner}/{repo}/git/commits/{sha}, POST /repos/{owner}/{repo}/git/commits
+    fixture: resolves or creates git commit object
+  - mount: github
     key: /github/pull
     served: GET /repos/{owner}/{repo}/pulls/{number} (JSON or unified diff for Accept application/vnd.github.v3.diff)
     fixture: synthetic pull request / unified diff
   - mount: github
     key: /github/contents
     served: GET /repos/{owner}/{repo}/contents/{path}
-    fixture: github/contents/.rootcoz/ROOTCOZ_ISSUE_PROMPT.md
+    fixture: github/contents/{.rootcoz/ROOTCOZ_ISSUE_PROMPT.md,.rootcoz/ROOTCOZ_PR_PROMPT.md,app.py} (raw text or base64 JSON for Accept application/vnd.github+json)
   - mount: github
     key: /github/releases
     served: GET /repos/{owner}/{repo}/releases, GET /repos/{owner}/{repo}/releases/latest (acme-org/demo-repo and myk-org/rootcoz)
@@ -468,3 +504,39 @@ routes:
     key: gitlab
     served: POST /gitlab/api/v4/projects/{project_path:path}/issues
     fixture: validates title and creates namespace-scoped issue -> 201
+  - mount: gitlab
+    key: /gitlab/project
+    served: GET /gitlab/api/v4/projects/{project_ref:path}
+    fixture: resolves org/* and namespace fork projects with access_level (20 for readonly, 40 otherwise)
+  - mount: gitlab
+    key: /gitlab/forks
+    served: GET /gitlab/api/v4/projects/{project_ref:path}/forks
+    fixture: lists namespace-created forks for project
+  - mount: gitlab
+    key: /gitlab/fork
+    served: POST /gitlab/api/v4/projects/{project_ref:path}/fork
+    fixture: creates namespace fork mock-gitlab-user/{name} -> 201
+  - mount: gitlab
+    key: /gitlab/branches
+    served: GET /gitlab/api/v4/projects/{project_ref:path}/repository/branches/{branch:path}
+    fixture: resolves branch commit SHA
+  - mount: gitlab
+    key: /gitlab/tree
+    served: GET /gitlab/api/v4/projects/{project_ref:path}/repository/tree
+    fixture: lists repository tree entries with file modes (100644/100755/040000/120000)
+  - mount: gitlab
+    key: /gitlab/files
+    served: GET /gitlab/api/v4/projects/{project_ref:path}/repository/files/{file_path:path}/raw
+    fixture: raw file fetch (.rootcoz/ROOTCOZ_PR_PROMPT.md, .rootcoz/ROOTCOZ_ISSUE_PROMPT.md, app.py)
+  - mount: gitlab
+    key: /gitlab/commits
+    served: POST /gitlab/api/v4/projects/{project_ref:path}/repository/commits
+    fixture: validates branch, start_branch/start_sha, commit_message, actions and commits on new branch -> 201
+  - mount: gitlab
+    key: /gitlab/merge-requests
+    served: GET /gitlab/api/v4/projects/{project_ref:path}/merge_requests
+    fixture: seeded + namespace-created open merge requests
+  - mount: gitlab
+    key: /gitlab/merge-request-create
+    served: POST /gitlab/api/v4/projects/{project_ref:path}/merge_requests
+    fixture: creates direct or cross-project (fork) merge request -> 201

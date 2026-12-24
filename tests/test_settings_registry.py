@@ -108,8 +108,9 @@ def test_dashboard_and_ci_sources_sections_metadata() -> None:
         "Server",
         "Dashboard",
         "CI Sources",
-        "Analysis",
+        "AI & Workflows",
     )
+    assert "Analysis" not in settings_registry.CATEGORY_ORDER
     assert "Jenkins" not in settings_registry.CATEGORY_ORDER
     assert "Prow" not in settings_registry.CATEGORY_ORDER
 
@@ -193,12 +194,21 @@ def test_git_providers_sections_and_gitlab_settings_metadata(
         (
             "git_github",
             "GitHub",
-            ("github_token", "feedback_repo_url", "enable_github_issues"),
+            (
+                "github_token",
+                "feedback_repo_url",
+                "enable_github_issues",
+            ),
         ),
         (
             "git_gitlab",
             "GitLab",
-            ("gitlab_url", "gitlab_token", "gitlab_ssl_verify", "enable_gitlab_issues"),
+            (
+                "gitlab_url",
+                "gitlab_token",
+                "gitlab_ssl_verify",
+                "enable_gitlab_issues",
+            ),
         ),
     ):
         for key in keys:
@@ -223,7 +233,14 @@ def test_git_providers_sections_and_gitlab_settings_metadata(
     assert specs_by_key["gitlab_url"].defaults_hidden is False
     assert specs_by_key["gitlab_url"].optional_string_default is True
     assert specs_by_key["enable_gitlab_issues"].defaults_hidden is True
-    for env_var in ("GITLAB_URL", "GITLAB_TOKEN", "ENABLE_GITLAB_ISSUES"):
+    all_specs_by_key = {spec.key: spec for spec in settings_registry.SETTINGS_SPECS}
+    assert all_specs_by_key["enable_llm_assisted_fix"].defaults_hidden is True
+    for env_var in (
+        "GITLAB_URL",
+        "GITLAB_TOKEN",
+        "ENABLE_GITLAB_ISSUES",
+        "ENABLE_LLM_ASSISTED_FIX",
+    ):
         monkeypatch.delenv(env_var, raising=False)
     default_payload = settings_registry.get_default_server_settings_payload(
         Settings(_env_file=None),
@@ -232,6 +249,9 @@ def test_git_providers_sections_and_gitlab_settings_metadata(
     assert default_payload["gitlab_url"] == ""
     assert "gitlab_token" not in default_payload
     assert "enable_gitlab_issues" not in default_payload
+    assert "enable_llm_assisted_fix" not in default_payload
+    assert "enable_github_prs" not in by_key
+    assert "enable_gitlab_mrs" not in by_key
     assert by_key["gitlab_token"]["sensitive"] is True
     assert "gitlab_token" in SENSITIVE_KEYS
     assert by_key["gitlab_ssl_verify"]["type"] == "boolean"
@@ -960,3 +980,190 @@ def test_setting_spec_rejects_sensitive_and_multiline() -> None:
         ValueError, match="cannot set both sensitive=True and multiline=True"
     ):
         settings_registry.SettingSpec("test_secret", sensitive=True, multiline=True)
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_category"),
+    [
+        ("analysis_repos", "Repos & workspace"),
+        ("fix_target_repos", "AI & Workflows"),
+    ],
+)
+def test_repo_list_settings_registered_blocked_and_sanitized(
+    key: str, expected_category: str
+) -> None:
+    """Both analysis_repos and fix_target_repos share registry, Support Chat block, and masking."""
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+    assert by_key[key]["category"] == expected_category
+    assert settings_registry.is_support_chat_setting_blocked(key)
+    raw = "r:https://user:secret@github.com/org/r@ghp_tok"  # pragma: allowlist secret
+    exported = settings_registry.sanitize_export_value(key, raw)
+    masked = settings_registry.mask_diff_value(key, raw)
+    assert (
+        exported is not None and "secret" not in exported and "ghp_tok" not in exported
+    )
+    assert masked is not None and "secret" not in masked and "ghp_tok" not in masked
+    assert by_key["fix_target_repos"]["label"] == "Fix target repos"
+    assert by_key["analysis_repos"]["label"] == "Analysis repos"
+    assert by_key["enable_llm_assisted_fix"]["label"] == "Enable LLM-Assisted Fix"
+    assert by_key["enable_llm_assisted_fix"]["type"] == "boolean"
+    assert (
+        by_key["fix_target_include_analysis_repos"]["label"]
+        == "Include analysis repos as fix target repos"
+    )
+    assert by_key["fix_target_include_analysis_repos"]["type"] == "boolean"
+    for fix_key in (
+        "enable_llm_assisted_fix",
+        "fix_target_include_analysis_repos",
+        "fix_target_repos",
+    ):
+        row = by_key[fix_key]
+        assert row["category"] == "AI & Workflows", fix_key
+        assert row["category_order"] == 3, fix_key
+        assert row["section"] == "llm_assisted_fix", fix_key
+        assert row["section_label"] == "LLM-Assisted Fix", fix_key
+        assert row["section_collapsible"] is True, fix_key
+        assert fix_key not in settings_registry.FIELD_TO_SSO_PROVIDER, fix_key
+    for server_provider_key in (
+        "ambient_auth_providers",
+        "active_server_providers",
+    ):
+        row = by_key[server_provider_key]
+        assert row["category"] == "AI & Workflows", server_provider_key
+        assert row["category_order"] == 3, server_provider_key
+        assert row["section"] == "server_providers", server_provider_key
+        assert row["section_label"] == "Server providers", server_provider_key
+        assert row["section_collapsible"] is True, server_provider_key
+        assert server_provider_key not in settings_registry.FIELD_TO_SSO_PROVIDER, (
+            server_provider_key
+        )
+    for analysis_key in ("ai_provider", "ai_model", "get_job_artifacts"):
+        row = by_key[analysis_key]
+        assert row["category"] == "AI & Workflows", analysis_key
+        assert row["category_order"] == 3, analysis_key
+        assert row["section"] == "analysis", analysis_key
+        assert row["section_label"] == "Analysis", analysis_key
+        assert row["section_collapsible"] is True, analysis_key
+    ai_workflow_specs = [
+        spec
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "AI & Workflows"
+    ]
+    assert all(spec.section_collapsible is True for spec in ai_workflow_specs)
+    ordered_ai_sections: list[tuple[str | None, str | None]] = []
+    for spec in ai_workflow_specs:
+        pair = (spec.section, spec.section_label)
+        if not ordered_ai_sections or ordered_ai_sections[-1] != pair:
+            ordered_ai_sections.append(pair)
+    assert ordered_ai_sections == [
+        ("analysis", "Analysis"),
+        ("server_providers", "Server providers"),
+        ("llm_assisted_fix", "LLM-Assisted Fix"),
+    ]
+    assert list(
+        dict.fromkeys(
+            (entry["section"], entry["section_label"])
+            for entry in settings_registry.get_settings_metadata()
+            if entry.get("category") == "AI & Workflows"
+        )
+    ) == [
+        ("analysis", "Analysis"),
+        ("server_providers", "Server providers"),
+        ("llm_assisted_fix", "LLM-Assisted Fix"),
+    ]
+    workspace_keys = [
+        spec.key
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Repos & workspace"
+    ]
+    assert "analysis_repos" in workspace_keys
+    assert "enable_llm_assisted_fix" not in workspace_keys
+    assert "fix_target_repos" not in workspace_keys
+    assert "fix_target_include_analysis_repos" not in workspace_keys
+    assert [
+        spec.key for spec in ai_workflow_specs if spec.section == "server_providers"
+    ] == [
+        "ambient_auth_providers",
+        "active_server_providers",
+    ]
+    assert [
+        spec.key for spec in ai_workflow_specs if spec.section == "llm_assisted_fix"
+    ] == [
+        "enable_llm_assisted_fix",
+        "fix_target_include_analysis_repos",
+        "fix_target_repos",
+    ]
+    assert "pr_repos" not in by_key
+
+
+def test_default_server_settings_exposes_analysis_fix_target_and_legacy_mirror() -> (
+    None
+):
+    """default-server-settings exposes analysis_repos, fix_target_repos, toggle, and legacy mirror."""
+    s = Settings(
+        _env_file=None,
+        analysis_repos="infra:https://github.com/org/infra@ghp_secret",  # pragma: allowlist secret
+        fix_target_repos='[{"name":"q","url":"https://gitlab.example.com/team/q","ref":"main"}]',
+        fix_target_include_analysis_repos=True,
+    )
+    payload = settings_registry.get_default_server_settings_payload(
+        s, lambda settings: ("claude", "sonnet")
+    )
+    expected_analysis = [
+        {"name": "infra", "url": "https://github.com/org/infra", "ref": ""}
+    ]
+    assert payload["analysis_repos"] == expected_analysis
+    assert payload["additional_repos"] == expected_analysis
+    assert payload["fix_target_repos"] == [
+        {"name": "q", "url": "https://gitlab.example.com/team/q", "ref": "main"}
+    ]
+    assert payload["fix_target_include_analysis_repos"] is True
+    assert "pr_repos" not in payload
+
+
+async def test_additional_repos_db_migration_copies_once_and_respects_canonical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One-time DB migration copies legacy additional_repos -> analysis_repos (canonical wins)."""
+    import aiosqlite
+
+    async def _seed(db_path: Path, rows: dict[str, str]) -> None:
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute(
+                "CREATE TABLE IF NOT EXISTS server_settings ("
+                "key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+                "updated_by TEXT, updated_at TEXT)"
+            )
+            for k, v in rows.items():
+                await db.execute(
+                    "INSERT INTO server_settings (key, value, updated_by, updated_at) "
+                    "VALUES (?, ?, 'admin', datetime('now'))",
+                    (k, v),
+                )
+            await db.commit()
+
+    db1 = tmp_path / "mig1.db"
+    await _seed(db1, {"additional_repos": "infra:https://github.com/org/infra"})
+    monkeypatch.setattr(storage, "DB_PATH", db1)
+    await storage.init_db()
+    assert (await storage.get_server_setting("analysis_repos"))[
+        "value"
+    ] == "infra:https://github.com/org/infra"
+    # Deleting canonical does not re-copy on subsequent startup
+    await storage.delete_server_setting("analysis_repos")
+    await storage.init_db()
+    assert await storage.get_server_setting("analysis_repos") is None
+
+    db2 = tmp_path / "mig2.db"
+    await _seed(
+        db2,
+        {
+            "additional_repos": "legacy:https://github.com/org/legacy",
+            "analysis_repos": "canon:https://github.com/org/canon",
+        },
+    )
+    monkeypatch.setattr(storage, "DB_PATH", db2)
+    await storage.init_db()
+    assert (await storage.get_server_setting("analysis_repos"))[
+        "value"
+    ] == "canon:https://github.com/org/canon"

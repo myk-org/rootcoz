@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import re
 import threading
@@ -35,7 +36,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import BackgroundTasks, HTTPException
@@ -349,6 +350,19 @@ def _default_chat_tracker_state(
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool,
+    gitlab_repo_available: bool | None = None,
+    has_profile: bool = True,
+    job_chat: bool = False,
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    return (), {}
+
+
+def _default_chat_pr_state(
+    settings: Settings,
+    user_tokens: dict[str, str],
+    *,
+    github_repo_available: bool,
+    gitlab_repo_available: bool = False,
     has_profile: bool = True,
     job_chat: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -365,12 +379,29 @@ def _default_job_issue_repo_slugs(
     return "", set()
 
 
+def _default_job_gitlab_repo_slugs(
+    params: dict[str, Any],
+    gitlab_url: str,
+    **_kwargs: Any,
+) -> tuple[str, set[str]]:
+    return "", set()
+
+
+def _default_job_pr_repo_slugs(
+    params: dict[str, Any] | None,
+    settings: Settings,
+    target: Literal["github", "gitlab"],
+) -> tuple[str, ...]:
+    return ()
+
+
 async def _default_issue_blocked_notice(
     *,
     message: str,
     username: str,
     settings: Settings,
     github_repo_available: bool,
+    gitlab_repo_available: bool | None = None,
     job_chat: bool = False,
 ) -> str:
     return ""
@@ -436,12 +467,19 @@ class ChatRuntimeHost:
     chat_tracker_state: Callable[..., tuple[tuple[str, ...], dict[str, str]]] = (
         _default_chat_tracker_state
     )
+    chat_pr_state: Callable[..., tuple[tuple[str, ...], dict[str, str]]] = (
+        _default_chat_pr_state
+    )
     settings_github_repo_available: Callable[[Settings], bool] = (
         _default_settings_github_repo_available
     )
     job_issue_repo_slugs: Callable[[dict[str, Any]], tuple[Any, AbstractSet[str]]] = (
         _default_job_issue_repo_slugs
     )
+    job_gitlab_repo_slugs: Callable[..., tuple[Any, AbstractSet[str]]] = (
+        _default_job_gitlab_repo_slugs
+    )
+    job_pr_repo_slugs: Callable[..., tuple[str, ...]] = _default_job_pr_repo_slugs
     issue_blocked_notice: Callable[..., Awaitable[str]] = _default_issue_blocked_notice
     post_server_notice: Callable[..., Awaitable[int]] = _default_post_server_notice
     validate_catalog_selection: Callable[
@@ -618,14 +656,20 @@ class JobChatAdapter(ChatModeAdapter):
         request_params = ((self._stored_result or {}).get("result") or {}).get(
             "request_params", {}
         )
+        settings = runtime.host.get_settings()
         return await runtime.host.issue_blocked_notice(
             message=message,
             username=username,
-            settings=runtime.host.get_settings(),
+            settings=settings,
             # This run's own repos are a destination too, exactly as the
             # background task reads them for the tool list.
             github_repo_available=bool(
                 runtime.host.job_issue_repo_slugs(request_params)[1]
+            ),
+            gitlab_repo_available=bool(
+                runtime.host.job_gitlab_repo_slugs(request_params, settings.gitlab_url)[
+                    1
+                ]
             ),
             job_chat=True,
         )
@@ -671,11 +715,17 @@ class JobChatAdapter(ChatModeAdapter):
             github_repo,
         ) = await runtime._call_resolve_chat_credentials(decrypted_params, username)
 
-        repos_available = await chat_engine.clone_chat_repos(
-            workspace, decrypted_params, user_repo_token=github_token
-        )
-
         settings = runtime.host.get_settings()
+        user_tokens = await storage.get_user_tokens(username)
+        repos_available = await runtime._clone_job_chat_repos(
+            workspace=workspace,
+            job_id=self.conversation_id,
+            username=username,
+            decrypted_params=decrypted_params,
+            github_token=github_token,
+            user_tokens=user_tokens,
+            settings=settings,
+        )
 
         # Populate workspace with CI build data via injected source adapter
         ci_build_data_available = await runtime.host.setup_ci_workspace(
@@ -685,62 +735,35 @@ class JobChatAdapter(ChatModeAdapter):
             settings=settings,
         )
 
-        server_url = runtime.host.build_internal_server_url()
-        auth_header = await runtime.host.create_ai_auth_header(username)
-
-        issue_repos = runtime.host.job_issue_repo_slugs(decrypted_params)[1]
-        tracker_targets, tracker_unavailable = runtime.host.chat_tracker_state(
-            settings,
-            await storage.get_user_tokens(username),
-            github_repo_available=bool(issue_repos),
-            has_profile=await runtime.host.account_has_profile(username),
-            job_chat=True,
-        )
-        custom_tools: list[dict[str, Any]] = []
-        if auth_header:
-            custom_tools = chat_engine.build_chat_custom_tools(
-                server_url=server_url,
-                auth_token=auth_header.removeprefix("Bearer ").strip(),
-                job_id=self.conversation_id,
-                jira_cloud_url=settings.jira_cloud_url,
-                jira_server_url=settings.jira_server_url,
-                jira_email=jira_email,
-                jira_token=jira_token,
-                github_token=github_token,
-                github_repo=github_repo,
-                jira_connection=jira_connection,
-                tracker_targets=tracker_targets,
-                issue_repos=tuple(sorted(issue_repos)),
-            )
-        else:
-            logger.warning(
-                "Chat: no auth token for %s — tools unavailable",
-                username,
-            )
-
-        session = await session_tools.build_session_tools(
-            builtin=list(CHAT_BUILTIN_TOOLS),
-            custom_base=custom_tools,
-            workspace=workspace,
+        tooling = await runtime._prepare_job_chat_tooling(
             job_id=self.conversation_id,
-            # Never build a graph on the turn: it was 132 s of indexing before
-            # a 5 s answer. This turn uses the graphs already on disk and the
-            # build runs after it.
-            wait_for_index=False,
+            username=username,
+            workspace=workspace,
+            decrypted_params=decrypted_params,
+            settings=settings,
+            user_tokens=user_tokens,
+            jira_email=jira_email,
+            jira_token=jira_token,
+            jira_connection=jira_connection,
+            github_token=github_token,
+            github_repo=github_repo,
         )
-        custom_tools = session.custom
-        fingerprint = runtime.chat_tool_fingerprint(tracker_targets, custom_tools)
         return PreparedTurn(
-            custom_tools=custom_tools,
-            tool_fingerprint=fingerprint,
-            tracker_unavailable=tracker_unavailable,
+            custom_tools=tooling["custom_tools"],
+            tool_fingerprint=tooling["tool_fingerprint"],
+            tracker_unavailable=tooling["tracker_unavailable"],
             ai_call_timeout=settings.ai_call_timeout,
             extra={
                 "job_name": result_data.get("job_name", "unknown"),
                 "build_number": runtime.host.resolve_display_build_id(result_data),
                 "repos_available": repos_available,
                 "ci_build_data_available": ci_build_data_available,
-                "issue_repos": tuple(sorted(issue_repos)),
+                "issue_repos": tooling["issue_repos"],
+                "gitlab_issue_repos": tooling["gitlab_issue_repos"],
+                "pr_unavailable": tooling["pr_unavailable"],
+                "pr_repos": tooling["pr_repos"],
+                "pr_prompt_paths": tooling["pr_prompt_paths"],
+                "workspace_repos": tooling["workspace_repos"],
             },
         )
 
@@ -775,6 +798,11 @@ class JobChatAdapter(ChatModeAdapter):
             ci_build_data_available=prepared.extra["ci_build_data_available"],
             tracker_unavailable=prepared.tracker_unavailable,
             issue_repos=prepared.extra["issue_repos"],
+            gitlab_issue_repos=prepared.extra.get("gitlab_issue_repos", ()),
+            pr_unavailable=prepared.extra.get("pr_unavailable"),
+            pr_repos=prepared.extra.get("pr_repos", ()),
+            pr_prompt_paths=prepared.extra.get("pr_prompt_paths", ()),
+            workspace_repos=prepared.extra.get("workspace_repos", ()),
             # Display only: the stored reply is still the whole text.
             on_delta=on_delta,
             on_warning=on_warning,
@@ -1255,8 +1283,27 @@ class ChatRuntime:
         self.chat_abort_signals: dict[str, asyncio.Event] = {}
         # Tracker/tool fingerprint a chat session was created with, keyed by session_id.
         self.chat_session_tracker_targets: dict[str, tuple[str, ...]] = {}
+        # Tracks (job_id, username) pairs whose workspace pr-prompt.md was explicitly cleared on init.
+        self.chat_cleared_pr_prompts: set[tuple[str, str]] = set()
         # Forward cursor for revoked-session cleanup sweeps capped by _REVOKED_SESSION_CLEANUP_MAX_SECONDS.
         self._revoked_cleanup_cursor: str | None = None
+
+    _MAX_CLEARED_PR_PROMPTS = 1024
+
+    def set_chat_pr_prompt_cleared(
+        self, job_id: str, username: str, cleared: bool
+    ) -> None:
+        """Record whether the user explicitly cleared ``pr_prompt`` on chat init."""
+        key = (job_id, username)
+        if cleared:
+            if (
+                key not in self.chat_cleared_pr_prompts
+                and len(self.chat_cleared_pr_prompts) >= self._MAX_CLEARED_PR_PROMPTS
+            ):
+                self.chat_cleared_pr_prompts.clear()
+            self.chat_cleared_pr_prompts.add(key)
+        else:
+            self.chat_cleared_pr_prompts.discard(key)
 
     # -- Dynamic dispatch helpers (for host / monkeypatch compatibility) --
 
@@ -1588,6 +1635,8 @@ class ChatRuntime:
             )
             return False
         finally:
+            for key in [k for k in self.chat_cleared_pr_prompts if k[0] == job_id]:
+                self.chat_cleared_pr_prompts.discard(key)
             self.chat_jobs_deleting.discard(job_id)
             self.chat_job_tasks.pop(job_id, None)
             self.discard_idle_chat_job_barrier(job_id)
@@ -1652,12 +1701,206 @@ class ChatRuntime:
 
     @staticmethod
     def chat_tool_fingerprint(
-        targets: tuple[str, ...], tools: list[dict[str, Any]]
+        targets: tuple[str, ...],
+        tools: list[dict[str, Any]],
+        *,
+        pr_targets: tuple[str, ...] = (),
+        pr_repos: tuple[str, ...] = (),
+        gitlab_issue_repos: tuple[str, ...] = (),
+        pr_prompt_paths: tuple[Path | str, ...] = (),
     ) -> tuple[str, ...]:
         """The creation-time tool set a resumed chat session has to match."""
+        parts: list[str] = list(targets)
+        for target in pr_targets:
+            parts.append(f"pr:{target}")
+        for repo in pr_repos:
+            parts.append(f"pr-repo:{repo}")
+        for repo in gitlab_issue_repos:
+            parts.append(f"gl-issue-repo:{repo}")
+        for path in pr_prompt_paths:
+            parts.append(f"pr-prompt:{path}")
         if any(tool.get("name", "").startswith("graft_") for tool in tools):
-            return (*targets, _GRAPH_TOOL_FINGERPRINT)
-        return targets
+            parts.append(_GRAPH_TOOL_FINGERPRINT)
+        return tuple(parts)
+
+    async def _clone_job_chat_repos(
+        self,
+        *,
+        workspace: Path,
+        job_id: str,
+        username: str,
+        decrypted_params: dict[str, Any],
+        github_token: str,
+        user_tokens: dict[str, str],
+        settings: Settings,
+        on_repo: Callable[[str], None] | None = None,
+        failed: list[str] | None = None,
+        pr_prompt_override: str | None = None,
+    ) -> bool:
+        """Clone job chat repos (tests, analysis, and PR repos) and sync workspace prompt."""
+        personal_github_token = str(user_tokens.get("github_token") or "").strip()
+        personal_gitlab_token = (
+            str(user_tokens.get("gitlab_token") or "").strip()
+            if settings.gitlab_url
+            else ""
+        )
+
+        if pr_prompt_override is not None:
+            self.set_chat_pr_prompt_cleared(
+                job_id, username, not pr_prompt_override.strip()
+            )
+        effective_pr_prompt: str | None = pr_prompt_override
+        if (
+            effective_pr_prompt is None
+            and (job_id, username) in self.chat_cleared_pr_prompts
+        ):
+            effective_pr_prompt = ""
+
+        clone_kwargs: dict[str, Any] = {"user_repo_token": github_token}
+        if on_repo is not None:
+            clone_kwargs["on_repo"] = on_repo
+        if failed is not None:
+            clone_kwargs["failed"] = failed
+        optional_kwargs: dict[str, Any] = {}
+        if personal_github_token:
+            optional_kwargs["user_github_token"] = personal_github_token
+        if personal_gitlab_token:
+            optional_kwargs["user_gitlab_token"] = personal_gitlab_token
+        if effective_pr_prompt is not None:
+            optional_kwargs["pr_prompt"] = effective_pr_prompt
+        if optional_kwargs:
+            params = inspect.signature(chat_engine.clone_chat_repos).parameters
+            accepts_var_kw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            for k, v in optional_kwargs.items():
+                if accepts_var_kw or k in params:
+                    clone_kwargs[k] = v
+        return await chat_engine.clone_chat_repos(
+            workspace, decrypted_params, **clone_kwargs
+        )
+
+    async def _prepare_job_chat_tooling(
+        self,
+        *,
+        job_id: str,
+        username: str,
+        workspace: Path,
+        decrypted_params: dict[str, Any],
+        settings: Settings,
+        user_tokens: dict[str, str],
+        jira_email: str,
+        jira_token: str,
+        jira_connection: JiraConnection | None,
+        github_token: str,
+        github_repo: str,
+        refuse_storage_fault: bool = False,
+    ) -> dict[str, Any]:
+        """Build job-chat custom tools, issue/PR capability state, prompt paths, and fingerprint."""
+        has_profile = await self.host.account_has_profile(username)
+
+        issue_repos = tuple(sorted(self.host.job_issue_repo_slugs(decrypted_params)[1]))
+        gitlab_issue_repos = tuple(
+            sorted(
+                self.host.job_gitlab_repo_slugs(decrypted_params, settings.gitlab_url)[
+                    1
+                ]
+            )
+        )
+        gh_pr_repos = self.host.job_pr_repo_slugs(
+            decrypted_params,
+            settings,
+            "github",
+        )
+        gl_pr_repos = self.host.job_pr_repo_slugs(
+            decrypted_params,
+            settings,
+            "gitlab",
+        )
+        pr_repos = tuple(dict.fromkeys((*gh_pr_repos, *gl_pr_repos)))
+
+        tracker_targets, tracker_unavailable = self.host.chat_tracker_state(
+            settings,
+            user_tokens,
+            github_repo_available=bool(issue_repos),
+            gitlab_repo_available=bool(gitlab_issue_repos),
+            has_profile=has_profile,
+            job_chat=True,
+        )
+        pr_targets, pr_unavailable = self.host.chat_pr_state(
+            settings,
+            user_tokens,
+            github_repo_available=bool(gh_pr_repos),
+            gitlab_repo_available=bool(gl_pr_repos),
+            has_profile=has_profile,
+            job_chat=True,
+        )
+        pr_prompt_paths = tuple(
+            chat_engine.discover_workspace_pr_prompt_paths(workspace)
+        )
+        workspace_repos = tuple(
+            sorted(await asyncio.to_thread(graft_http.cloned_graph_roots, workspace))
+        )
+
+        auth_kwargs: dict[str, Any] = (
+            {"refuse_storage_fault": True} if refuse_storage_fault else {}
+        )
+        auth_header = await self.host.create_ai_auth_header(username, **auth_kwargs)
+        custom_tools: list[dict[str, Any]] = []
+        if auth_header:
+            server_url = self.host.build_internal_server_url()
+            custom_tools = chat_engine.build_chat_custom_tools(
+                server_url=server_url,
+                auth_token=auth_header.removeprefix("Bearer ").strip(),
+                job_id=job_id,
+                jira_cloud_url=settings.jira_cloud_url,
+                jira_server_url=settings.jira_server_url,
+                jira_email=jira_email,
+                jira_token=jira_token,
+                github_token=github_token,
+                github_repo=github_repo,
+                jira_connection=jira_connection,
+                tracker_targets=tracker_targets,
+                issue_repos=issue_repos,
+                gitlab_issue_repos=gitlab_issue_repos,
+                pr_targets=pr_targets,
+                pr_repos=pr_repos,
+            )
+        else:
+            logger.warning(
+                "Chat: internal tools token unavailable for %s — tools unavailable",
+                username,
+            )
+
+        self.raise_if_chat_job_deleted(job_id)
+        session = await session_tools.build_session_tools(
+            builtin=list(CHAT_BUILTIN_TOOLS),
+            custom_base=custom_tools,
+            workspace=workspace,
+            job_id=job_id,
+            # The graph is built off-turn, never blocking init or turns.
+            wait_for_index=False,
+        )
+        custom_tools = session.custom
+        tool_fingerprint = self.chat_tool_fingerprint(
+            tracker_targets,
+            custom_tools,
+            pr_targets=pr_targets,
+            pr_repos=pr_repos,
+            gitlab_issue_repos=gitlab_issue_repos,
+            pr_prompt_paths=pr_prompt_paths,
+        )
+        return {
+            "custom_tools": custom_tools,
+            "tool_fingerprint": tool_fingerprint,
+            "tracker_unavailable": tracker_unavailable,
+            "issue_repos": issue_repos,
+            "gitlab_issue_repos": gitlab_issue_repos,
+            "pr_unavailable": pr_unavailable,
+            "pr_repos": pr_repos,
+            "pr_prompt_paths": pr_prompt_paths,
+            "workspace_repos": workspace_repos,
+        }
 
     def enable_tools_for_session(
         self, session_id: str | None, targets: tuple[str, ...]
@@ -2412,6 +2655,8 @@ class ChatRuntime:
 
         settings = self.host.get_settings()
 
+        pr_prompt_override = getattr(body, "pr_prompt", None)
+
         (
             jira_email,
             jira_token,
@@ -2428,15 +2673,21 @@ class ChatRuntime:
         async with self.hold_chat_lock(f"{job_id}:{username}"):
             session_id: str | None = existing_session_id
             self.raise_if_chat_job_deleted(job_id)
+            user_tokens = await storage.get_user_tokens(username)
             failed_repos: list[str] = []
-            await chat_engine.clone_chat_repos(
-                workspace,
-                decrypted_params,
-                user_repo_token=github_token,
+            await self._clone_job_chat_repos(
+                workspace=workspace,
+                job_id=job_id,
+                username=username,
+                decrypted_params=decrypted_params,
+                github_token=github_token,
+                user_tokens=user_tokens,
+                settings=settings,
                 on_repo=lambda name: self._call_set_chat_prep_phase(
                     job_id, username, "cloning", name
                 ),
                 failed=failed_repos,
+                pr_prompt_override=pr_prompt_override,
             )
             repos_available = bool(
                 await asyncio.to_thread(graft_http.cloned_graph_roots, workspace)
@@ -2457,51 +2708,20 @@ class ChatRuntime:
                 else None
             )
             if not await self.available_chat_session(job_id, username):
-                custom_tools: list[dict[str, Any]] = []
-                issue_repos = self.host.job_issue_repo_slugs(decrypted_params)[1]
-                tracker_targets, tracker_unavailable = self.host.chat_tracker_state(
-                    settings,
-                    await storage.get_user_tokens(username),
-                    github_repo_available=bool(issue_repos),
-                    has_profile=await self.host.account_has_profile(username),
-                    job_chat=True,
-                )
-                auth_header = await self.host.create_ai_auth_header(
-                    username, refuse_storage_fault=True
-                )
-                if auth_header:
-                    server_url = self.host.build_internal_server_url()
-                    custom_tools = chat_engine.build_chat_custom_tools(
-                        server_url=server_url,
-                        auth_token=auth_header.removeprefix("Bearer ").strip(),
-                        job_id=job_id,
-                        jira_cloud_url=settings.jira_cloud_url,
-                        jira_server_url=settings.jira_server_url,
-                        jira_email=jira_email,
-                        jira_token=jira_token,
-                        github_token=github_token,
-                        github_repo=github_repo,
-                        jira_connection=jira_connection,
-                        tracker_targets=tracker_targets,
-                        issue_repos=tuple(sorted(issue_repos)),
-                    )
-                else:
-                    logger.warning(
-                        "Chat init: internal tools token unavailable for %s — "
-                        "the chat starts without internal tools",
-                        username,
-                    )
-
-                self.raise_if_chat_job_deleted(job_id)
-                session = await session_tools.build_session_tools(
-                    builtin=list(CHAT_BUILTIN_TOOLS),
-                    custom_base=custom_tools,
-                    workspace=workspace,
+                tooling = await self._prepare_job_chat_tooling(
                     job_id=job_id,
-                    # The graph is built after this preparation, not before it.
-                    wait_for_index=False,
+                    username=username,
+                    workspace=workspace,
+                    decrypted_params=decrypted_params,
+                    settings=settings,
+                    user_tokens=user_tokens,
+                    jira_email=jira_email,
+                    jira_token=jira_token,
+                    jira_connection=jira_connection,
+                    github_token=github_token,
+                    github_repo=github_repo,
+                    refuse_storage_fault=True,
                 )
-                custom_tools = session.custom
                 async with self._scoped_chat_init_context(
                     username, ai_provider, credential_source
                 ) as credential_generation:
@@ -2513,11 +2733,16 @@ class ChatRuntime:
                         ai_provider=ai_provider,
                         ai_model=ai_model,
                         repo_path=workspace,
-                        custom_tools=custom_tools,
+                        custom_tools=tooling["custom_tools"],
                         repos_available=repos_available,
                         ci_build_data_available=ci_build_data_available,
-                        issue_repos=tuple(sorted(issue_repos)),
-                        tracker_unavailable=tracker_unavailable,
+                        issue_repos=tooling["issue_repos"],
+                        gitlab_issue_repos=tooling["gitlab_issue_repos"],
+                        tracker_unavailable=tooling["tracker_unavailable"],
+                        pr_unavailable=tooling["pr_unavailable"],
+                        pr_repos=tooling["pr_repos"],
+                        pr_prompt_paths=tooling["pr_prompt_paths"],
+                        workspace_repos=tooling["workspace_repos"],
                         pinned_credential_source=credential_source,
                         thinking_level=thinking_level,
                     )
@@ -2536,9 +2761,7 @@ class ChatRuntime:
                     ai_model=ai_model,
                     session_id=session_id,
                     credential_generation=credential_generation,
-                    tool_fingerprint=self.chat_tool_fingerprint(
-                        tracker_targets, custom_tools
-                    ),
+                    tool_fingerprint=tooling["tool_fingerprint"],
                     thinking_level=applied_thinking,
                     requested_thinking_level=thinking_level,
                 )
@@ -3791,6 +4014,7 @@ class ChatRuntime:
             )
             await self.cleanup_revoked_ai_sessions()
             await adapter.on_clear_locked(self, username)
+            self.chat_cleared_pr_prompts.discard((conversation_id, username))
             self._call_notify_chat_changed(conversation_id, username=username)
             if adapter.cleanup_workspace_on_clear:
                 await self.host.cleanup_path_off_loop(

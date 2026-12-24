@@ -2108,3 +2108,239 @@ it.each<{
     rectSpy.mockRestore()
   }
 })
+
+const PR_CONSENT_NOTICE =
+  'Proposed GitHub pull request — nothing has been pushed or opened yet.\n\n' +
+  'Forge: GitHub\nTarget repository: https://github.com/org/repo\n\n' +
+  'Confirmation code: CODE77\n\n' +
+  'To create exactly this pull request, reply in this chat with the confirmation code CODE77 within 15 minutes.\n\n' +
+  'Proposal id: draft-pr-77'
+
+it.each<{
+  label: string
+  action: 'Approve' | 'Reject'
+  expectedMessage: string
+}>([
+  { label: 'Approve sends the confirmation code through POST apiBasePath', action: 'Approve', expectedMessage: 'CODE77' },
+  { label: 'Reject sends the rejection reply through POST apiBasePath', action: 'Reject', expectedMessage: 'Reject — do not proceed with this draft.' },
+])('1-click consent bar: $label and hides once answered', async ({ action, expectedMessage }) => {
+  const user = userEvent.setup()
+  setup({
+    active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' },
+    messages: [
+      {
+        id: 10,
+        job_id: 'job',
+        role: 'system',
+        content: PR_CONSENT_NOTICE,
+        username: 'alice',
+        ai_provider: '',
+        ai_model: '',
+        status: 'completed',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ],
+    total: 1,
+  })
+
+  render(page())
+  const bar = await screen.findByTestId('chat-consent-actions-draft-pr-77')
+  expect(within(bar).getByRole('button', { name: 'Approve' })).toBeInTheDocument()
+  expect(within(bar).getByRole('button', { name: 'Reject' })).toBeInTheDocument()
+  await user.click(within(bar).getByRole('button', { name: action }))
+
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job', {
+    message: expectedMessage,
+    ai_provider: 'openai',
+    ai_model: 'gpt',
+  }))
+  expect(screen.queryByTestId('chat-consent-actions-draft-pr-77')).not.toBeInTheDocument()
+})
+
+it.each<{ label: string; messages: typeof history.messages }>([
+  {
+    label: 'a later user message already exists in the thread',
+    messages: [
+      { id: 10, job_id: 'job', role: 'system', content: PR_CONSENT_NOTICE, username: 'alice', ai_provider: '', ai_model: '', status: 'completed', created_at: '2026-01-01T00:00:00Z' },
+      { id: 11, job_id: 'job', role: 'user', content: 'CODE77', username: 'alice', ai_provider: '', ai_model: '', status: 'completed', created_at: '2026-01-01T00:01:00Z' },
+    ],
+  },
+  {
+    label: 'the consent-shaped text was written by the assistant role instead of system',
+    messages: [
+      { id: 10, job_id: 'job', role: 'assistant', content: PR_CONSENT_NOTICE, username: 'alice', ai_provider: 'openai', ai_model: 'gpt', status: 'completed', created_at: '2026-01-01T00:00:00Z' },
+    ],
+  },
+])('hides 1-click consent actions when $label', async ({ messages }) => {
+  setup({
+    active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' },
+    messages,
+    total: messages.length,
+  })
+  render(page())
+  expect(await screen.findByText(/Proposed GitHub pull request/i)).toBeInTheDocument()
+  expect(screen.queryByTestId('chat-consent-actions-draft-pr-77')).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
+})
+
+it('merges initExtraBody into POST /init and sends autoStartAndSend once per key', async () => {
+  setup()
+  const initExtraBody = { pr_repo_url: 'https://github.com/org/repo', pr_prompt: 'Open an issue first.' }
+  const autoStartAndSend = { key: 'launch-1', message: 'Create a GitHub PR in https://github.com/org/repo.' }
+
+  const { rerender } = render(
+    <ChatUI
+      variant="drawer"
+      apiBasePath="/api/chat/job"
+      sseTopic="chat:job"
+      header={null}
+      defaultProvider="openai"
+      defaultModel="gpt"
+      initExtraBody={initExtraBody}
+      autoStartAndSend={autoStartAndSend}
+    />,
+  )
+
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job/init', {
+    pr_repo_url: 'https://github.com/org/repo',
+    pr_prompt: 'Open an issue first.',
+    ai_provider: 'openai',
+    ai_model: 'gpt',
+    thinking_level: 'off',
+  }))
+
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/chat/job', {
+    message: 'Create a GitHub PR in https://github.com/org/repo.',
+    ai_provider: 'openai',
+    ai_model: 'gpt',
+  }))
+
+  // Re-rendering with the same key must not re-init or re-send.
+  rerender(
+    <ChatUI
+      variant="drawer"
+      apiBasePath="/api/chat/job"
+      sseTopic="chat:job"
+      header={null}
+      defaultProvider="openai"
+      defaultModel="gpt"
+      initExtraBody={initExtraBody}
+      autoStartAndSend={{ ...autoStartAndSend }}
+    />,
+  )
+  const initCalls = post.mock.calls.filter(([path]) => path === '/api/chat/job/init')
+  const sendCalls = post.mock.calls.filter(([path]) => path === '/api/chat/job')
+  expect(initCalls).toHaveLength(1)
+  expect(sendCalls).toHaveLength(1)
+})
+
+const PR_CONSENT_WITH_DIFF =
+  'Proposed GitHub pull request — nothing has been pushed or opened yet.\n\n' +
+  'Forge: GitHub\nTarget repository: https://github.com/org/repo\nBranches: fix/branch -> main\n\n' +
+  'Diff:\n```diff\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,3 @@\n keep()\n-old()\n+new()\n+added()\n```\n\n' +
+  'Confirmation code: CODE88\n\n' +
+  'To create exactly this pull request, reply in this chat with the confirmation code CODE88 within 15 minutes.\n\n' +
+  'Proposal id: draft-pr-88'
+
+it.each<{
+  target: 'github' | 'gitlab' | 'auto'
+  targetRepo: string
+  expectedBanner: string
+  expectedBusy: string
+}>([
+  { target: 'github', targetRepo: 'https://github.com/org/tests-repo', expectedBanner: 'Working on GitHub PR…', expectedBusy: 'Working on GitHub PR…' },
+  { target: 'gitlab', targetRepo: 'https://github.com/org/tests-repo', expectedBanner: 'Working on GitLab MR…', expectedBusy: 'Working on GitLab MR…' },
+  { target: 'auto', targetRepo: '', expectedBanner: 'Working on PR / MR…', expectedBusy: 'Working on PR / MR…' },
+])('shows PR working banner and busy thinking text for $target while pending', async ({ target, targetRepo, expectedBanner, expectedBusy }) => {
+  setup({
+    active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' },
+    messages: [
+      {
+        id: 1,
+        job_id: 'job',
+        role: 'user',
+        content: 'Create PR',
+        username: 'alice',
+        ai_provider: 'openai',
+        ai_model: 'gpt',
+        status: 'completed',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 2,
+        job_id: 'job',
+        role: 'assistant',
+        content: '',
+        username: 'alice',
+        ai_provider: 'openai',
+        ai_model: 'gpt',
+        status: 'pending',
+        created_at: '2026-01-01T00:00:01Z',
+      },
+    ],
+    total: 2,
+  })
+
+  render(
+    <ChatUI
+      variant="drawer"
+      apiBasePath="/api/chat/job"
+      sseTopic="chat:job"
+      header={null}
+      defaultProvider="openai"
+      defaultModel="gpt"
+      prWorkContext={{ target, targetRepo, jobId: 'job' }}
+    />,
+  )
+
+  const banner = await screen.findByTestId('chat-pr-working-banner')
+  expect(banner).toHaveTextContent(expectedBanner)
+  if (targetRepo) expect(banner).toHaveTextContent('tests-repo')
+  expect(screen.getAllByText(new RegExp(expectedBusy))).toHaveLength(2)
+  expect(screen.queryByTestId('chat-pr-review-banner')).not.toBeInTheDocument()
+})
+
+it('shows clickable Review Changes banner and Open Diff link in _blank when a PR proposal lands (including auto context)', async () => {
+  setup({
+    active_session: { ai_provider: 'openai', ai_model: 'gpt', credential_source: 'user' },
+    messages: [
+      {
+        id: 20,
+        job_id: 'job',
+        role: 'system',
+        content: PR_CONSENT_WITH_DIFF,
+        username: 'alice',
+        ai_provider: '',
+        ai_model: '',
+        status: 'completed',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ],
+    total: 1,
+  })
+
+  render(
+    <ChatUI
+      variant="drawer"
+      apiBasePath="/api/chat/job"
+      sseTopic="chat:job"
+      header={null}
+      defaultProvider="openai"
+      defaultModel="gpt"
+      prWorkContext={{ target: 'auto', targetRepo: '', jobId: 'job' }}
+    />,
+  )
+
+  const reviewBanner = await screen.findByTestId('chat-pr-review-banner')
+  expect(reviewBanner).toHaveAttribute('href', '/results/job/pr-diff/draft-pr-88')
+  expect(reviewBanner).toHaveAttribute('target', '_blank')
+  expect(reviewBanner).toHaveAttribute('rel', 'noopener noreferrer')
+  expect(reviewBanner).toHaveTextContent(/PR \/ MR changes ready — Review diff & comment \(1 file, \+2 -1\)/)
+  expect(screen.queryByTestId('chat-pr-working-banner')).not.toBeInTheDocument()
+
+  const openDiffLink = screen.getByTestId('chat-open-diff-draft-pr-88')
+  expect(openDiffLink).toHaveAttribute('href', '/results/job/pr-diff/draft-pr-88')
+  expect(openDiffLink).toHaveAttribute('target', '_blank')
+  expect(openDiffLink).toHaveAttribute('rel', 'noopener noreferrer')
+})

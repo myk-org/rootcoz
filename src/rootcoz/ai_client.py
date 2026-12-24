@@ -2105,7 +2105,7 @@ def format_chat_ai_user_error(
             return f"{label} authentication failed. Contact an administrator."
         return (
             f"{label} authentication failed. Check provider credentials in "
-            "Server Settings → Analysis."
+            "Server Settings → AI & Workflows → Server providers."
         )
     return "AI call failed. Please try again."
 

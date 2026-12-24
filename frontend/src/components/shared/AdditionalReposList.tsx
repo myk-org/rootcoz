@@ -1,4 +1,6 @@
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { FieldLabel } from '@/components/shared/FieldLabel'
 import { Plus, Trash2 } from 'lucide-react'
 
 export type RepoWithId = { id: string; name: string; url: string; ref: string }
@@ -68,5 +70,34 @@ export function AdditionalReposList({ repos, setRepos }: AdditionalReposListProp
         Add Repository
       </button>
     </>
+  )
+}
+
+interface FixTargetReposFieldProps {
+  repos: RepoWithId[]
+  setRepos: React.Dispatch<React.SetStateAction<RepoWithId[]>>
+  includeAnalysisRepos: boolean
+  setIncludeAnalysisRepos: (checked: boolean) => void
+}
+
+export function FixTargetReposField({
+  repos,
+  setRepos,
+  includeAnalysisRepos,
+  setIncludeAnalysisRepos,
+}: FixTargetReposFieldProps) {
+  return (
+    <div className="space-y-2" data-testid="fix-target-repos-section">
+      <FieldLabel>Fix Target Repos</FieldLabel>
+      <label className="flex items-center gap-2 pt-1 text-xs text-text-secondary cursor-pointer">
+        <Checkbox
+          checked={includeAnalysisRepos}
+          onCheckedChange={(checked) => setIncludeAnalysisRepos(checked === true)}
+          aria-label="Include analysis repos as fix target repos"
+        />
+        <span>Include analysis repos as fix target repos</span>
+      </label>
+      <AdditionalReposList repos={repos} setRepos={setRepos} />
+    </div>
   )
 }

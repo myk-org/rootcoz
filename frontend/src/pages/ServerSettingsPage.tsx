@@ -125,6 +125,7 @@ const LEGACY_TAB_ALIASES: Record<string, { tab: string; section: string }> = {
   Jenkins: { tab: 'CI Sources', section: 'jenkins' },
   Prow: { tab: 'CI Sources', section: 'prow' },
   'GitHub issues': { tab: 'Git providers', section: 'git_github' },
+  Analysis: { tab: 'AI & Workflows', section: 'analysis' },
 }
 
 // Jira auth methods (exactly one is selected in Server Settings; none = Jira disabled)
@@ -398,7 +399,28 @@ const initialState: PageState = {
 // ---------------------------------------------------------------------------
 
 function parseAdditionalReposString(raw: string): RepoWithId[] {
-  if (!raw || !raw.trim()) return []
+  const trimmedRaw = raw?.trim()
+  if (!trimmedRaw) return []
+  if (trimmedRaw.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmedRaw)
+      if (Array.isArray(parsed)) {
+        const repos: RepoWithId[] = []
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Record<string, unknown>
+          const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+          const url = typeof rec.url === 'string' ? rec.url.trim() : ''
+          if (!name || !url) continue
+          const ref = typeof rec.ref === 'string' ? rec.ref.trim() : typeof rec.ref === 'number' ? String(rec.ref) : ''
+          repos.push({ id: crypto.randomUUID(), name, url, ref })
+        }
+        return repos
+      }
+    } catch {
+      // Fall back to comma-separated name:url[:ref] parser below.
+    }
+  }
   const result: RepoWithId[] = []
   for (const entry of raw.split(',')) {
     const trimmed = entry.trim()
@@ -443,6 +465,12 @@ function serializeAdditionalRepos(repos: RepoWithId[]): string {
       return entry
     })
     .join(',')
+}
+
+type RepoListSettingKey = 'analysis_repos' | 'fix_target_repos'
+
+function isRepoListSettingKey(key: string): key is RepoListSettingKey {
+  return key === 'analysis_repos' || key === 'fix_target_repos'
 }
 
 // Empty value means ALL server providers are active (backward compatible).
@@ -1039,20 +1067,26 @@ export function ServerSettingsPage() {
   }, [])
   const canUseServerModels = isAdmin || canUseServerProviders
 
-  // Additional repos & tag facets structured editors — same draft contract as peers.
-  const [reposDraft, setReposDraft] = useState<RepoWithId[] | null>(null)
+  // Analysis / fix target repos & tag facets structured editors — same draft contract as peers.
+  const [repoDrafts, setRepoDrafts] = useState<Partial<Record<RepoListSettingKey, RepoWithId[] | null>>>({})
   const [tagFacetsDraft, setTagFacetsDraft] = useState<TagFacet[] | null>(null)
 
   const settingValue = (key: string) => state.settings.find(s => s.key === key)?.value ?? ''
   const savedPeerRows = parsePeerConfigString(settingValue('peer_ai_configs'))
-  const savedRepoRows = parseAdditionalReposString(settingValue('additional_repos'))
+  const savedRepoRowsByKey = useMemo<Record<RepoListSettingKey, RepoWithId[]>>(
+    () => ({
+      analysis_repos: parseAdditionalReposString(settingValue('analysis_repos')),
+      fix_target_repos: parseAdditionalReposString(settingValue('fix_target_repos')),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state.settings],
+  )
   const savedTagFacets = useMemo(
     () => parseTagFacetsJson(settingValue('tag_facets')),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [state.settings],
   )
   const peers = peerDraft ?? savedPeerRows
-  const repos = reposDraft ?? savedRepoRows
   const tagFacets = tagFacetsDraft ?? savedTagFacets
   // Save/Cancel exist exactly while a draft can be saved: any change to the
   // rows. Comparing the serialised rows keeps a revert-to-stored draft clean;
@@ -1062,16 +1096,12 @@ export function ServerSettingsPage() {
     peerDraft.length !== savedPeerRows.length ||
     serializePeerConfigs(peerDraft) !== serializePeerConfigs(savedPeerRows)
   )
-  const reposDirty = reposDraft !== null && (
-    reposDraft.length !== savedRepoRows.length ||
-    serializeAdditionalRepos(reposDraft) !== serializeAdditionalRepos(savedRepoRows)
-  )
   const tagFacetsDirty = tagFacetsDraft !== null && (
     tagFacetsDraft.length !== savedTagFacets.length ||
     serializeTagFacets(tagFacetsDraft) !== serializeTagFacets(savedTagFacets)
   )
-  const setRepos = (action: React.SetStateAction<RepoWithId[]>) =>
-    setReposDraft(prev => (typeof action === 'function' ? action(prev ?? savedRepoRows) : action))
+  const clearRepoDraft = (key: RepoListSettingKey) =>
+    setRepoDrafts(prev => ({ ...prev, [key]: null }))
   const setPeers = (action: React.SetStateAction<PeerConfigWithId[]>) =>
     setPeerDraft(prev => (typeof action === 'function' ? action(prev ?? savedPeerRows) : action))
   // Save, Cancel, reset and import all mean "show the stored value again".
@@ -1376,7 +1406,7 @@ export function ServerSettingsPage() {
       // the refetch returned — never the pre-reset selection (#346).
       if (key === 'active_server_providers') setServerProvidersDraft(null)
       if (key === 'peer_ai_configs') clearPeerDraft()
-      if (key === 'additional_repos') setReposDraft(null)
+      if (isRepoListSettingKey(key)) clearRepoDraft(key)
       if (key.startsWith('db_backup_')) setBackupRefreshToken(n => n + 1)
       if (key === 'tag_facets') setTagFacetsDraft(null)
       if (key === 'enable_support_chat') {
@@ -1536,7 +1566,14 @@ export function ServerSettingsPage() {
       // refetch lands. Editors on untouched keys keep their drafts.
       dispatch({ type: 'CANCEL_EDIT', keys: importedKeys })
       if (importedKeys.includes('peer_ai_configs')) clearPeerDraft()
-      if (importedKeys.includes('additional_repos')) setReposDraft(null)
+      const importedRepoKeys = importedKeys.filter(isRepoListSettingKey)
+      if (importedRepoKeys.length > 0) {
+        setRepoDrafts(prev => {
+          const next = { ...prev }
+          for (const k of importedRepoKeys) next[k] = null
+          return next
+        })
+      }
       if (importedKeys.includes('tag_facets')) setTagFacetsDraft(null)
       // Revealed values are pre-import plaintext — clear them so the fresh
       // (masked) values show and editors never pre-fill a stale secret.
@@ -1560,11 +1597,11 @@ export function ServerSettingsPage() {
     if (!error) clearPeerDraft()
   }
 
-  // ---- Additional repos structured editor ----
-  async function handleSaveRepos() {
-    const reposStr = serializeAdditionalRepos(repos)
-    const error = await saveSettingValue('additional_repos', reposStr)
-    if (!error) setReposDraft(null)
+  // ---- Analysis / fix target repos structured editors ----
+  async function handleSaveRepos(key: RepoListSettingKey, rows: RepoWithId[]) {
+    const reposStr = serializeAdditionalRepos(rows)
+    const error = await saveSettingValue(key, reposStr)
+    if (!error) clearRepoDraft(key)
   }
 
   // ---- Tag facets structured editor (#658) ----
@@ -2280,25 +2317,38 @@ export function ServerSettingsPage() {
         )
       }
 
-      // ---- ADDITIONAL_REPOS: structured editor ----
-      if (setting.key === 'additional_repos') {
+      // ---- ANALYSIS_REPOS / FIX_TARGET_REPOS: structured editors ----
+      if (isRepoListSettingKey(setting.key)) {
+        const repoKey = setting.key
+        const savedRows = savedRepoRowsByKey[repoKey]
+        const draft = repoDrafts[repoKey] ?? null
+        const currentRows = draft ?? savedRows
+        const dirty = draft !== null && (
+          draft.length !== savedRows.length ||
+          serializeAdditionalRepos(draft) !== serializeAdditionalRepos(savedRows)
+        )
+        const setCurrentRows: React.Dispatch<React.SetStateAction<RepoWithId[]>> = (action) =>
+          setRepoDrafts(prev => {
+            const base = prev[repoKey] ?? savedRows
+            return { ...prev, [repoKey]: typeof action === 'function' ? action(base) : action }
+          })
         return (
-          <div key={setting.key} className="py-3 space-y-2">
+          <div key={repoKey} className="py-3 space-y-2">
             <SettingRowHeader setting={setting} saveToDbNode={saveToDbNode(setting)} />
             {/* Always inline, same empty/dirty contract as the peers above. */}
-            <AdditionalReposList repos={repos} setRepos={setRepos} />
-            {(reposDirty || setting.source === 'db') && (
+            <AdditionalReposList repos={currentRows} setRepos={setCurrentRows} />
+            {(dirty || setting.source === 'db') && (
               <div className="flex items-center gap-2 pt-1">
-                {reposDirty && (
+                {dirty && (
                   <>
-                    <Button size="sm" onClick={handleSaveRepos} disabled={state.saving} className="h-7 text-xs">
+                    <Button size="sm" onClick={() => handleSaveRepos(repoKey, currentRows)} disabled={state.saving} className="h-7 text-xs">
                       {state.saving ? <><Loader2 className="mr-1 h-3 w-3 animate-spin" />Saving</> : 'Save'}
                     </Button>
-                    <Button size="sm" variant="outline" onClick={() => setReposDraft(null)} className="h-7 text-xs">Cancel</Button>
+                    <Button size="sm" variant="outline" onClick={() => clearRepoDraft(repoKey)} className="h-7 text-xs">Cancel</Button>
                   </>
                 )}
                 {setting.source === 'db' && (
-                  <Button size="sm" variant="ghost" onClick={() => handleReset(setting.key)} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
+                  <Button size="sm" variant="ghost" onClick={() => handleReset(repoKey)} className="h-7 text-xs text-text-tertiary hover:text-signal-red">
                     <RotateCcw className="mr-1 h-3 w-3" /> Reset
                   </Button>
                 )}
@@ -2309,12 +2359,12 @@ export function ServerSettingsPage() {
             )}
             {setting.source === 'db' && (
               <HistoryToggle
-                settingKey={setting.key}
+                settingKey={repoKey}
                 sensitive={setting.sensitive}
                 historyKey={state.historyKey}
                 history={state.history}
                 historyLoading={state.historyLoading}
-                onShowHistory={() => handleShowHistory(setting.key)}
+                onShowHistory={() => handleShowHistory(repoKey)}
               />
             )}
           </div>
@@ -2684,6 +2734,7 @@ export function ServerSettingsPage() {
                         {remainingRows.map(renderSettingRowInRow)}
                       </div>
                     )}
+                    {id === 'server_providers' && <ServerProvidersCard />}
                   </>
                 )}
               </div>
@@ -2755,7 +2806,6 @@ export function ServerSettingsPage() {
                   {rowSettings.map(renderSettingRowInRow)}
                 </div>
               )}
-            {category === 'Analysis' && <ServerProvidersCard />}
             {showsTranscriptsUsage(category, rowSettings)
               && (
                 <SidecarTranscriptsUsage

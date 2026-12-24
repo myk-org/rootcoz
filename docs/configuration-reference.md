@@ -73,7 +73,9 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    An empty `JENKINS_URL` means Jenkins is not configured, and each request can still carry its own credentials. For the service account, API token, least-privilege permissions, and build artifact handling, see [Configure Jenkins and build artifacts](configure-jenkins.html).
 
-4. **AI category.**
+4. **AI & Workflows category** (UI: one `AI & Workflows` tab with three collapsible sections, in order: `Analysis`, `Server providers`, and `LLM-Assisted Fix`).
+
+   **Analysis** section:
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -82,7 +84,6 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `AI_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
    | `ENABLE_FREE_MODELS` | `false` | boolean | no | no | **no** |
    | `FREE_MODELS_MAX_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
-   | `AMBIENT_AUTH_PROVIDERS` | `google-vertex-claude` | comma-separated provider IDs | no | no | yes |
    | `AI_CALL_TIMEOUT` | `10` | integer > 0 (minutes) | no | no | yes |
    | `MAX_CONCURRENT_AI_CALLS` | `3` | integer > 0 | no | no | yes |
    | `PEER_AI_CONFIGS` | empty | string | no | no | yes |
@@ -92,6 +93,31 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    `AI_PROVIDER` accepts any exact provider ID that pi-sidecar reports, provided the `provider/model` pair appears in its catalogue. `claude` and `gemini` are convenience aliases that resolve through the mapping described above; they are not the only accepted values. The chart's `ai.provider` accepts the same freedom — any provider ID string, including a custom provider registered through the sidecar agent dir (the chart's install-time credential checks only apply to the two built-in aliases). Values are lowercased on load. To see what your sidecar actually exposes, read the provider list from `GET /api/ai-models` (each model also carries `reasoning: true|false`). `AI_THINKING_LEVEL` sets the default reasoning effort (`off` by default; non-reasoning models clamp safely to `off` in the sidecar). `FREE_MODELS_MAX_THINKING_LEVEL` caps the thinking level for users accessing admin-declared free pairs without a full `can_use_server_providers` grant (`off` by default to prevent unbounded server reasoning token spend). `PEER_AI_CONFIGS` uses `provider:model[:thinking=<level>]`, comma-separated; model names may contain colons (for example `openrouter:deepseek/deepseek-r1:free:thinking=high`) and commas inside square brackets (for example `openai:gpt-5.4[context=272k,reasoning=medium]:thinking=medium`). Omit `:thinking=<level>` on a peer to inherit the primary `ai_thinking_level`.
 
    > **Note:** An unsupported `AI_PROVIDER` value fails at submit time, immediately, even when the model is not yet resolved. Blank provider strings mean "not configured" and defer the error to a clearer message later.
+
+   The `Analysis` section also renders `ENABLE_AUTO_REVIEW`, `MAX_CONCURRENT_ANALYSES`, `TAG_FACETS`, and `GET_JOB_ARTIFACTS` — documented under the **Server** category below (`GET_JOB_ARTIFACTS` under **CI Sources**, the one setting both sources read).
+
+   **Server providers** section:
+
+   | Variable | Default | Type | Secret | Restart | After login |
+   | --- | --- | --- | --- | --- | --- |
+   | `AMBIENT_AUTH_PROVIDERS` | `google-vertex-claude` | comma-separated provider IDs | no | no | yes |
+   | `ACTIVE_SERVER_PROVIDERS` | empty | comma-separated provider IDs | no | no | yes |
+
+   `ACTIVE_SERVER_PROVIDERS` (default empty — every provider is active) restricts which providers offer their models on the server's own credentials: uncheck a provider to stop offering its models on server credentials (users who add their own API key can still use them); an ambient-auth provider has no user-key fallback, so unchecking one hides it from users entirely. Below the settings rows, the section carries the *Server AI providers* credentials card — per-provider key storage and verification plus the Active server providers picker described in [Managing Users and Server Settings](manage-users-and-server-settings.html).
+
+   **LLM-Assisted Fix** section:
+
+   | Variable | Default | Type | Secret | Restart | After login |
+   | --- | --- | --- | --- | --- | --- |
+   | `ENABLE_LLM_ASSISTED_FIX` | `false` | boolean | no | no | yes |
+   | `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` | `false` | boolean | no | no | yes |
+   | `FIX_TARGET_REPOS` | empty | string | no | no | yes |
+
+   `ENABLE_LLM_ASSISTED_FIX` (`enable_llm_assisted_fix`) is the single LLM-Assisted Fix toggle — PR/MR creation from reports and chat for repositories in `fix_target_repos`. It has no auto-enable rule — it defaults to `false`, so an administrator has to turn it on explicitly. When `true`, a report's failure cards offer an `LLM-Assisted Fix` action (opening the shared job chat drawer) and chat sessions can open pull requests through their `propose_pr` / `create_pr` tools; `GET /api/capabilities` reports `llm_assisted_fix_enabled: true`. GitLab merge requests additionally require `GITLAB_URL` configured — without one, MR creation stays off (a GitHub-hosted tests repository can open MRs on a GitLab project configured in `fix_target_repos` once `GITLAB_URL` is set). When `false` the PR/MR creation endpoints answer `403` telling you an administrator has to enable it in Server Settings → AI & Workflows → LLM-Assisted Fix, and chat does not advertise the PR tools at all. The toggle gates creation, never the credential: a PR/MR is always opened with the token saved in the caller's Profile Settings — a GitHub fine-grained personal access token with `Contents: Read & Write` and `Pull requests: Read & Write` (covering the target repository and the caller's fork when one is used), a classic GitHub token with the `repo` scope, or a GitLab personal access token with the `api` scope honouring `GITLAB_SSL_VERIFY` like every other GitLab call — never the server's `GITHUB_TOKEN`/`GITLAB_TOKEN`, and a saved token equal to the deployment's own is refused outright. While chat can inspect all workspace repositories (`tests_repo_url`, `analysis_repos`, and `fix_target_repos`), PR/MR creation is **strictly restricted** to the effective `fix_target_repos` set (`fix_target_repos` set per request, in `.rootcoz/settings.json`, or via `FIX_TARGET_REPOS`, plus the run's `tests_repo_url` always and `analysis_repos` when `fix_target_include_analysis_repos` / `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` is enabled; a repository may appear in both lists) — enforced on `POST /api/chat-pr/propose` and `POST /api/chat-pr` for all callers including admins (`403`, audited as `denied` with `reason: "repo_not_in_fix_target_repos"`). In chat, the AI follows the built-in base PR workflow prompt (`base-pr-prompt.md`, copied from `src/rootcoz/agents/pr-workflow.md`), overridden by any per-request `pr_prompt` (`pr-prompt.md`) and repo-specific `.rootcoz/ROOTCOZ_PR_PROMPT.md` files. See [Creating Follow-Up Issues and Pushing Results](create-follow-up-issues-and-push-results.html).
+
+   `FIX_TARGET_REPOS` (`fix_target_repos`) configures repositories allowed as PR/MR targets, cloned **only for chat and `LLM-Assisted Fix` — never cloned during analysis**. It uses the same comma-separated `name:url[:ref][@token]` or JSON list of `{name, url, ref}` format; a repository may appear in both `analysis_repos` and `fix_target_repos`. Both `POST /api/chat-pr/propose` and `POST /api/chat-pr` strictly reject (`403`, audited as `denied` with `reason: "repo_not_in_fix_target_repos"`) any repository outside the effective `fix_target_repos` set for **all callers including admins** (re-checked at create time as well).
+
+   `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` (`fix_target_include_analysis_repos`, default `false`) additionally includes `analysis_repos` in the allowed `fix_target_repos` set for PR/MR creation when enabled (`tests_repo_url` is always included; deduplicated by canonical URL, preserving `fix_target_repos` entry metadata first).
 
 5. **Jira category.**
 
@@ -161,6 +187,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    The toggle also governs the read-only GitHub duplicate search that runs during analysis, and there it means only *creation*: an explicit `false` disables the duplicate search too, but leaving it unset keeps that search available on a deployment that cannot file issues (no `TESTS_REPO_URL`) as long as `GITHUB_TOKEN` is set and the run has a GitHub repository in scope. The search uses the deployment token only — never a user's.
 
+   PR/MR creation is no longer configured here: the single `ENABLE_LLM_ASSISTED_FIX` toggle lives under **AI & Workflows → LLM-Assisted Fix** together with `FIX_TARGET_REPOS` and `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` (see category 4).
+
    GitLab section:
 
    | Variable | Default | Type | Secret | Restart | After login |
@@ -175,6 +203,8 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    Per-user GitLab tokens saved in Profile Settings are a separate credential: they are validated and tested against the server's `GITLAB_URL` and `GITLAB_SSL_VERIFY`, but never fall back to the server's `GITLAB_TOKEN` — a caller without a saved token of their own gets a no-credential result, never a probe with the deployment token.
 
    `ENABLE_GITLAB_ISSUES` is the explicit GitLab issue-creation toggle. When unset, GitLab issue creation auto-enables as soon as `GITLAB_URL` is configured: the smart `GitLab Issue` button on a report's failure cards (it appears when the job's test or additional repositories are hosted on the configured GitLab instance), `POST /results/{job_id}/preview-gitlab-issue`, and `POST /results/{job_id}/create-gitlab-issue` all become available, and `GET /api/capabilities` reports `gitlab_issues_enabled: true`. An explicit `false` disables issue creation only: the endpoints answer `403`, the button is greyed out with `GitLab issues are disabled on this server`, and the rest of the GitLab integration (token validation, `Test connection`) keeps working. An explicit `true` without `GITLAB_URL` logs a warning and the integration stays off. The toggle gates creation, never the credential: issue creation always uses the `gitlab_token` saved in the caller's Profile Settings and never falls back to the server's `GITLAB_TOKEN`.
+
+   MR creation is likewise governed by `ENABLE_LLM_ASSISTED_FIX` under **AI & Workflows → LLM-Assisted Fix** — GitLab targets additionally require `GITLAB_URL` configured (see category 4).
 
    **Upgrade note (tab rename):** the tab was previously named `GitHub issues`; the GitHub rows above are unchanged, and a saved `GitHub issues` tab selection opens the `Git providers` tab with the `GitHub` section expanded.
 
@@ -316,20 +346,29 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Both are validated on load rather than transformed. `PROW_URL` must start with `https://`, must contain a hostname, and must not embed credentials (`prow_validation.normalize_prow_url`) — surrounding whitespace is trimmed, but a trailing slash is left in place, so `https://prow.example.com/` and `https://prow.example.com` are both accepted and stay as written. `GCS_BUCKET` must match `[a-z0-9][a-z0-9._-]*` after trimming (`normalize_gcs_bucket`), so a `gs://` prefix is **rejected** rather than stripped; pass the bare bucket name. Both are also request-tunable, so a per-build submission can override the server default.
 
-12. **Server category.**
+12. **Repos & workspace and Server categories.**
+
+    **Repos & workspace** tab:
+
+    | Variable | Default | Type | Secret | Restart | After login |
+    | --- | --- | --- | --- | --- | --- |
+    | `TESTS_REPO_URL` | unset | string | no | no | yes |
+    | `TESTS_REPO_TOKEN` | unset | string | yes | no | yes |
+    | `ANALYSIS_REPOS` | empty | string | no | no | yes |
+    | `MAX_CONCURRENT_REPO_CLONES` | `10` | integer > 0 | no | no | yes |
+    | `ANALYSIS_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
+    | `CHAT_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
+    | `REPO_CLONE_TIMEOUT_SECONDS` | `900` | integer > 0 | no | no | yes |
+    | `MAX_WORKSPACE_GRAPH_MB` | `1024` | integer 16–1048576 | no | no | yes |
+    | `GRAFT_BUILD_TIMEOUT_SECONDS` | `120` | integer 30–1800 | no | no | yes |
+    | `MAX_CONCURRENT_GRAFT_BUILDS` | `4` | integer 1–16 | no | no | yes |
+
+    **Server** category:
 
     | Variable | Default | Type | Secret | Restart | After login |
     | --- | --- | --- | --- | --- | --- |
     | `PUBLIC_BASE_URL` | unset | string | no | no | yes |
-    | `ADDITIONAL_REPOS` | empty | string | no | no | yes |
-    | `MAX_CONCURRENT_REPO_CLONES` | `10` | integer > 0 | no | no | yes |
     | `MAX_CONCURRENT_ANALYSES` | `10` | integer > 0 | no | no | yes |
-    | `ANALYSIS_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
-    | `CHAT_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
-    | `REPO_CLONE_TIMEOUT_SECONDS` | `900` | integer > 0 | no | no | yes |
-   | `MAX_WORKSPACE_GRAPH_MB` | `1024` | integer 16–1048576 | no | no | yes |
-   | `GRAFT_BUILD_TIMEOUT_SECONDS` | `120` | integer 30–1800 | no | no | yes |
-   | `MAX_CONCURRENT_GRAFT_BUILDS` | `4` | integer 1–16 | no | no | yes |
     | `WAIT_FOR_COMPLETION` | `true` | boolean | no | no | yes |
     | `POLL_INTERVAL_MINUTES` | `2` | integer > 0 | no | no | yes |
     | `MAX_WAIT_MINUTES` | `0` | integer ≥ 0 | no | no | yes |
@@ -354,7 +393,11 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    **Chat sessions have a second, independent reason a graph can be skipped: a time limit.** Indexing a chat workspace is bounded (about three minutes), and repositories the clock did not reach get the same backoff marker — so raising `MAX_WORKSPACE_GRAPH_MB` cannot prevent it. The chat still starts: the model keeps `read`, `ls`, `find` and `grep` and simply has no code-graph tools for those repositories. This applies to chat only; an analysis workspace is indexed with no deadline.
 
-    `ADDITIONAL_REPOS` uses `name:url,name:url`, with an optional `:ref` and `@token` suffix per entry; names must be unique. `MAX_WAIT_MINUTES=0` means wait indefinitely. `PUBLIC_BASE_URL` is the only origin RootCoz builds absolute links from; request `Host` and `X-Forwarded-*` headers are never trusted, which blocks host-header injection in result and tracker links. `PUBLIC_BASE_URL` must use `http://` or `https://` with a hostname and no userinfo, query string, or fragment, and any configured deployment path prefix is preserved. Setting `PUBLIC_BASE_URL` is required whenever attaching files to any GitHub, Jira, direct-chat, or feedback issue because RootCoz publishes absolute `/api/issue-attachments/{attachment_id}` links in the issue body, including pre-published fallback links on Jira. Without `PUBLIC_BASE_URL`, file-bearing creates fail with `400` before any tracker write and `GET /api/capabilities` reports `reason: "public_base_url_required"`, while text-only issue creation remains available. Hosted attachment links require RootCoz authentication with no anonymous exception or signed bearer URL: run-scoped attachments allow `viewer` and above while the job exists and expire when the job is deleted or pruned by retention, whereas run-less feedback and unbound chat attachments allow only the active immutable uploader account or an `admin` and expire when that account is deleted. Native copies uploaded to Jira follow Jira's own permissions and retention.
+    `ANALYSIS_REPOS` (`analysis_repos`, deprecated alias `ADDITIONAL_REPOS` / `additional_repos`) configures extra repositories cloned beside the test repository during analysis and chat so the AI can read the code under test. It accepts comma-separated `name:url` entries (with optional `:ref` and `@token` suffixes per entry) or a JSON list of `{name, url, ref}` objects; repository names must be unique. When `ANALYSIS_REPOS` is unset, `ADDITIONAL_REPOS` is still read as a deprecated fallback (canonical `ANALYSIS_REPOS` always wins).
+
+    `FIX_TARGET_REPOS` and `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` are not part of this tab — they live under **AI & Workflows → LLM-Assisted Fix** (see category 4).
+
+    `MAX_WAIT_MINUTES=0` means wait indefinitely. `PUBLIC_BASE_URL` is the only origin RootCoz builds absolute links from; request `Host` and `X-Forwarded-*` headers are never trusted, which blocks host-header injection in result and tracker links. `PUBLIC_BASE_URL` must use `http://` or `https://` with a hostname and no userinfo, query string, or fragment, and any configured deployment path prefix is preserved. Setting `PUBLIC_BASE_URL` is required whenever attaching files to any GitHub, Jira, direct-chat, or feedback issue because RootCoz publishes absolute `/api/issue-attachments/{attachment_id}` links in the issue body, including pre-published fallback links on Jira. Without `PUBLIC_BASE_URL`, file-bearing creates fail with `400` before any tracker write and `GET /api/capabilities` reports `reason: "public_base_url_required"`, while text-only issue creation remains available. Hosted attachment links require RootCoz authentication with no anonymous exception or signed bearer URL: run-scoped attachments allow `viewer` and above while the job exists and expire when the job is deleted or pruned by retention, whereas run-less feedback and unbound chat attachments allow only the active immutable uploader account or an `admin` and expire when that account is deleted. Native copies uploaded to Jira follow Jira's own permissions and retention.
 
     `MAX_CONCURRENT_REPO_CLONES` is the clone width for **both** paths — analysis and chat clone through the same fan-out and compete for the same process-wide slots. It is the only clone limit: `max_concurrent_ai_calls` describes LLM call width and has no bearing on cloning, so raising the clone ceiling raises the observed concurrency (and lowering it lowers it) with no other setting to cap it. Extra clone slots are consumed by the prompt's resource section, `copy_rootcoz_pi_resources` and graph indexing before the first AI call, not wasted.
 
@@ -488,19 +531,22 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `JENKINS_SSL_VERIFY` | `jenkins_ssl_verify` | CI Sources | runtime |
 | `JENKINS_TIMEOUT` | `jenkins_timeout` | CI Sources | runtime |
 | `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `jenkins_artifacts_max_size_mb` | CI Sources | runtime |
-| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | Analysis | runtime |
-| `AI_PROVIDER` | `ai_provider` | AI | runtime |
-| `AI_MODEL` | `ai_model` | AI | runtime |
-| `AI_THINKING_LEVEL` | `ai_thinking_level` | AI | runtime |
-| `AI_CALL_TIMEOUT` | `ai_call_timeout` | AI | runtime |
-| `MAX_CONCURRENT_AI_CALLS` | `max_concurrent_ai_calls` | AI | runtime |
-| `PEER_AI_CONFIGS` | `peer_ai_configs` | AI | runtime |
-| `PEER_ANALYSIS_MAX_ROUNDS` | `peer_analysis_max_rounds` | AI | runtime |
-| `RECORD_TRANSCRIPTS` | `record_transcripts` | AI | runtime (sidecar live toggle) |
-| `ENABLE_FREE_MODELS` | `enable_free_models` | AI | runtime |
-| `FREE_MODELS_MAX_THINKING_LEVEL` | `free_models_max_thinking_level` | AI | runtime |
-| `AMBIENT_AUTH_PROVIDERS` | `ambient_auth_providers` | AI | runtime |
-| `ACTIVE_SERVER_PROVIDERS` | `active_server_providers` | AI | runtime |
+| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | AI & Workflows | runtime |
+| `AI_PROVIDER` | `ai_provider` | AI & Workflows | runtime |
+| `AI_MODEL` | `ai_model` | AI & Workflows | runtime |
+| `AI_THINKING_LEVEL` | `ai_thinking_level` | AI & Workflows | runtime |
+| `AI_CALL_TIMEOUT` | `ai_call_timeout` | AI & Workflows | runtime |
+| `MAX_CONCURRENT_AI_CALLS` | `max_concurrent_ai_calls` | AI & Workflows | runtime |
+| `PEER_AI_CONFIGS` | `peer_ai_configs` | AI & Workflows | runtime |
+| `PEER_ANALYSIS_MAX_ROUNDS` | `peer_analysis_max_rounds` | AI & Workflows | runtime |
+| `RECORD_TRANSCRIPTS` | `record_transcripts` | AI & Workflows | runtime (sidecar live toggle) |
+| `ENABLE_FREE_MODELS` | `enable_free_models` | AI & Workflows | runtime |
+| `FREE_MODELS_MAX_THINKING_LEVEL` | `free_models_max_thinking_level` | AI & Workflows | runtime |
+| `AMBIENT_AUTH_PROVIDERS` | `ambient_auth_providers` | AI & Workflows | runtime |
+| `ACTIVE_SERVER_PROVIDERS` | `active_server_providers` | AI & Workflows | runtime |
+| `ENABLE_LLM_ASSISTED_FIX` | `enable_llm_assisted_fix` | AI & Workflows | runtime |
+| `FIX_TARGET_REPOS` | `fix_target_repos` | AI & Workflows | runtime |
+| `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` | `fix_target_include_analysis_repos` | AI & Workflows | runtime |
 | `JIRA_EMAIL` | `jira_email` | Jira | runtime (sensitive) |
 | `JIRA_API_TOKEN` | `jira_api_token` | Jira | runtime (sensitive) |
 | `JIRA_CLOUD_URL` | `jira_cloud_url` | Jira | runtime |
@@ -598,12 +644,12 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `PROW_ARTIFACT_MAX_FILE_SIZE_MB` | `prow_artifact_max_file_size_mb` | CI Sources | runtime |
 | `PROW_ARTIFACTS_MAX_OBJECTS` | `prow_artifacts_max_objects` | CI Sources | runtime |
 | `PUBLIC_BASE_URL` | `public_base_url` | Server | runtime |
-| `ADDITIONAL_REPOS` | `additional_repos` | Server | runtime |
-| `MAX_CONCURRENT_REPO_CLONES` | `max_concurrent_repo_clones` | Server | runtime |
-| `MAX_CONCURRENT_ANALYSES` | `max_concurrent_analyses` | Server | runtime |
+| `ANALYSIS_REPOS` (deprecated alias: `ADDITIONAL_REPOS`) | `analysis_repos` (alias: `additional_repos`) | Repos & workspace | runtime |
+| `MAX_CONCURRENT_REPO_CLONES` | `max_concurrent_repo_clones` | Repos & workspace | runtime |
+| `MAX_CONCURRENT_ANALYSES` | `max_concurrent_analyses` | AI & Workflows | runtime |
 | `ANALYSIS_CLONE_DEPTH` | `analysis_clone_depth` | Repos & workspace | runtime |
-| `CHAT_CLONE_DEPTH` | `chat_clone_depth` | Server | runtime |
-| `REPO_CLONE_TIMEOUT_SECONDS` | `repo_clone_timeout_seconds` | Server | runtime |
+| `CHAT_CLONE_DEPTH` | `chat_clone_depth` | Repos & workspace | runtime |
+| `REPO_CLONE_TIMEOUT_SECONDS` | `repo_clone_timeout_seconds` | Repos & workspace | runtime |
 | `MAX_WORKSPACE_GRAPH_MB` | `max_workspace_graph_mb` | Repos & workspace | runtime |
 | `GRAFT_BUILD_TIMEOUT_SECONDS` | `graft_build_timeout_seconds` | Repos & workspace | runtime |
 | `MAX_CONCURRENT_GRAFT_BUILDS` | `max_concurrent_graft_builds` | Repos & workspace | runtime |
@@ -611,12 +657,12 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `POLL_INTERVAL_MINUTES` | `poll_interval_minutes` | CI Sources | runtime |
 | `MAX_WAIT_MINUTES` | `max_wait_minutes` | CI Sources | runtime |
 | `METADATA_RULES_FILE` | `metadata_rules_file` | Dashboard | restart |
-| `TAG_FACETS` | `tag_facets` | Analysis | live |
+| `TAG_FACETS` | `tag_facets` | AI & Workflows | live |
 | `LOG_LEVEL` | `log_level` | Server | restart |
 | `LOG_MAX_BYTES` | `log_max_bytes` | Server | runtime |
 | `LOG_BACKUP_COUNT` | `log_backup_count` | Server | runtime |
 | `LOG_MIN_FREE_BYTES` | `log_min_free_bytes` | Server | runtime |
-| `ENABLE_AUTO_REVIEW` | `enable_auto_review` | Server | runtime |
+| `ENABLE_AUTO_REVIEW` | `enable_auto_review` | AI & Workflows | runtime |
 | `AUTO_PUSH_EXPORTERS` | `auto_push_exporters` | Server | runtime |
 | `ENABLE_SUPPORT_CHAT` | `enable_support_chat` | Server | runtime |
 | `SUPPORT_CHAT_PROVIDER` | `support_chat_provider` | Server | runtime |
@@ -676,7 +722,7 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `ROOTCOZ_BUILD_REF` | — (no setting) | Build | restart (image build) |
 | `ROOTCOZ_BUILD_BUILT_AT` | — (no setting) | Build | restart (image build) |
 
-`ADMIN_KEY` also bootstraps the `admin` superuser before any settings exist; keep the env var authoritative for bootstrap. Admin-managed server provider API keys (the `GEMINI_API_KEY` replacement for server-credential sessions) live in the encrypted `server_ai_providers` table, managed under Server Settings → AI — they are not env vars. Likewise, `greenwave_auth_mode` (and `jira_auth_mode`) is DB-only in Server Settings and has no environment variable.
+`ADMIN_KEY` also bootstraps the `admin` superuser before any settings exist; keep the env var authoritative for bootstrap. Admin-managed server provider API keys (the `GEMINI_API_KEY` replacement for server-credential sessions) live in the encrypted `server_ai_providers` table, managed under Server Settings → AI & Workflows → Server providers — they are not env vars. Likewise, `greenwave_auth_mode` (and `jira_auth_mode`) is DB-only in Server Settings and has no environment variable.
 
 ### Variables that never reach the Server Settings UI
 
@@ -727,7 +773,7 @@ Whether the provider ends up registered and usable, and what credentials it actu
 
 ### Transcript retention
 
-Recording is **off by default** — an administrator must enable it (Server Settings → AI or `RECORD_TRANSCRIPTS`), and rootcoz never deletes transcript files. Retention is the sidecar's pruning job, controlled by two budgets it reads at container start:
+Recording is **off by default** — an administrator must enable it (Server Settings → AI & Workflows → Analysis, or `RECORD_TRANSCRIPTS`), and rootcoz never deletes transcript files. Retention is the sidecar's pruning job, controlled by two budgets it reads at container start:
 
 | Setting | Variable | Default | Bounds | Meaning |
 | --- | --- | --- | --- | --- |
@@ -748,7 +794,7 @@ A budget needs a **restart** in every one of those surfaces: unlike `RECORD_TRAN
 
 Pi-sidecar >=4.9.0 reads an **agent dir** at process start: `models.json` registers custom pi providers (listed by `GET /api/ai-models`, usable as `AI_PROVIDER`/`AI_MODEL`), `auth.json` supplies provider credentials, and `settings.json` seeds the sidecar's in-memory settings store. Point the sidecar at a persistent dir with `PI_SIDECAR_AGENT_DIR` (unset means an ephemeral scratch dir, i.e. no custom providers). A `models.json` `apiKey` may reference an environment variable — `"$MYGATEWAY_API_KEY"` resolves against the sidecar process environment, so the variable must be exported on the same container.
 
-Only an entry that carries an `apiKey` authenticates its provider. An entry that merely names a provider without one — typically `modelOverrides` only, e.g. `{"openai": {"modelOverrides": {"gpt-5.6-sol": {"contextWindow": 1050000}}}}` — changes model metadata and nothing else; the provider's key then comes from pi's own environment resolution, `<PROVIDER_ID>_API_KEY` with every non-alphanumeric character folded to `_` (`openai` → `OPENAI_API_KEY`), or `GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`/`gemini`. That environment credential is also what RootCoz offers as a deployment credential for the provider in Server Settings → AI → Server providers. A provider whose entry carries an `apiKey` of its own (literal or `"$VAR"`) is a server credential held by the sidecar: no key is stored in RootCoz and none is resolved from the deployment env, yet the provider is offered in the **Active server providers** picker and listed as a row in Server providers — saving a restriction there must not silently block a provider the deployment configured.
+Only an entry that carries an `apiKey` authenticates its provider. An entry that merely names a provider without one — typically `modelOverrides` only, e.g. `{"openai": {"modelOverrides": {"gpt-5.6-sol": {"contextWindow": 1050000}}}}` — changes model metadata and nothing else; the provider's key then comes from pi's own environment resolution, `<PROVIDER_ID>_API_KEY` with every non-alphanumeric character folded to `_` (`openai` → `OPENAI_API_KEY`), or `GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`/`gemini`. That environment credential is also what RootCoz offers as a deployment credential for the provider in Server Settings → AI & Workflows → Server providers. A provider whose entry carries an `apiKey` of its own (literal or `"$VAR"`) is a server credential held by the sidecar: no key is stored in RootCoz and none is resolved from the deployment env, yet the provider is offered in the **Active server providers** picker and listed as a row in Server providers — saving a restriction there must not silently block a provider the deployment configured.
 
 Two operational rules follow from "read at process start": changing any file requires a sidecar restart (the Helm chart handles this with a checksum-annotated rolling restart; in Docker Compose restart the container), and `rootcoz ai-models` refresh does not re-read the directory. There is no provider allowlist on the RootCoz side — any exact provider/model pair present in the sidecar catalogue is accepted, so a custom provider is selected the same way as a built-in one.
 

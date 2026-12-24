@@ -1736,7 +1736,7 @@ _JENKINS_EXTRAS: dict[str, Any] = {
     "team": "storage-platform",
     "tier": "2",
     "version": "5.1",
-    "additional_repos": [{"name": "infra", "url": "https://github.com/o/i"}],
+    "analysis_repos": [{"name": "infra", "url": "https://github.com/o/i"}],
     "wait_for_completion": False,
     "poll_interval_minutes": 5,
     "max_wait_minutes": 30,
@@ -3447,3 +3447,211 @@ class TestAdminScheduledDbBackupClient:
                 "/api/admin/db-backup/files/rootcoz-results-20260417T020000Z.db.gz",
             ),
         ]
+
+
+class TestChatPrAndGitLabClient:
+    """CLI client methods for PR prompt, chat-pr propose/create, GitLab chat-issue, and repo overrides."""
+
+    def test_get_pr_prompt_and_chat_pr_endpoints(self) -> None:
+        calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode()) if request.content else None
+            calls.append((request.method, request.url.path, body))
+            if request.url.path == "/results/job-42/pr-prompt":
+                return httpx.Response(200, json={"prompt": "PR guidelines"})
+            if request.url.path == "/api/chat-pr/propose":
+                return httpx.Response(
+                    201,
+                    json={
+                        "confirmation_id": "pr-draft-1",
+                        "confirmation_code": "XYZ789",
+                        "unified_diff": "--- a/a.py\n+++ b/a.py\n",
+                    },
+                )
+            if request.url.path == "/api/chat-pr/drafts/pr-draft-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "confirmation_id": "pr-draft-1",
+                        "confirmation_code": "XYZ789",
+                        "status": "pending",
+                        "target": "github",
+                        "unified_diff": "--- a/a.py\n+++ b/a.py\n",
+                    },
+                )
+            if request.url.path == "/api/chat-pr":
+                return httpx.Response(
+                    201,
+                    json={
+                        "url": "https://github.com/org/repo/pull/77",
+                        "number": 77,
+                        "title": "Fix timeout",
+                    },
+                )
+            if request.url.path == "/api/chat-issue/propose":
+                return httpx.Response(
+                    201,
+                    json={"confirmation_id": "iss-1", "confirmation_code": "ABC123"},
+                )
+            if request.url.path == "/api/chat-issue":
+                return httpx.Response(
+                    201,
+                    json={
+                        "url": "https://gitlab.example.com/org/repo/-/issues/5",
+                        "number": 5,
+                    },
+                )
+            return httpx.Response(404)
+
+        client = _make_client(handler)
+        assert client.get_pr_prompt("job-42") == {"prompt": "PR guidelines"}
+
+        changes = [
+            {
+                "path": "a.py",
+                "action": "modify",
+                "hunks": [{"old_text": "x = 1", "new_text": "x = 2"}],
+            }
+        ]
+        proposed = client.propose_chat_pr(
+            target="github",
+            head_branch="fix/timeout",
+            title="Fix timeout",
+            body="Details",
+            changes=changes,
+            repo="org/repo",
+            base_branch="main",
+            commit_message="fix: timeout",
+            draft=False,
+            use_fork=True,
+            fork_repo="https://github.com/alice/repo",
+            job_id="job-42",
+        )
+        assert proposed["confirmation_id"] == "pr-draft-1"
+
+        fetched = client.get_chat_pr_draft("pr-draft-1")
+        assert fetched["status"] == "pending"
+        assert fetched["confirmation_id"] == "pr-draft-1"
+
+        created = client.create_chat_pr(
+            target="github",
+            head_branch="fix/timeout",
+            title="Fix timeout",
+            body="Details",
+            confirmation_id="pr-draft-1",
+            confirmation_code="XYZ789",
+            repo="org/repo",
+            base_branch="main",
+            commit_message="fix: timeout",
+            draft=False,
+            use_fork=True,
+            fork_repo="https://github.com/alice/repo",
+            job_id="job-42",
+        )
+        assert created["number"] == 77
+
+        client.propose_chat_issue(
+            target="gitlab",
+            title="GL Bug",
+            body="Body",
+            repo="org/repo",
+            job_id="job-42",
+        )
+        client.create_chat_issue(
+            target="gitlab",
+            title="GL Bug",
+            body="Body",
+            confirmation_id="iss-1",
+            confirmation_code="ABC123",
+            repo="org/repo",
+            job_id="job-42",
+        )
+
+        assert calls[0] == ("GET", "/results/job-42/pr-prompt", None)
+        assert calls[1][1] == "/api/chat-pr/propose"
+        assert calls[1][2] == {
+            "target": "github",
+            "head_branch": "fix/timeout",
+            "title": "Fix timeout",
+            "body": "Details",
+            "changes": changes,
+            "repo": "org/repo",
+            "base_branch": "main",
+            "commit_message": "fix: timeout",
+            "draft": False,
+            "use_fork": True,
+            "fork_repo_url": "https://github.com/alice/repo",
+            "job_id": "job-42",
+        }
+        assert calls[2] == ("GET", "/api/chat-pr/drafts/pr-draft-1", None)
+        assert calls[3][1] == "/api/chat-pr"
+        assert calls[3][2]["confirmation_id"] == "pr-draft-1"
+        assert calls[3][2]["fork_repo_url"] == "https://github.com/alice/repo"
+        assert calls[4][2]["target"] == "gitlab"
+        assert calls[5][2]["target"] == "gitlab"
+
+    def test_analyze_and_submit_forward_pr_prompt_and_repo_fields(self) -> None:
+        sent: list[tuple[str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append((request.url.path, json.loads(request.content.decode())))
+            return httpx.Response(202, json={"job_id": "job-9", "status": "queued"})
+
+        client = _make_client(handler)
+        opts: dict[str, Any] = {
+            "issue_prompt": "Custom issue prompt",
+            "pr_prompt": "Custom PR prompt",
+            "issue_repo_url": "https://gitlab.example.com/org/issues",
+            "analysis_repos": [
+                {"name": "infra", "url": "https://github.com/org/infra"}
+            ],
+            "fix_target_repos": [
+                {"name": "product", "url": "https://gitlab.example.com/org/product"}
+            ],
+            "fix_target_include_analysis_repos": True,
+        }
+        client.analyze("my-job", 1, **opts)
+        client.submit("my-job", 2, **opts)
+        client.analyze_file("<testsuite/>", **opts)
+        client.submit_file("<testsuite/>", **opts)
+        # Legacy additional_repos kwarg normalizes to wire field analysis_repos,
+        # and explicit False for fix_target_include_analysis_repos is forwarded.
+        client.analyze(
+            "my-job",
+            3,
+            additional_repos=[
+                {"name": "legacy", "url": "https://github.com/org/legacy"}
+            ],
+            fix_target_include_analysis_repos=False,
+        )
+        # Canonical analysis_repos wins when both kwargs are passed
+        client.analyze(
+            "my-job",
+            4,
+            analysis_repos=[{"name": "canon", "url": "https://github.com/org/canon"}],
+            additional_repos=[
+                {"name": "legacy", "url": "https://github.com/org/legacy"}
+            ],
+        )
+        client.analyze("my-job", 5)
+
+        for idx, expected_path in enumerate(
+            ("/analyze", "/submit", "/analyze", "/submit")
+        ):
+            assert sent[idx][0] == expected_path
+            for k, v in opts.items():
+                assert sent[idx][1][k] == v
+            assert "pr_repo_url" not in sent[idx][1]
+            assert "pr_repos" not in sent[idx][1]
+        assert sent[4][1]["analysis_repos"] == [
+            {"name": "legacy", "url": "https://github.com/org/legacy"}
+        ]
+        assert sent[4][1]["fix_target_include_analysis_repos"] is False
+        assert "additional_repos" not in sent[4][1]
+        assert sent[5][1]["analysis_repos"] == [
+            {"name": "canon", "url": "https://github.com/org/canon"}
+        ]
+        assert "additional_repos" not in sent[5][1]
+        for k in opts:
+            assert k not in sent[6][1]

@@ -3829,6 +3829,177 @@ class TestGetIssuePrompt:
             resp = test_client.get(f"/results/{job_id}/issue-prompt")
         assert resp.status_code == 200 and resp.json()["prompt"] == ""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "endpoint",
+            "stored_key",
+            "extra_params",
+            "expected_filename",
+            "gitlab_url_expected",
+            "stored_prompt",
+            "gitlab_reply",
+            "github_reply",
+            "expected_prompt",
+        ),
+        [
+            (
+                "pr-prompt",
+                "pr_prompt",
+                {
+                    "fix_target_repos": [
+                        {"name": "app", "url": "https://gitlab.example.com/team/app"}
+                    ]
+                },
+                "ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com/team/app",
+                "Custom stored PR prompt",
+                None,
+                None,
+                "Custom stored PR prompt",
+            ),
+            (
+                "pr-prompt",
+                "pr_prompt",
+                {
+                    "fix_target_repos": [
+                        {"name": "app", "url": "https://gitlab.example.com/team/app"}
+                    ]
+                },
+                "ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com/team/app",
+                "",
+                "GitLab PR prompt",
+                None,
+                "GitLab PR prompt",
+            ),
+            (
+                "pr-prompt",
+                "pr_prompt",
+                {
+                    "fix_target_repos": [
+                        {"name": "app", "url": "https://gitlab.example.com/team/app"}
+                    ]
+                },
+                "ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com/team/app",
+                "",
+                None,
+                "Fallback GitHub PR prompt",
+                "Fallback GitHub PR prompt",
+            ),
+            (
+                "issue-prompt",
+                "issue_prompt",
+                {"issue_repo_url": "https://gitlab.example.com/team/issues"},
+                "ROOTCOZ_ISSUE_PROMPT.md",
+                "https://gitlab.example.com/team/issues",
+                "",
+                "GitLab issue prompt",
+                None,
+                "GitLab issue prompt",
+            ),
+        ],
+    )
+    async def test_prompt_endpoints_cross_forge_and_deployment_token(
+        self,
+        test_client,
+        monkeypatch,
+        endpoint: str,
+        stored_key: str,
+        extra_params: dict[str, Any],
+        expected_filename: str,
+        gitlab_url_expected: str,
+        stored_prompt: str,
+        gitlab_reply: str | None,
+        github_reply: str | None,
+        expected_prompt: str,
+    ):
+        monkeypatch.setenv("GITLAB_URL", "https://gitlab.example.com")
+        monkeypatch.setenv("GITLAB_TOKEN", "glpat-read-deploy")
+        monkeypatch.setenv("GITHUB_TOKEN", FAKE_GITHUB_TOKEN)
+        clear_settings_cache()
+
+        job_id = f"job-prompt-{endpoint}-{len(expected_prompt)}"
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "",
+                "failures": [],
+                "request_params": {
+                    "tests_repo_url": "https://github.com/org/tests",
+                    "tests_repo_token": "",
+                    stored_key: stored_prompt,
+                    **extra_params,
+                },
+            },
+        )
+
+        gh_mock = AsyncMock(
+            return_value=httpx.Response(
+                200 if github_reply is not None else 404,
+                text=github_reply or "Not Found",
+                request=httpx.Request("GET", "https://api.github.com"),
+            )
+        )
+        gl_mock = AsyncMock(return_value=gitlab_reply)
+        with (
+            patch("rootcoz.main.fetch_gitlab_raw_file", gl_mock),
+            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
+        ):
+            inst = MockClient.return_value.__aenter__.return_value
+            inst.get = gh_mock
+            resp = test_client.get(f"/results/{job_id}/{endpoint}")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"prompt": expected_prompt}
+        if stored_prompt:
+            gl_mock.assert_not_called()
+            gh_mock.assert_not_called()
+        elif endpoint == "issue-prompt":
+            gl_mock.assert_awaited_once()
+            assert gl_mock.call_args.args[0] == gitlab_url_expected
+            assert gl_mock.call_args.args[1] == f".rootcoz/{expected_filename}"
+            # Unrelated override repo must NEVER receive the deployment gitlab_token
+            assert gl_mock.call_args.args[3] == ""
+        else:
+            gh_mock.assert_awaited_once()
+            assert f"/.rootcoz/{expected_filename}" in gh_mock.call_args.args[0]
+            assert (
+                gh_mock.call_args.kwargs["headers"]["Authorization"]
+                == f"Bearer {FAKE_GITHUB_TOKEN}"
+            )
+            if github_reply is None:
+                gl_mock.assert_awaited_once()
+                assert gl_mock.call_args.args[0] == gitlab_url_expected
+                assert gl_mock.call_args.args[1] == f".rootcoz/{expected_filename}"
+                # Configured fix_target_repos receives deployment read token fallback
+                assert gl_mock.call_args.args[3] == "glpat-read-deploy"
+            else:
+                gl_mock.assert_not_called()
+
+    def test_capabilities_include_pr_mr_flags(self):
+        from rootcoz.main import _build_capabilities
+
+        off = _build_capabilities(Settings(_env_file=None))
+        assert off["llm_assisted_fix_enabled"] is False
+        assert "github_prs_enabled" not in off
+        assert "gitlab_mrs_enabled" not in off
+
+        on = _build_capabilities(
+            Settings(
+                _env_file=None,
+                enable_llm_assisted_fix=True,
+                gitlab_url="https://gitlab.example.com",
+            )
+        )
+        assert on["llm_assisted_fix_enabled"] is True
+        assert "github_prs_enabled" not in on
+        assert "gitlab_mrs_enabled" not in on
+
 
 def _make_child_preview_result(
     *,
@@ -9195,8 +9366,8 @@ class TestResumeWaitingJobs:
         )
         params = _build_jenkins_request_params(body, get_settings(), "gemini", "m")
         params["submitted_by"] = "admin"
-        inherited = dict(params, additional_repos=None)
-        explicit = dict(params, additional_repos=[])
+        inherited = dict(params, analysis_repos=None)
+        explicit = dict(params, analysis_repos=[])
         jobs = [
             {
                 "job_id": job_id,
@@ -14210,11 +14381,11 @@ class TestAdditionalReposDuplicateNames:
 
     def test_put_settings_refuses_a_duplicate_name(self, test_client) -> None:
         response = test_client.put(
-            "/api/admin/settings", json={"settings": {"additional_repos": self._DUP}}
+            "/api/admin/settings", json={"settings": {"analysis_repos": self._DUP}}
         )
         assert response.status_code == 400, response.json()
         assert self._MESSAGE in response.json()["detail"]
-        assert _settings_item(test_client, "additional_repos")["value"] == ""
+        assert _settings_item(test_client, "analysis_repos")["value"] == ""
 
     @pytest.mark.parametrize("source", ["stored_setting", "request_body"])
     def test_analysis_refuses_duplicate_additional_repos(
@@ -14577,10 +14748,17 @@ class TestAdminSettingsExportImport:
         ("key", "raw_value", "expected_export", "expected_masked_to", "secret_tokens"),
         [
             (
-                "additional_repos",
+                "analysis_repos",
                 "main:https://user:pass@github.com/org/repo@secret-token",  # pragma: allowlist secret
                 "main:https://github.com/org/repo",
                 "main:https://***@github.com/org/repo@***",
+                ["user:pass", "secret-token"],
+            ),
+            (
+                "fix_target_repos",
+                "app:https://user:pass@github.com/org/app@secret-token",  # pragma: allowlist secret
+                "app:https://github.com/org/app",
+                "app:https://***@github.com/org/app@***",
                 ["user:pass", "secret-token"],
             ),
             (
@@ -14612,14 +14790,14 @@ class TestAdminSettingsExportImport:
                 ["SECRET"],
             ),
             (
-                "additional_repos",
+                "analysis_repos",
                 "infra:https://git.example/infra?token=SECRET",  # pragma: allowlist secret
                 "infra:https://git.example/infra",
                 "infra:https://git.example/infra?***",
                 ["SECRET"],
             ),
             (
-                "additional_repos",
+                "analysis_repos",
                 "main:https://github.com/org/repo@secret-token,other:https://user:pass@github.com/org/other,",  # pragma: allowlist secret
                 None,
                 "***",
@@ -15048,6 +15226,88 @@ class TestIntegrationConnectionEndpoints:
             )
 
         assert results == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "ref", "token", "expected"),
+        [
+            (200, "main", "  glpat-read  ", "PR prompt body"),
+            (200, "", "", "Default branch prompt"),
+            (404, "main", "glpat-read", None),
+            (500, "", "glpat-read", None),
+        ],
+    )
+    async def test_fetch_gitlab_raw_file(
+        self, status: int, ref: str, token: str, expected: str | None
+    ) -> None:
+        from rootcoz.gitlab import fetch_gitlab_raw_file
+
+        expected_url = (
+            "https://gitlab.example.com/api/v4/projects/group%2Fproj"
+            "/repository/files/.rootcoz%2FROOTCOZ_PR_PROMPT.md/raw"
+        )
+        req = httpx.Request("GET", expected_url)
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(
+            status, text=expected or "err", request=req
+        )
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client) as cls:
+            result = await fetch_gitlab_raw_file(
+                "https://gitlab.example.com/group/proj",
+                ".rootcoz/ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com",
+                token,
+                ref=ref,
+                verify_ssl=False,
+            )
+
+        assert result == expected
+        assert cls.call_args.kwargs["verify"] is False
+        assert cls.call_args.kwargs["follow_redirects"] is False
+        assert fake_client.get.call_args.args[0] == expected_url
+        assert fake_client.get.call_args.kwargs["params"] == (
+            {"ref": ref} if ref else None
+        )
+        expected_headers = {"PRIVATE-TOKEN": token.strip()} if token.strip() else {}
+        assert fake_client.get.call_args.kwargs["headers"] == expected_headers
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("repo_url", "file_path", "gitlab_url", "token"),
+        [
+            (
+                "https://github.com/org/repo",
+                ".rootcoz/ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/g/p",
+                "",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/g/p",
+                ".rootcoz/ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com",
+                "bad\ntoken",
+            ),
+        ],
+    )
+    async def test_fetch_gitlab_raw_file_short_circuits_without_http(
+        self, repo_url: str, file_path: str, gitlab_url: str, token: str
+    ) -> None:
+        from rootcoz.gitlab import fetch_gitlab_raw_file
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient") as client_cls:
+            result = await fetch_gitlab_raw_file(repo_url, file_path, gitlab_url, token)
+
+        assert result is None
+        client_cls.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_create_gitlab_issue_strips_token_whitespace(self) -> None:
@@ -19194,7 +19454,7 @@ _MALFORMED_BY_FIELD = {
     "jenkins_url": "https://jenkins.example.com:badport",
     "jira_site_url": "https://site.atlassian.net\x00",
     "prow_url": "https://prow.example.com:badport",
-    "additional_repos": [{"name": "extra", "url": "https://[bad/repo"}],
+    "analysis_repos": [{"name": "extra", "url": "https://[bad/repo"}],
 }
 
 
@@ -19246,7 +19506,7 @@ class TestRequestBoundaryUrlValidation:
         )
 
     @pytest.mark.parametrize(
-        "field", ["tests_repo_url", "jenkins_url", "jira_site_url", "additional_repos"]
+        "field", ["tests_repo_url", "jenkins_url", "jira_site_url", "analysis_repos"]
     )
     def test_re_analyze_and_analyze_in_place_answer_422(
         self, test_client, field: str
@@ -19277,7 +19537,7 @@ class TestRequestBoundaryUrlValidation:
                 ),
             },
         )
-        for field in ("tests_repo_url", "additional_repos"):
+        for field in ("tests_repo_url", "analysis_repos"):
             response = test_client.post(
                 f"/api/failures/{fa.id}/re-analyze",
                 json={field: _MALFORMED_BY_FIELD[field]},
@@ -19386,7 +19646,7 @@ class TestStoredUrlDegradation:
                 "job-562-bg", None, shim, settings
             )
         assert effective.additional_repos == []
-        assert "Ignoring malformed stored additional_repos setting" in caplog.text
+        assert "Ignoring malformed stored analysis_repos setting" in caplog.text
 
         # A stored entry whose URL ``AdditionalRepo`` refuses: skipped, masked.
         caplog.clear()

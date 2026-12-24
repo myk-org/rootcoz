@@ -1,5 +1,6 @@
 """Configuration settings from environment variables."""
 
+import hmac
 import ipaddress
 import json
 import os
@@ -7,7 +8,7 @@ import re
 import sys
 import threading
 import time
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Self
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
@@ -532,49 +533,98 @@ def parse_peer_configs(raw: str) -> list[dict[str, str]]:
     return result
 
 
-def parse_additional_repos(raw: str) -> list[dict[str, Any]]:
-    """Parse 'name:url,name:url' or 'name:url:ref@token' into list of dicts.
+def _parse_json_repo_entries(raw: str) -> list[dict[str, Any]]:
+    """Parse a JSON list of ``{name, url, ref?, token?}`` repository objects."""
+    try:
+        loaded = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Invalid JSON list in repository setting") from exc
+    if not isinstance(loaded, list):
+        raise ValueError(  # noqa: TRY004 - parse_additional_repos contract raises ValueError
+            "Repository JSON setting must be a list of objects"
+        )
+    result: list[dict[str, Any]] = []
+    for i, item in enumerate(loaded):
+        if not isinstance(item, dict):
+            raise ValueError(  # noqa: TRY004 - parse_additional_repos contract raises ValueError
+                f"Invalid additional repo at position {i + 1} (expected JSON object)"
+            )
+        name = str(item.get("name") or "").strip()
+        url_raw = str(item.get("url") or "").strip()
+        if not name:
+            raise ValueError(f"Empty name at position {i + 1}")
+        if not url_raw:
+            raise ValueError(f"Empty URL at position {i + 1}")
+        explicit_ref = str(item.get("ref") or "").strip()
+        explicit_token = str(item.get("token") or "").strip()
+        try:
+            url_token = _extract_token_from_url_spec(url_raw)
+            if url_token:
+                url_raw = url_raw[: url_raw.rfind("@" + url_token)]
+            url, parsed_ref = parse_repo_ref(url_raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid additional repo URL at position {i + 1} for '{name}'"
+            ) from exc
+        entry_dict: dict[str, Any] = {
+            "name": name,
+            "url": url,
+            "ref": explicit_ref or parsed_ref,
+        }
+        token = explicit_token or url_token
+        if token:
+            entry_dict["token"] = token
+        result.append(entry_dict)
+    return result
 
-    Token is separated from the URL (or URL:ref) by ``@token`` at the end.
-    To specify a token without a ref, use ``name:https://host/repo@token``.
-    To specify both ref and token, use ``name:https://host/repo:ref@token``.
+
+def parse_additional_repos(raw: str) -> list[dict[str, Any]]:
+    """Parse repo specs into a list of dicts (shared by ``analysis_repos`` and ``fix_target_repos``).
+
+    Accepts either:
+    - Comma-separated ``name:url[:ref][@token]`` entries, OR
+    - A JSON list of ``{name, url, ref?, token?}`` objects.
 
     Raises ValueError on malformed input. Empty string returns [].
     """
     if not raw or not raw.strip():
         return []
-    result = []
-    for i, entry in enumerate(raw.split(",")):
-        entry = entry.strip()
-        if not entry:
-            raise ValueError(f"Empty entry at position {i + 1} in additional repos")
-        if ":" not in entry:
-            raise ValueError(
-                f"Invalid additional repo at position {i + 1} (expected 'name:url')"
-            )
-        name, url_raw = entry.split(":", 1)
-        name = name.strip()
-        url_raw = url_raw.strip()
-        if not name:
-            raise ValueError(f"Empty name at position {i + 1}")
-        if not url_raw:
-            raise ValueError(f"Empty URL at position {i + 1}")
-        # Extract token: look for @token after the path (not in the netloc)
-        try:
-            token = _extract_token_from_url_spec(url_raw)
+    stripped = raw.strip()
+    if stripped.startswith("["):
+        result = _parse_json_repo_entries(stripped)
+    else:
+        result = []
+        for i, entry in enumerate(raw.split(",")):
+            entry = entry.strip()
+            if not entry:
+                raise ValueError(f"Empty entry at position {i + 1} in additional repos")
+            if ":" not in entry:
+                raise ValueError(
+                    f"Invalid additional repo at position {i + 1} (expected 'name:url')"
+                )
+            name, url_raw = entry.split(":", 1)
+            name = name.strip()
+            url_raw = url_raw.strip()
+            if not name:
+                raise ValueError(f"Empty name at position {i + 1}")
+            if not url_raw:
+                raise ValueError(f"Empty URL at position {i + 1}")
+            # Extract token: look for @token after the path (not in the netloc)
+            try:
+                token = _extract_token_from_url_spec(url_raw)
+                if token:
+                    # Remove the @token suffix from url_raw
+                    url_raw = url_raw[: url_raw.rfind("@" + token)]
+                url, ref = parse_repo_ref(url_raw)
+            except ValueError as exc:
+                # Position and name only — the URL itself may carry a credential.
+                raise ValueError(
+                    f"Invalid additional repo URL at position {i + 1} for '{name}'"
+                ) from exc
+            entry_dict: dict[str, Any] = {"name": name, "url": url, "ref": ref}
             if token:
-                # Remove the @token suffix from url_raw
-                url_raw = url_raw[: url_raw.rfind("@" + token)]
-            url, ref = parse_repo_ref(url_raw)
-        except ValueError as exc:
-            # Position and name only — the URL itself may carry a credential.
-            raise ValueError(
-                f"Invalid additional repo URL at position {i + 1} for '{name}'"
-            ) from exc
-        entry_dict: dict[str, Any] = {"name": name, "url": url, "ref": ref}
-        if token:
-            entry_dict["token"] = token
-        result.append(entry_dict)
+                entry_dict["token"] = token
+            result.append(entry_dict)
 
     names = [r["name"] for r in result]
     dupes = [n for n in names if names.count(n) > 1]
@@ -587,12 +637,28 @@ def parse_additional_repos(raw: str) -> list[dict[str, Any]]:
 
 
 def duplicate_additional_repo_names(raw: str) -> list[str]:
-    """Names declared more than once in an ``additional_repos`` string.
+    """Names declared more than once in an ``analysis_repos`` or ``fix_target_repos`` string.
 
     The name is the clone directory, so a repeat loses one of the repos. Checked
     without the full parse, so a malformed entry cannot hide the collision.
     """
-    names = [entry.split(":", 1)[0].strip() for entry in raw.split(",") if ":" in entry]
+    stripped = raw.strip()
+    if stripped.startswith("["):
+        try:
+            loaded = json.loads(stripped)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(loaded, list):
+            return []
+        names = [
+            str(item.get("name", "")).strip()
+            for item in loaded
+            if isinstance(item, dict) and str(item.get("name", "")).strip()
+        ]
+    else:
+        names = [
+            entry.split(":", 1)[0].strip() for entry in raw.split(",") if ":" in entry
+        ]
     return sorted({name for name in names if names.count(name) > 1})
 
 
@@ -1102,13 +1168,37 @@ class Settings(BaseSettings):
         ),
     )
 
-    # Additional repositories for AI analysis context
-    additional_repos: str = Field(
+    # Additional repositories for AI analysis context (deprecated env alias: ADDITIONAL_REPOS)
+    analysis_repos: str = Field(
         default="",
         description=(
-            "Extra repositories cloned beside the test repository so the AI "
-            "can read the code under test, as name:URL entries — "
-            "comma-separated, with optional :ref and @token suffixes."
+            "Extra repositories cloned beside the test repository during analysis "
+            "and chat so the AI can read the code under test, as name:URL entries "
+            "(comma-separated, optional :ref and @token suffixes) or a JSON list "
+            "of {name, url, ref} objects."
+        ),
+    )
+    enable_llm_assisted_fix: bool = Field(
+        default=False,
+        description=(
+            "Enable LLM-Assisted Fix (PR/MR creation from reports and chat) "
+            "for repositories in fix_target_repos."
+        ),
+    )
+    fix_target_repos: str = Field(
+        default="",
+        description=(
+            "Repositories allowed as PR/MR targets (cloned only for chat and "
+            "LLM-Assisted Fix, not analysis). JSON list or comma-separated "
+            "name:url[:ref][@token]."
+        ),
+    )
+    fix_target_include_analysis_repos: bool = Field(
+        default=False,
+        description=(
+            "Automatically include analysis_repos in the allowed "
+            "fix_target_repos list for PR/MR creation (tests_repo_url is "
+            "always included)."
         ),
     )
     max_workspace_graph_mb: int = Field(
@@ -1379,6 +1469,11 @@ class Settings(BaseSettings):
                     ):
                         if target not in data:
                             data[target] = alias_ssl
+                # Deprecated alias: ADDITIONAL_REPOS feeds the renamed
+                # analysis_repos when ANALYSIS_REPOS is unset. Canonical wins.
+                alias_repos = _alias_value("ADDITIONAL_REPOS")
+                if "analysis_repos" not in data and alias_repos:
+                    data["analysis_repos"] = alias_repos
                 return data
 
             return _load
@@ -1389,6 +1484,39 @@ class Settings(BaseSettings):
             _without_auth_mode(dotenv_settings),
             file_secret_settings,
         )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _alias_legacy_additional_repos(cls, data: Any) -> Any:
+        """Accept legacy ``additional_repos`` init kwarg as alias for ``analysis_repos``."""
+        if isinstance(data, dict) and "additional_repos" in data:
+            data = dict(data)
+            legacy = data.pop("additional_repos")
+            if "analysis_repos" not in data:
+                data["analysis_repos"] = legacy
+        return data
+
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        if update and "additional_repos" in update:
+            update = dict(update)
+            legacy = update.pop("additional_repos")
+            if "analysis_repos" not in update:
+                update["analysis_repos"] = legacy
+        return super().model_copy(update=update, deep=deep)
+
+    @property
+    def additional_repos(self) -> str:
+        """Deprecated compatibility alias for ``analysis_repos``."""
+        return self.analysis_repos
+
+    @additional_repos.setter
+    def additional_repos(self, value: str) -> None:
+        self.analysis_repos = value
 
     @field_validator("jira_auth_mode")
     @classmethod
@@ -2837,6 +2965,21 @@ class Settings(BaseSettings):
         return bool(self.gitlab_url)
 
     @property
+    def llm_assisted_fix_enabled(self) -> bool:
+        """Check if LLM-Assisted Fix (PR/MR creation) is enabled."""
+        return bool(self.enable_llm_assisted_fix)
+
+    @property
+    def github_prs_enabled(self) -> bool:
+        """Check if GitHub Pull Request creation is enabled."""
+        return bool(self.enable_llm_assisted_fix)
+
+    @property
+    def gitlab_mrs_enabled(self) -> bool:
+        """Check if GitLab Merge Request creation is enabled and configured."""
+        return bool(self.enable_llm_assisted_fix and self.gitlab_url)
+
+    @property
     def feedback_enabled(self) -> bool:
         """Check if feedback submission is enabled.
 
@@ -3591,6 +3734,17 @@ def clear_settings_cache() -> None:
         monitoring_mod.clear_health_cache()
 
 
+def _normalize_legacy_db_settings(data: dict[str, str]) -> dict[str, str]:
+    """Resolve legacy ``additional_repos`` DB key to ``analysis_repos`` (canonical wins)."""
+    if "additional_repos" not in data:
+        return data
+    normalized = dict(data)
+    legacy = normalized.pop("additional_repos")
+    if "analysis_repos" not in normalized:
+        normalized["analysis_repos"] = legacy
+    return normalized
+
+
 async def load_db_settings() -> None:
     """Load server_settings DB overrides into in-memory cache.
 
@@ -3607,7 +3761,7 @@ async def load_db_settings() -> None:
         if not db_settings:
             return
 
-        _db_settings_cache.clear()
+        loaded: dict[str, str] = {}
         for key, entry in db_settings.items():
             value = entry["value"]
             # Decrypt if encrypted (sensitive values are stored encrypted)
@@ -3620,7 +3774,10 @@ async def load_db_settings() -> None:
                     key,
                     exc,
                 )
-            _db_settings_cache[key] = value
+            loaded[key] = value
+
+        _db_settings_cache.clear()
+        _db_settings_cache.update(_normalize_legacy_db_settings(loaded))
 
         if _db_settings_cache:
             # Only the Settings memo — the overrides just loaded must survive.
@@ -3649,7 +3806,7 @@ def get_db_setting(key: str) -> str:
 
 def update_db_settings_cache(updates: dict[str, str]) -> None:
     """Update in-memory cache when admin changes settings via the API."""
-    _db_settings_cache.update(updates)
+    _db_settings_cache.update(_normalize_legacy_db_settings(updates))
     clear_settings_cache()
 
 
@@ -3671,7 +3828,7 @@ def _build_settings() -> Settings:
     if not _db_settings_cache:
         return base
     merged_data = base.model_dump()
-    merged_data.update(_db_settings_cache)
+    merged_data.update(_normalize_legacy_db_settings(_db_settings_cache))
     try:
         return Settings(**merged_data)
     except Exception:
@@ -3754,3 +3911,37 @@ def get_settings() -> Settings:
             return built
         _cached_settings = built
         return built
+
+
+def require_caller_forge_token(
+    token: str,
+    *,
+    settings_attr: str,
+    forge_label: str,
+    resource_noun: str,
+    exc_cls: type[ValueError],
+    guidance: str,
+) -> None:
+    """Refuse a forge write whose token equals the deployment's own token.
+
+    Resolves :func:`get_settings` inside the guard so callers cannot weaken
+    the check by passing a stripped ``Settings`` object. Never echoes the
+    token value.
+    """
+    clean_token = (token or "").strip()
+    if not clean_token:
+        return
+    server_secret = getattr(get_settings(), settings_attr, None)
+    if server_secret is not None and hasattr(server_secret, "get_secret_value"):
+        server_token = server_secret.get_secret_value().strip()
+    elif isinstance(server_secret, str):
+        server_token = server_secret.strip()
+    else:
+        server_token = ""
+    if server_token and hmac.compare_digest(clean_token, server_token):
+        msg = (
+            f"Refusing to create a {forge_label} {resource_noun} with the "
+            f"deployment's own {forge_label} token"
+        )
+        logger.warning("%s", msg)
+        raise exc_cls(f"{msg}. {guidance}")

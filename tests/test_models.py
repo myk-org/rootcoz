@@ -90,7 +90,7 @@ class TestRequestUrlValidation:
             ReAnalyzeFailureRequest(
                 additional_repos=[{"name": "a", "url": "https://[bad/y"}]
             )
-        assert "additional_repos" in str(excinfo.value)
+        assert "analysis_repos.0.url" in str(excinfo.value)
 
     @pytest.mark.parametrize("stored", ["https://[bad/x", "https://h/repo\x00z"])
     def test_stored_replay_preserves_malformed_tests_repo_url(self, stored) -> None:

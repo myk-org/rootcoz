@@ -730,49 +730,77 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         ),
     ),
     (
-        "Analysis",
+        "AI & Workflows",
         (
-            SettingSpec("ai_provider", label_override="AI provider"),
-            SettingSpec("ai_model", label_override="AI model"),
-            SettingSpec(
-                "ai_thinking_level",
-                label_override="AI thinking level",
-                options=THINKING_LEVELS,
-                pre_validate_model=True,
+            *_section(
+                "analysis",
+                "Analysis",
+                (
+                    SettingSpec("ai_provider", label_override="AI provider"),
+                    SettingSpec("ai_model", label_override="AI model"),
+                    SettingSpec(
+                        "ai_thinking_level",
+                        label_override="AI thinking level",
+                        options=THINKING_LEVELS,
+                        pre_validate_model=True,
+                    ),
+                    SettingSpec("ai_call_timeout", label_override="AI call timeout"),
+                    SettingSpec(
+                        "max_concurrent_ai_calls",
+                        label_override="Max concurrent AI calls",
+                    ),
+                    SettingSpec("peer_ai_configs"),
+                    SettingSpec("peer_analysis_max_rounds"),
+                    SettingSpec(
+                        "enable_free_models",
+                        label_override="Enable free AI models",
+                    ),
+                    SettingSpec(
+                        "free_models_max_thinking_level",
+                        label_override="Free models max thinking level",
+                        options=THINKING_LEVELS,
+                        pre_validate_model=True,
+                    ),
+                    SettingSpec("record_transcripts"),
+                    SettingSpec("enable_auto_review", defaults_hidden=True),
+                    SettingSpec(
+                        "max_concurrent_analyses",
+                        label_override="Max concurrent analyses",
+                    ),
+                    SettingSpec("tag_facets", label_override="Tag facets"),
+                    # The only setting BOTH sources read (jenkins_source, prow_source).
+                    SettingSpec("get_job_artifacts"),
+                ),
             ),
-            SettingSpec("ai_call_timeout", label_override="AI call timeout"),
-            SettingSpec(
-                "max_concurrent_ai_calls",
-                label_override="Max concurrent AI calls",
+            *_section(
+                "server_providers",
+                "Server providers",
+                (
+                    SettingSpec(
+                        "ambient_auth_providers",
+                        defaults_hidden=True,
+                        options_source="providers",
+                        multiple=True,
+                    ),
+                    SettingSpec("active_server_providers"),
+                ),
             ),
-            SettingSpec("peer_ai_configs"),
-            SettingSpec("peer_analysis_max_rounds"),
-            SettingSpec(
-                "enable_free_models",
-                label_override="Enable free AI models",
+            *_section(
+                "llm_assisted_fix",
+                "LLM-Assisted Fix",
+                (
+                    SettingSpec(
+                        "enable_llm_assisted_fix",
+                        label_override="Enable LLM-Assisted Fix",
+                        defaults_hidden=True,
+                    ),
+                    SettingSpec(
+                        "fix_target_include_analysis_repos",
+                        label_override="Include analysis repos as fix target repos",
+                    ),
+                    SettingSpec("fix_target_repos"),
+                ),
             ),
-            SettingSpec(
-                "free_models_max_thinking_level",
-                label_override="Free models max thinking level",
-                options=THINKING_LEVELS,
-                pre_validate_model=True,
-            ),
-            SettingSpec(
-                "ambient_auth_providers",
-                defaults_hidden=True,
-                options_source="providers",
-                multiple=True,
-            ),
-            SettingSpec("active_server_providers"),
-            SettingSpec("record_transcripts"),
-            SettingSpec("enable_auto_review", defaults_hidden=True),
-            SettingSpec(
-                "max_concurrent_analyses",
-                label_override="Max concurrent analyses",
-            ),
-            SettingSpec("tag_facets", label_override="Tag facets"),
-            # The only setting BOTH sources read (jenkins_source, prow_source).
-            SettingSpec("get_job_artifacts"),
         ),
     ),
     (
@@ -1271,7 +1299,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 optional_string_default=True,
             ),
             SettingSpec("tests_repo_token", sensitive=True),
-            SettingSpec("additional_repos"),
+            SettingSpec("analysis_repos"),
             SettingSpec("max_concurrent_repo_clones"),
             SettingSpec("analysis_clone_depth"),
             SettingSpec("chat_clone_depth"),
@@ -1447,6 +1475,11 @@ GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
         }
     )
 )
+_REPO_LIST_SETTING_KEYS: tuple[str, ...] = ("analysis_repos", "fix_target_repos")
+_REPO_LIST_TRANSFORM_KEYS: frozenset[str] = frozenset(
+    (*_REPO_LIST_SETTING_KEYS, "additional_repos")
+)
+
 SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
     SENSITIVE_SETTINGS
     | SERVER_ONLY_SETTINGS
@@ -1454,7 +1487,7 @@ SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
     | frozenset(SETTINGS_CATEGORIES.get("Auth & Security", ()))
     | SUPPORT_CHAT_GOVERNANCE_SETTINGS
     | GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS
-    | frozenset({"additional_repos"})
+    | frozenset(_REPO_LIST_SETTING_KEYS)
 )
 
 
@@ -2018,6 +2051,24 @@ async def get_masked_settings_history(
     return history
 
 
+def _parse_default_repo_list(raw: str, env_label: str) -> list[dict[str, Any]]:
+    """Parse a server repo-list setting for ``/api/default-server-settings`` without secrets."""
+    if not raw:
+        return []
+    try:
+        parsed = parse_additional_repos(raw)
+    except ValueError:
+        logger.warning("Failed to parse %s for default-server-settings", env_label)
+        return []
+    return [
+        {
+            **{k: v for k, v in repo.items() if k != "token"},
+            "url": strip_url_userinfo(repo["url"]),
+        }
+        for repo in parsed
+    ]
+
+
 def get_default_server_settings_payload(
     settings: Settings,
     resolve_ai_fn: Callable[..., tuple[str, str]],
@@ -2047,23 +2098,12 @@ def get_default_server_settings_payload(
     else:
         result["peer_ai_configs"] = []
 
-    if settings.additional_repos:
-        try:
-            parsed = parse_additional_repos(settings.additional_repos)
-            result["additional_repos"] = [
-                {
-                    **{k: v for k, v in repo.items() if k != "token"},
-                    "url": strip_url_userinfo(repo["url"]),
-                }
-                for repo in parsed
-            ]
-        except ValueError:
-            logger.warning(
-                "Failed to parse ADDITIONAL_REPOS for default-server-settings"
-            )
-            result["additional_repos"] = []
-    else:
-        result["additional_repos"] = []
+    for repo_key in _REPO_LIST_SETTING_KEYS:
+        result[repo_key] = _parse_default_repo_list(
+            getattr(settings, repo_key, ""), repo_key.upper()
+        )
+    # Backward-compatible mirror for existing UI/CLI consumers.
+    result["additional_repos"] = list(result["analysis_repos"])
 
     tests_url, tests_ref = safe_parse_repo_ref(settings.tests_repo_url or "")
     result["tests_repo_url"] = strip_url_userinfo(tests_url)
@@ -2596,12 +2636,12 @@ async def validate_settings_updates(
             pre_validated_failed.add(key)
             errors.append(str(exc))
 
-    if settings_updates.get("additional_repos") and (
-        dupes := duplicate_additional_repo_names(
-            str(settings_updates["additional_repos"])
-        )
-    ):
-        errors.append(f"Duplicate additional repo names: {', '.join(dupes)}")
+    for repo_key in _REPO_LIST_SETTING_KEYS:
+        if settings_updates.get(repo_key) and (
+            dupes := duplicate_additional_repo_names(str(settings_updates[repo_key]))
+        ):
+            label = "fix target" if repo_key == "fix_target_repos" else "additional"
+            errors.append(f"Duplicate {label} repo names: {', '.join(dupes)}")
 
     if settings_updates.get("peer_ai_configs"):
         try:
@@ -3325,7 +3365,7 @@ def _transform_additional_repos(
 
 def sanitize_export_value(key: str, value: str) -> str | None:
     """Strip credentials from a non-sensitive value on default exports."""
-    if key == "additional_repos":
+    if key in _REPO_LIST_TRANSFORM_KEYS:
         return _transform_additional_repos(value, _strip_url_credentials, "")
     return redact_urls_in_text(value)
 
@@ -3334,7 +3374,7 @@ def mask_diff_value(key: str, value: str | None) -> str | None:
     """Mask credential substrings (URL userinfo, repo tokens) in diff display."""
     if value is None:
         return None
-    if key == "additional_repos":
+    if key in _REPO_LIST_TRANSFORM_KEYS:
         masked = _transform_additional_repos(value, mask_url_credentials_in_text, "***")
         return "***" if masked is None else masked
     return mask_url_credentials_in_text(value)

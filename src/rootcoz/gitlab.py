@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import ssl
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -12,10 +11,10 @@ import httpx
 from rootcoz import get_child_logger
 from rootcoz.attribution import AiProvenance, apply_ai_attribution
 from rootcoz.config import (
-    get_settings,
     invalid_token_result,
     is_sendable_bearer_value,
     normalize_gitlab_url,
+    require_caller_forge_token,
 )
 from rootcoz.url_utils import (
     has_whitespace_or_control,
@@ -48,7 +47,7 @@ def is_ssl_error(exc: BaseException) -> bool:
     return False
 
 
-def require_caller_gitlab_token(gitlab_token: str) -> None:
+def require_caller_gitlab_token(gitlab_token: str, *, resource: str = "issue") -> None:
     """Refuse a GitLab write whose token equals the deployment's own GitLab token.
 
     Resolves :func:`rootcoz.config.get_settings` inside the guard so callers
@@ -59,19 +58,14 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
         GitLabDeploymentCredentialRefused: When *gitlab_token* matches the
             configured deployment token.
     """
-    clean_token = (gitlab_token or "").strip()
-    if not clean_token:
-        return
-    server_secret = get_settings().gitlab_token
-    server_token = server_secret.get_secret_value().strip() if server_secret else ""
-    if server_token and hmac.compare_digest(clean_token, server_token):
-        logger.warning(
-            "Refusing to create a GitLab issue with the deployment's own GitLab token"
-        )
-        raise GitLabDeploymentCredentialRefused(
-            "Refusing to create a GitLab issue with the deployment's own GitLab token. "
-            "Configure your personal GitLab token in Profile Settings."
-        )
+    require_caller_forge_token(
+        gitlab_token,
+        settings_attr="gitlab_token",
+        forge_label="GitLab",
+        resource_noun=resource,
+        exc_cls=GitLabDeploymentCredentialRefused,
+        guidance="Configure your personal GitLab token in Profile Settings.",
+    )
 
 
 def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
@@ -244,6 +238,81 @@ async def search_gitlab_duplicates(
             }
         )
     return results
+
+
+async def fetch_gitlab_raw_file(
+    repo_url: str,
+    file_path: str,
+    gitlab_url: str,
+    gitlab_token: str = "",
+    *,
+    ref: str = "",
+    verify_ssl: bool = True,
+    timeout: float = 10.0,
+) -> str | None:
+    """Fetch a raw file from a GitLab project via the Repository Files API.
+
+    Returns the file text on HTTP 200, or ``None`` on 404 or any error.
+    Never logs or echoes tokens.
+    """
+    clean_path = (file_path or "").strip().lstrip("/")
+    if not clean_path:
+        return None
+
+    try:
+        base_url, project_path = parse_gitlab_repo_url(repo_url, gitlab_url)
+    except ValueError:
+        logger.debug("GitLab raw file fetch skipped: invalid repository or GitLab URL")
+        return None
+
+    clean_token = (gitlab_token or "").strip()
+    headers: dict[str, str] = {}
+    if clean_token:
+        if not is_sendable_bearer_value(clean_token):
+            logger.debug("GitLab raw file fetch skipped: invalid token format")
+            return None
+        headers["PRIVATE-TOKEN"] = clean_token
+
+    url = (
+        f"{base_url}/api/v4/projects/{quote(project_path, safe='')}"
+        f"/repository/files/{quote(clean_path, safe='')}/raw"
+    )
+    clean_ref = (ref or "").strip()
+    params: dict[str, str] | None = {"ref": clean_ref} if clean_ref else None
+
+    try:
+        async with httpx.AsyncClient(
+            verify=verify_ssl,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as client:
+            resp = await client.get(url, params=params, headers=headers)
+    except httpx.TimeoutException:
+        logger.warning(
+            "Timeout fetching %s from GitLab project %s", clean_path, project_path
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 - best-effort prompt/file read
+        logger.warning(
+            "Failed to fetch %s from GitLab project %s: %s",
+            clean_path,
+            project_path,
+            type(exc).__name__,
+        )
+        return None
+
+    if resp.status_code == 200:
+        return resp.text
+    if resp.status_code == 404:
+        logger.debug("No file %s in GitLab project %s", clean_path, project_path)
+        return None
+    logger.warning(
+        "Failed to fetch %s from GitLab project %s: HTTP %d",
+        clean_path,
+        project_path,
+        resp.status_code,
+    )
+    return None
 
 
 def prepare_gitlab_issue_target(

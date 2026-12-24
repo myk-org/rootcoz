@@ -274,7 +274,14 @@ async function openGeneratedPreview(user: ReturnType<typeof userEvent.setup>, ta
   render(
     <MemoryRouter>
       <ReportProvider>
-        <BugCreationDialog open onOpenChange={() => {}} jobId="job-1" testName="test-a" target={target} />
+        <BugCreationDialog
+          open
+          onOpenChange={() => {}}
+          jobId="job-1"
+          testName="test-a"
+          target={target}
+          availableRepos={target === 'gitlab' ? [{ name: 'tests-repo', url: 'https://gitlab.com/group/tests-repo' }] : undefined}
+        />
       </ReportProvider>
     </MemoryRouter>,
   )
@@ -674,6 +681,7 @@ async function openPreviewWithCapabilities(
           jobId="job-1"
           testName="test-a"
           target={target}
+          availableRepos={target === 'gitlab' ? [{ name: 'tests-repo', url: 'https://gitlab.com/group/tests-repo' }] : undefined}
           capabilities={capabilities}
         />
       </ReportProvider>
@@ -1285,5 +1293,52 @@ describe('BugCreationDialog loading cancel and close', () => {
     await user.keyboard('{Escape}')
     expect(onOpenChange).not.toHaveBeenCalled()
     expect(screen.getByText('Creating github issue...')).toBeInTheDocument()
+  })
+})
+
+describe('BugCreationDialog git target parity', () => {
+  it.each<{ target: 'github' | 'gitlab' }>([
+    { target: 'github' },
+    { target: 'gitlab' },
+  ])('renders no manual repo URL input for $target when availableRepos is empty', async ({ target }) => {
+    render(
+      <MemoryRouter>
+        <ReportProvider>
+          <BugCreationDialog
+            open
+            onOpenChange={() => {}}
+            jobId="job-1"
+            testName="test-git-parity"
+            target={target}
+            availableRepos={[]}
+            capabilities={{
+              github_issues_enabled: true,
+              gitlab_issues_enabled: true,
+              gitlab_url: 'https://gitlab.example.com',
+              jira_issues_enabled: false,
+              issue_attachments: {
+                max_files: 0,
+                max_file_bytes: 0,
+                max_total_bytes: 0,
+                max_run_bytes: 0,
+                max_owner_bytes: 0,
+                types: [],
+                report_github: { available: false, reason: 'tracker_disabled' },
+                report_gitlab: { available: false, reason: 'tracker_disabled' },
+                report_jira: { available: false, reason: 'tracker_disabled' },
+                feedback: { available: false, reason: 'tracker_disabled' },
+                chat_ui: { available: false, reason: 'tracker_disabled' },
+                direct_chat: { available: false, reason: 'tracker_disabled' },
+              },
+            }}
+          />
+        </ReportProvider>
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByLabelText('Issue Prompt')).toBeInTheDocument()
+    expect(screen.queryByLabelText('GitHub Repository URL')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('GitLab Project URL')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled()
   })
 })

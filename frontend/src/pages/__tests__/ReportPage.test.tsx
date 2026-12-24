@@ -19,7 +19,10 @@ const { sseHandlers, authState } = vi.hoisted(() => ({
   authState: {} as Record<string, unknown>,
 }))
 
-vi.mock('@/lib/api', () => ({ api: { get: vi.fn(), post: vi.fn(), delete: vi.fn() } }))
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },
+}))
 vi.mock('@/lib/useSSE', () => ({
   useSSE: (_topic: string | null, events: Record<string, () => void | Promise<void>>) => {
     Object.assign(sseHandlers, events)
@@ -114,6 +117,8 @@ function renderReportPage(opts: {
     if (path === `/results/${jobId}`) return opts.getResponse()
     if (path === `/results/${jobId}/comments`) return { comments: [], reviews: {} }
     if (path === '/api/ai-models') return { providers: {} }
+    if (path === '/api/providers' || path === '/api/providers/status') return { providers: [] }
+    if (path === `/api/chat/${jobId}`) return { messages: [], active_session_version: '0', active_session: null }
     if (path.startsWith('/history/classifications')) return { classifications: opts.classifications ?? [] }
     if (path === `/results/${jobId}/enrich-comments`) return { enrichments: {} }
     throw new Error(`Unexpected request: ${path}`)
@@ -267,7 +272,7 @@ describe('ReportPage', () => {
     const exporterLabels = [/push to greenwave/i, /push to report portal/i, /push to datadog/i]
 
     function getPushButtonContainers(): { headerActions: HTMLElement; childHeader: HTMLElement } {
-      const headerActions = screen.getByRole('link', { name: /chat/i }).parentElement
+      const headerActions = screen.getByRole('button', { name: /^Chat$/i }).parentElement
       const childHeader = screen.getByRole('button', { name: /child-job/i }).parentElement
       if (!headerActions || !childHeader) {
         throw new Error('Expected header actions and child job header containers')
@@ -508,7 +513,7 @@ describe('ReportPage', () => {
 
         // action group belongs to the summary row; the chip and badge are
         // never descendants of the identity row
-        const actionGroup = screen.getByRole('link', { name: /^Chat/ }).parentElement as HTMLElement
+        const actionGroup = screen.getByRole('button', { name: /^Chat$/ }).parentElement as HTMLElement
         expect(summaryChildren).toContain(actionGroup)
         expect(identityRow).not.toContainElement(modelChip)
         expect(identityRow).not.toContainElement(tokenBadge)
@@ -722,6 +727,44 @@ describe('ReportPage', () => {
       renderReportPage({ getResponse: () => cloneResponse(undefined) })
       await screen.findByText('Analysis succeeded')
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('JobChatDrawer integration', () => {
+    it('opens the shared Job Chat drawer from the header Chat button with no auto-sent seed', async () => {
+      setRole('reviewer')
+      vi.mocked(api.post).mockResolvedValue({})
+      renderReportPage({ getResponse: () => makeResultResponse() })
+      const chatBtn = await screen.findByRole('button', { name: /^Chat$/ })
+      expect(screen.queryByTestId('job-chat-drawer')).not.toBeInTheDocument()
+
+      fireEvent.click(chatBtn)
+      const drawer = await screen.findByTestId('job-chat-drawer')
+      expect(drawer).toBeInTheDocument()
+      expect(within(drawer).getByRole('link', { name: /Open full page/i })).toHaveAttribute('href', '/chat/job-1')
+      expect(within(drawer).queryByTestId('job-chat-pr-badge')).not.toBeInTheDocument()
+
+      fireEvent.click(within(drawer).getByRole('button', { name: 'Close Job Chat' }))
+      expect(screen.queryByTestId('job-chat-drawer')).not.toBeInTheDocument()
+    })
+
+    it.each([
+      { label: 'shows', enabled: true, expected: true },
+      { label: 'hides when false', enabled: false, expected: false },
+      { label: 'hides when omitted', enabled: undefined, expected: false },
+    ])('$label the LLM-Assisted Fix button from capabilities.llm_assisted_fix_enabled', async ({ enabled, expected }) => {
+      setRole('reviewer')
+      renderReportPage({
+        getResponse: () => {
+          const res = makePushResponse()
+          if (enabled !== undefined) res.capabilities!.llm_assisted_fix_enabled = enabled
+          return res
+        },
+      })
+      fireEvent.click(await screen.findByText('test-a'))
+      const btn = screen.queryByRole('button', { name: 'LLM-Assisted Fix' })
+      if (expected) expect(btn).toBeInTheDocument()
+      else expect(btn).toBeNull()
     })
   })
 })

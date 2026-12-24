@@ -3107,7 +3107,7 @@ class TestChatIssueRepoAllowList:
         )
         update_db_settings_cache(
             {
-                "additional_repos": (
+                "analysis_repos": (
                     "shared-infra:https://example.com/a/shared-infra,"
                     "shared-infra:https://example.com/b/shared-infra"
                 )
@@ -4116,3 +4116,898 @@ class TestAnalysisHttpToolsReadOnly:
         full_names = [t["name"] for t in full_tools]
         assert len(full_tools) == 5
         assert "classify_test_pattern" in full_names
+
+
+class TestChatPrAndGitLabSupport:
+    """Issue #829 Task #5: GitLab chat issue tools, PR/MR tools/rules, cross-forge clone, and bound pr_repo_url."""
+
+    def test_chat_builtin_tools_unchanged(self) -> None:
+        from rootcoz.ai_client import CHAT_BUILTIN_TOOLS
+
+        assert CHAT_BUILTIN_TOOLS == ("read", "ls", "find", "grep", "subagent")
+
+    @pytest.mark.parametrize(
+        ("targets", "expected_names", "expect_repo_on_propose"),
+        [
+            (("gitlab",), ["propose_tracker_issue", "create_gitlab_issue"], True),
+            (
+                ("github", "gitlab", "jira"),
+                [
+                    "propose_tracker_issue",
+                    "create_github_issue",
+                    "create_gitlab_issue",
+                    "create_jira_issue",
+                ],
+                True,
+            ),
+            (("jira",), ["propose_tracker_issue", "create_jira_issue"], False),
+        ],
+    )
+    def test_tracker_issue_tools_gitlab_support(
+        self,
+        targets: tuple[str, ...],
+        expected_names: list[str],
+        expect_repo_on_propose: bool,
+    ) -> None:
+        from rootcoz.engine.chat import (
+            CHAT_TOOL_REJECTED_TEMPLATE,
+            _tracker_issue_tools,
+        )
+
+        tools = _tracker_issue_tools(
+            server_url="http://127.0.0.1:8000",
+            auth_headers={"Authorization": "Bearer tok"},
+            targets=targets,
+            issue_repos=("org/gh-repo",),
+            gitlab_issue_repos=("team/gl-proj",),
+            job_id="job-829",
+            conversation="job-829",
+        )
+        assert [t["name"] for t in tools] == expected_names
+        by_name = {t["name"]: t for t in tools}
+        propose = by_name["propose_tracker_issue"]
+        assert ("repo" in propose["parameters"]["properties"]) is expect_repo_on_propose
+        if "gitlab" in targets:
+            assert (
+                "team/gl-proj"
+                in propose["parameters"]["properties"]["repo"]["description"]
+            )
+            gl = by_name["create_gitlab_issue"]
+            assert gl["http"]["url"] == "http://127.0.0.1:8000/api/chat-issue"
+            assert gl["http"]["headers"]["X-RootCoz-Chat-Tool"] == "1"
+            assert (
+                gl["http"]["headers"]["X-RootCoz-Chat-Tool-Rejected"]
+                == CHAT_TOOL_REJECTED_TEMPLATE
+            )
+            assert gl["http"]["body_template"] == {
+                "target": "gitlab",
+                "title": "{title}",
+                "body": "{body}",
+                "confirmation_id": "{confirmation_id}",
+                "confirmation_code": "{confirmation_code}",
+                "repo": "{repo}",
+                "job_id": "job-829",
+            }
+
+    def test_pr_tools_shape_and_empty_targets(self) -> None:
+        from rootcoz.engine.chat import CHAT_TOOL_REJECTED_TEMPLATE, _pr_tools
+
+        assert (
+            _pr_tools(
+                server_url="http://127.0.0.1:8000",
+                auth_headers={"Authorization": "Bearer tok"},
+                pr_targets=(),
+            )
+            == []
+        )
+
+        tools = _pr_tools(
+            server_url="http://127.0.0.1:8000",
+            auth_headers={"Authorization": "Bearer tok"},
+            pr_targets=("github", "gitlab"),
+            pr_repos=("org/app", "team/service"),
+            job_id="job-pr-1",
+            conversation="job-pr-1",
+        )
+        assert [t["name"] for t in tools] == ["propose_pr", "create_pr"]
+        propose, create = tools
+        assert propose["http"]["url"] == "http://127.0.0.1:8000/api/chat-pr/propose"
+        assert create["http"]["url"] == "http://127.0.0.1:8000/api/chat-pr"
+        for tool in (propose, create):
+            assert tool["http"]["headers"]["X-RootCoz-Chat-Tool"] == "1"
+            assert (
+                tool["http"]["headers"]["X-RootCoz-Chat-Tool-Rejected"]
+                == CHAT_TOOL_REJECTED_TEMPLATE
+            )
+            assert tool["http"]["body_template"]["job_id"] == "job-pr-1"
+            assert "org/app" in tool["parameters"]["properties"]["repo"]["description"]
+            assert (
+                "team/service"
+                in tool["parameters"]["properties"]["repo"]["description"]
+            )
+        assert propose["http"]["body_template"]["conversation"] == "job-pr-1"
+        assert "fork_repo" not in propose["parameters"]["properties"]
+        assert "fork_repo_url" not in propose["http"]["body_template"]
+        assert propose["parameters"]["properties"]["draft"]["default"] is True
+        assert propose["parameters"]["properties"]["use_fork"]["default"] is False
+        assert propose["parameters"]["properties"]["changes"]["type"] == "string"
+        assert propose["http"]["body_template"]["changes"] == "{changes}"
+        assert set(propose["parameters"]["required"]) == {
+            "target",
+            "head_branch",
+            "title",
+            "body",
+            "changes",
+        }
+        assert set(create["parameters"]["required"]) == {
+            "target",
+            "head_branch",
+            "title",
+            "body",
+            "confirmation_id",
+            "confirmation_code",
+        }
+
+        # Simulate pi-sidecar's buildBody escaping: JSON.stringify(bodyTemplate), then
+        # replace `{key}` with JSON.stringify(v).slice(1, -1) for strings only.
+        import json
+
+        from rootcoz.models import ChatPrProposeRequest
+
+        expected_new_text = (
+            '@pytest.mark.jira("CNV-123", run=False)\n'
+            'def test_x():\n    return "path\\to\\file"\n'
+        )
+        changes_json = json.dumps(
+            [
+                {
+                    "path": "tests/foo.py",
+                    "action": "modify",
+                    "hunks": [
+                        {
+                            "old_text": "def test_x():\n    return None\n",
+                            "new_text": expected_new_text,
+                        }
+                    ],
+                }
+            ]
+        )
+        params: dict[str, Any] = {
+            "target": "github",
+            "repo": "org/app",
+            "head_branch": "fix/quarantine-cnv-123",
+            "title": "Quarantine flaky test",
+            "body": "Marks test_x with CNV-123",
+            "changes": changes_json,
+        }
+        rendered = json.dumps(propose["http"]["body_template"])
+        for key, value in params.items():
+            escaped = json.dumps(value)[1:-1] if isinstance(value, str) else str(value)
+            rendered = rendered.replace(f"{{{key}}}", escaped)
+
+        req = ChatPrProposeRequest.model_validate(json.loads(rendered))
+        assert len(req.changes) == 1
+        assert req.changes[0].path == "tests/foo.py"
+        assert req.changes[0].hunks[0].new_text == expected_new_text
+        assert req.draft is True
+        assert req.use_fork is False
+
+    def test_issue_and_pr_create_rules_and_prompt_forwarding(self) -> None:
+        from rootcoz.engine.chat import (
+            _issue_create_rules,
+            _pr_create_rules,
+            build_system_prompt,
+        )
+
+        issue_rules = _issue_create_rules(
+            {"gitlab": "no_token"},
+            gitlab_issue_repos=("team/issues",),
+        )
+        assert "GitLab:" in issue_rules
+        assert "team/issues" in issue_rules
+        assert "create_gitlab_issue" in issue_rules
+
+        pr_rules = _pr_create_rules(
+            {
+                "github": "server_disabled",
+                "gitlab": "no_token_no_profile",
+            },
+            pr_repos=("org/product",),
+            pr_prompt_paths=("/tmp/ws/pr-prompt.md",),
+        )
+        assert "propose_pr" in pr_rules and "create_pr" in pr_rules
+        assert "org/product" in pr_rules
+        assert "`fix_target_repos`" in pr_rules
+        assert "blocked by the server" in pr_rules
+        assert "GitHub: PR/MR creation is disabled on this server" in pr_rules
+        assert "Enable LLM-Assisted Fix" in pr_rules
+        assert "AI & Workflows → LLM-Assisted Fix" in pr_rules
+        assert (
+            "GitLab: this account has no GitLab token saved and no profile" in pr_rules
+        )
+        assert (
+            "MANDATORY: Read `/tmp/ws/pr-prompt.md` with the `read` tool "
+            "before preparing or proposing a PR/MR and follow all workflow steps "
+            "it specifies (including any prerequisite issue creation)." in pr_rules
+        )
+
+        empty_pr_rules = _pr_create_rules(
+            {"github": "no_fix_target_repo"},
+            pr_repos=(),
+        )
+        assert "fix_target_repos" in empty_pr_rules
+        assert "fix_target_include_analysis_repos" in empty_pr_rules
+        assert (
+            "no GitHub repository is configured in `fix_target_repos`" in empty_pr_rules
+        )
+
+        prompt = build_system_prompt(
+            job_name="ci",
+            build_number=7,
+            job_id="job-7",
+            custom_tools=[],
+            gitlab_issue_repos=("team/issues",),
+            pr_unavailable={"github": "server_disabled"},
+            pr_repos=("org/product",),
+            pr_prompt_paths=("/tmp/ws/pr-prompt.md",),
+        )
+        assert "## Creating Pull Requests / Merge Requests" in prompt
+        assert "team/issues" in prompt
+
+    def test_discover_workspace_pr_prompt_paths_rejects_symlinks(
+        self, tmp_path: Path
+    ) -> None:
+        from rootcoz.engine.chat import (
+            build_system_prompt,
+            copy_base_pr_prompt_to_workspace,
+            discover_workspace_pr_prompt_paths,
+            write_workspace_pr_prompt,
+        )
+        from rootcoz.engine.core import (
+            BUILTIN_PR_WORKFLOW_FILENAME,
+            ORCHESTRATOR_AGENTS_DIR,
+        )
+
+        outside = tmp_path / "outside.md"
+        outside.write_text("secret", encoding="utf-8")
+        ws = tmp_path / "ws"
+        ws.mkdir()
+
+        # Symlinked base-pr-prompt.md, pr-prompt.md, and repo prompt must be ignored
+        (ws / "base-pr-prompt.md").symlink_to(outside)
+        (ws / "pr-prompt.md").symlink_to(outside)
+        evil_repo = ws / "evil" / ".rootcoz"
+        evil_repo.mkdir(parents=True)
+        (evil_repo / "ROOTCOZ_PR_PROMPT.md").symlink_to(outside)
+        assert discover_workspace_pr_prompt_paths(ws) == []
+
+        # copy_base_pr_prompt_to_workspace safely replaces symlink with bundled pr-workflow.md
+        base_copied = copy_base_pr_prompt_to_workspace(ws)
+        assert base_copied == ws / "base-pr-prompt.md"
+        expected_base = (
+            ORCHESTRATOR_AGENTS_DIR / BUILTIN_PR_WORKFLOW_FILENAME
+        ).read_text(encoding="utf-8")
+        assert not base_copied.is_symlink()
+        base_text = base_copied.read_text(encoding="utf-8")
+        assert base_text == expected_base
+        assert "`fix_target_repos`" in base_text
+        assert "`fix_target_include_analysis_repos`" in base_text
+
+        # Safe contained files are discovered in priority order
+        good_repo = ws / "app" / ".rootcoz"
+        good_repo.mkdir(parents=True)
+        repo_prompt = good_repo / "ROOTCOZ_PR_PROMPT.md"
+        repo_prompt.write_text("Follow repo rules: UNIQUE_REPO_BODY", encoding="utf-8")
+        written = write_workspace_pr_prompt(ws, "Custom prompt: UNIQUE_USER_BODY")
+        assert written == ws / "pr-prompt.md"
+        discovered = discover_workspace_pr_prompt_paths(ws)
+        assert discovered == [base_copied, ws / "pr-prompt.md", repo_prompt]
+
+        # System prompt references base-pr-prompt.md and repo prompt via MANDATORY: Read
+        # and NEVER embeds any prompt markdown body directly.
+        sys_prompt = build_system_prompt(
+            job_name="ci",
+            build_number=7,
+            job_id="job-7",
+            custom_tools=[],
+            pr_unavailable={},
+            pr_repos=("org/app",),
+            pr_prompt_paths=discovered,
+        )
+        assert "MANDATORY: Read `base-pr-prompt.md`" in sys_prompt
+        assert f"MANDATORY: Read `{repo_prompt}`" in sys_prompt
+        assert "# Pull Request / Merge Request Workflow" not in sys_prompt
+        assert "UNIQUE_REPO_BODY" not in sys_prompt
+        assert "UNIQUE_USER_BODY" not in sys_prompt
+
+        # Clearing removes stale pr-prompt.md while keeping base-pr-prompt.md and repo prompt
+        assert write_workspace_pr_prompt(ws, "", clear_when_empty=True) is None
+        assert discover_workspace_pr_prompt_paths(ws) == [base_copied, repo_prompt]
+
+    @pytest.mark.asyncio
+    async def test_clone_chat_repos_cross_forge_pr_repo_and_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz.config import Settings
+        from rootcoz.engine.chat import (
+            _resolve_readonly_clone_token,
+            clone_chat_repos,
+        )
+        from rootcoz.engine.core import (
+            clone_additional_repos,
+            resolve_additional_repos,
+        )
+        from rootcoz.models import BaseAnalysisRequest
+
+        captured: list[tuple[str, str, str | None]] = []
+
+        class FakeManager:
+            def clone_into(
+                self,
+                repo_url: str,
+                target_dir: Path,
+                depth: int = 1,
+                branch: str = "",
+                token: str | None = None,
+            ) -> Path:
+                captured.append((str(repo_url), target_dir.name, token))
+                target_dir.mkdir(parents=True, exist_ok=True)
+                return target_dir
+
+        settings = Settings(
+            _env_file=None,
+            github_token="ghp_deploy_read",  # pragma: allowlist secret
+            tests_repo_token="ghp_deploy_tests",  # pragma: allowlist secret
+            gitlab_url="https://gitlab.example.com",
+            gitlab_token="glpat-deploy-read",  # pragma: allowlist secret
+            fix_target_repos="server-pr:https://gitlab.example.com/team/server-pr",
+        )
+
+        # Unknown/arbitrary hosts must NEVER receive any token
+        assert (
+            _resolve_readonly_clone_token(
+                "https://evil.example.net/org/repo",
+                github_token="ghp_user",  # pragma: allowlist secret
+                gitlab_token="glpat-user",  # pragma: allowlist secret
+                tests_repo_token="ghp_job",  # pragma: allowlist secret
+                settings=settings,
+                allow_deployment_fallback=True,
+            )
+            == ""
+        )
+
+        # Analysis resolves and clones ONLY analysis_repos — NEVER fix_target_repos!
+        req = BaseAnalysisRequest(
+            analysis_repos=[{"name": "infra", "url": "https://github.com/org/infra"}],
+            fix_target_repos=[
+                {"name": "product", "url": "https://gitlab.example.com/team/product"}
+            ],
+        )
+        analysis_only = resolve_additional_repos(req, settings)
+        assert [r.name for r in analysis_only] == ["infra"]
+        analysis_ws = tmp_path / "analysis-ws"
+        analysis_ws.mkdir()
+        cloned_analysis, _ = await clone_additional_repos(
+            FakeManager(), analysis_only, analysis_ws
+        )
+        assert set(cloned_analysis) == {"infra"}
+        assert all(
+            "team/product" not in url and "team/server-pr" not in url
+            for url, _, _ in captured
+        )
+        captured.clear()
+
+        monkeypatch.setattr("rootcoz.config.get_settings", lambda: settings)
+        with patch("rootcoz.repository.RepositoryManager", return_value=FakeManager()):
+            cloned = await clone_chat_repos(
+                tmp_path,
+                {
+                    "tests_repo_url": "https://github.com/org/tests",
+                    "tests_repo_token": "ghp_job_tests_tok",  # pragma: allowlist secret
+                    "analysis_repos": [
+                        {
+                            "name": "infra",
+                            "url": "https://github.com/org/infra",
+                        },
+                        {
+                            "name": "product-read",
+                            "url": "https://gitlab.example.com/team/product",
+                        },
+                    ],
+                    "fix_target_repos": [
+                        {
+                            "name": "product",
+                            "url": "https://gitlab.example.com/team/product",
+                        },
+                        {
+                            "name": "fix-only",
+                            "url": "https://gitlab.example.com/team/fix-only",
+                        },
+                    ],
+                    "pr_prompt": "Always link issue first",
+                },
+                user_repo_token="ghp-deploy-or-job-read",  # pragma: allowlist secret
+                user_gitlab_token="glpat-caller-personal",  # pragma: allowlist secret
+                extra_repo_urls=(
+                    "https://gitlab.example.com/team/product.git",  # duplicate skipped
+                    "https://gitlab.example.com/team/tests",  # name collides -> disambiguated
+                    "https://github.com/other-org/private-extra",  # no personal GH token -> unauthenticated!
+                    "https://evil.example.net/attacker/repo",  # disallowed host -> skipped!
+                ),
+            )
+        assert cloned is True
+        assert (tmp_path / "pr-prompt.md").read_text(
+            encoding="utf-8"
+        ) == "Always link issue first"
+        # Repo listed in BOTH analysis_repos and fix_target_repos is cloned ONCE, never twice
+        product_clones = [c for c in captured if "team/product" in c[0]]
+        assert len(product_clones) == 1
+        by_url = {url: (name, tok) for url, name, tok in captured}
+        # Disallowed host was skipped completely
+        assert "https://evil.example.net/attacker/repo" not in by_url
+        # tests_repo_url, analysis_repos, and fix_target_repos are all cloned for reading
+        assert by_url["https://github.com/org/tests"] == (
+            "tests",
+            "ghp-deploy-or-job-read",
+        )
+        assert by_url["https://github.com/org/infra"][0] == "infra"
+        assert by_url["https://gitlab.example.com/team/product"][0] == "product-read"
+        # Configured fix_target_repos cloned in chat with caller's personal GitLab token
+        assert by_url["https://gitlab.example.com/team/fix-only"] == (
+            "fix-only",
+            "glpat-caller-personal",
+        )
+        # Extra repos use EXCLUSIVELY the caller's personal token (never deploy/job tokens)
+        assert by_url["https://gitlab.example.com/team/tests"] == (
+            "tests-pr",
+            "glpat-caller-personal",
+        )
+        assert by_url["https://github.com/other-org/private-extra"] == (
+            "private-extra",
+            None,
+        )
+
+        # Without personal GitLab token, extra GitLab repo gets None (NEVER settings.gitlab_token),
+        # while a GitLab tests_repo_url still gets deployment read fallback.
+        captured.clear()
+        ws2 = tmp_path / "ws2"
+        ws2.mkdir()
+        with patch("rootcoz.repository.RepositoryManager", return_value=FakeManager()):
+            await clone_chat_repos(
+                ws2,
+                {"tests_repo_url": "https://gitlab.example.com/org/run-tests"},
+                extra_repo_urls=("https://gitlab.example.com/other/private-repo",),
+            )
+        by_url2 = {url: (name, tok) for url, name, tok in captured}
+        assert by_url2["https://gitlab.example.com/org/run-tests"] == (
+            "run-tests",
+            "glpat-deploy-read",
+        )
+        assert by_url2["https://gitlab.example.com/other/private-repo"] == (
+            "private-repo",
+            None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_clone_chat_repos_gitlab_tests_repo_never_leaks_github_pat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz.config import Settings
+        from rootcoz.engine.chat import clone_chat_repos
+
+        captured: list[tuple[str, str | None]] = []
+
+        class FakeManager:
+            def clone_into(
+                self,
+                repo_url: str,
+                target_dir: Path,
+                depth: int = 1,
+                branch: str = "",
+                token: str | None = None,
+            ) -> Path:
+                captured.append((str(repo_url), token))
+                target_dir.mkdir(parents=True, exist_ok=True)
+                return target_dir
+
+        settings_with_gl = Settings(
+            _env_file=None,
+            gitlab_url="https://gitlab.example.com",
+            gitlab_token="glpat-server-read",  # pragma: allowlist secret
+        )
+        monkeypatch.setattr("rootcoz.config.get_settings", lambda: settings_with_gl)
+        gl_url = "https://gitlab.example.com/org/run-tests"
+
+        # 1. Both user_repo_token (GitHub PAT) and user_gitlab_token set -> uses user_gitlab_token
+        ws1 = tmp_path / "ws1"
+        ws1.mkdir()
+        with patch("rootcoz.repository.RepositoryManager", return_value=FakeManager()):
+            await clone_chat_repos(
+                ws1,
+                {"tests_repo_url": gl_url},
+                user_repo_token="ghp_user_github_pat",  # pragma: allowlist secret
+                user_gitlab_token="glpat-user-personal",  # pragma: allowlist secret
+            )
+        assert captured == [(gl_url, "glpat-user-personal")]
+
+        # 2. user_repo_token (GitHub PAT) set, no user_gitlab_token -> falls back to server gitlab_token
+        captured.clear()
+        ws2 = tmp_path / "ws2"
+        ws2.mkdir()
+        with patch("rootcoz.repository.RepositoryManager", return_value=FakeManager()):
+            await clone_chat_repos(
+                ws2,
+                {"tests_repo_url": gl_url},
+                user_repo_token="ghp_user_github_pat",  # pragma: allowlist secret
+            )
+        assert captured == [(gl_url, "glpat-server-read")]
+
+        # 3. Job-level tests_repo_token takes precedence over user/server GitLab tokens
+        captured.clear()
+        ws3 = tmp_path / "ws3"
+        ws3.mkdir()
+        with patch("rootcoz.repository.RepositoryManager", return_value=FakeManager()):
+            await clone_chat_repos(
+                ws3,
+                {
+                    "tests_repo_url": gl_url,
+                    "tests_repo_token": "glpat-job-override",  # pragma: allowlist secret
+                },
+                user_repo_token="ghp_user_github_pat",  # pragma: allowlist secret
+                user_gitlab_token="glpat-user-personal",  # pragma: allowlist secret
+            )
+        assert captured == [(gl_url, "glpat-job-override")]
+
+        # 4. No GitLab token anywhere -> None (NEVER leaks GitHub PAT to GitLab)
+        settings_no_gl = Settings(
+            _env_file=None,
+            gitlab_url="https://gitlab.example.com",
+            gitlab_token=None,
+        )
+        monkeypatch.setattr("rootcoz.config.get_settings", lambda: settings_no_gl)
+        captured.clear()
+        ws4 = tmp_path / "ws4"
+        ws4.mkdir()
+        with patch("rootcoz.repository.RepositoryManager", return_value=FakeManager()):
+            await clone_chat_repos(
+                ws4,
+                {"tests_repo_url": gl_url},
+                user_repo_token="ghp_user_github_pat",  # pragma: allowlist secret
+            )
+        assert captured == [(gl_url, None)]
+
+    @pytest.mark.parametrize(
+        (
+            "settings_kwargs",
+            "tokens",
+            "gh_repo",
+            "gl_repo",
+            "has_profile",
+            "want_targets",
+            "want_unavail",
+        ),
+        [
+            (
+                {"enable_llm_assisted_fix": False},
+                {"github_token": "ghp_x"},
+                True,
+                False,
+                True,
+                (),
+                {"github": "server_disabled"},
+            ),
+            (
+                {"enable_llm_assisted_fix": True},
+                {},
+                True,
+                False,
+                False,
+                (),
+                {"github": "no_token_no_profile"},
+            ),
+            (
+                {"enable_llm_assisted_fix": True},
+                {"github_token": "ghp_x"},
+                False,
+                False,
+                True,
+                (),
+                {"github": "no_fix_target_repo"},
+            ),
+            (
+                {"enable_llm_assisted_fix": True},
+                {"github_token": "ghp_x", "gitlab_token": "glpat_x"},
+                True,
+                True,
+                True,
+                ("github",),
+                {"gitlab": "server_unconfigured"},
+            ),
+            (
+                {
+                    "enable_llm_assisted_fix": True,
+                    "gitlab_url": "https://gitlab.example.com",
+                },
+                {"github_token": "ghp_x", "gitlab_token": "glpat_x"},
+                False,
+                True,
+                True,
+                ("gitlab",),
+                {"github": "no_fix_target_repo"},
+            ),
+            (
+                {
+                    "enable_llm_assisted_fix": True,
+                    "gitlab_url": "https://gitlab.example.com",
+                },
+                {"github_token": "ghp_x", "gitlab_token": "glpat_x"},
+                True,
+                False,
+                True,
+                ("github",),
+                {"gitlab": "no_fix_target_repo"},
+            ),
+            (
+                {
+                    "enable_llm_assisted_fix": True,
+                    "gitlab_url": "https://gitlab.example.com",
+                },
+                {"github_token": "ghp_x", "gitlab_token": "glpat_x"},
+                True,
+                True,
+                True,
+                ("github", "gitlab"),
+                {},
+            ),
+        ],
+    )
+    def test_chat_pr_state_matrix(
+        self,
+        settings_kwargs: dict[str, Any],
+        tokens: dict[str, str],
+        gh_repo: bool,
+        gl_repo: bool,
+        has_profile: bool,
+        want_targets: tuple[str, ...],
+        want_unavail: dict[str, str],
+    ) -> None:
+        from rootcoz.config import Settings
+        from rootcoz.engine.chat import build_chat_custom_tools
+        from rootcoz.main import _chat_pr_state
+
+        with patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_env_file=None, **settings_kwargs)
+        targets, unavail = _chat_pr_state(
+            settings,
+            tokens,
+            github_repo_available=gh_repo,
+            gitlab_repo_available=gl_repo,
+            has_profile=has_profile,
+            job_chat=True,
+        )
+        assert targets == want_targets
+        assert unavail == want_unavail
+
+        # propose_pr / create_pr are NOT advertised for any forge missing a fix_target_repo
+        tools = build_chat_custom_tools(
+            server_url="http://127.0.0.1:8000",
+            auth_token="tok",
+            job_id="job-1",
+            pr_targets=targets,
+        )
+        pr_tools = {
+            t["name"]: t for t in tools if t["name"] in ("propose_pr", "create_pr")
+        }
+        if not want_targets:
+            assert pr_tools == {}
+        else:
+            assert set(pr_tools) == {"propose_pr", "create_pr"}
+            for t in pr_tools.values():
+                assert t["parameters"]["properties"]["target"]["enum"] == list(
+                    want_targets
+                )
+
+    @pytest.mark.asyncio
+    async def test_pr_repos_allowed_for_chat_tool_and_fingerprint(
+        self, test_client, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rootcoz import main as main_mod
+        from rootcoz.config import clear_settings_cache
+        from rootcoz.models import ChatInitRequest
+        from rootcoz.pr_creation import PreparedPrPlan
+
+        # ChatInitRequest accepts pr_prompt and no longer exposes pr_repo_url
+        req = ChatInitRequest(
+            ai_provider="claude",
+            ai_model="sonnet",
+            pr_prompt="Read checklist",
+        )
+        assert req.pr_prompt == "Read checklist"
+        assert not hasattr(req, "pr_repo_url")
+
+        # Fingerprint reflects pr_targets, pr_repos, gitlab_issue_repos, and pr_prompt_paths
+        fp1 = main_mod._chat_tool_fingerprint(
+            ("github",),
+            [],
+            pr_targets=("github",),
+            pr_repos=("org/a",),
+            pr_prompt_paths=("/tmp/ws/base-pr-prompt.md",),
+        )
+        fp2 = main_mod._chat_tool_fingerprint(
+            ("github",),
+            [],
+            pr_targets=("github",),
+            pr_repos=("org/b",),
+            pr_prompt_paths=("/tmp/ws/base-pr-prompt.md",),
+        )
+        fp3 = main_mod._chat_tool_fingerprint(
+            ("github",), [], gitlab_issue_repos=("team/issues",)
+        )
+        fp4 = main_mod._chat_tool_fingerprint(
+            ("github",),
+            [],
+            pr_targets=("github",),
+            pr_repos=("org/a",),
+            pr_prompt_paths=("/tmp/ws/base-pr-prompt.md", "/tmp/ws/pr-prompt.md"),
+        )
+        assert fp1 != fp2 and fp1 != fp4 and fp3 != ("github",)
+
+        # Configured pr_repos lets X-RootCoz-Chat-Tool: 1 propose & create with only the 7 create_pr args
+        monkeypatch.setenv("ENABLE_LLM_ASSISTED_FIX", "true")
+        monkeypatch.setenv("GITLAB_URL", "https://gitlab.example.com")
+        clear_settings_cache()
+
+        _, user_key = await storage.create_user("alice-pr", role="reviewer")
+        await storage.save_user_tokens(
+            "alice-pr",
+            github_token="ghp_alice_personal",  # pragma: allowlist secret
+        )
+        job_id = "22222222-3333-4444-5555-666666666666"
+        await storage.save_result(
+            job_id,
+            status="completed",
+            result={
+                "job_name": "ci",
+                "build_number": 2,
+                "request_params": {
+                    "tests_repo_url": "https://github.com/org/tests",
+                    "fix_target_repos": [
+                        {
+                            "name": "modal-target",
+                            "url": "https://github.com/org/modal-target",
+                        }
+                    ],
+                },
+            },
+        )
+        fake_plan = PreparedPrPlan(
+            target="github",
+            target_repo="org/modal-target",
+            target_repo_url="https://github.com/org/modal-target",
+            head_repo="alice-pr/modal-target",
+            head_repo_url="https://github.com/alice-pr/modal-target",
+            base_branch="develop",
+            head_branch="fix/modal",
+            base_sha="abc123",
+            using_fork=True,
+            fork_exists=True,
+            target_project_id=None,
+            fork_project_id=None,
+            resolved_files={"a.py": "new\n"},
+            unified_diff="--- a/a.py\n+++ b/a.py\n",
+            similar_prs=[],
+            file_actions={"a.py": "create"},
+        )
+        alice_headers = {
+            "Authorization": f"Bearer {user_key}",
+            "X-RootCoz-Chat-Tool": "1",
+        }
+        with (
+            patch.object(
+                main_mod, "prepare_github_pr", AsyncMock(return_value=fake_plan)
+            ),
+            patch.object(
+                main_mod,
+                "create_github_pr",
+                AsyncMock(
+                    return_value={
+                        "url": "https://github.com/org/modal-target/pull/9",
+                        "number": 9,
+                        "title": "Fix timeout",
+                        "head_branch": "fix/modal",
+                        "base_branch": "develop",
+                        "head_repo": "alice-pr/modal-target",
+                        "target_repo": "org/modal-target",
+                        "using_fork": True,
+                        "draft": True,
+                    }
+                ),
+            ) as mock_create,
+        ):
+            # Arbitrary unbound repo is refused even with X-RootCoz-Chat-Tool: 1
+            unbound_denied = test_client.post(
+                "/api/chat-pr/propose",
+                json={
+                    "target": "github",
+                    "repo": "other-org/arbitrary",
+                    "head_branch": "fix/modal",
+                    "title": "Fix timeout",
+                    "body": "Body",
+                    "job_id": job_id,
+                    "conversation": job_id,
+                    "changes": [
+                        {"path": "a.py", "action": "create", "content": "new\n"}
+                    ],
+                },
+                headers=alice_headers,
+            )
+            assert unbound_denied.status_code == 403
+            assert "fix_target_repos" in unbound_denied.json()["detail"]
+
+            # Defense-in-depth: X-RootCoz-Chat-Tool: 1 with empty conversation is rejected
+            no_conv = test_client.post(
+                "/api/chat-pr/propose",
+                json={
+                    "target": "github",
+                    "repo": "org/modal-target",
+                    "head_branch": "fix/modal",
+                    "title": "Fix timeout",
+                    "body": "Body",
+                    "job_id": job_id,
+                    "changes": [
+                        {"path": "a.py", "action": "create", "content": "new\n"}
+                    ],
+                },
+                headers=alice_headers,
+            )
+            assert no_conv.status_code == 400
+            assert "conversation" in no_conv.json()["detail"].lower()
+
+            # Alice's chat tool proposes with draft=True, base_branch, use_fork=True
+            prop = test_client.post(
+                "/api/chat-pr/propose",
+                json={
+                    "target": "github",
+                    "repo": "org/modal-target",
+                    "base_branch": "develop",
+                    "head_branch": "fix/modal",
+                    "title": "Fix timeout",
+                    "body": "Body",
+                    "draft": True,
+                    "use_fork": True,
+                    "job_id": job_id,
+                    "conversation": job_id,
+                    "changes": [
+                        {"path": "a.py", "action": "create", "content": "new\n"}
+                    ],
+                },
+                headers=alice_headers,
+            )
+            assert prop.status_code == 201, prop.text
+            pdata = prop.json()
+            assert pdata["target_repo"] == "org/modal-target"
+            assert pdata["draft"] is True
+
+            await storage.add_chat_message(
+                job_id,
+                role="user",
+                content=pdata["confirmation_code"],
+                username="alice-pr",
+            )
+            # create_pr sends ONLY the 7 fields + job_id (omits draft/base_branch/use_fork)
+            created = test_client.post(
+                "/api/chat-pr",
+                json={
+                    "target": "github",
+                    "repo": "org/modal-target",
+                    "head_branch": "fix/modal",
+                    "title": "Fix timeout",
+                    "body": "Body",
+                    "confirmation_id": pdata["confirmation_id"],
+                    "confirmation_code": pdata["confirmation_code"],
+                    "job_id": job_id,
+                },
+                headers=alice_headers,
+            )
+            assert created.status_code == 201, created.text
+            assert mock_create.call_args.kwargs["draft"] is True

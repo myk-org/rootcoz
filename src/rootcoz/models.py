@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
@@ -30,6 +31,7 @@ from rootcoz.config import (
     MAX_GREENWAVE_TESTCASES,
     MAX_SAFE_BUILD_NUMBER,
     MAX_WAIVER_TESTCASE_LEN,
+    Settings,
     atlassian_cloud_id_error,
     jira_site_url_error,
     validate_tests_repo_url,
@@ -45,12 +47,15 @@ from rootcoz.prow_validation import (
 from rootcoz.repository import RESERVED_REPO_NAMES
 from rootcoz.url_utils import (
     MAX_BUILD_URL_LENGTH,
+    is_sidecar_placeholder,
     mask_stored_url,
     normalize_build_url,
     sanitize_http_href,
+    sanitize_sidecar_placeholder,
     strip_url_credentials,
     strip_url_userinfo,
     validate_http_url,
+    validate_https_repo_url,
     validate_public_https_url,
 )
 from rootcoz.utils import sanitize_gating_identifier
@@ -213,6 +218,8 @@ def _is_stored_replay(info: ValidationInfo) -> bool:
 
 def _validate_unique_additional_repos(
     v: list[AdditionalRepo] | None,
+    *,
+    label: str = "additional",
 ) -> list[AdditionalRepo] | None:
     """Reject a repeated repository ``name`` (the clone directory)."""
     if v is None:
@@ -221,9 +228,163 @@ def _validate_unique_additional_repos(
     dupes = [n for n in names if names.count(n) > 1]
     if dupes:
         raise ValueError(
-            f"Duplicate additional repo names: {', '.join(sorted(set(dupes)))}"
+            f"Duplicate {label} repo names: {', '.join(sorted(set(dupes)))}"
         )
     return v
+
+
+def _apply_analysis_repos_alias(data: Any) -> Any:
+    """Accept legacy ``additional_repos`` as alias for ``analysis_repos`` (canonical wins)."""
+    if isinstance(data, dict) and "additional_repos" in data:
+        data = dict(data)
+        legacy = data.pop("additional_repos")
+        if "analysis_repos" not in data:
+            data["analysis_repos"] = legacy
+    return data
+
+
+def stored_analysis_repos(params: Mapping[str, Any]) -> Any:
+    """Return stored analysis repos from ``request_params``, falling back to legacy ``additional_repos``."""
+    if "analysis_repos" in params and params["analysis_repos"] is not None:
+        return params["analysis_repos"]
+    return params.get("additional_repos")
+
+
+def resolve_stored_fix_target_repos(
+    params: Mapping[str, Any] | None,
+    settings: Any,
+    *,
+    failed: list[str] | None = None,
+    refuse_invalid: bool = False,
+) -> list[AdditionalRepo]:
+    """Resolve effective ``fix_target_repos`` for a stored job: stored params -> ``settings.fix_target_repos``."""
+    raw = params.get("fix_target_repos") if params is not None else None
+    if raw is not None:
+        return coerce_stored_additional_repos(raw, failed=failed)
+    setting_raw = str(getattr(settings, "fix_target_repos", "") or "")
+    if not setting_raw.strip():
+        return []
+    from rootcoz.config import parse_additional_repos
+
+    try:
+        parsed = parse_additional_repos(setting_raw)
+    except ValueError:
+        if refuse_invalid:
+            raise
+        logger.warning("Ignoring malformed stored fix_target_repos setting")
+        return []
+    return coerce_stored_additional_repos(parsed, failed=failed)
+
+
+def resolve_effective_fix_target_repos(
+    request_params: Mapping[str, Any] | None,
+    settings: Settings,
+    *,
+    failed: list[str] | None = None,
+    refuse_invalid: bool = False,
+) -> list[dict[str, Any]]:
+    """Single source of truth for repositories allowed as PR/MR targets.
+
+    Always starts with ``fix_target_repos`` (stored/request -> ``settings.fix_target_repos``)
+    and always appends ``tests_repo_url`` (stored/request ->
+    ``settings.tests_repo_url``). When ``fix_target_include_analysis_repos`` is
+    enabled (stored/request -> ``settings.fix_target_include_analysis_repos``),
+    also appends ``analysis_repos`` (stored/request -> ``settings.analysis_repos``).
+
+    Deduplicates by ``canonical_repo_url_key`` while preserving ``fix_target_repos``
+    entry metadata first.
+    """
+    from rootcoz.config import parse_additional_repos, safe_parse_repo_ref
+    from rootcoz.url_utils import canonical_repo_url_key
+
+    params = request_params or {}
+    result: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _append_repo(
+        name: str, url: str, ref: str = "", token: str | None = None
+    ) -> None:
+        clean_url, parsed_ref = safe_parse_repo_ref(url)
+        effective_url = clean_url or url.strip()
+        if not effective_url:
+            return
+        key = canonical_repo_url_key(effective_url)
+        if key and key in seen_keys:
+            return
+        if key:
+            seen_keys.add(key)
+        entry: dict[str, Any] = {
+            "name": name,
+            "url": effective_url,
+            "ref": (ref or parsed_ref or "").strip(),
+        }
+        if token:
+            entry["token"] = token
+        result.append(entry)
+
+    for repo in resolve_stored_fix_target_repos(
+        params, settings, failed=failed, refuse_invalid=refuse_invalid
+    ):
+        _append_repo(repo.name, str(repo.url), repo.ref, repo.token)
+
+    raw_include = params.get("fix_target_include_analysis_repos")
+    include_analysis = (
+        bool(raw_include)
+        if raw_include is not None
+        else bool(getattr(settings, "fix_target_include_analysis_repos", False))
+    )
+    if include_analysis:
+        raw_analysis = stored_analysis_repos(params)
+        if raw_analysis is not None:
+            analysis_repos = coerce_stored_additional_repos(raw_analysis, failed=failed)
+        else:
+            raw_setting = getattr(settings, "analysis_repos", "")
+            if not isinstance(raw_setting, str):
+                raw_setting = getattr(settings, "additional_repos", "")
+            if str(raw_setting or "").strip():
+                try:
+                    parsed_analysis = parse_additional_repos(str(raw_setting))
+                except ValueError:
+                    if refuse_invalid:
+                        raise
+                    logger.warning("Ignoring malformed stored analysis_repos setting")
+                    parsed_analysis = []
+                analysis_repos = coerce_stored_additional_repos(
+                    parsed_analysis, failed=failed
+                )
+            else:
+                analysis_repos = []
+
+        for repo in analysis_repos:
+            _append_repo(repo.name, str(repo.url), repo.ref, repo.token)
+
+    if "tests_repo_url" in params and params["tests_repo_url"] is not None:
+        raw_tests_url = str(params["tests_repo_url"]).strip()
+        raw_tests_ref = str(params.get("tests_repo_ref") or "").strip()
+        raw_tests_token = str(params.get("tests_repo_token") or "").strip() or None
+    else:
+        raw_tests_url = str(getattr(settings, "tests_repo_url", "") or "").strip()
+        raw_tests_ref = ""
+        tests_tok_obj = getattr(settings, "tests_repo_token", None)
+        if tests_tok_obj is not None and hasattr(tests_tok_obj, "get_secret_value"):
+            raw_tests_token = tests_tok_obj.get_secret_value() or None
+        else:
+            raw_tests_token = str(tests_tok_obj or "").strip() or None
+
+    if raw_tests_url:
+        clean_tests_url, parsed_tests_ref = safe_parse_repo_ref(raw_tests_url)
+        if clean_tests_url:
+            from rootcoz.repository import derive_test_repo_name
+
+            tests_name = derive_test_repo_name(clean_tests_url, []) or "tests-repo"
+            _append_repo(
+                tests_name,
+                clean_tests_url,
+                raw_tests_ref or parsed_tests_ref,
+                raw_tests_token,
+            )
+
+    return result
 
 
 def _stored_repo_label(item: Any, index: int) -> str:
@@ -448,6 +609,14 @@ class BaseAnalysisRequest(BaseModel):
         default=None,
         description="Custom issue generation prompt. Overrides .rootcoz/ROOTCOZ_ISSUE_PROMPT.md from the test repo.",
     )
+    pr_prompt: str | None = Field(
+        default=None,
+        description="Custom PR/MR creation prompt. Overrides .rootcoz/ROOTCOZ_PR_PROMPT.md from the target/test repo.",
+    )
+    issue_repo_url: str | None = Field(
+        default=None,
+        description="Optional target repository URL for issue creation (e.g. a GitLab project when tests_repo_url is on GitHub).",
+    )
     github_token: str | None = Field(
         default=None,
         description="GitHub API token for private repo PR status in comments (overrides GITHUB_TOKEN env var)",
@@ -465,12 +634,30 @@ class BaseAnalysisRequest(BaseModel):
         default=3,
         description="Maximum debate rounds for peer analysis",
     )
-    additional_repos: list[AdditionalRepo] | None = Field(
+    analysis_repos: list[AdditionalRepo] | None = Field(
         default=None,
         description=(
-            "Additional repository URLs for AI analysis context. "
-            "Each entry has a name (used as subdirectory name) and URL. "
-            "Omit to inherit the server default; send [] to disable."
+            "Additional repository URLs for AI analysis context (deprecated alias: "
+            "additional_repos). Each entry has a name (used as subdirectory name) "
+            "and URL. Omit to inherit the server default; send [] to disable."
+        ),
+    )
+    fix_target_repos: list[AdditionalRepo] | None = Field(
+        default=None,
+        description=(
+            "Repositories allowed as PR/MR targets (cloned only for chat and "
+            "LLM-Assisted Fix, not analysis). Each entry has a name (used as "
+            "subdirectory name) and URL. Omit to inherit .rootcoz/settings.json "
+            "or server default; send [] to disable."
+        ),
+    )
+    fix_target_include_analysis_repos: bool | None = Field(
+        default=None,
+        description=(
+            "Automatically include analysis_repos in the allowed "
+            "fix_target_repos list for PR/MR creation (tests_repo_url is "
+            "always included). Omit to inherit .rootcoz/settings.json or "
+            "server default."
         ),
     )
     team: str | None = Field(
@@ -517,10 +704,18 @@ class BaseAnalysisRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _migrate_metadata_labels(cls, data: Any) -> Any:
-        """Accept legacy ``metadata_labels`` as alias for ``labels``."""
-        if isinstance(data, dict) and "metadata_labels" in data:
-            data.setdefault("labels", data.pop("metadata_labels"))
+        """Accept legacy ``metadata_labels`` -> ``labels`` and ``additional_repos`` -> ``analysis_repos``."""
+        if isinstance(data, dict):
+            data = _apply_analysis_repos_alias(data)
+            if "metadata_labels" in data:
+                data = dict(data)
+                data.setdefault("labels", data.pop("metadata_labels"))
         return data
+
+    @property
+    def additional_repos(self) -> list[AdditionalRepo] | None:
+        """Deprecated compatibility alias for ``analysis_repos``."""
+        return self.analysis_repos
 
     @field_validator("atlassian_oauth_cloud_id")
     @classmethod
@@ -555,13 +750,15 @@ class BaseAnalysisRequest(BaseModel):
     def _normalize_labels_field(cls, v: object) -> list[str]:
         return _normalize_labels(v)
 
-    @field_validator("additional_repos")
+    @field_validator("analysis_repos", "fix_target_repos")
     @classmethod
     def _unique_additional_repo_names(
         cls,
         v: list[AdditionalRepo] | None,
+        info: ValidationInfo,
     ) -> list[AdditionalRepo] | None:
-        return _validate_unique_additional_repos(v)
+        label = "fix target" if info.field_name == "fix_target_repos" else "additional"
+        return _validate_unique_additional_repos(v, label=label)
 
     @field_validator("tests_repo_url", mode="after")
     @classmethod
@@ -569,6 +766,17 @@ class BaseAnalysisRequest(BaseModel):
         cls, v: str | None, info: ValidationInfo
     ) -> str | None:
         return v if _is_stored_replay(info) else validate_tests_repo_url(v)
+
+    @field_validator("issue_repo_url", mode="after")
+    @classmethod
+    def _validate_target_repo_url_field(
+        cls, v: str | None, info: ValidationInfo
+    ) -> str | None:
+        if _is_stored_replay(info):
+            return v
+        return validate_https_repo_url(
+            v, field_name=info.field_name or "repo_url", allow_http=True
+        )
 
     @field_validator("jira_site_url", mode="after")
     @classmethod
@@ -1713,7 +1921,7 @@ class ChatIssueProposeRequest(BaseModel):
     with the code itself.
     """
 
-    target: Literal["github", "jira"]
+    target: Literal["github", "gitlab", "jira"]
     title: IssueTitle
     body: str
     repo: str = ""
@@ -1746,11 +1954,12 @@ class ChatIssueRequest(BaseModel):
     ``POST /api/chat-issue/propose``); a missing, unknown or unconfirmed pair
     files nothing.
 
-    ``repo`` is a bare ``owner/name`` GitHub slug, empty for the run's test
-    repo; ``job_id`` is the run that bounds which repos a non-admin may name.
+    ``repo`` is a bare ``owner/name`` GitHub slug or a GitLab project
+    slug/URL, empty for the run's test repo; ``job_id`` is the run that bounds
+    which repos a non-admin may name.
     """
 
-    target: Literal["github", "jira"]
+    target: Literal["github", "gitlab", "jira"]
     title: IssueTitle
     body: str
     repo: str = ""
@@ -1773,6 +1982,154 @@ class ChatIssueRequest(BaseModel):
     @classmethod
     def _strip_overrides(cls, v: str) -> str:
         return v.strip() if isinstance(v, str) else v
+
+
+MAX_PR_FILES = 30
+MAX_PR_FILE_BYTES = 512 * 1024
+MAX_PR_EDITS_PER_FILE = 50
+
+
+class PrFileHunk(BaseModel):
+    """One unique exact-text replacement hunk inside a modified file."""
+
+    old_text: str
+    new_text: str
+
+    @field_validator("old_text")
+    @classmethod
+    def _old_text_not_empty(cls, v: str) -> str:
+        if not v:
+            raise ValueError("old_text must not be empty")
+        return v
+
+
+class PrFileChange(BaseModel):
+    """One file-level change in a proposed PR/MR."""
+
+    path: str
+    action: Literal["modify", "create", "delete"]
+    hunks: list[PrFileHunk] = Field(
+        default_factory=list, max_length=MAX_PR_EDITS_PER_FILE
+    )
+    content: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_action_payload(self) -> Self:
+        if self.action == "modify":
+            if not self.hunks:
+                raise ValueError("modify action requires at least one hunk")
+            if self.content is not None:
+                raise ValueError("modify action must use hunks, not full content")
+        elif self.action == "create":
+            if self.content is None:
+                raise ValueError("create action requires content")
+            if self.hunks:
+                raise ValueError("create action must use content, not hunks")
+        else:
+            if self.hunks or self.content is not None:
+                raise ValueError("delete action must not include hunks or content")
+        return self
+
+
+def _strip_optional_pr_str(value: str) -> str:
+    if not isinstance(value, str):
+        return value
+    return sanitize_sidecar_placeholder(value).strip()
+
+
+class _ChatPrBaseRequest(BaseModel):
+    """Shared fields and validators for PR/MR propose and create requests."""
+
+    target: Literal["github", "gitlab"]
+    title: IssueTitle
+    body: str
+    head_branch: str
+    base_branch: str = ""
+    commit_message: str = ""
+    repo: str = ""
+    job_id: str = ""
+    fork_repo_url: str = ""
+
+    @field_validator("head_branch")
+    @classmethod
+    def _strip_head_branch(cls, v: str) -> str:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator(
+        "base_branch",
+        "commit_message",
+        "repo",
+        "job_id",
+        "fork_repo_url",
+    )
+    @classmethod
+    def _strip_optional_fields(cls, v: str) -> str:
+        return _strip_optional_pr_str(v)
+
+
+class ChatPrProposeRequest(_ChatPrBaseRequest):
+    """Request body for drafting a GitHub PR or GitLab MR for user approval."""
+
+    conversation: str = ""
+    draft: bool = True
+    use_fork: bool = False
+    changes: list[PrFileChange] = Field(min_length=1, max_length=MAX_PR_FILES)
+
+    @field_validator("conversation")
+    @classmethod
+    def _strip_conversation(cls, v: str) -> str:
+        return _strip_optional_pr_str(v)
+
+    @field_validator("draft", mode="before")
+    @classmethod
+    def _coerce_draft_placeholder(cls, v: Any) -> Any:
+        # Sidecar omits optional args as literal "{draft}"; match propose_pr default True.
+        return True if is_sidecar_placeholder(v) else v
+
+    @field_validator("use_fork", mode="before")
+    @classmethod
+    def _coerce_use_fork_placeholder(cls, v: Any) -> Any:
+        return False if is_sidecar_placeholder(v) else v
+
+    @field_validator("changes", mode="before")
+    @classmethod
+    def _parse_changes_json(cls, v: Any) -> Any:
+        # Sidecar body_template only JSON-escapes string params; direct API callers pass a list.
+        if not isinstance(v, str):
+            return v
+        if is_sidecar_placeholder(v):
+            raise ValueError("changes is required")
+        try:
+            parsed = json.loads(v)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "changes must be a valid JSON array of file change objects"
+            ) from exc
+        if not isinstance(parsed, list):
+            raise ValueError(  # noqa: TRY004
+                "changes must be a JSON array of file change objects"
+            )
+        return parsed
+
+
+class ChatPrCreateRequest(_ChatPrBaseRequest):
+    """Request body for creating a confirmed GitHub PR or GitLab MR."""
+
+    draft: bool | None = None
+    use_fork: bool | None = None
+    confirmation_id: str = ""
+    confirmation_code: str = ""
+    changes: list[PrFileChange] | None = Field(default=None, max_length=MAX_PR_FILES)
+
+    @field_validator("confirmation_id", "confirmation_code")
+    @classmethod
+    def _strip_confirmation_fields(cls, v: str) -> str:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("draft", "use_fork", mode="before")
+    @classmethod
+    def _coerce_optional_bool_placeholders(cls, v: Any) -> Any:
+        return None if is_sidecar_placeholder(v) else v
 
 
 OverrideClassificationLiteral = Literal["CODE ISSUE", "PRODUCT BUG", "INFRASTRUCTURE"]
@@ -1911,14 +2268,24 @@ class ReAnalyzeFailureRequest(BaseModel):
     tests_repo_url: str | None = None
     enable_jira: bool | None = None
     jira_project_key: str | None = None
-    additional_repos: list[AdditionalRepo] | None = None
+    analysis_repos: list[AdditionalRepo] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _alias_additional_repos(cls, data: Any) -> Any:
+        return _apply_analysis_repos_alias(data)
+
+    @property
+    def additional_repos(self) -> list[AdditionalRepo] | None:
+        """Deprecated compatibility alias for ``analysis_repos``."""
+        return self.analysis_repos
 
     @field_validator("tests_repo_url", mode="after")
     @classmethod
     def _validate_tests_repo_url_field(cls, v: str | None) -> str | None:
         return validate_tests_repo_url(v)
 
-    @field_validator("additional_repos")
+    @field_validator("analysis_repos")
     @classmethod
     def _unique_additional_repo_names(
         cls, v: list[AdditionalRepo] | None
@@ -2173,6 +2540,13 @@ class ChatInitRequest(BaseModel):
         description=(
             "Thinking effort for this chat session "
             "(off, minimal, low, medium, high, xhigh, max). Defaults to off."
+        ),
+    )
+    pr_prompt: str | None = Field(
+        default=None,
+        description=(
+            "Optional custom PR/MR workflow prompt written to workspace "
+            "pr-prompt.md for this chat session."
         ),
     )
 

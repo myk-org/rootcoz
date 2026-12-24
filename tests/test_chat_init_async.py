@@ -909,7 +909,7 @@ def test_job_issue_repo_slugs_skips_a_malformed_server_setting(monkeypatch, capl
         with capture_main_logs(caplog, logging.WARNING, "rootcoz.main"):
             default, repos = main._job_issue_repo_slugs(params)
         assert (default, repos) == ("", frozenset())
-        assert "malformed additional_repos" in caplog.text
+        assert "malformed analysis_repos" in caplog.text
 
         with pytest.raises(HTTPException) as refused:
             main._job_issue_repo_slugs(params, refuse_invalid_repos=True)

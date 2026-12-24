@@ -12,6 +12,7 @@ import { StatusPage } from '@/pages/StatusPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { HistoryPage } from '@/pages/HistoryPage'
 import { ReportPage } from '@/pages/ReportPage'
+import { PrDiffReviewPage } from '@/pages/PrDiffReviewPage'
 import { ChatPage } from '@/pages/ChatPage'
 import { TestHistoryPage } from '@/pages/TestHistoryPage'
 import { UsersPage } from '@/pages/UsersPage'
@@ -44,6 +45,14 @@ export default function App() {
             }
           />
           <Route path="/pending" element={<PendingApprovalPage />} />
+          <Route
+            path="/results/:jobId/pr-diff/:draftId"
+            element={
+              <ProtectedRoute reviewerOnly>
+                <PrDiffReviewPage />
+              </ProtectedRoute>
+            }
+          />
           <Route element={<Layout />}>
             <Route index element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
             <Route path="/dashboard" element={<Navigate to="/" replace />} />

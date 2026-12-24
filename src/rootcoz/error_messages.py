@@ -195,6 +195,13 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
             "and no additional repo, and an issue from job chat may only go to "
             "them. A token cannot add one."
         )
+    if reason == "no_fix_target_repo":
+        return (
+            f"No {kind} repository is configured in fix_target_repos for this run. "
+            "Add a repository to fix_target_repos (or enable "
+            "fix_target_include_analysis_repos) in Server Settings or "
+            ".rootcoz/settings.json."
+        )
     if reason == "no_token":
         return (
             f"No {kind} issue can be filed from this chat. Add your {kind} API "

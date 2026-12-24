@@ -293,6 +293,20 @@ _IssuePromptOpt = Annotated[
         help="Custom issue generation prompt (overrides .rootcoz/ROOTCOZ_ISSUE_PROMPT.md from test repo)",
     ),
 ]
+_PrPromptOpt = Annotated[
+    str,
+    typer.Option(
+        "--pr-prompt",
+        help="Custom PR/MR creation prompt (overrides .rootcoz/ROOTCOZ_PR_PROMPT.md from target/test repo)",
+    ),
+]
+_IssueRepoUrlOpt = Annotated[
+    str,
+    typer.Option(
+        "--issue-repo-url",
+        help="Target repository URL for issue creation (supports cross-forge repos).",
+    ),
+]
 _PeersOpt = Annotated[
     str,
     typer.Option(
@@ -308,12 +322,37 @@ _PeerMaxRoundsOpt = Annotated[
         help="Maximum debate rounds (1-10, default: 3).",
     ),
 ]
-_AdditionalReposOpt = Annotated[
-    str,
+_AnalysisReposOpt = Annotated[
+    list[str] | None,
     typer.Option(
+        "--analysis-repo",
+        "--additional-repo",
         "--additional-repos",
-        help='Additional repos for AI context as "name:url,name:url" '
-        '(e.g. "infra:https://github.com/org/infra,product:https://github.com/org/product").',
+        help=(
+            'Analysis context repository as "name:url[:ref][@token]" (repeatable or '
+            "comma-separated; --additional-repo/--additional-repos are deprecated aliases)."
+        ),
+    ),
+]
+_FixTargetReposOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--fix-target-repo",
+        help=(
+            'Target repository for chat PR/MR creation as "name:url[:ref][@token]" '
+            "(repeatable or comma-separated; cloned only in chat)."
+        ),
+    ),
+]
+_FixTargetIncludeAnalysisReposOpt = Annotated[
+    bool | None,
+    typer.Option(
+        "--fix-target-include-analysis-repos/--no-fix-target-include-analysis-repos",
+        help=(
+            "Also allow analysis_repos as PR/MR fix targets (tests_repo_url is "
+            "always allowed; omitted falls back to config.toml then server "
+            "default)."
+        ),
     ),
 ]
 _MaxConcurrentOpt = Annotated[
@@ -2014,6 +2053,7 @@ def _apply_common_config_defaults(
     _cfg_str_fields: dict[str, str] = {
         "tests_repo_url": cfg.tests_repo_url,
         "tests_repo_token": cfg.tests_repo_token,
+        "issue_repo_url": cfg.issue_repo_url,
         "atlassian_oauth_cloud_id": cfg.atlassian_oauth_cloud_id,
         "jira_site_url": cfg.jira_site_url,
         "jira_project_key": cfg.jira_project_key,
@@ -2075,6 +2115,10 @@ def _apply_common_config_defaults(
     # Boolean fields — forward when they differ from the dataclass default
     if cfg.enable_jira is not None:
         extras["enable_jira"] = cfg.enable_jira
+    if cfg.fix_target_include_analysis_repos is not None:
+        extras["fix_target_include_analysis_repos"] = (
+            cfg.fix_target_include_analysis_repos
+        )
     if include_jenkins:
         if cfg.jenkins_ssl_verify is not None:
             extras["jenkins_ssl_verify"] = cfg.jenkins_ssl_verify
@@ -2130,15 +2174,32 @@ def _apply_common_cli_overrides(
         extras["max_concurrent_ai_calls"] = max_concurrent
 
 
+def _parse_cli_repo_specs(
+    values: Sequence[str], *, label: str = "additional"
+) -> list[dict[str, Any]]:
+    """Parse repeatable CLI repo specs (comma-separated or JSON list per flag)."""
+    parsed: list[dict[str, Any]] = []
+    for raw in values:
+        if not raw or not raw.strip():
+            raise ValueError(f"Empty entry in {label} repos")
+        parsed.extend(parse_additional_repos(raw))
+    names = [entry["name"] for entry in parsed]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise ValueError(f"Duplicate {label} repo names: {', '.join(dupes)}")
+    return parsed
+
+
 def _apply_peer_and_repos(
     extras: dict[str, Any],
     *,
     peers: str,
     peer_analysis_max_rounds: int | None,
-    additional_repos: str,
+    analysis_repos: Sequence[str] | None,
+    fix_target_repos: Sequence[str] | None,
     cfg: ServerConfig | None,
 ) -> None:
-    """Parse peer AI configs and additional repos into the extras dict."""
+    """Parse peer AI configs, analysis repos, and fix-target repos into the extras dict."""
     peers_raw = (peers.strip() if peers else "") or (cfg.peers if cfg else "")
     if peers_raw and peers_raw.strip():
         try:
@@ -2162,15 +2223,28 @@ def _apply_peer_and_repos(
             raise typer.Exit(1) from None
         extras["peer_analysis_max_rounds"] = cfg.peer_analysis_max_rounds
 
-    additional_repos_raw = (additional_repos.strip() if additional_repos else "") or (
-        cfg.additional_repos if cfg else ""
-    )
-    if additional_repos_raw and additional_repos_raw.strip():
-        try:
-            extras["additional_repos"] = parse_additional_repos(additional_repos_raw)
-        except ValueError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
+    for field, cli_vals, cfg_vals, label in (
+        (
+            "analysis_repos",
+            analysis_repos,
+            cfg.analysis_repos if cfg else None,
+            "analysis",
+        ),
+        (
+            "fix_target_repos",
+            fix_target_repos,
+            cfg.fix_target_repos if cfg else None,
+            "fix-target",
+        ),
+    ):
+        if cli_vals:
+            try:
+                extras[field] = _parse_cli_repo_specs(cli_vals, label=label)
+            except ValueError as exc:
+                typer.echo(f"Error: {exc}", err=True)
+                raise typer.Exit(code=1) from None
+        elif cfg_vals:
+            extras[field] = list(cfg_vals)
 
 
 def _emit_queued_output(data: dict[str, Any]) -> None:
@@ -2348,9 +2422,13 @@ def analyze(
     ai_call_timeout: _AiCallTimeoutOpt = None,
     raw_prompt: _RawPromptOpt = "",
     issue_prompt: _IssuePromptOpt = "",
+    pr_prompt: _PrPromptOpt = "",
+    issue_repo_url: _IssueRepoUrlOpt = "",
     peers: _PeersOpt = "",
     peer_analysis_max_rounds: _PeerMaxRoundsOpt = None,
-    additional_repos: _AdditionalReposOpt = "",
+    analysis_repos: _AnalysisReposOpt = None,
+    fix_target_repos: _FixTargetReposOpt = None,
+    fix_target_include_analysis_repos: _FixTargetIncludeAnalysisReposOpt = None,
     wait_for_completion: bool | None = typer.Option(
         None,
         "--wait/--no-wait",
@@ -2588,6 +2666,8 @@ def analyze(
             "github_token": github_token,
             "raw_prompt": raw_prompt,
             "issue_prompt": issue_prompt,
+            "pr_prompt": pr_prompt,
+            "issue_repo_url": issue_repo_url,
             "team": team,
             "tier": tier,
             "version": version,
@@ -2604,6 +2684,7 @@ def analyze(
             "jenkins_ssl_verify": jenkins_ssl_verify,
             "get_job_artifacts": get_job_artifacts,
             "wait_for_completion": wait_for_completion,
+            "fix_target_include_analysis_repos": fix_target_include_analysis_repos,
         },
         max_concurrent=max_concurrent,
     )
@@ -2617,7 +2698,8 @@ def analyze(
         extras,
         peers=peers,
         peer_analysis_max_rounds=peer_analysis_max_rounds,
-        additional_repos=additional_repos,
+        analysis_repos=analysis_repos,
+        fix_target_repos=fix_target_repos,
         cfg=cfg,
     )
 
@@ -3728,6 +3810,29 @@ def get_issue_prompt(
             typer.echo("No issue prompt found.")
 
 
+@app.command("get-pr-prompt")
+def get_pr_prompt(
+    job_id: str = typer.Argument(help="Job ID."),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Get the PR/MR creation prompt associated with a job."""
+    _set_json(json_output)
+    try:
+        client = _get_client()
+        data = client.get_pr_prompt(job_id=job_id)
+    except RootCozError as err:
+        _handle_error(err)
+
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+    else:
+        prompt = data.get("prompt", "")
+        if prompt:
+            typer.echo(prompt)
+        else:
+            typer.echo("No PR prompt found.")
+
+
 _ATTACH_OPTION = typer.Option(
     None,
     "--attach",
@@ -4073,18 +4178,18 @@ def create_issue(
 
 @app.command("propose-chat-issue")
 def propose_chat_issue(
-    target: str = typer.Option(..., "--target", help="github or jira."),
+    target: str = typer.Option(..., "--target", help="github, gitlab, or jira."),
     title: str = typer.Option(..., "--title", help="Issue title."),
     body: str = typer.Option(..., "--body", help="Issue body."),
     repo: str = typer.Option(
         "",
         "--repo",
-        help="GitHub repository to file in, as owner/name (empty: the default).",
+        help="GitHub (owner/name) or GitLab repository to file in (empty: the default).",
     ),
     job_id: str = typer.Option(
         "",
         "--job-id",
-        help="Job whose repos bound a non-admin GitHub issue.",
+        help="Job whose repos bound a non-admin GitHub or GitLab issue.",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -4112,7 +4217,9 @@ def propose_chat_issue(
     reread files before filing.
     """
     _set_json(json_output)
-    normalized_target = _validate_choice(target, ("github", "jira"), "--target")
+    normalized_target = _validate_choice(
+        target, ("github", "gitlab", "jira"), "--target"
+    )
     try:
         client = _get_client()
         data = client.propose_chat_issue(
@@ -4173,7 +4280,9 @@ def propose_chat_issue(
 
 @app.command("create-chat-issue")
 def create_chat_issue(
-    target: str = typer.Option(..., "--target", help="github or jira, as proposed."),
+    target: str = typer.Option(
+        ..., "--target", help="github, gitlab, or jira, as proposed."
+    ),
     confirmation_id: str = typer.Option(
         ...,
         "--confirmation-id",
@@ -4189,12 +4298,12 @@ def create_chat_issue(
     repo: str = typer.Option(
         "",
         "--repo",
-        help="GitHub repository to file in, as proposed (empty: the default).",
+        help="GitHub or GitLab repository to file in, as proposed (empty: the default).",
     ),
     job_id: str = typer.Option(
         "",
         "--job-id",
-        help="Job whose repos bound a non-admin GitHub issue, as proposed.",
+        help="Job whose repos bound a non-admin GitHub or GitLab issue, as proposed.",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -4222,7 +4331,9 @@ def create_chat_issue(
     approved local files, and any byte or order change requires a new proposal.
     """
     _set_json(json_output)
-    normalized_target = _validate_choice(target, ("github", "jira"), "--target")
+    normalized_target = _validate_choice(
+        target, ("github", "gitlab", "jira"), "--target"
+    )
     try:
         client = _get_client()
         data = client.create_chat_issue(
@@ -4248,6 +4359,271 @@ def create_chat_issue(
         typer.echo(f"Created: {key_or_number}")
         typer.echo(f"URL: {data.get('url', '')}")
         _print_attachment_summary(data)
+
+
+def _load_pr_changes(changes_file: str, changes_json: str) -> list[dict[str, Any]]:
+    """Parse PR file changes from either --changes-file or --changes-json."""
+    if bool(changes_file) == bool(changes_json):
+        typer.echo(
+            "Error: provide exactly one of --changes-file or --changes-json.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    if changes_file:
+        try:
+            raw = Path(changes_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            typer.echo(
+                f"Error: cannot read changes file '{changes_file}': {exc}",
+                err=True,
+            )
+            raise typer.Exit(1) from None
+    else:
+        raw = changes_json
+    try:
+        parsed = json_mod.loads(raw)
+    except json_mod.JSONDecodeError as exc:
+        typer.echo(f"Error: invalid JSON for PR changes: {exc}", err=True)
+        raise typer.Exit(1) from None
+    if not isinstance(parsed, list) or not parsed:
+        typer.echo(
+            "Error: PR changes must be a non-empty JSON list of change objects.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    return parsed
+
+
+def _echo_chat_pr_draft_summary(
+    data: dict[str, Any],
+    *,
+    fallback_target: str = "",
+    fallback_head_branch: str = "",
+) -> None:
+    """Print the shared PR/MR draft summary fields to stdout."""
+    typer.echo(f"Target: {data.get('target', fallback_target)}")
+    if data.get("target_repo"):
+        typer.echo(
+            f"Branch: {data.get('head_repo', '')}:{data.get('head_branch', fallback_head_branch)} "
+            f"-> {data['target_repo']}:{data.get('base_branch', '')}"
+        )
+    typer.echo(f"Confirmation id: {data.get('confirmation_id', '')}")
+    if data.get("confirmation_code"):
+        typer.echo(f"Confirmation code: {data['confirmation_code']}")
+    typer.echo(f"Title: {data.get('title', '')}")
+    if data.get("unified_diff"):
+        typer.echo(f"\nDiff:\n{data['unified_diff']}")
+
+
+@app.command("propose-chat-pr")
+def propose_chat_pr(
+    target: str = typer.Option(..., "--target", help="github or gitlab."),
+    head_branch: str = typer.Option(..., "--head-branch", help="New branch name."),
+    title: str = typer.Option(..., "--title", help="PR/MR title."),
+    body: str = typer.Option(..., "--body", help="PR/MR description."),
+    repo: str = typer.Option(
+        "",
+        "--repo",
+        help="Target GitHub (owner/name) or GitLab repository (empty: default).",
+    ),
+    base_branch: str = typer.Option(
+        "",
+        "--base-branch",
+        help="Target base branch (empty: repository default branch).",
+    ),
+    commit_message: str = typer.Option(
+        "",
+        "--commit-message",
+        help="Commit message (empty: defaults to PR/MR title).",
+    ),
+    draft: bool = typer.Option(
+        True,
+        "--draft/--no-draft",
+        help="Create as a draft PR/MR (default: draft).",
+    ),
+    use_fork: bool = typer.Option(
+        False,
+        "--use-fork/--no-use-fork",
+        help="Force pushing branch to caller's fork.",
+    ),
+    fork_repo: str = typer.Option(
+        "",
+        "--fork-repo",
+        help="Explicit fork repository URL or slug.",
+    ),
+    changes_file: str = typer.Option(
+        "",
+        "--changes-file",
+        help="Path to JSON file containing a list of PR file change objects.",
+    ),
+    changes_json: str = typer.Option(
+        "",
+        "--changes-json",
+        help="Inline JSON list of PR file change objects.",
+    ),
+    job_id: str = typer.Option(
+        "",
+        "--job-id",
+        help="Job whose repos bound a non-admin PR/MR.",
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Draft a GitHub PR or GitLab MR diff preview without writing to git."""
+    _set_json(json_output)
+    normalized_target = _validate_choice(target, ("github", "gitlab"), "--target")
+    changes = _load_pr_changes(changes_file, changes_json)
+    try:
+        client = _get_client()
+        data = client.propose_chat_pr(
+            target=normalized_target,
+            head_branch=head_branch,
+            title=title,
+            body=body,
+            changes=changes,
+            repo=repo,
+            base_branch=base_branch,
+            commit_message=commit_message,
+            draft=draft,
+            use_fork=use_fork,
+            fork_repo=fork_repo,
+            job_id=job_id,
+        )
+    except RootCozError as err:
+        _handle_error(err)
+
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+    else:
+        _echo_chat_pr_draft_summary(
+            data,
+            fallback_target=normalized_target,
+            fallback_head_branch=head_branch,
+        )
+        suggested = [
+            "rootcoz",
+            "create-chat-pr",
+            "--target",
+            normalized_target,
+            "--head-branch",
+            shlex.quote(str(data.get("head_branch", head_branch))),
+            "--confirmation-id",
+            str(data.get("confirmation_id", "")),
+            "--confirmation-code",
+            str(data.get("confirmation_code", "")),
+            "--title",
+            shlex.quote(str(data.get("title", ""))),
+            "--body",
+            shlex.quote(str(data.get("body", ""))),
+        ]
+        if repo:
+            suggested.extend(["--repo", shlex.quote(repo)])
+        if job_id:
+            suggested.extend(["--job-id", shlex.quote(job_id)])
+        typer.echo("\nReview it, then create it with: " + " ".join(suggested))
+
+
+@app.command("get-chat-pr-draft")
+def get_chat_pr_draft(
+    confirmation_id: str = typer.Argument(
+        ..., help="Confirmation id returned by `propose-chat-pr`."
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Inspect a GitHub PR or GitLab MR draft owned by the current user."""
+    data = _run_client_command(
+        json_output,
+        lambda c: c.get_chat_pr_draft(confirmation_id),
+        emit_output=False,
+    )
+    if not _state.get("json", False):
+        typer.echo(f"Status: {data.get('status', '')}")
+        _echo_chat_pr_draft_summary(data)
+
+
+@app.command("create-chat-pr")
+def create_chat_pr(
+    target: str = typer.Option(..., "--target", help="github or gitlab, as proposed."),
+    head_branch: str = typer.Option(
+        ..., "--head-branch", help="New branch name, as proposed."
+    ),
+    confirmation_id: str = typer.Option(
+        ...,
+        "--confirmation-id",
+        help="Id from `rootcoz propose-chat-pr` for this exact proposal.",
+    ),
+    confirmation_code: str = typer.Option(
+        ...,
+        "--confirmation-code",
+        help="Code `propose-chat-pr` printed and the user read in the preview.",
+    ),
+    title: str = typer.Option(..., "--title", help="PR/MR title, as proposed."),
+    body: str = typer.Option(..., "--body", help="PR/MR body, as proposed."),
+    repo: str = typer.Option(
+        "",
+        "--repo",
+        help="Target GitHub or GitLab repository, as proposed (empty: default).",
+    ),
+    base_branch: str = typer.Option(
+        "",
+        "--base-branch",
+        help="Target base branch, if constrained in proposal.",
+    ),
+    commit_message: str = typer.Option(
+        "",
+        "--commit-message",
+        help="Commit message, if constrained in proposal.",
+    ),
+    draft: bool | None = typer.Option(
+        None,
+        "--draft/--no-draft",
+        help="Draft status, if constrained in proposal.",
+    ),
+    use_fork: bool | None = typer.Option(
+        None,
+        "--use-fork/--no-use-fork",
+        help="Fork setting, if constrained in proposal.",
+    ),
+    fork_repo: str = typer.Option(
+        "",
+        "--fork-repo",
+        help="Fork repository, if constrained in proposal.",
+    ),
+    job_id: str = typer.Option(
+        "",
+        "--job-id",
+        help="Job whose repos bound a non-admin PR/MR, as proposed.",
+    ),
+    json_output: bool = _JSON_OPTION,
+) -> None:
+    """Create a GitHub PR or GitLab MR previously drafted with `propose-chat-pr`."""
+    _set_json(json_output)
+    normalized_target = _validate_choice(target, ("github", "gitlab"), "--target")
+    try:
+        client = _get_client()
+        data = client.create_chat_pr(
+            target=normalized_target,
+            head_branch=head_branch,
+            title=title,
+            body=body,
+            confirmation_id=confirmation_id,
+            confirmation_code=confirmation_code,
+            repo=repo,
+            base_branch=base_branch,
+            commit_message=commit_message,
+            draft=draft,
+            use_fork=use_fork,
+            fork_repo=fork_repo,
+            job_id=job_id,
+        )
+    except RootCozError as err:
+        _handle_issue_create_error(err)
+
+    if _state.get("json", False):
+        print_output(data, columns=[], as_json=True)
+    else:
+        prefix = "!" if normalized_target == "gitlab" else "#"
+        typer.echo(f"Created: {prefix}{data.get('number', '')}")
+        typer.echo(f"URL: {data.get('url', '')}")
 
 
 @app.command("validate-token")

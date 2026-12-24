@@ -139,3 +139,18 @@ def test_db_backup_routes_have_cli_methods() -> None:
         assert any(candidate.startswith(prefix) for candidate in wanted), (
             f"{path} has no RootCozClient method"
         )
+
+
+def test_chat_pr_and_pr_prompt_routes_have_cli_methods() -> None:
+    """Chat PR/MR and PR prompt endpoints must have CLI client methods."""
+    wanted = _client_paths()
+    for path in ("/api/chat-pr/propose", "/api/chat-pr"):
+        assert path in _api_paths()
+        assert path in wanted, f"{path} has no RootCozClient method"
+    all_route_paths = {getattr(route, "path", "") for route in app.routes}
+    assert "/api/chat-pr/drafts/{confirmation_id}" in all_route_paths
+    assert hasattr(RootCozClient, "get_chat_pr_draft")
+    assert any(c.startswith("/api/chat-pr/drafts/") for c in wanted)
+    assert "/results/{job_id}/pr-prompt" in all_route_paths
+    assert hasattr(RootCozClient, "get_pr_prompt")
+    assert "/pr-prompt" in inspect.getsource(RootCozClient.get_pr_prompt)

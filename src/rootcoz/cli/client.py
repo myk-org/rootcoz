@@ -1585,8 +1585,15 @@ class RootCozClient:
         version: str = "",
         waiver: dict[str, Any] | None = None,
         build_url: str = "",
+        issue_prompt: str = "",
+        pr_prompt: str = "",
+        issue_repo_url: str = "",
+        analysis_repos: list[dict[str, Any]] | None = None,
+        additional_repos: list[dict[str, Any]] | None = None,
+        fix_target_repos: list[dict[str, Any]] | None = None,
+        fix_target_include_analysis_repos: bool | None = None,
     ) -> None:
-        """Attach optional display/metadata/build fields to an analyze/submit payload."""
+        """Attach optional display/metadata/build/prompt fields to an analyze/submit payload."""
         if name:
             body["name"] = name
         if tags:
@@ -1603,6 +1610,23 @@ class RootCozClient:
             body["waiver"] = waiver
         if build_url:
             body["build_url"] = build_url
+        if issue_prompt:
+            body["issue_prompt"] = issue_prompt
+        if pr_prompt:
+            body["pr_prompt"] = pr_prompt
+        if issue_repo_url:
+            body["issue_repo_url"] = issue_repo_url
+        effective_analysis_repos = (
+            analysis_repos if analysis_repos is not None else additional_repos
+        )
+        if effective_analysis_repos is not None:
+            body["analysis_repos"] = effective_analysis_repos
+        if fix_target_repos is not None:
+            body["fix_target_repos"] = fix_target_repos
+        if fix_target_include_analysis_repos is not None:
+            body["fix_target_include_analysis_repos"] = (
+                fix_target_include_analysis_repos
+            )
 
     @staticmethod
     def _validate_positive_build_number(
@@ -1635,6 +1659,13 @@ class RootCozClient:
         version: str = "",
         waiver: dict[str, Any] | None = None,
         build_url: str = "",
+        issue_prompt: str = "",
+        pr_prompt: str = "",
+        issue_repo_url: str = "",
+        analysis_repos: list[dict[str, Any]] | None = None,
+        additional_repos: list[dict[str, Any]] | None = None,
+        fix_target_repos: list[dict[str, Any]] | None = None,
+        fix_target_include_analysis_repos: bool | None = None,
         endpoint: str = "/analyze",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1659,6 +1690,15 @@ class RootCozClient:
                 (``subject_type``, ``subject_identifier``, ``product_version``,
                 ``testcases``).
             build_url: Optional CI build URL (for type=raw).
+            issue_prompt: Optional custom issue creation prompt override.
+            pr_prompt: Optional custom PR/MR creation prompt override.
+            issue_repo_url: Optional cross-forge target repo URL for issue creation.
+            analysis_repos: Optional analysis context repositories.
+            additional_repos: Deprecated alias for ``analysis_repos``.
+            fix_target_repos: Optional target repositories for chat PR/MR creation.
+            fix_target_include_analysis_repos: Optional override to also allow
+                ``analysis_repos`` as PR/MR fix targets (``tests_repo_url`` is
+                always allowed).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields (type, prow_job_name, build_id, etc.).
 
@@ -1687,6 +1727,13 @@ class RootCozClient:
             version=version,
             waiver=waiver,
             build_url=build_url,
+            issue_prompt=issue_prompt,
+            pr_prompt=pr_prompt,
+            issue_repo_url=issue_repo_url,
+            analysis_repos=analysis_repos,
+            additional_repos=additional_repos,
+            fix_target_repos=fix_target_repos,
+            fix_target_include_analysis_repos=fix_target_include_analysis_repos,
         )
         return self._request(
             "POST",
@@ -1708,6 +1755,13 @@ class RootCozClient:
         version: str = "",
         waiver: dict[str, Any] | None = None,
         build_url: str = "",
+        issue_prompt: str = "",
+        pr_prompt: str = "",
+        issue_repo_url: str = "",
+        analysis_repos: list[dict[str, Any]] | None = None,
+        additional_repos: list[dict[str, Any]] | None = None,
+        fix_target_repos: list[dict[str, Any]] | None = None,
+        fix_target_include_analysis_repos: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue CI ingest without AI. POST /submit"""
@@ -1722,6 +1776,13 @@ class RootCozClient:
             version=version,
             waiver=waiver,
             build_url=build_url,
+            issue_prompt=issue_prompt,
+            pr_prompt=pr_prompt,
+            issue_repo_url=issue_repo_url,
+            analysis_repos=analysis_repos,
+            additional_repos=additional_repos,
+            fix_target_repos=fix_target_repos,
+            fix_target_include_analysis_repos=fix_target_include_analysis_repos,
             endpoint="/submit",
             **kwargs,
         )
@@ -1740,6 +1801,13 @@ class RootCozClient:
         tier: str = "",
         version: str = "",
         waiver: dict[str, Any] | None = None,
+        issue_prompt: str = "",
+        pr_prompt: str = "",
+        issue_repo_url: str = "",
+        analysis_repos: list[dict[str, Any]] | None = None,
+        additional_repos: list[dict[str, Any]] | None = None,
+        fix_target_repos: list[dict[str, Any]] | None = None,
+        fix_target_include_analysis_repos: bool | None = None,
         endpoint: str = "/analyze",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -1760,6 +1828,15 @@ class RootCozClient:
             waiver: Optional WaiverDB gating metadata dict
                 (``subject_type``, ``subject_identifier``, ``product_version``,
                 ``testcases``).
+            issue_prompt: Optional custom issue creation prompt override.
+            pr_prompt: Optional custom PR/MR creation prompt override.
+            issue_repo_url: Optional cross-forge target repo URL for issue creation.
+            analysis_repos: Optional analysis context repositories.
+            additional_repos: Deprecated alias for ``analysis_repos``.
+            fix_target_repos: Optional target repositories for chat PR/MR creation.
+            fix_target_include_analysis_repos: Optional override to also allow
+                ``analysis_repos`` as PR/MR fix targets (``tests_repo_url`` is
+                always allowed).
             endpoint: Path to POST (``/analyze`` or ``/submit``).
             **kwargs: Additional fields for the UnifiedAnalyzeRequest body.
 
@@ -1783,6 +1860,13 @@ class RootCozClient:
             version=version,
             waiver=waiver,
             build_url=build_url,
+            issue_prompt=issue_prompt,
+            pr_prompt=pr_prompt,
+            issue_repo_url=issue_repo_url,
+            analysis_repos=analysis_repos,
+            additional_repos=additional_repos,
+            fix_target_repos=fix_target_repos,
+            fix_target_include_analysis_repos=fix_target_include_analysis_repos,
         )
         return self._request(
             "POST",
@@ -1805,6 +1889,13 @@ class RootCozClient:
         tier: str = "",
         version: str = "",
         waiver: dict[str, Any] | None = None,
+        issue_prompt: str = "",
+        pr_prompt: str = "",
+        issue_repo_url: str = "",
+        analysis_repos: list[dict[str, Any]] | None = None,
+        additional_repos: list[dict[str, Any]] | None = None,
+        fix_target_repos: list[dict[str, Any]] | None = None,
+        fix_target_include_analysis_repos: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Queue JUnit XML ingest without AI. POST /submit with type=file"""
@@ -1820,6 +1911,13 @@ class RootCozClient:
             tier=tier,
             version=version,
             waiver=waiver,
+            issue_prompt=issue_prompt,
+            pr_prompt=pr_prompt,
+            issue_repo_url=issue_repo_url,
+            analysis_repos=analysis_repos,
+            additional_repos=additional_repos,
+            fix_target_repos=fix_target_repos,
+            fix_target_include_analysis_repos=fix_target_include_analysis_repos,
             endpoint="/submit",
             **kwargs,
         )
@@ -2155,6 +2253,10 @@ class RootCozClient:
         """Get issue prompt from test repo. GET /results/{job_id}/issue-prompt"""
         return self._request("GET", f"/results/{job_id}/issue-prompt")
 
+    def get_pr_prompt(self, job_id: str) -> dict[str, Any]:
+        """Get PR/MR creation prompt for a job. GET /results/{job_id}/pr-prompt"""
+        return self._request("GET", f"/results/{job_id}/pr-prompt")
+
     def preview_github_issue(
         self,
         job_id: str,
@@ -2391,7 +2493,7 @@ class RootCozClient:
         jira_issue_type: str = "Bug",
         attachments: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Draft an issue from chat text. POST /api/chat-issue/propose
+        """Draft an issue (github, gitlab, or jira) from chat text. POST /api/chat-issue/propose
 
         Files nothing: the reply carries the ``confirmation_id`` and
         ``confirmation_code`` that ``create_chat_issue`` needs, plus the exact
@@ -2435,7 +2537,7 @@ class RootCozClient:
         jira_issue_type: str = "Bug",
         attachments: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Create an issue from chat text. POST /api/chat-issue
+        """Create an issue (github, gitlab, or jira) from chat text. POST /api/chat-issue
 
         No token parameter on purpose: the server files the issue with the
         credentials saved in the caller's account, and a deployment token is
@@ -2464,6 +2566,137 @@ class RootCozClient:
             accept_statuses=(201,),
             timeout=self._attachment_request_timeout(attachments),
             may_have_filed_issue=bool(attachments),
+        )
+
+    @staticmethod
+    def _build_chat_pr_body(
+        *,
+        target: str,
+        head_branch: str,
+        title: str,
+        body: str,
+        repo: str = "",
+        base_branch: str = "",
+        commit_message: str = "",
+        draft: bool | None = None,
+        use_fork: bool | None = None,
+        fork_repo: str = "",
+        job_id: str = "",
+        changes: list[dict[str, Any]] | None = None,
+        confirmation_id: str = "",
+        confirmation_code: str = "",
+    ) -> dict[str, Any]:
+        """Build the request body shared by chat-pr propose and create."""
+        payload: dict[str, Any] = {
+            "target": target,
+            "head_branch": head_branch,
+            "title": title,
+            "body": body,
+        }
+        if changes is not None:
+            payload["changes"] = changes
+        if confirmation_id or confirmation_code:
+            payload["confirmation_id"] = confirmation_id
+            payload["confirmation_code"] = confirmation_code
+        if repo:
+            payload["repo"] = repo
+        if base_branch:
+            payload["base_branch"] = base_branch
+        if commit_message:
+            payload["commit_message"] = commit_message
+        if draft is not None:
+            payload["draft"] = draft
+        if use_fork is not None:
+            payload["use_fork"] = use_fork
+        if fork_repo:
+            payload["fork_repo_url"] = fork_repo
+        if job_id:
+            payload["job_id"] = job_id
+        return payload
+
+    def propose_chat_pr(
+        self,
+        *,
+        target: str,
+        head_branch: str,
+        title: str,
+        body: str,
+        changes: list[dict[str, Any]],
+        repo: str = "",
+        base_branch: str = "",
+        commit_message: str = "",
+        draft: bool = True,
+        use_fork: bool = False,
+        fork_repo: str = "",
+        job_id: str = "",
+    ) -> dict[str, Any]:
+        """Draft a GitHub PR or GitLab MR diff preview. POST /api/chat-pr/propose"""
+        payload = self._build_chat_pr_body(
+            target=target,
+            head_branch=head_branch,
+            title=title,
+            body=body,
+            changes=changes,
+            repo=repo,
+            base_branch=base_branch,
+            commit_message=commit_message,
+            draft=draft,
+            use_fork=use_fork,
+            fork_repo=fork_repo,
+            job_id=job_id,
+        )
+        return self._request(
+            "POST",
+            "/api/chat-pr/propose",
+            json=payload,
+            accept_statuses=(201,),
+        )
+
+    def get_chat_pr_draft(self, confirmation_id: str) -> dict[str, Any]:
+        """Fetch an owned PR/MR draft preview. GET /api/chat-pr/drafts/{confirmation_id}"""
+        return self._request(
+            "GET",
+            f"/api/chat-pr/drafts/{quote(confirmation_id, safe='')}",
+        )
+
+    def create_chat_pr(
+        self,
+        *,
+        target: str,
+        head_branch: str,
+        title: str,
+        body: str,
+        confirmation_id: str,
+        confirmation_code: str,
+        repo: str = "",
+        base_branch: str = "",
+        commit_message: str = "",
+        draft: bool | None = None,
+        use_fork: bool | None = None,
+        fork_repo: str = "",
+        job_id: str = "",
+    ) -> dict[str, Any]:
+        """Create a confirmed GitHub PR or GitLab MR. POST /api/chat-pr"""
+        payload = self._build_chat_pr_body(
+            target=target,
+            head_branch=head_branch,
+            title=title,
+            body=body,
+            confirmation_id=confirmation_id,
+            confirmation_code=confirmation_code,
+            repo=repo,
+            base_branch=base_branch,
+            commit_message=commit_message,
+            draft=draft,
+            use_fork=use_fork,
+            fork_repo=fork_repo,
+            job_id=job_id,
+        )
+        return self._request(
+            "POST",
+            "/api/chat-pr",
+            json=payload,
+            accept_statuses=(201,),
         )
 
     def feedback_create(

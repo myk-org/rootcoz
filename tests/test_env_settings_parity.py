@@ -201,6 +201,7 @@ async def test_stale_removed_db_setting_rows_do_not_crash_startup_or_settings_ap
         ("jenkins_artifacts_max_size_mb", "Jenkins artifacts max size (MB)"),
         ("enable_github_issues", "Enable GitHub issues"),
         ("enable_gitlab_issues", "Enable GitLab issues"),
+        ("enable_llm_assisted_fix", "Enable LLM assisted fix"),
         ("gitlab_url", "GitLab URL"),
         ("ai_model", "AI model"),
         ("mcp_sso_rbac_url_id", "MCP SSO RBAC URL ID"),
@@ -266,15 +267,33 @@ def test_sso_sections_and_conditional_visibility(client):
         assert by_key[generic]["section_label"] == "SSO", generic
         assert "section_collapsible" not in by_key[generic], generic
 
-    # Collapsible CI Sources sub-sections (#749, #769) — never treated as SSO providers.
+    # Collapsible CI Sources and AI & Workflows sub-sections — never treated as SSO providers.
     for key, sec, label in (
         ("jenkins_url", "jenkins", "Jenkins"),
         ("prow_url", "prow", "Prow"),
+        ("ai_model", "analysis", "Analysis"),
+        ("ambient_auth_providers", "server_providers", "Server providers"),
+        ("active_server_providers", "server_providers", "Server providers"),
+        ("enable_llm_assisted_fix", "llm_assisted_fix", "LLM-Assisted Fix"),
     ):
         assert by_key[key]["section"] == sec, key
         assert by_key[key]["section_label"] == label, key
         assert by_key[key]["section_collapsible"] is True, key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    ai_workflow_sections: list[tuple[str | None, str | None]] = []
+    for entry in settings_registry.get_settings_metadata():
+        if entry.get("category") != "AI & Workflows":
+            continue
+        assert entry.get("section_collapsible") is True, entry["key"]
+        pair = (entry.get("section"), entry.get("section_label"))
+        if not ai_workflow_sections or ai_workflow_sections[-1] != pair:
+            ai_workflow_sections.append(pair)
+    assert ai_workflow_sections == [
+        ("analysis", "Analysis"),
+        ("server_providers", "Server providers"),
+        ("llm_assisted_fix", "LLM-Assisted Fix"),
+    ]
 
     # Non-collapsible Support Chat sub-section (#752) conditional on feature flag.
     support_chat_conditional = {
@@ -295,7 +314,7 @@ def test_sso_sections_and_conditional_visibility(client):
             "in": ["true"],
         }, key
 
-    for key in ("admin_key", "ai_model", "public_base_url", "metadata_rules_file"):
+    for key in ("admin_key", "public_base_url", "metadata_rules_file"):
         assert "section" not in by_key[key] and "visible_when" not in by_key[key], key
 
     for key, rule in settings_registry.SETTING_VISIBLE_WHEN.items():

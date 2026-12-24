@@ -5,6 +5,7 @@ Builds job-scoped system prompts and manages AI CLI conversations.
 
 import base64
 import re
+import shutil
 import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -49,6 +50,13 @@ from rootcoz.utils import single_line_diagnostic
 logger = get_child_logger(__name__)
 
 _CHAT_WORKSPACE_PREFIX = "rootcoz-chat-"
+WORKSPACE_BASE_PR_PROMPT_FILENAME = "base-pr-prompt.md"
+WORKSPACE_PR_PROMPT_FILENAME = "pr-prompt.md"
+_TRACKER_DISPLAY_NAMES: dict[str, str] = {
+    "github": "GitHub",
+    "gitlab": "GitLab",
+    "jira": "Jira",
+}
 
 
 def _tmp_root() -> Path:
@@ -127,6 +135,170 @@ def purge_chat_staging(workspace: Path) -> None:
         delete_tree(staging)
 
 
+def copy_base_pr_prompt_to_workspace(workspace: Path) -> Path | None:
+    """Copy built-in ``pr-workflow.md`` to ``<workspace>/base-pr-prompt.md`` safely."""
+    from rootcoz.engine.core import (
+        BUILTIN_PR_WORKFLOW_FILENAME,
+        ORCHESTRATOR_AGENTS_DIR,
+    )
+
+    if not workspace.exists() or workspace.is_symlink() or not workspace.is_dir():
+        return None
+    source = ORCHESTRATOR_AGENTS_DIR / BUILTIN_PR_WORKFLOW_FILENAME
+    if not source.is_file():
+        logger.warning("Built-in PR workflow prompt not found: %s", source)
+        return None
+    target = workspace / WORKSPACE_BASE_PR_PROMPT_FILENAME
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+    try:
+        resolved_ws = workspace.resolve(strict=True)
+        resolved_target = target.resolve(strict=False)
+        if not resolved_target.is_relative_to(resolved_ws):
+            return None
+        shutil.copy2(source, target)
+        target.chmod(0o600)
+    except OSError:
+        logger.warning(
+            "Chat: failed to copy base PR prompt to %s", target, exc_info=True
+        )
+        return None
+    return target
+
+
+def write_workspace_pr_prompt(
+    workspace: Path,
+    pr_prompt: str | None,
+    *,
+    clear_when_empty: bool = False,
+) -> Path | None:
+    """Safely write or clear ``<workspace>/pr-prompt.md`` without following symlinks."""
+    if not workspace.exists() or workspace.is_symlink() or not workspace.is_dir():
+        return None
+    target = workspace / WORKSPACE_PR_PROMPT_FILENAME
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+    text = (pr_prompt or "").strip()
+    if text:
+        try:
+            resolved_ws = workspace.resolve(strict=True)
+            resolved_target = target.resolve(strict=False)
+            if not resolved_target.is_relative_to(resolved_ws):
+                return None
+            target.write_text(pr_prompt or "", encoding="utf-8")
+            target.chmod(0o600)
+        except OSError:
+            logger.warning("Chat: failed to write %s", target, exc_info=True)
+            return None
+        return target
+    if clear_when_empty:
+        target.unlink(missing_ok=True)
+        return None
+    return target if target.is_file() else None
+
+
+def discover_workspace_pr_prompt_paths(workspace: Path) -> list[Path]:
+    """Return safe workspace-contained PR/MR prompt file paths.
+
+    Checks ``<workspace>/base-pr-prompt.md`` first, then ``<workspace>/pr-prompt.md``,
+    then every top-level cloned repository's ``.rootcoz/ROOTCOZ_PR_PROMPT.md``
+    using ``_is_contained_file`` so symlinks escaping the workspace are never followed.
+    """
+    from rootcoz.engine.core import (
+        ROOTCOZ_PR_PROMPT_FILENAME,
+        _is_contained_dir,
+        _is_contained_file,
+    )
+
+    if not workspace.exists() or workspace.is_symlink() or not workspace.is_dir():
+        return []
+    found: list[Path] = []
+    for root_name in (WORKSPACE_BASE_PR_PROMPT_FILENAME, WORKSPACE_PR_PROMPT_FILENAME):
+        root_file = workspace / root_name
+        if _is_contained_file(workspace, root_file):
+            found.append(root_file)
+    try:
+        children = sorted(workspace.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return found
+    for child in children:
+        if child.name.startswith(".") or not _is_contained_dir(workspace, child):
+            continue
+        candidate = child / ".rootcoz" / ROOTCOZ_PR_PROMPT_FILENAME
+        if _is_contained_file(workspace, candidate):
+            found.append(candidate)
+    return found
+
+
+def _is_gitlab_repo_url(url: str, gitlab_url: str) -> bool:
+    """Return True when *url* targets a project on *gitlab_url*."""
+    if not url or not gitlab_url:
+        return False
+    from rootcoz.gitlab import parse_gitlab_repo_url
+
+    try:
+        parse_gitlab_repo_url(url, gitlab_url)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_github_repo_url(url: str) -> bool:
+    """Return True when *url* targets a GitHub repository."""
+    if not url:
+        return False
+    from rootcoz.bug_creation import parse_github_repo_url
+
+    try:
+        parse_github_repo_url(url)
+        return True
+    except ValueError:
+        return False
+
+
+def _secret_text(value: Any) -> str:
+    """Extract stripped plain text from a ``str`` or Pydantic ``SecretStr``."""
+    if value is None:
+        return ""
+    if hasattr(value, "get_secret_value"):
+        value = value.get_secret_value()
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _resolve_readonly_clone_token(
+    url: str,
+    *,
+    github_token: str,
+    gitlab_token: str,
+    tests_repo_token: str = "",
+    settings: Any,
+    allow_deployment_fallback: bool = True,
+) -> str:
+    """Resolve read-only clone credential for *url* without leaking to unknown hosts.
+
+    Returns ``""`` whenever *url* does not match ``github.com`` or
+    ``settings.gitlab_url``. When *allow_deployment_fallback* is False (the rule
+    for ad-hoc caller-supplied ``extra_repo_urls``), returns
+    EXCLUSIVELY the caller's own personal token for that forge.
+    """
+    if _is_gitlab_repo_url(url, str(getattr(settings, "gitlab_url", "") or "")):
+        if allow_deployment_fallback:
+            return (
+                gitlab_token or _secret_text(getattr(settings, "gitlab_token", None))
+            ).strip()
+        return gitlab_token.strip()
+    if _is_github_repo_url(url):
+        if allow_deployment_fallback:
+            return (
+                github_token
+                or tests_repo_token
+                or _secret_text(getattr(settings, "github_token", None))
+                or _secret_text(getattr(settings, "tests_repo_token", None))
+            ).strip()
+        return github_token.strip()
+    return ""
+
+
 async def clone_chat_repos(
     workspace: Path,
     request_params: dict[str, Any],
@@ -134,6 +306,11 @@ async def clone_chat_repos(
     on_repo: Callable[[str], None] | None = None,
     *,
     failed: list[str] | None = None,
+    extra_repo_urls: Sequence[str] = (),
+    user_github_token: str = "",
+    user_gitlab_token: str = "",
+    gitlab_token: str = "",
+    pr_prompt: str | None = None,
 ) -> bool:
     """Clone repos into the chat workspace.
 
@@ -147,7 +324,8 @@ async def clone_chat_repos(
     without them, so the caller is what tells the user they are missing.
     Every clone is a **read**, so it uses the same credentials as analysis: the
     per-repo token on that repo's own URL, and the caller's resolved repo token
-    for the tests repo. No host is special-cased -- the write path is what
+    for the tests repo (with cross-forge read-only token resolution for extra
+    PR/MR target repos). No host is special-cased -- the write path is what
     guards credentials, not this one.
 
     Note:
@@ -163,14 +341,55 @@ async def clone_chat_repos(
         prepare_workspace_repos,
         tests_repo_target,
     )
-    from rootcoz.models import coerce_stored_additional_repos
-    from rootcoz.repository import RepositoryManager, clone_failure_reason
-    from rootcoz.url_utils import mask_url_credentials_in_text, strip_nonprintable
+    from rootcoz.models import (
+        coerce_stored_additional_repos,
+        resolve_stored_fix_target_repos,
+        stored_analysis_repos,
+    )
+    from rootcoz.repository import (
+        RepositoryManager,
+        clone_failure_reason,
+        derive_test_repo_name,
+    )
+    from rootcoz.url_utils import (
+        canonical_repo_url_key,
+        mask_url_credentials_in_text,
+        strip_nonprintable,
+        strip_url_credentials,
+    )
 
+    copy_base_pr_prompt_to_workspace(workspace)
+
+    if pr_prompt is not None:
+        write_workspace_pr_prompt(workspace, pr_prompt, clear_when_empty=True)
+    else:
+        stored_pr_prompt = request_params.get("pr_prompt")
+        if (
+            isinstance(stored_pr_prompt, str)
+            and stored_pr_prompt.strip()
+            and not (workspace / WORKSPACE_PR_PROMPT_FILENAME).exists()
+        ):
+            write_workspace_pr_prompt(workspace, stored_pr_prompt)
+
+    settings = get_settings()
     tests_repo_url = request_params.get("tests_repo_url", "")
-    raw_additional_repos = request_params.get("additional_repos") or []
+    raw_additional_repos = stored_analysis_repos(request_params) or []
+    # Chat's own labels for a repo it could not even name. Merged into ``failed``
+    # below only if the workspace does not hold a repository of that name.
+    missing: list[str] = []
+    fix_target_repos = resolve_stored_fix_target_repos(
+        request_params, settings, failed=missing
+    )
+    raw_extra_urls = [
+        str(u).strip() for u in extra_repo_urls if isinstance(u, str) and u.strip()
+    ]
 
-    if not tests_repo_url and not raw_additional_repos:
+    if (
+        not tests_repo_url
+        and not raw_additional_repos
+        and not fix_target_repos
+        and not raw_extra_urls
+    ):
         return False
 
     purge_chat_staging(workspace)
@@ -178,19 +397,20 @@ async def clone_chat_repos(
     # The AI reads the working tree, never git history, so history is cost
     # without benefit -- but it is a setting, because a chat that needs `git
     # log` should not need a code change to get it (#547).
-    depth = get_settings().chat_clone_depth
+    depth = settings.chat_clone_depth
+    gitlab_url = str(getattr(settings, "gitlab_url", "") or "")
 
     # Chat is the only caller that parses a raw ref: the analysis side splits
     # url and ref upstream, so the shared function never sees a ":ref" suffix.
     targets: list[RepoTarget] = []
-    # Chat's own labels for a repo it could not even name. Merged into ``failed``
-    # below only if the workspace does not hold a repository of that name.
-    missing: list[str] = []
     # A malformed stored entry is one missing repo, not a failed preparation
     # (#562 Rule 2); its label has to be path-safe and printable.
     additional_repos = coerce_stored_additional_repos(
         raw_additional_repos, failed=missing
     )
+    seen_url_keys: set[str] = set()
+    used_names: set[str] = set()
+    tests_clean_url = ""
     if tests_repo_url:
         try:
             clean_url, ref = parse_repo_ref(str(tests_repo_url))
@@ -201,19 +421,118 @@ async def clone_chat_repos(
             logger.warning("Chat: unparseable tests repo URL for %s", workspace)
             missing.append("tests-repo")
             clean_url, ref = "", ""
+        tests_clean_url = clean_url
         target = tests_repo_target(clean_url, ref, additional_repos, depth=depth)
         if target is not None:
             targets.append(target)
-    targets.extend(
-        RepoTarget(
-            name=repo.name,
-            url=repo.url,
-            ref=repo.ref,
-            depth=depth,
-            token=repo.token,
+            used_names.add(target.name)
+            if key := canonical_repo_url_key(clean_url):
+                seen_url_keys.add(key)
+    for repo in additional_repos:
+        targets.append(
+            RepoTarget(
+                name=repo.name,
+                url=repo.url,
+                ref=repo.ref,
+                depth=depth,
+                token=repo.token,
+            )
         )
-        for repo in additional_repos
-    )
+        used_names.add(repo.name)
+        try:
+            repo_clean_url, _ = parse_repo_ref(str(repo.url))
+        except ValueError:
+            repo_clean_url = str(repo.url)
+        if key := canonical_repo_url_key(repo_clean_url):
+            seen_url_keys.add(key)
+
+    def _allocate_pr_dir_name(base_name: str) -> str:
+        candidate = base_name
+        suffix = 2
+        while candidate in used_names:
+            candidate = f"{base_name}-pr" if suffix == 2 else f"{base_name}-pr-{suffix}"
+            suffix += 1
+        used_names.add(candidate)
+        return candidate
+
+    for repo in fix_target_repos:
+        try:
+            fix_clean_url, parsed_ref = parse_repo_ref(str(repo.url))
+        except ValueError:
+            fix_clean_url, parsed_ref = str(repo.url), ""
+        url_key = canonical_repo_url_key(fix_clean_url)
+        if url_key and url_key in seen_url_keys:
+            continue
+        if url_key:
+            seen_url_keys.add(url_key)
+        repo_name = _allocate_pr_dir_name(repo.name)
+        fix_token = _secret_text(repo.token) or _resolve_readonly_clone_token(
+            fix_clean_url,
+            github_token=user_github_token,
+            gitlab_token=user_gitlab_token or gitlab_token,
+            tests_repo_token=user_repo_token,
+            settings=settings,
+            allow_deployment_fallback=True,
+        )
+        targets.append(
+            RepoTarget(
+                name=repo_name,
+                url=fix_clean_url,
+                ref=repo.ref or parsed_ref,
+                depth=depth,
+                token=fix_token or None,
+                kind="additional_repo",
+            )
+        )
+
+    for raw_extra in raw_extra_urls:
+        try:
+            extra_url, extra_ref = parse_repo_ref(raw_extra)
+        except ValueError:
+            logger.warning("Chat: unparseable extra repo URL for %s", workspace)
+            continue
+        if not _is_github_repo_url(extra_url) and not _is_gitlab_repo_url(
+            extra_url, gitlab_url
+        ):
+            logger.warning(
+                "Chat: skipping extra repo URL on disallowed host for %s",
+                workspace,
+            )
+            continue
+        url_key = canonical_repo_url_key(extra_url)
+        if not url_key or url_key in seen_url_keys:
+            continue
+        seen_url_keys.add(url_key)
+        clean_for_name = strip_url_credentials(extra_url)
+        base_name = derive_test_repo_name(clean_for_name, []) or "pr-repo"
+        repo_name = _allocate_pr_dir_name(base_name)
+        extra_token = _resolve_readonly_clone_token(
+            extra_url,
+            github_token=user_github_token,
+            gitlab_token=user_gitlab_token,
+            settings=settings,
+            allow_deployment_fallback=False,
+        )
+        targets.append(
+            RepoTarget(
+                name=repo_name,
+                url=extra_url,
+                ref=extra_ref,
+                depth=depth,
+                token=extra_token or None,
+                kind="additional_repo",
+            )
+        )
+
+    effective_tests_credential = user_repo_token
+    if tests_clean_url and _is_gitlab_repo_url(tests_clean_url, gitlab_url):
+        # Never send a GitHub PAT (user_repo_token) to a GitLab host.
+        effective_tests_credential = (
+            _secret_text(request_params.get("tests_repo_token"))
+            or user_gitlab_token.strip()
+            or gitlab_token.strip()
+            or _secret_text(getattr(settings, "gitlab_token", None))
+        )
 
     def will_clone(target: RepoTarget) -> bool:
         """Whether the shared path will actually start a clone for this target.
@@ -264,7 +583,7 @@ async def clone_chat_repos(
             RepositoryManager(),
             workspace,
             targets,
-            credential=user_repo_token,
+            credential=effective_tests_credential,
             skip_existing=True,
             # A cancelled preparation returns at once; the worker keeps its slot
             # until it ends, so nothing is admitted behind it.
@@ -607,12 +926,23 @@ _CHAT_TOOL_ATTACHMENT_NOTE = (
 )
 
 
+def _chat_tool_post_headers(auth_headers: dict[str, str]) -> dict[str, str]:
+    """Headers sent by sidecar HTTP custom write/propose chat tools."""
+    return {
+        **auth_headers,
+        "Content-Type": "application/json",
+        "X-RootCoz-Chat-Tool": "1",
+        "X-RootCoz-Chat-Tool-Rejected": CHAT_TOOL_REJECTED_TEMPLATE,
+    }
+
+
 def _tracker_issue_tools(
     *,
     server_url: str,
     auth_headers: dict[str, str],
     targets: tuple[str, ...],
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
     job_id: str = "",
     conversation: str = "",
 ) -> list[dict[str, Any]]:
@@ -626,22 +956,37 @@ def _tracker_issue_tools(
     ``targets`` names only the trackers the server enables, can file in, *and*
     the user's account holds a token for; empty means no tool is advertised.
 
-    ``issue_repos`` are the repos this session may file a GitHub issue in and
-    ``job_id`` is the run they belong to — both empty for an admin chat, whose
-    repo choice the server does not cap. ``conversation`` is hardcoded into the
-    proposal so the draft belongs to THIS chat: the one the user replies in.
+    ``issue_repos`` and ``gitlab_issue_repos`` are the repos this session may
+    file a GitHub or GitLab issue in and ``job_id`` is the run they belong to —
+    all empty for an admin chat, whose repo choice the server does not cap.
+    ``conversation`` is hardcoded into the proposal so the draft belongs to
+    THIS chat: the one the user replies in.
     """
     if not targets:
         return []
-    github = "github" in targets
-    repo_body = {"repo": "{repo}"} if github else {}
-    repo_properties = {"repo": _issue_repo_param(issue_repos)} if github else {}
+    has_github = "github" in targets
+    has_gitlab = "gitlab" in targets
+    has_repo_target = has_github or has_gitlab
+    repo_body = {"repo": "{repo}"} if has_repo_target else {}
+    propose_repo_properties = (
+        {
+            "repo": _issue_repo_param(
+                issue_repos,
+                gitlab_issue_repos=gitlab_issue_repos,
+                has_github=has_github,
+                has_gitlab=has_gitlab,
+            )
+        }
+        if has_repo_target
+        else {}
+    )
     # The run a job chat belongs to, hardcoded so the model cannot name another
     # one: the draft binds it and a create naming a different run is refused.
     job_body = {"job_id": job_id} if job_id else {}
     # The chat this draft belongs to, also hardcoded: a draft proposed in a chat
     # is only redeemable after a user message in it carries the code.
     conversation_body = {"conversation": conversation} if conversation else {}
+    post_headers = _chat_tool_post_headers(auth_headers)
     tools: list[dict[str, Any]] = [
         {
             "name": "propose_tracker_issue",
@@ -675,19 +1020,14 @@ def _tracker_issue_tools(
                             "context the user asked about"
                         ),
                     },
-                    **repo_properties,
+                    **propose_repo_properties,
                 },
                 "required": ["target", "title", "body"],
             },
             "http": {
                 "method": "POST",
                 "url": f"{server_url}/api/chat-issue/propose",
-                "headers": {
-                    **auth_headers,
-                    "Content-Type": "application/json",
-                    "X-RootCoz-Chat-Tool": "1",
-                    "X-RootCoz-Chat-Tool-Rejected": CHAT_TOOL_REJECTED_TEMPLATE,
-                },
+                "headers": post_headers,
                 "body_template": {
                     "target": "{target}",
                     "title": "{title}",
@@ -700,22 +1040,44 @@ def _tracker_issue_tools(
         }
     ]
     for target in targets:
-        kind = "GitHub" if target == "github" else "Jira"
-        if target != "github":
+        kind = _TRACKER_DISPLAY_NAMES.get(target, "Jira")
+        is_repo_target = target in {"github", "gitlab"}
+        target_repos = issue_repos if target == "github" else gitlab_issue_repos
+        if not is_repo_target:
             repo_rule = (
                 "You do not choose the Jira project: the server files it in the "
                 "configured one. "
             )
-        elif issue_repos:
+            target_repo_properties: dict[str, Any] = {}
+        elif target_repos:
             repo_rule = (
                 "You may only name this run's test repo or one of its "
+                "additional repos as repo; leave it empty for the default repo. "
+                if target == "gitlab"
+                else "You may only name this run's test repo or one of its "
                 "additional repos as repo; leave it empty for the test repo. "
             )
+            target_repo_properties = {
+                "repo": _issue_repo_param(
+                    issue_repos if target == "github" else (),
+                    gitlab_issue_repos=gitlab_issue_repos if target == "gitlab" else (),
+                    has_github=(target == "github"),
+                    has_gitlab=(target == "gitlab"),
+                )
+            }
         else:
             repo_rule = (
-                "You may name any GitHub repository as repo; leave it empty for "
+                f"You may name any {kind} repository as repo; leave it empty for "
                 "the server's configured test repo. "
             )
+            target_repo_properties = {
+                "repo": _issue_repo_param(
+                    (),
+                    gitlab_issue_repos=(),
+                    has_github=(target == "github"),
+                    has_gitlab=(target == "gitlab"),
+                )
+            }
         tools.append(
             {
                 "name": f"create_{target}_issue",
@@ -758,7 +1120,7 @@ def _tracker_issue_tools(
                                 "replied with it"
                             ),
                         },
-                        **(repo_properties if target == "github" else {}),
+                        **target_repo_properties,
                     },
                     "required": [
                         "title",
@@ -770,26 +1132,201 @@ def _tracker_issue_tools(
                 "http": {
                     "method": "POST",
                     "url": f"{server_url}/api/chat-issue",
-                    "headers": {
-                        **auth_headers,
-                        "Content-Type": "application/json",
-                        "X-RootCoz-Chat-Tool": "1",
-                        "X-RootCoz-Chat-Tool-Rejected": CHAT_TOOL_REJECTED_TEMPLATE,
-                    },
+                    "headers": post_headers,
                     "body_template": {
                         "target": target,
                         "title": "{title}",
                         "body": "{body}",
                         "confirmation_id": "{confirmation_id}",
                         "confirmation_code": "{confirmation_code}",
-                        **(repo_body if target == "github" else {}),
+                        **(repo_body if is_repo_target else {}),
                         # The run that bounds the repo choice, empty for admin chat.
-                        **(job_body if target == "github" else {}),
+                        **(job_body if is_repo_target else {}),
                     },
                 },
             }
         )
     return tools
+
+
+def _pr_tools(
+    *,
+    server_url: str,
+    auth_headers: dict[str, str],
+    pr_targets: tuple[str, ...],
+    pr_repos: tuple[str, ...] = (),
+    job_id: str = "",
+    conversation: str = "",
+) -> list[dict[str, Any]]:
+    """The two HTTP tools chat may call for PR/MR creation (propose + create).
+
+    Returns ``[]`` when ``pr_targets`` is empty. Emits only ``propose_pr`` and
+    ``create_pr`` — all git operations happen server-side under the caller's
+    own personal forge token after explicit user confirmation in this chat.
+    """
+    if not pr_targets:
+        return []
+    job_body = {"job_id": job_id} if job_id else {}
+    conversation_body = {"conversation": conversation} if conversation else {}
+    post_headers = _chat_tool_post_headers(auth_headers)
+    if pr_repos:
+        repo_desc = (
+            "Target repository slug ('owner/name' for GitHub or 'group/project' "
+            f"for GitLab). Allowed fix_target_repos for this chat: {', '.join(pr_repos)}. "
+            "PRs/MRs to any other repository are blocked by the server. "
+            "Leave empty to use the default target repository."
+        )
+    else:
+        repo_desc = (
+            "Target repository slug ('owner/name' for GitHub or 'group/project' "
+            "for GitLab). Leave empty to use the default target repository."
+        )
+    return [
+        {
+            "name": "propose_pr",
+            "description": (
+                "Step 1 of opening a GitHub PR or GitLab MR. Prepares a read-only "
+                "unified diff, branch/fork plan, and duplicate check without pushing "
+                "or opening anything. Returns confirmation_id, confirmation_code, and "
+                "a preview; the server also posts that preview to this chat. Tell "
+                "the user the preview is below and wait for them to reply in this "
+                "chat with the confirmation code. Call again for any edit."
+                + _CHAT_TOOL_ATTACHMENT_NOTE
+            ),
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": list(pr_targets),
+                        "description": "Forge to open the PR/MR on ('github' or 'gitlab')",
+                    },
+                    "repo": {"type": "string", "description": repo_desc},
+                    "base_branch": {
+                        "type": "string",
+                        "description": "Target base branch (optional; defaults to repository default branch)",
+                    },
+                    "head_branch": {
+                        "type": "string",
+                        "description": "New feature/fix branch name to create for the PR/MR",
+                    },
+                    "title": {"type": "string", "description": "PR/MR title"},
+                    "body": {
+                        "type": "string",
+                        "description": "PR/MR description explaining the fix and context",
+                    },
+                    "commit_message": {
+                        "type": "string",
+                        "description": "Commit message (optional; defaults to title)",
+                    },
+                    "draft": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Open as a draft PR/MR (default true)",
+                    },
+                    "use_fork": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Push branch to caller's fork instead of upstream (default false)",
+                    },
+                    "changes": {
+                        "type": "string",
+                        "description": (
+                            'JSON-encoded non-empty array of file change objects. Each item must have "path" (repo-relative) and "action" ("modify", "create", or "delete"). For "modify", include "hunks": [{"old_text": "...", "new_text": "..."}]. For "create", include "content": "...". Example: [{"path": "tests/foo.py", "action": "modify", "hunks": [{"old_text": "def test_x():", "new_text": "@pytest.mark.jira(\\"CNV-123\\", run=False)\\ndef test_x():"}]}]'
+                        ),
+                    },
+                },
+                "required": ["target", "head_branch", "title", "body", "changes"],
+            },
+            "http": {
+                "method": "POST",
+                "url": f"{server_url}/api/chat-pr/propose",
+                "headers": post_headers,
+                "body_template": {
+                    "target": "{target}",
+                    "repo": "{repo}",
+                    "base_branch": "{base_branch}",
+                    "head_branch": "{head_branch}",
+                    "title": "{title}",
+                    "body": "{body}",
+                    "commit_message": "{commit_message}",
+                    "draft": "{draft}",
+                    "use_fork": "{use_fork}",
+                    "changes": "{changes}",
+                    **job_body,
+                    **conversation_body,
+                },
+            },
+        },
+        {
+            "name": "create_pr",
+            "description": (
+                "Step 2 of opening a GitHub PR or GitLab MR: commit the approved "
+                "changes to a branch and open the PR/MR. Call ONLY after the user "
+                "has replied in this chat with the confirmation code from the "
+                "propose_pr preview, passing the exact confirmation_id, "
+                "confirmation_code, target, repo, head_branch, title, and body "
+                "unchanged. Never claim a PR/MR exists before this succeeds; "
+                "relay any refusal verbatim." + _CHAT_TOOL_ATTACHMENT_NOTE
+            ),
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": list(pr_targets),
+                        "description": "Forge, as proposed ('github' or 'gitlab')",
+                    },
+                    "repo": {"type": "string", "description": repo_desc},
+                    "head_branch": {
+                        "type": "string",
+                        "description": "Branch name, exactly as proposed",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "PR/MR title, exactly as proposed",
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "PR/MR description, exactly as proposed",
+                    },
+                    "confirmation_id": {
+                        "type": "string",
+                        "description": "The confirmation_id returned by propose_pr",
+                    },
+                    "confirmation_code": {
+                        "type": "string",
+                        "description": "The confirmation code the user replied with",
+                    },
+                },
+                "required": [
+                    "target",
+                    "head_branch",
+                    "title",
+                    "body",
+                    "confirmation_id",
+                    "confirmation_code",
+                ],
+            },
+            "http": {
+                "method": "POST",
+                "url": f"{server_url}/api/chat-pr",
+                "headers": post_headers,
+                "body_template": {
+                    "target": "{target}",
+                    "repo": "{repo}",
+                    "head_branch": "{head_branch}",
+                    "title": "{title}",
+                    "body": "{body}",
+                    "confirmation_id": "{confirmation_id}",
+                    "confirmation_code": "{confirmation_code}",
+                    **job_body,
+                },
+            },
+        },
+    ]
 
 
 def build_chat_custom_tools(
@@ -806,6 +1343,9 @@ def build_chat_custom_tools(
     jira_connection: JiraConnection | None = None,
     tracker_targets: tuple[str, ...] = (),
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
+    pr_targets: tuple[str, ...] = (),
+    pr_repos: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """Build HTTP-backed custom tools for a chat session.
 
@@ -1079,8 +1619,19 @@ def build_chat_custom_tools(
             auth_headers=auth_headers,
             targets=tracker_targets,
             issue_repos=issue_repos,
+            gitlab_issue_repos=gitlab_issue_repos,
             job_id=job_id,
             # This chat: the user's reply with the code has to land here.
+            conversation=job_id,
+        )
+    )
+    tools.extend(
+        _pr_tools(
+            server_url=server_url,
+            auth_headers=auth_headers,
+            pr_targets=pr_targets,
+            pr_repos=pr_repos,
+            job_id=job_id,
             conversation=job_id,
         )
     )
@@ -1491,7 +2042,7 @@ def build_welcome_message(
     )
 
 
-_COMMON_RULES = """- Do NOT modify any data — read-only. The one exception is a tracker issue tool in your tool list (`propose_tracker_issue` plus `create_github_issue` / `create_jira_issue`), and only once the user has approved the draft you proposed
+_COMMON_RULES = """- Do NOT modify any data — read-only. The only exceptions are tracker issue tools (`propose_tracker_issue` plus `create_github_issue` / `create_gitlab_issue` / `create_jira_issue`) and PR/MR tools (`propose_pr` plus `create_pr`) when present in your tool list, and only once the user has approved the draft you proposed
 - Do NOT run arbitrary curl commands — use the provided tools"""
 
 #: Where a user adds a tracker token. Only the prompt reason below reads it —
@@ -1500,24 +2051,29 @@ _COMMON_RULES = """- Do NOT modify any data — read-only. The one exception is 
 #: user is sent to; this one only instructs the model.
 _TRACKER_TOKEN_FIX = "Profile Settings → add the {kind} token."
 
-#: What to tell the user for each reason a tracker tool is missing from the list.
-#: `{kind}` is the tracker name. This map INSTRUCTS THE MODEL; the sentence the
-#: server itself posts is :func:`~rootcoz.error_messages.unavailable_sentence`,
-#: which owns the page a user is sent to — the two must name the same actor.
+#: What to tell the user for each reason a tracker or PR/MR tool is missing.
+#: `{kind}` is the tracker/forge name and `{action}`/`{verb}`/`{noun}` distinguish
+#: issue filing from PR/MR creation so both rule sections stay in sync.
 _TRACKER_UNAVAILABLE_REASONS = {
     "server_disabled": (
-        "issue creation is disabled on this server, so no token can enable it — "
-        "an administrator has to turn it on"
+        "{action} is disabled on this server, so no token can enable it — "
+        "an administrator has to {disabled_fix}"
     ),
     "no_repository": (
         "this server has no TESTS_REPO_URL configured, so there is no "
-        "repository to file in — an administrator has to set it, and a token "
+        "repository to {verb} in — an administrator has to set it, and a token "
         "will not help"
     ),
     "no_run_repository": (
-        "this run has no GitHub test repository and no additional repo, and a "
-        "job chat files only into this run's repos — the fix is a run that names "
+        "this run has no {kind} test repository and no additional repo, and a "
+        "job chat {verb_3p} only into this run's repos — the fix is a run that names "
         "one, not a token or a server setting"
+    ),
+    "no_fix_target_repo": (
+        "no {kind} repository is configured in `fix_target_repos` for this run, "
+        "and PRs/MRs can only target repositories in `fix_target_repos` — "
+        "an administrator has to add a {kind} repository to `fix_target_repos` "
+        "(or enable `fix_target_include_analysis_repos`), and a token will not help"
     ),
     "no_token": (
         "this account has no {kind} token saved. Tell the user the fix: "
@@ -1530,12 +2086,12 @@ _TRACKER_UNAVAILABLE_REASONS = {
     ),
     "server_unconfigured": (
         "this server has no usable {kind} configuration, so no saved credential "
-        "can file. Tell the user an administrator has to configure it in Server "
+        "can {verb}. Tell the user an administrator has to configure it in Server "
         "Settings, and that re-saving the {kind} credential will not help"
     ),
     "unusable_credential": (
         "this account's saved {kind} credential cannot be used with the "
-        "server's {kind} settings, so no issue can be filed with it. Tell the "
+        "server's {kind} settings, so no {noun} can be {verb_pp} with it. Tell the "
         "user the fix: Profile Settings → re-save the {kind} credential."
     ),
 }
@@ -1568,8 +2124,11 @@ _NOT_A_REQUEST = re.compile(
 
 #: The trackers a message can name. A filing request that names none posts no
 #: notice: there is no single tracker it could be about.
-_NAMED_TRACKERS: tuple[tuple[Literal["github", "jira"], re.Pattern[str]], ...] = (
+_NAMED_TRACKERS: tuple[
+    tuple[Literal["github", "gitlab", "jira"], re.Pattern[str]], ...
+] = (
     ("github", re.compile(r"\bgithub\b", re.IGNORECASE)),
+    ("gitlab", re.compile(r"\bgitlab\b", re.IGNORECASE)),
     ("jira", re.compile(r"\bjira\b", re.IGNORECASE)),
 )
 
@@ -1579,7 +2138,7 @@ def _mention_gap(request: tuple[int, int], mention: tuple[int, int]) -> int:
     return max(0, max(request[0], mention[0]) - min(request[1], mention[1]))
 
 
-def asked_issue_tracker(message: str) -> Literal["", "github", "jira"]:
+def asked_issue_tracker(message: str) -> Literal["", "github", "gitlab", "jira"]:
     """The tracker *message* asks to file an issue in, ``""`` when it asks nothing.
 
     The trigger half of the server's own no-credential answer: it fires only when
@@ -1644,40 +2203,96 @@ def credential_blocked_issue_notice(tracker: str, reason: str) -> str:
     unnameable tracker or an empty reason.
 
     Args:
-        tracker: ``"github"`` or ``"jira"`` — the one the user asked for.
+        tracker: ``"github"``, ``"gitlab"``, or ``"jira"`` — the one the user asked for.
         reason: Its code from the chat tracker state.
     """
-    if tracker not in {"github", "jira"} or not reason:
+    if tracker not in _TRACKER_DISPLAY_NAMES or not reason:
         return ""
     return unavailable_sentence(tracker, reason)
 
 
-def _issue_repo_param(issue_repos: tuple[str, ...]) -> dict[str, Any]:
-    """The ``repo`` argument of a GitHub issue tool, with its real limits.
+def _issue_repo_param(
+    issue_repos: tuple[str, ...],
+    *,
+    gitlab_issue_repos: tuple[str, ...] = (),
+    has_github: bool = True,
+    has_gitlab: bool = False,
+) -> dict[str, Any]:
+    """The ``repo`` argument of a GitHub/GitLab issue tool, with its real limits.
 
     A job chat is capped at the run's own repos, so the model is told them;
     an admin chat gets the unbounded wording instead.
     """
-    if issue_repos:
-        allowed = ", ".join(issue_repos)
-        text = (
-            "GitHub repository to file in, as 'owner/name'. Must be this run's "
-            f"test repo or one of its additional repos: {allowed}. Leave empty "
-            "to use the test repo."
+    parts: list[str] = []
+    if has_github:
+        if issue_repos:
+            allowed = ", ".join(issue_repos)
+            parts.append(
+                "GitHub repository to file in, as 'owner/name'. Must be this run's "
+                f"test repo or one of its additional repos: {allowed}. Leave empty "
+                "to use the test repo."
+            )
+        else:
+            parts.append(
+                "GitHub repository to file in, as 'owner/name'. Any repository may "
+                "be named here. Leave empty to use the server's configured test "
+                "repo."
+            )
+    if has_gitlab:
+        if gitlab_issue_repos:
+            allowed_gl = ", ".join(gitlab_issue_repos)
+            parts.append(
+                "GitLab repository to file in, as 'group/project'. Must be one of "
+                f"this run's GitLab repos: {allowed_gl}. Leave empty to use the "
+                "default GitLab repo."
+            )
+        else:
+            parts.append(
+                "GitLab repository to file in, as 'group/project'. Any repository "
+                "on the configured GitLab instance may be named here. Leave empty "
+                "to use the server's configured test repo."
+            )
+    return {"type": "string", "description": " ".join(parts)}
+
+
+def _format_unavailable_reasons(
+    unavailable: dict[str, str] | None,
+    *,
+    empty_line: str,
+    action: str,
+    verb: str,
+    verb_3p: str,
+    verb_pp: str,
+    noun: str,
+    disabled_fix: str = "turn it on",
+) -> str:
+    """Format unavailable tracker/forge reasons consistently across issue and PR rules."""
+    reasons = []
+    for key, reason in sorted((unavailable or {}).items()):
+        kind = _TRACKER_DISPLAY_NAMES.get(key, "Jira")
+        detail = _TRACKER_UNAVAILABLE_REASONS.get(
+            reason, "this account has no usable {kind} credential saved."
         )
-    else:
-        text = (
-            "GitHub repository to file in, as 'owner/name'. Any repository may "
-            "be named here. Leave empty to use the server's configured test "
-            "repo."
+        reasons.append(
+            f"  - {kind}: "
+            + detail.format(
+                kind=kind,
+                action=action,
+                verb=verb,
+                verb_3p=verb_3p,
+                verb_pp=verb_pp,
+                noun=noun,
+                disabled_fix=disabled_fix,
+            )
         )
-    return {"type": "string", "description": text}
+    return "\n".join(reasons) if reasons else f"  - {empty_line}"
 
 
 def _issue_create_rules(
     unavailable: dict[str, str] | None = None,
     *,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
     admin: bool = False,
 ) -> str:
     """The issue-creation rules, with the real reason each tracker is absent.
@@ -1688,35 +2303,41 @@ def _issue_create_rules(
     Only the credential cases are fixed in Profile Settings, so the prompt
     states which one applies instead of always pointing at the token.
 
-    ``issue_repos`` names the repos a job chat may file in; ``admin`` says the
-    caller is not capped by any run's repo set.
+    ``issue_repos`` and ``gitlab_issue_repos`` name the repos a job chat may
+    file in; ``admin`` says the caller is not capped by any run's repo set.
     """
-    unavailable = unavailable or {}
-    reasons = []
-    for tracker, reason in sorted(unavailable.items()):
-        kind = "GitHub" if tracker == "github" else "Jira"
-        detail = _TRACKER_UNAVAILABLE_REASONS.get(
-            reason, "this account has no usable {kind} credential saved."
-        )
-        reasons.append(f"  - {kind}: {detail.format(kind=kind)}")
-    absent = (
-        "\n".join(reasons)
-        if reasons
-        else "  - none: every tracker this chat can file in is in your tool list."
+    absent = _format_unavailable_reasons(
+        unavailable,
+        empty_line="none: every tracker this chat can file in is in your tool list.",
+        action="issue creation",
+        verb="file",
+        verb_3p="files",
+        verb_pp="filed",
+        noun="issue",
     )
     if admin:
         repo_rule = (
-            "- You may name any GitHub repository (`owner/name`) as `repo`; "
-            "leave it empty to use the server's configured test repo. The repo "
-            "is part of the draft you propose, so the user approves where the "
-            "issue goes."
+            "- You may name any GitHub (`owner/name`) or GitLab (`group/project`) "
+            "repository as `repo`; leave it empty to use the server's configured "
+            "test repo. The repo is part of the draft you propose, so the user "
+            "approves where the issue goes."
         )
-    elif issue_repos:
-        repo_rule = (
-            "- You may only file a GitHub issue in this run's repos, named as "
-            f"`owner/name`: {', '.join(issue_repos)}. Leave `repo` empty to use "
-            "the test repo. Any other repository is refused — do not promise it."
-        )
+    elif issue_repos or gitlab_issue_repos:
+        repo_lines: list[str] = []
+        if issue_repos:
+            repo_lines.append(
+                "- You may only file a GitHub issue in this run's repos, named as "
+                f"`owner/name`: {', '.join(issue_repos)}. Leave `repo` empty to use "
+                "the test repo. Any other repository is refused — do not promise it."
+            )
+        if gitlab_issue_repos:
+            repo_lines.append(
+                "- You may only file a GitLab issue in this run's GitLab repos, "
+                f"named as `group/project`: {', '.join(gitlab_issue_repos)}. Leave "
+                "`repo` empty to use the default GitLab repo. Any other repository "
+                "is refused — do not promise it."
+            )
+        repo_rule = "\n".join(repo_lines)
     else:
         repo_rule = (
             "- You never pick the repository or Jira project: the server files "
@@ -1727,7 +2348,7 @@ def _issue_create_rules(
 - You never file an issue on your own judgement: the user files it. A create call files nothing until the user has confirmed the draft in their own words, by replying in this chat with the confirmation code the preview showed them.
 - Step 1: call `propose_tracker_issue` with the target, title and body. It files nothing and returns a `confirmation_id`, a `confirmation_code` and a preview naming the tracker, the destination (repository, or Jira project and issue type), the exact title and body, and that code.
 - Step 2: the server posts the whole preview to this chat itself — where it would be filed, the proposal id, the title, the body and the code. Tell the user it is below and ask them to reply in this chat with the code. Do not rewrite the preview as if your own wording were what they are approving, and never ask for the code outside this chat.
-- Step 3: only after the user's reply contains that code, call `create_github_issue` / `create_jira_issue` with that `confirmation_id`, that `confirmation_code` and the same title and body — copy them from the preview the server posted, never from memory. A create without them files nothing, a create the user has not confirmed fails with the step you skipped, and a paraphrased body is refused. The id and code are single-use and expire after 10 minutes, so propose again after any edit.
+- Step 3: only after the user's reply contains that code, call `create_github_issue` / `create_gitlab_issue` / `create_jira_issue` with that `confirmation_id`, that `confirmation_code` and the same title and body — copy them from the preview the server posted, never from memory. A create without them files nothing, a create the user has not confirmed fails with the step you skipped, and a paraphrased body is refused. The id and code are single-use and expire after 10 minutes, so propose again after any edit.
 - Never send the code on the user's behalf and never ask for it anywhere but this chat: the server only accepts a code that arrived in a message from the user. Do not claim a draft is confirmed until such a reply exists.
 - If the user declines, do not call the create tool — acknowledge and stop.
 - Chat model tools cannot attach files or read local file paths; never pass attachment or path arguments. If the user wants to attach files, direct them to the report dialog, the feedback dialog, or the `rootcoz` CLI `--attach` option.
@@ -1739,6 +2360,71 @@ def _issue_create_rules(
 - Never claim an issue exists when the tool was not called or did not succeed."""
 
 
+def _pr_create_rules(
+    pr_unavailable: dict[str, str] | None = None,
+    *,
+    pr_repos: tuple[str, ...] = (),
+    pr_prompt_paths: Sequence[Path | str] = (),
+) -> str:
+    """PR/MR creation rules, unavailable forge reasons, and workspace prompt instructions."""
+    absent = _format_unavailable_reasons(
+        pr_unavailable,
+        empty_line="none: every forge this chat can open a PR/MR in is in your tool list.",
+        action="PR/MR creation",
+        verb="open a PR/MR",
+        verb_3p="opens PRs/MRs",
+        verb_pp="opened",
+        noun="PR/MR",
+        disabled_fix=(
+            "enable 'Enable LLM-Assisted Fix' in Server Settings → AI & Workflows → LLM-Assisted Fix"
+        ),
+    )
+    if pr_repos:
+        repo_rule = (
+            "- Allowed PR/MR target repositories (`fix_target_repos`) for this chat: "
+            f"{', '.join(pr_repos)}. Leave `repo` empty to use the default target "
+            "repository. PRs/MRs to any other repository will be blocked by the "
+            "server — do not promise it. If the fix belongs in a repository outside "
+            "`fix_target_repos`, explain clearly why you cannot open a PR/MR there "
+            "and suggest opening a tracking Jira/issue or adding that repository to "
+            "`fix_target_repos`."
+        )
+    else:
+        repo_rule = (
+            "- No repository is configured in `fix_target_repos` for this chat, so "
+            "the server will block any PR/MR attempt. Tell the user an administrator "
+            "has to configure `fix_target_repos` (or enable "
+            "`fix_target_include_analysis_repos`)."
+        )
+    prompt_line_parts: list[str] = []
+    for path in pr_prompt_paths:
+        if Path(path).name == WORKSPACE_BASE_PR_PROMPT_FILENAME:
+            prompt_line_parts.append(
+                f"\n- MANDATORY: Read `{WORKSPACE_BASE_PR_PROMPT_FILENAME}` "
+                "(and any repo-specific PR prompt files below, which take precedence) "
+                "with the `read` tool before proposing or opening a PR/MR."
+            )
+        else:
+            prompt_line_parts.append(
+                f"\n- MANDATORY: Read `{path}` with the `read` tool before preparing or "
+                "proposing a PR/MR and follow all workflow steps it specifies "
+                "(including any prerequisite issue creation)."
+            )
+    prompt_lines = "".join(prompt_line_parts)
+    return f"""
+## Creating Pull Requests / Merge Requests
+- You never push a branch or open a PR/MR on your own judgement: the user approves every change first. A `create_pr` call pushes nothing until the user has confirmed the draft by replying in this chat with the confirmation code from the preview.{prompt_lines}
+- Step 1: call `propose_pr` with the target forge, branch, title, description, and exact file changes (`modify` with unique `hunks`, `create` with `content`, or `delete`). It pushes nothing and returns a `confirmation_id`, `confirmation_code`, and preview showing the authoritative unified diff, target/head branches, fork plan, and duplicate check.
+- Step 2: the server posts that authoritative preview and confirmation code to this chat itself. Tell the user the preview is below and wait for them to reply in this chat with the confirmation code. Never rewrite the diff as if your summary were what they are approving, and never send the code on the user's behalf.
+- Step 3: only after the user's reply in this chat contains that code, call `create_pr` with that `confirmation_id`, `confirmation_code`, and the exact `target`, `repo`, `head_branch`, `title`, and `body` unchanged. The id and code are single-use and expire after 10 minutes; call `propose_pr` again for any edit.
+- If the user declines, do not call `create_pr` — acknowledge and stop.
+{repo_rule}
+- A forge without `propose_pr` / `create_pr` available cannot open a PR/MR. State the real reason and fix:
+{absent}
+- Never claim you can open a PR/MR on an unavailable forge, do not send the user to Profile Settings when PR/MR creation is disabled on this server, has no repository, or the account has no profile, and never claim a PR/MR exists before `create_pr` succeeds.
+- If `propose_pr` or `create_pr` refuses, relay the refusal verbatim and name the fix it gives."""
+
+
 def build_system_prompt(
     job_name: str,
     build_number: int | str,
@@ -1748,11 +2434,18 @@ def build_system_prompt(
     ci_build_data_available: bool = False,
     tracker_unavailable: dict[str, str] | None = None,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
+    pr_unavailable: dict[str, str] | None = None,
+    pr_repos: tuple[str, ...] = (),
+    pr_prompt_paths: Sequence[Path | str] = (),
+    workspace_repos: Sequence[str] = (),
 ) -> str:
     """Build a system prompt that scopes the AI to a specific analyzed job.
 
-    ``issue_repos`` are the repos this run may file a GitHub issue in, so the
-    model reads them instead of guessing.
+    ``issue_repos`` / ``gitlab_issue_repos`` are the repos this run may file an
+    issue in; ``pr_repos``, ``pr_prompt_paths``, and ``workspace_repos`` scope
+    PR/MR creation, workspace prompt files the AI must read via the ``read``
+    tool, and cloned repository directories available in the workspace.
     """
     tools_section = _build_tools_section(custom_tools)
     unavailable_section = _build_unavailable_section(custom_tools)
@@ -1763,7 +2456,15 @@ def build_system_prompt(
         graph_note = "\n\n" + graph_guidance()
 
     repos_note = ""
-    if repos_available:
+    if workspace_repos:
+        repo_bullets = "\n".join(f"- `{name}/`" for name in workspace_repos)
+        repos_note = (
+            "\n\nSource repositories are cloned in your working directory "
+            "(test, analysis, and PR/MR repos):\n"
+            f"{repo_bullets}\n"
+            "You can explore test, product, automation, and quarantine code directly."
+        )
+    elif repos_available:
         repos_note = (
             "\n\nSource repositories are cloned in your working directory. "
             "You can explore test and product code directly."
@@ -1776,6 +2477,23 @@ def build_system_prompt(
             "\n- `build-artifacts/` \u2014 downloaded build artifacts (logs, test outputs)"
             "\nUse the `read` tool to examine these files when relevant to the user's question."
         )
+
+    has_pr_context = (
+        bool(pr_unavailable)
+        or bool(pr_repos)
+        or bool(pr_prompt_paths)
+        or any(tool.get("name") == "propose_pr" for tool in custom_tools)
+    )
+    pr_rules_section = (
+        "\n"
+        + _pr_create_rules(
+            pr_unavailable,
+            pr_repos=pr_repos,
+            pr_prompt_paths=pr_prompt_paths,
+        )
+        if has_pr_context
+        else ""
+    )
 
     return f"""You are a CI/CD failure analysis expert. You are helping a user understand the analysis results for job **{job_name} #{build_number}** (job ID: {job_id}).
 
@@ -1791,7 +2509,7 @@ You have structured tools that you can call directly:
 {tools_section}
 
 **IMPORTANT:** Use these tools to get data when the user asks a question. Do NOT call tools proactively — only fetch data that's relevant to what the user is asking about.{repos_note}{unavailable_section}
-{_issue_create_rules(tracker_unavailable, issue_repos=issue_repos)}
+{_issue_create_rules(tracker_unavailable, issue_repos=issue_repos, gitlab_issue_repos=gitlab_issue_repos)}{pr_rules_section}
 
 ## Rules — STRICT
 - You MUST only discuss this specific job and its failures
@@ -2030,7 +2748,12 @@ async def init_chat_session(
     repos_available: bool = False,
     ci_build_data_available: bool = False,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
     tracker_unavailable: dict[str, str] | None = None,
+    pr_unavailable: dict[str, str] | None = None,
+    pr_repos: tuple[str, ...] = (),
+    pr_prompt_paths: Sequence[Path | str] = (),
+    workspace_repos: Sequence[str] = (),
     pinned_credential_source: str | None = None,
     thinking_level: str = DEFAULT_THINKING_LEVEL,
 ) -> str | None:
@@ -2043,7 +2766,12 @@ async def init_chat_session(
         repos_available=repos_available,
         ci_build_data_available=ci_build_data_available,
         issue_repos=issue_repos,
+        gitlab_issue_repos=gitlab_issue_repos,
         tracker_unavailable=tracker_unavailable,
+        pr_unavailable=pr_unavailable,
+        pr_repos=pr_repos,
+        pr_prompt_paths=pr_prompt_paths,
+        workspace_repos=workspace_repos,
     )
     return await _create_chat_session(
         system_prompt=system_prompt,
@@ -2305,6 +3033,11 @@ async def chat_with_ai(
     ci_build_data_available: bool = False,
     tracker_unavailable: dict[str, str] | None = None,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
+    pr_unavailable: dict[str, str] | None = None,
+    pr_repos: tuple[str, ...] = (),
+    pr_prompt_paths: Sequence[Path | str] = (),
+    workspace_repos: Sequence[str] = (),
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
@@ -2322,6 +3055,11 @@ async def chat_with_ai(
             ci_build_data_available=ci_build_data_available,
             tracker_unavailable=tracker_unavailable,
             issue_repos=issue_repos,
+            gitlab_issue_repos=gitlab_issue_repos,
+            pr_unavailable=pr_unavailable,
+            pr_repos=pr_repos,
+            pr_prompt_paths=pr_prompt_paths,
+            workspace_repos=workspace_repos,
         )
 
     return await _chat_with_ai_impl(

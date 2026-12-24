@@ -885,6 +885,40 @@ class TestGitLabSettings:
             env["ENABLE_GITLAB_ISSUES"] = str(enable_gitlab_issues).lower()
         assert _settings_from_env(env).gitlab_issues_enabled is expected
 
+    @pytest.mark.parametrize(
+        (
+            "enable_llm_assisted_fix",
+            "gitlab_url",
+            "expected_fix",
+            "expected_gitlab_mrs",
+        ),
+        [
+            (None, "", False, False),
+            (None, "https://gitlab.example.com", False, False),
+            (False, "", False, False),
+            (False, "https://gitlab.example.com", False, False),
+            (True, "", True, False),
+            (True, "https://gitlab.example.com", True, True),
+        ],
+    )
+    def test_llm_assisted_fix_enabled_matrix(
+        self,
+        enable_llm_assisted_fix: bool | None,
+        gitlab_url: str,
+        expected_fix: bool,
+        expected_gitlab_mrs: bool,
+    ) -> None:
+        env: dict[str, str] = {}
+        if gitlab_url:
+            env["GITLAB_URL"] = gitlab_url
+        if enable_llm_assisted_fix is not None:
+            env["ENABLE_LLM_ASSISTED_FIX"] = str(enable_llm_assisted_fix).lower()
+        s = _settings_from_env(env)
+        assert s.enable_llm_assisted_fix is expected_fix
+        assert s.llm_assisted_fix_enabled is expected_fix
+        assert s.github_prs_enabled is expected_fix
+        assert s.gitlab_mrs_enabled is expected_gitlab_mrs
+
 
 _OPENAI_GPT54_BRACKETED = "gpt-5.4[context=272k,reasoning=medium,fast=false]"
 _CLAUDE_SONNET_BRACKETED = "claude-sonnet-4-6[thinking=true,context=200k,effort=medium]"
@@ -1053,6 +1087,77 @@ class TestParseAdditionalRepos:
             "infra:https://github.com/org/a,infra:https://github.com/org/b,"
         ) == ["infra"]
         assert duplicate_additional_repo_names("infra:a,b:b") == []
+        assert duplicate_additional_repo_names(
+            '[{"name":"q","url":"https://a/b"},{"name":"q","url":"https://a/c"}]'
+        ) == ["q"]
+
+    def test_json_list_parsing(self) -> None:
+        raw = '[{"name":"quarantine","url":"https://gitlab.example.com/team/q","ref":"main"}]'
+        assert parse_additional_repos(raw) == [
+            {
+                "name": "quarantine",
+                "url": "https://gitlab.example.com/team/q",
+                "ref": "main",
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("env", "expected_analysis", "expected_fix_target", "expected_include"),
+        [
+            (
+                {"ADDITIONAL_REPOS": "legacy:https://github.com/org/legacy"},
+                "legacy:https://github.com/org/legacy",
+                "",
+                False,
+            ),
+            (
+                {
+                    "ADDITIONAL_REPOS": "legacy:https://github.com/org/legacy",
+                    "ANALYSIS_REPOS": "canon:https://github.com/org/canon",
+                },
+                "canon:https://github.com/org/canon",
+                "",
+                False,
+            ),
+            (
+                {
+                    "FIX_TARGET_REPOS": '[{"name":"q","url":"https://gitlab.example.com/team/q"}]',
+                    "FIX_TARGET_INCLUDE_ANALYSIS_REPOS": "true",
+                },
+                "",
+                '[{"name":"q","url":"https://gitlab.example.com/team/q"}]',
+                True,
+            ),
+            (
+                {"FIX_TARGET_INCLUDE_ANALYSIS_REPOS": "false"},
+                "",
+                "",
+                False,
+            ),
+        ],
+    )
+    def test_analysis_repos_alias_and_fix_target_repos_env(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env: dict[str, str],
+        expected_analysis: str,
+        expected_fix_target: str,
+        expected_include: bool,
+    ) -> None:
+        for var in (
+            "ADDITIONAL_REPOS",
+            "ANALYSIS_REPOS",
+            "FIX_TARGET_REPOS",
+            "FIX_TARGET_INCLUDE_ANALYSIS_REPOS",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        s = Settings(_env_file=None)
+        assert s.analysis_repos == expected_analysis
+        assert s.additional_repos == expected_analysis
+        assert s.fix_target_repos == expected_fix_target
+        assert s.fix_target_include_analysis_repos is expected_include
 
 
 class TestParseRepoRef:
@@ -1382,3 +1487,63 @@ class TestAutoPushRequiresAutoReview:
         assert settings.jenkins_url == "https://db-override.example.com"
         assert settings.auto_push_exporters == "reportportal"
         assert settings.enable_auto_review is False
+
+
+class TestLegacyAdditionalReposDbFallback:
+    """Read-time DB fallback from legacy ``additional_repos`` to ``analysis_repos``."""
+
+    @pytest.mark.asyncio
+    async def test_load_db_settings_resolves_legacy_additional_repos_and_canonical_wins(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        import aiosqlite
+
+        from rootcoz import storage
+        from rootcoz.config import clear_db_settings_cache, load_db_settings
+
+        db_path = tmp_path / "legacy_settings.db"
+        async with aiosqlite.connect(db_path) as db:
+            await db.execute(
+                "CREATE TABLE server_settings ("
+                "key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+                "updated_by TEXT, updated_at TEXT)"
+            )
+            await db.execute(
+                "INSERT INTO server_settings (key, value, updated_by, updated_at) "
+                "VALUES ('additional_repos', 'legacy:https://github.com/org/legacy', "
+                "'admin', datetime('now'))"
+            )
+            await db.commit()
+
+        monkeypatch.setattr(storage, "DB_PATH", db_path)
+        try:
+            await load_db_settings()
+            assert (
+                get_settings().analysis_repos == "legacy:https://github.com/org/legacy"
+            )
+
+            # Canonical analysis_repos wins when both exist in DB.
+            async with aiosqlite.connect(db_path) as db:
+                await db.execute(
+                    "INSERT INTO server_settings (key, value, updated_by, updated_at) "
+                    "VALUES ('analysis_repos', 'canon:https://github.com/org/canon', "
+                    "'admin', datetime('now'))"
+                )
+                await db.commit()
+            await load_db_settings()
+            assert get_settings().analysis_repos == "canon:https://github.com/org/canon"
+        finally:
+            clear_db_settings_cache()
+
+    def test_model_copy_aliases_legacy_additional_repos(self) -> None:
+        copied = Settings(_env_file=None).model_copy(
+            update={"additional_repos": "legacy:https://github.com/org/legacy"}
+        )
+        assert copied.analysis_repos == "legacy:https://github.com/org/legacy"
+        both = Settings(_env_file=None).model_copy(
+            update={
+                "additional_repos": "legacy:https://github.com/org/legacy",
+                "analysis_repos": "canon:https://github.com/org/canon",
+            }
+        )
+        assert both.analysis_repos == "canon:https://github.com/org/canon"

@@ -8,7 +8,7 @@ import { AuthProvider } from '@/lib/AuthProvider'
 import { NewAnalysisPage } from '@/pages/NewAnalysisPage'
 import { ReAnalyzeDialog } from '@/pages/report/ReAnalyzeDialog'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
-import type { AnalysisResult } from '@/types'
+import type { AnalysisResult, RepoEntry } from '@/types'
 import { useJobUrlPaste, type PastedJobNavigationState } from '@/lib/useJobUrlPaste'
 
 const get = vi.fn()
@@ -23,7 +23,10 @@ const baseDefaults = {
   ai_model: 'gpt',
   ai_call_timeout: 10,
   tests_repo_url: '',
-  additional_repos: [],
+  analysis_repos: [] as RepoEntry[],
+  fix_target_repos: [] as RepoEntry[],
+  fix_target_include_analysis_repos: false,
+  additional_repos: [] as RepoEntry[],
   peer_ai_configs: [],
   peer_analysis_max_rounds: 3,
   jira_enabled: false,
@@ -973,11 +976,12 @@ async function submitDuplicateRepos(rejection: unknown) {
   await user.click(await screen.findByRole('button', { name: 'Paste XML' }))
   await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
   await user.click(await screen.findByRole('button', { name: 'Source Repositories' }))
+  const analysisReposSection = screen.getByTestId('analysis-repos-section')
   for (const i of [1, 2]) {
-    await user.click(await screen.findByRole('button', { name: 'Add Repository' }))
-    await user.type(screen.getAllByPlaceholderText('Name')[i - 1], 'shared-infra')
+    await user.click(within(analysisReposSection).getByRole('button', { name: 'Add Repository' }))
+    await user.type(within(analysisReposSection).getAllByPlaceholderText('Name')[i - 1], 'shared-infra')
     await user.type(
-      screen.getAllByPlaceholderText('URL')[i - 1],
+      within(analysisReposSection).getAllByPlaceholderText('URL')[i - 1],
       'https://github.com/org/shared-infra-' + i,
     )
   }
@@ -994,8 +998,8 @@ describe('NewAnalysisPage duplicate repo submit errors', () => {
         detail: [
           {
             type: 'value_error',
-            loc: ['body', 'additional_repos'],
-            msg: 'Value error, Duplicate additional repo names: monitoring, shared-infra',
+            loc: ['body', 'analysis_repos'],
+            msg: 'Value error, Duplicate analysis repo names: monitoring, shared-infra',
             ctx: { error: {} },
           },
           {
@@ -1211,6 +1215,109 @@ describe('NewAnalysisPage Greenwave / Waiver section', () => {
           testcases: ['suite.smoke'],
         },
       }),
+    )
+  })
+
+  it('hydrates and submits analysis_repos, fix_target_repos, and fix_target_include_analysis_repos on NewAnalysisPage and ReAnalyzeDialog', async () => {
+    setupApi(
+      Promise.resolve({
+        ...baseDefaults,
+        analysis_repos: [{ name: 'app', url: 'https://github.com/org/app', ref: 'main' }],
+        fix_target_repos: [{ name: 'fixes', url: 'https://github.com/org/fixes', ref: 'dev' }],
+        fix_target_include_analysis_repos: false,
+      }),
+    )
+    const user = userEvent.setup()
+    render(
+      <AuthProvider>
+        <MemoryRouter>
+          <NewAnalysisPage />
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+
+    await user.click(await screen.findByRole('button', { name: 'Paste XML' }))
+    await user.type(screen.getByPlaceholderText('Paste JUnit XML content...'), '<testsuite/>')
+    await user.click(screen.getByRole('button', { name: 'Source Repositories' }))
+
+    const analysisSection = screen.getByTestId('analysis-repos-section')
+    const fixTargetSection = screen.getByTestId('fix-target-repos-section')
+    expect(within(analysisSection).getByDisplayValue('app')).toBeInTheDocument()
+    const fixRepoInput = within(fixTargetSection).getByDisplayValue('fixes')
+    expect(fixRepoInput).toBeInTheDocument()
+    const includeCheckbox = within(fixTargetSection).getByRole('checkbox', {
+      name: /Include analysis repos as fix target repos/i,
+    })
+    expect(
+      includeCheckbox.compareDocumentPosition(fixRepoInput) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(includeCheckbox).not.toBeChecked()
+    await user.click(includeCheckbox)
+    expect(includeCheckbox).toBeChecked()
+
+    const submit = screen.getByRole('button', { name: 'Submit Analysis' })
+    await waitFor(() => expect(submit).toBeEnabled())
+    await user.click(submit)
+
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/analyze',
+        expect.objectContaining({
+          analysis_repos: [{ name: 'app', url: 'https://github.com/org/app', ref: 'main' }],
+          fix_target_repos: [{ name: 'fixes', url: 'https://github.com/org/fixes', ref: 'dev' }],
+          fix_target_include_analysis_repos: true,
+        }),
+      ),
+    )
+
+    post.mockClear()
+    const reanalyzeResult: AnalysisResult = {
+      job_id: 'job-9',
+      job_name: 'nightly',
+      build_number: 9,
+      jenkins_url: null,
+      status: 'completed',
+      summary: '',
+      ai_provider: 'openai',
+      ai_model: 'gpt',
+      failures: [],
+      child_job_analyses: [],
+      request_params: {
+        ai_provider: 'openai',
+        ai_model: 'gpt',
+        additional_repos: [{ name: 'legacy-app', url: 'https://github.com/org/legacy-app', ref: 'main' }],
+        fix_target_repos: [{ name: 'fixes', url: 'https://github.com/org/fixes', ref: 'dev' }],
+        fix_target_include_analysis_repos: true,
+      },
+    }
+    render(
+      <AuthProvider>
+        <MemoryRouter>
+          <ReAnalyzeDialog open onOpenChange={() => {}} result={reanalyzeResult} jobId="job-9" />
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Source Repositories' }))
+    const dialogIncludeCheckbox = within(dialog).getByRole('checkbox', {
+      name: /Include analysis repos as fix target repos/i,
+    })
+    expect(dialogIncludeCheckbox).toBeChecked()
+    await user.click(dialogIncludeCheckbox)
+    expect(dialogIncludeCheckbox).not.toBeChecked()
+
+    const reanalyzeSubmit = within(dialog).getByRole('button', { name: /Re-Analyze/i })
+    await waitFor(() => expect(reanalyzeSubmit).toBeEnabled())
+    await user.click(reanalyzeSubmit)
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/re-analyze/job-9',
+        expect.objectContaining({
+          analysis_repos: [{ name: 'legacy-app', url: 'https://github.com/org/legacy-app', ref: 'main' }],
+          fix_target_repos: [{ name: 'fixes', url: 'https://github.com/org/fixes', ref: 'dev' }],
+          fix_target_include_analysis_repos: false,
+        }),
+      ),
     )
   })
 })

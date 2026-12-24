@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useParams, useNavigate, useLocation, Link } from 'react-router-dom'
+import { useParams, useNavigate, useLocation } from 'react-router-dom'
 import { useSSE } from '@/lib/useSSE'
 import { api } from '@/lib/api'
 import { useClipboard } from '@/lib/useClipboard'
@@ -32,12 +32,13 @@ import { Button } from '@/components/ui/button'
 import { ExternalLink, CheckCircle2, Clock, Calendar, Timer, FolderGit2, RotateCw, Copy, Check, MessageCircle } from 'lucide-react'
 import { JobAttribution } from '@/components/shared/JobAttribution'
 import { ReAnalyzeDialog } from './report/ReAnalyzeDialog'
+import { JobChatDrawer } from './report/JobChatDrawer'
 import { ReportPortalButton } from './report/ReportPortalButton'
 import { DatadogButton } from './report/DatadogButton'
 import { GreenwaveButton } from './report/GreenwaveButton'
 import { TokenUsageBadge } from '@/components/shared/TokenUsageBadge'
 import { OriginJobBanner, ReanalyzedForwardBanner } from '@/components/shared/ReanalysisBanner'
-import { formatProviderLabel, formatProviderModelLabel } from '@/lib/providerCatalog'
+import { formatProviderLabel, formatProviderModelLabel, normalizeProvider } from '@/lib/providerCatalog'
 import { originJobLabel } from '@/lib/originJobLabel'
 import { useAuth } from '@/lib/auth'
 
@@ -149,6 +150,7 @@ function ReportContent() {
     if (!caps) return
     dispatch({ type: 'SET_GITHUB_ISSUES_ENABLED', payload: caps.github_issues_enabled ?? false })
     dispatch({ type: 'SET_GITLAB_ISSUES_ENABLED', payload: caps.gitlab_issues_enabled ?? false })
+    dispatch({ type: 'SET_LLM_ASSISTED_FIX_ENABLED', payload: caps.llm_assisted_fix_enabled === true })
     dispatch({ type: 'SET_GITLAB_URL', payload: caps.gitlab_url ?? '' })
     dispatch({ type: 'SET_JIRA_ISSUES_ENABLED', payload: caps.jira_issues_enabled ?? false })
     dispatch({ type: 'SET_REPORTPORTAL_AVAILABLE', payload: caps.reportportal ?? false })
@@ -585,11 +587,14 @@ function ReportContent() {
               />
             )}
             {!isViewer && (
-              <Button variant="ghost" size="sm" className="gap-1.5 text-xs" asChild>
-                <Link to={`/chat/${jobId}`}>
-                  <MessageCircle className="h-3.5 w-3.5" />
-                  Chat
-                </Link>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="gap-1.5 text-xs"
+                onClick={() => dispatch({ type: 'OPEN_CHAT_DRAWER' })}
+              >
+                <MessageCircle className="h-3.5 w-3.5" />
+                Chat
               </Button>
             )}
             {isOperator && result.request_params && (
@@ -862,6 +867,16 @@ function ReportContent() {
     </div>
       <AllReviewedPrompt jobId={result.job_id} />
       <BulkUpdateBar />
+      {!isViewer && (
+        <JobChatDrawer
+          jobId={result.job_id}
+          open={state.chatDrawerOpen}
+          seed={state.chatDrawerSeed}
+          defaultProvider={normalizeProvider(result.ai_provider || result.request_params?.ai_provider || '')}
+          defaultModel={(result.ai_model || result.request_params?.ai_model || '').trim()}
+          onClose={() => dispatch({ type: 'CLOSE_CHAT_DRAWER' })}
+        />
+      )}
       {result.request_params && (
         <ReAnalyzeDialog
           open={state.reAnalyzeOpen}

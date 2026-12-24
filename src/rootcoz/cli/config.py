@@ -4,6 +4,7 @@ Loads named server configurations from $XDG_CONFIG_HOME/rootcoz/config.toml
 (defaults to ~/.config/rootcoz/config.toml when XDG_CONFIG_HOME is unset).
 """
 
+import json
 import os
 import tomllib
 from dataclasses import dataclass
@@ -52,11 +53,16 @@ class ServerConfig:
     github_repo_url: str = ""
     # GitLab
     gitlab_repo_url: str = ""
+    # Cross-forge default repo override for issue creation
+    issue_repo_url: str = ""
     # Peer analysis
     peers: str = ""  # "provider:model,provider:model" format
     peer_analysis_max_rounds: int = 0  # 0 = not set, use server default
-    # Additional repositories for AI analysis context
-    additional_repos: str = ""  # "name:url,name:url" format
+    # Additional repositories for AI analysis context (legacy key: additional_repos)
+    analysis_repos: list[dict[str, Any]] | None = None
+    # Target repositories for PR/MR creation in chat (cloned only in chat)
+    fix_target_repos: list[dict[str, Any]] | None = None
+    fix_target_include_analysis_repos: bool | None = None
     # Jenkins job monitoring
     wait_for_completion: bool | None = None
     poll_interval_minutes: int = 0  # 0 means use server default
@@ -210,6 +216,47 @@ def _validated_non_negative_int(data: dict[str, Any], key: str) -> int:
     return value
 
 
+def _validated_repo_list(data: dict[str, Any], key: str) -> list[dict[str, Any]] | None:
+    """Extract a repo list from *data* (string spec or TOML list of dicts/strings)."""
+    if key not in data or data[key] is None:
+        return None
+    from rootcoz.config import parse_additional_repos
+
+    value = data[key]
+    if isinstance(value, str):
+        return parse_additional_repos(value) if value.strip() else []
+    if isinstance(value, list):
+        if not value:
+            return []
+        if all(isinstance(item, dict) for item in value):
+            return parse_additional_repos(json.dumps(value))
+        if all(isinstance(item, str) for item in value):
+            parsed: list[dict[str, Any]] = []
+            for raw_item in value:
+                if not raw_item.strip():
+                    raise ValueError(f"Invalid config: empty entry in '{key}'")
+                parsed.extend(parse_additional_repos(raw_item))
+            names = [entry["name"] for entry in parsed]
+            dupes = sorted({n for n in names if names.count(n) > 1})
+            if dupes:
+                raise ValueError(f"Duplicate additional repo names: {', '.join(dupes)}")
+            return parsed
+        raise TypeError(
+            f"Invalid config: '{key}' must be a string or list of repo entries"
+        )
+    raise TypeError(f"Invalid config: '{key}' must be a string or list of repo entries")
+
+
+def _validated_optional_bool(data: dict[str, Any], key: str) -> bool | None:
+    """Extract an optional boolean value from *data*, raising on type mismatch."""
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise TypeError(f"Invalid config: '{key}' must be a boolean")
+    return value
+
+
 def _server_config_from_dict(data: dict[str, Any]) -> ServerConfig:
     """Build a ServerConfig from a TOML server dict.
 
@@ -243,8 +290,17 @@ def _server_config_from_dict(data: dict[str, Any]) -> ServerConfig:
         # Peer analysis
         peers=_validated_str(data, "peers"),
         peer_analysis_max_rounds=_validated_int(data, "peer_analysis_max_rounds"),
-        # Additional repos
-        additional_repos=_validated_str(data, "additional_repos"),
+        # Analysis repos (fall back to deprecated additional_repos key; canonical wins)
+        analysis_repos=(
+            _validated_repo_list(data, "analysis_repos")
+            if "analysis_repos" in data
+            else _validated_repo_list(data, "additional_repos")
+        ),
+        # Target repos for chat PR/MR creation
+        fix_target_repos=_validated_repo_list(data, "fix_target_repos"),
+        fix_target_include_analysis_repos=_validated_optional_bool(
+            data, "fix_target_include_analysis_repos"
+        ),
         # Jira
         atlassian_oauth_cloud_id=data.get("atlassian_oauth_cloud_id", ""),
         jira_site_url=data.get("jira_site_url", ""),
@@ -257,6 +313,8 @@ def _server_config_from_dict(data: dict[str, Any]) -> ServerConfig:
         github_repo_url=_validated_str(data, "github_repo_url"),
         # GitLab
         gitlab_repo_url=_validated_str(data, "gitlab_repo_url"),
+        # Cross-forge default repo override for issue creation
+        issue_repo_url=_validated_str(data, "issue_repo_url"),
         # Jenkins job monitoring
         wait_for_completion=data.get("wait_for_completion"),
         poll_interval_minutes=data.get("poll_interval_minutes", 0),

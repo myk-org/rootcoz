@@ -5,6 +5,12 @@ import type { SelectedGroup } from './failureUpdates'
 import { reconcileSelection, scopeKey } from './failureUpdates'
 import type { AnalysisResult, Capabilities, ChildJobAnalysis, ExporterInfo, FailureAnalysis, Comment, ReviewState, CommentsAndReviews, CommentEnrichment, AiModel, TrackedInEntry, PreviousAnalysis, JobMetadata, WaiverConfig } from '@/types'
 
+export interface ChatDrawerSeed {
+  key: string
+  message: string
+  prMode: boolean
+}
+
 export interface ReportState {
   result: AnalysisResult | null
   metadata: JobMetadata | null
@@ -27,6 +33,7 @@ export interface ReportState {
   capabilitiesLoaded: boolean
   githubIssuesEnabled: boolean
   gitlabIssuesEnabled: boolean
+  llmAssistedFixEnabled: boolean
   gitlabUrl: string
   jiraIssuesEnabled: boolean
   reportportalProject: string
@@ -45,6 +52,8 @@ export interface ReportState {
   /** Number of comment editors with non-empty text (pauses comment polling when > 0). */
   commentDraftCount: number
   reAnalyzeOpen: boolean
+  chatDrawerOpen: boolean
+  chatDrawerSeed: ChatDrawerSeed | null
   /** Incremented on every optimistic local mutation (ADD_COMMENT, REMOVE_COMMENT, SET_REVIEW)
    *  so that in-flight poll responses can detect stale data and skip overwriting. */
   localMutationRev: number
@@ -65,6 +74,7 @@ export type ReportAction =
   | { type: 'SET_CAPABILITIES'; payload: Capabilities | null }
   | { type: 'SET_GITHUB_ISSUES_ENABLED'; payload: boolean }
   | { type: 'SET_GITLAB_ISSUES_ENABLED'; payload: boolean }
+  | { type: 'SET_LLM_ASSISTED_FIX_ENABLED'; payload: boolean }
   | { type: 'SET_GITLAB_URL'; payload: string }
   | { type: 'SET_JIRA_ISSUES_ENABLED'; payload: boolean }
   | { type: 'SET_REPORTPORTAL_PROJECT'; payload: string }
@@ -87,6 +97,8 @@ export type ReportAction =
   | { type: 'INCREMENT_DRAFT_COUNT' }
   | { type: 'DECREMENT_DRAFT_COUNT' }
   | { type: 'SET_RE_ANALYZE_OPEN'; payload: boolean }
+  | { type: 'OPEN_CHAT_DRAWER'; payload?: { seed?: ChatDrawerSeed | null } }
+  | { type: 'CLOSE_CHAT_DRAWER' }
   | {
       type: 'OVERRIDE_CLASSIFICATION'
       payload: {
@@ -127,6 +139,7 @@ export const initialState: ReportState = {
   capabilitiesLoaded: false,
   githubIssuesEnabled: false,
   gitlabIssuesEnabled: false,
+  llmAssistedFixEnabled: false,
   gitlabUrl: '',
   jiraIssuesEnabled: false,
   reportportalProject: '',
@@ -141,6 +154,8 @@ export const initialState: ReportState = {
   error: '',
   commentDraftCount: 0,
   reAnalyzeOpen: false,
+  chatDrawerOpen: false,
+  chatDrawerSeed: null,
   localMutationRev: 0,
   reanalyzedFromJobId: '',
   originJobName: '',
@@ -201,6 +216,8 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       return { ...state, githubIssuesEnabled: action.payload }
     case 'SET_GITLAB_ISSUES_ENABLED':
       return { ...state, gitlabIssuesEnabled: action.payload }
+    case 'SET_LLM_ASSISTED_FIX_ENABLED':
+      return { ...state, llmAssistedFixEnabled: action.payload }
     case 'SET_GITLAB_URL':
       return { ...state, gitlabUrl: action.payload }
     case 'SET_JIRA_ISSUES_ENABLED':
@@ -262,6 +279,14 @@ export function reportReducer(state: ReportState, action: ReportAction): ReportS
       return { ...state, commentDraftCount: Math.max(0, state.commentDraftCount - 1) }
     case 'SET_RE_ANALYZE_OPEN':
       return { ...state, reAnalyzeOpen: action.payload }
+    case 'OPEN_CHAT_DRAWER':
+      return {
+        ...state,
+        chatDrawerOpen: true,
+        chatDrawerSeed: action.payload?.seed ?? null,
+      }
+    case 'CLOSE_CHAT_DRAWER':
+      return { ...state, chatDrawerOpen: false, chatDrawerSeed: null }
     case 'OVERRIDE_CLASSIFICATION': {
       if (!state.result) return state
       const { testName, testNames: explicitNames, classification, childJobName, childBuildNumber } = action.payload

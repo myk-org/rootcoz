@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildRepoOptions, formatRepoRef, isGitHubRepoUrl, isGitLabRepoUrl, normalizeRepoUrl } from '../repoOptions'
+import { buildRepoOptions, formatRepoRef, isGitHubRepoUrl, isGitLabRepoUrl, normalizeRepoUrl, serializeRepoListPayload, toReposWithId } from '../repoOptions'
 
 describe('isGitHubRepoUrl', () => {
   it.each([
@@ -227,5 +227,30 @@ describe('buildRepoOptions', () => {
     expect(options).toHaveLength(3)
     expect(new Set(options.map((o) => o.value)).size).toBe(3)
     expect(new Set(options.map((o) => o.label)).size).toBe(3)
+  })
+})
+
+describe('toReposWithId / serializeRepoListPayload', () => {
+  it('hydrates entries with stable ids and drops incomplete rows on serialization', () => {
+    const rows = toReposWithId([
+      { name: 'app', url: 'https://github.com/org/app', ref: 'main' },
+      { url: 'https://github.com/org/unnamed' },
+    ])
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatchObject({ name: 'app', url: 'https://github.com/org/app', ref: 'main' })
+    expect(rows[1]).toMatchObject({ name: '', url: 'https://github.com/org/unnamed', ref: '' })
+    expect(rows[0].id).not.toBe(rows[1].id)
+
+    expect(
+      serializeRepoListPayload([
+        { id: '1', name: ' app ', url: ' https://github.com/org/app ', ref: ' main ' },
+        { id: '2', name: 'infra', url: 'https://github.com/org/infra', ref: '   ' },
+        { id: '3', name: '', url: 'https://github.com/org/missing-name', ref: '' },
+        { id: '4', name: 'missing-url', url: '  ', ref: '' },
+      ]),
+    ).toEqual([
+      { name: 'app', url: 'https://github.com/org/app', ref: 'main' },
+      { name: 'infra', url: 'https://github.com/org/infra' },
+    ])
   })
 })

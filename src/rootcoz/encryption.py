@@ -233,6 +233,13 @@ def _response_repo_entry(entry: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+_REPO_LIST_PARAM_KEYS: tuple[str, ...] = (
+    "additional_repos",
+    "analysis_repos",
+    "fix_target_repos",
+)
+
+
 def _strip_additional_repos_tokens(repos: list[Any]) -> list[Any]:
     """Remove token fields from additional_repos entries for API responses."""
     return _map_additional_repo_entries(repos, _response_repo_entry)
@@ -260,12 +267,13 @@ def encrypt_sensitive_fields(params: dict[str, Any]) -> dict[str, Any]:
                 fernet = _get_fernet()
             token = fernet.encrypt(value.encode()).decode()
             result[key] = f"{_ENCRYPTED_PREFIX}{token}"
-    # Handle nested tokens in additional_repos
-    additional_repos = result.get("additional_repos")
-    if isinstance(additional_repos, list):
-        result["additional_repos"], fernet = _encrypt_additional_repos_tokens(
-            additional_repos, fernet
-        )
+    # Handle nested tokens in repo-list params (analysis_repos, fix_target_repos, legacy additional_repos)
+    for repo_key in _REPO_LIST_PARAM_KEYS:
+        repo_list = result.get(repo_key)
+        if isinstance(repo_list, list):
+            result[repo_key], fernet = _encrypt_additional_repos_tokens(
+                repo_list, fernet
+            )
     return result
 
 
@@ -351,10 +359,11 @@ def strip_sensitive_from_response(result_data: dict[str, Any]) -> dict[str, Any]
     for key in RESPONSE_REDACTED_KEYS:
         params.pop(key, None)
     _mask_url_valued_params(params)
-    # Strip tokens from additional_repos entries
-    additional_repos = params.get("additional_repos")
-    if isinstance(additional_repos, list):
-        params["additional_repos"] = _strip_additional_repos_tokens(additional_repos)
+    # Strip tokens from repo-list params (analysis_repos, fix_target_repos, legacy additional_repos)
+    for repo_key in _REPO_LIST_PARAM_KEYS:
+        repo_list = params.get(repo_key)
+        if isinstance(repo_list, list):
+            params[repo_key] = _strip_additional_repos_tokens(repo_list)
     result["request_params"] = params
     return result
 
@@ -439,10 +448,11 @@ def decrypt_sensitive_fields(params: dict[str, Any]) -> dict[str, Any]:
                     f"Failed to decrypt field '{key}': encryption key may have changed. "
                     "The encrypted value will be kept as-is."
                 )
-    # Handle nested tokens in additional_repos
-    additional_repos = result.get("additional_repos")
-    if isinstance(additional_repos, list):
-        result["additional_repos"], fernet = _decrypt_additional_repos_tokens(
-            additional_repos, fernet
-        )
+    # Handle nested tokens in repo-list params (analysis_repos, fix_target_repos, legacy additional_repos)
+    for repo_key in _REPO_LIST_PARAM_KEYS:
+        repo_list = result.get(repo_key)
+        if isinstance(repo_list, list):
+            result[repo_key], fernet = _decrypt_additional_repos_tokens(
+                repo_list, fernet
+            )
     return result

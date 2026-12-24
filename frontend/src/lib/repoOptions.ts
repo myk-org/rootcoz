@@ -1,10 +1,7 @@
 import { hasWhitespaceOrControl, repoNameFromUrl } from '@/lib/utils'
+import type { RepoEntry } from '@/types'
 
-export interface RepoEntry {
-  name?: string
-  url: string
-  ref?: string
-}
+export type { RepoEntry }
 
 export interface RepoOption {
   /** Stable unique identifier built from normalized URL + ref (never display name). */
@@ -261,4 +258,47 @@ export function buildRepoOptions(repos?: RepoEntry[]): RepoOption[] {
     ref: entry.ref,
     label,
   }))
+}
+
+/**
+ * Place a preferred repository URL (e.g. `issue_repo_url`) at the
+ * front of `repos`. If an equivalent URL is already present, moves the existing
+ * entry (preserving its name/ref) to index 0; otherwise prepends a new entry.
+ */
+export function prependPreferredRepo<T extends RepoEntry>(
+  preferredUrl: string | undefined,
+  repos: readonly T[],
+): RepoEntry[] {
+  const trimmed = (preferredUrl ?? '').trim()
+  if (!trimmed) return [...repos]
+  const targetNorm = normalizeRepoUrl(trimmed)
+  const existingIdx = repos.findIndex((r) => normalizeRepoUrl(r.url) === targetNorm)
+  if (existingIdx === 0) return [...repos]
+  if (existingIdx > 0) {
+    return [repos[existingIdx], ...repos.slice(0, existingIdx), ...repos.slice(existingIdx + 1)]
+  }
+  return [{ name: repoNameFromUrl(trimmed), url: trimmed, ref: '' }, ...repos]
+}
+
+export type EditableRepoRow = { id: string; name: string; url: string; ref: string }
+
+/** Hydrate stored/default repo entries into editable rows with stable client IDs. */
+export function toReposWithId(repos?: readonly RepoEntry[]): EditableRepoRow[] {
+  return (repos ?? []).map((r) => ({
+    id: crypto.randomUUID(),
+    name: r.name ?? '',
+    url: r.url,
+    ref: r.ref ?? '',
+  }))
+}
+
+/** Serialize editable repo rows to the API payload, dropping incomplete rows. */
+export function serializeRepoListPayload(repos: readonly EditableRepoRow[]): Array<{ name: string; url: string; ref?: string }> {
+  return repos
+    .filter((r) => r.name.trim() && r.url.trim())
+    .map((r) => ({
+      name: r.name.trim(),
+      url: r.url.trim(),
+      ...(r.ref.trim() && { ref: r.ref.trim() }),
+    }))
 }

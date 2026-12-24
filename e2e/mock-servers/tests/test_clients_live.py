@@ -744,6 +744,214 @@ async def test_github_opt_in_mount(ns: str) -> None:
         )
         assert prompt.status_code == 200 and "Issue prompt" in prompt.text
 
+        # .rootcoz/ROOTCOZ_PR_PROMPT.md raw + base64 JSON fetch
+        pr_prompt_raw = await client.get(
+            "https://api.github.com/repos/acme-org/demo-repo/contents/.rootcoz/ROOTCOZ_PR_PROMPT.md",
+            headers={**headers, "Accept": "application/vnd.github.v3.raw"},
+        )
+        assert pr_prompt_raw.status_code == 200 and "PR prompt" in pr_prompt_raw.text
+
+        pr_prompt_json = await client.get(
+            "https://api.github.com/repos/acme-org/demo-repo/contents/.rootcoz/ROOTCOZ_PR_PROMPT.md",
+            headers={**headers, "Accept": "application/vnd.github+json"},
+        )
+        assert pr_prompt_json.status_code == 200
+        pj = pr_prompt_json.json()
+        assert pj["type"] == "file" and pj["encoding"] == "base64"
+        assert "PR prompt" in base64.b64decode(pj["content"]).decode("utf-8")
+
+        # Direct GitHub PR flow (acme-org/demo-repo, push=true)
+        repo_meta = await client.get(
+            "https://api.github.com/repos/acme-org/demo-repo", headers=headers
+        )
+        assert repo_meta.status_code == 200
+        assert repo_meta.json()["default_branch"] == "main"
+        assert repo_meta.json()["permissions"]["push"] is True
+
+        ref_resp = await client.get(
+            "https://api.github.com/repos/acme-org/demo-repo/git/ref/heads/main",
+            headers=headers,
+        )
+        assert ref_resp.status_code == 200
+        base_sha = ref_resp.json()["object"]["sha"]
+
+        app_file = await client.get(
+            "https://api.github.com/repos/acme-org/demo-repo/contents/app.py",
+            params={"ref": base_sha},
+            headers={**headers, "Accept": "application/vnd.github+json"},
+        )
+        assert app_file.status_code == 200
+        assert "get_cluster_version" in base64.b64decode(
+            app_file.json()["content"]
+        ).decode("utf-8")
+
+        open_prs = await client.get(
+            "https://api.github.com/repos/acme-org/demo-repo/pulls",
+            params={"state": "open", "per_page": 10},
+            headers=headers,
+        )
+        assert open_prs.status_code == 200 and len(open_prs.json()) >= 1
+
+        base_commit = await client.get(
+            f"https://api.github.com/repos/acme-org/demo-repo/git/commits/{base_sha}",
+            headers=headers,
+        )
+        assert base_commit.status_code == 200
+        base_tree_sha = base_commit.json()["tree"]["sha"]
+
+        tree_get = await client.get(
+            f"https://api.github.com/repos/acme-org/demo-repo/git/trees/{base_sha}",
+            params={"recursive": "1"},
+            headers=headers,
+        )
+        assert tree_get.status_code == 200
+        assert any(e["path"] == "app.py" for e in tree_get.json()["tree"])
+
+        tree_resp = await client.post(
+            "https://api.github.com/repos/acme-org/demo-repo/git/trees",
+            headers=headers,
+            json={
+                "base_tree": base_tree_sha,
+                "tree": [
+                    {
+                        "path": "app.py",
+                        "mode": "100644",
+                        "type": "blob",
+                        "content": "def get_cluster_version(raw: str) -> str:\n    return raw.strip()\n",
+                    }
+                ],
+            },
+        )
+        assert tree_resp.status_code == 201
+        commit_resp = await client.post(
+            "https://api.github.com/repos/acme-org/demo-repo/git/commits",
+            headers=headers,
+            json={
+                "message": "fix: strip version string",
+                "tree": tree_resp.json()["sha"],
+                "parents": [base_sha],
+            },
+        )
+        assert commit_resp.status_code == 201
+        commit_sha = commit_resp.json()["sha"]
+
+        ref_create = await client.post(
+            "https://api.github.com/repos/acme-org/demo-repo/git/refs",
+            headers=headers,
+            json={"ref": "refs/heads/fix/direct-pr", "sha": commit_sha},
+        )
+        assert ref_create.status_code == 201
+        dup_ref = await client.post(
+            "https://api.github.com/repos/acme-org/demo-repo/git/refs",
+            headers=headers,
+            json={"ref": "refs/heads/fix/direct-pr", "sha": commit_sha},
+        )
+        assert dup_ref.status_code == 422
+
+        direct_pr = await client.post(
+            "https://api.github.com/repos/acme-org/demo-repo/pulls",
+            headers=headers,
+            json={
+                "title": "Fix cluster version parsing",
+                "body": "Direct branch PR body",
+                "base": "main",
+                "head": "fix/direct-pr",
+                "draft": True,
+            },
+        )
+        assert direct_pr.status_code == 201
+        dpr = direct_pr.json()
+        assert dpr["draft"] is True and dpr["number"] >= 101
+        assert "/pull/" in dpr["html_url"]
+
+        # Fork GitHub PR flow (acme-org/readonly-repo, push=false)
+        ro_meta = await client.get(
+            "https://api.github.com/repos/acme-org/readonly-repo", headers=headers
+        )
+        assert ro_meta.status_code == 200
+        assert ro_meta.json()["permissions"]["push"] is False
+
+        fork_owner = f"e2e-{ns}"
+        assert (
+            await client.get(
+                f"https://api.github.com/repos/{fork_owner}/readonly-repo",
+                headers=headers,
+            )
+        ).status_code == 404
+
+        fork_created = await client.post(
+            "https://api.github.com/repos/acme-org/readonly-repo/forks",
+            headers=headers,
+        )
+        assert fork_created.status_code == 201
+        assert fork_created.json()["full_name"] == f"{fork_owner}/readonly-repo"
+        assert fork_created.json()["parent"]["full_name"] == "acme-org/readonly-repo"
+
+        merged_up = await client.post(
+            f"https://api.github.com/repos/{fork_owner}/readonly-repo/merge-upstream",
+            headers=headers,
+            json={"branch": "main"},
+        )
+        assert merged_up.status_code == 200
+
+        fork_ref = await client.get(
+            f"https://api.github.com/repos/{fork_owner}/readonly-repo/git/ref/heads/main",
+            headers=headers,
+        )
+        assert fork_ref.status_code == 200
+        fork_sha = fork_ref.json()["object"]["sha"]
+        fork_base_commit = await client.get(
+            f"https://api.github.com/repos/{fork_owner}/readonly-repo/git/commits/{fork_sha}",
+            headers=headers,
+        )
+        assert fork_base_commit.status_code == 200
+        fork_tree = await client.post(
+            f"https://api.github.com/repos/{fork_owner}/readonly-repo/git/trees",
+            headers=headers,
+            json={
+                "base_tree": fork_base_commit.json()["tree"]["sha"],
+                "tree": [
+                    {
+                        "path": "app.py",
+                        "mode": "100644",
+                        "type": "blob",
+                        "content": "def get_cluster_version(raw: str) -> str:\n    return raw.split('-', 1)[0]\n",
+                    }
+                ],
+            },
+        )
+        assert fork_tree.status_code == 201
+        fork_commit = await client.post(
+            f"https://api.github.com/repos/{fork_owner}/readonly-repo/git/commits",
+            headers=headers,
+            json={
+                "message": "fix: fork version fix",
+                "tree": fork_tree.json()["sha"],
+                "parents": [fork_sha],
+            },
+        )
+        assert fork_commit.status_code == 201
+        fork_ref_post = await client.post(
+            f"https://api.github.com/repos/{fork_owner}/readonly-repo/git/refs",
+            headers=headers,
+            json={"ref": "refs/heads/fix/fork-pr", "sha": fork_commit.json()["sha"]},
+        )
+        assert fork_ref_post.status_code == 201
+        fork_pr = await client.post(
+            "https://api.github.com/repos/acme-org/readonly-repo/pulls",
+            headers=headers,
+            json={
+                "title": "Fix via fork",
+                "body": "Fork PR body",
+                "base": "main",
+                "head": f"{fork_owner}:fix/fork-pr",
+                "draft": False,
+            },
+        )
+        assert fork_pr.status_code == 201
+        assert fork_pr.json()["draft"] is False
+        assert "acme-org/readonly-repo/pull/" in fork_pr.json()["html_url"]
+
         # Releases for both acme-org/demo-repo and myk-org/rootcoz (including anonymous)
         rootcoz_releases = await client.get(
             "https://api.github.com/repos/myk-org/rootcoz/releases"
@@ -2088,6 +2296,165 @@ async def test_gitlab_mount(ns: str) -> None:
         )
         assert nested_found.status_code == 200
         assert [item["iid"] for item in nested_found.json()] == [2]
+
+        # Raw .rootcoz/ROOTCOZ_PR_PROMPT.md fetch
+        pr_prompt_url = (
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/org%2Ftests-repo"
+            "/repository/files/.rootcoz%2FROOTCOZ_PR_PROMPT.md/raw"
+        )
+        pr_prompt_resp = await client.get(pr_prompt_url, headers=headers)
+        assert pr_prompt_resp.status_code == 200
+        assert "PR prompt" in pr_prompt_resp.text
+
+        # Direct GitLab MR flow (org/tests-repo, access_level=40)
+        proj_resp = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/org%2Ftests-repo",
+            headers=headers,
+        )
+        assert proj_resp.status_code == 200
+        proj = proj_resp.json()
+        assert proj["default_branch"] == "main"
+        assert proj["permissions"]["project_access"]["access_level"] == 40
+        proj_id = proj["id"]
+
+        branch_resp = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{proj_id}/repository/branches/main",
+            headers=headers,
+        )
+        assert branch_resp.status_code == 200
+        base_sha = branch_resp.json()["commit"]["id"]
+
+        tree_resp = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{proj_id}/repository/tree",
+            params={"ref": base_sha},
+            headers=headers,
+        )
+        assert tree_resp.status_code == 200
+        assert any(
+            e["path"] == "app.py" and e["mode"] == "100644" for e in tree_resp.json()
+        )
+
+        raw_app = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{proj_id}/repository/files/app.py/raw",
+            params={"ref": base_sha},
+            headers=headers,
+        )
+        assert raw_app.status_code == 200
+        assert "get_cluster_version" in raw_app.text
+
+        open_mrs = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{proj_id}/merge_requests",
+            params={"state": "opened", "per_page": 10},
+            headers=headers,
+        )
+        assert open_mrs.status_code == 200 and len(open_mrs.json()) >= 1
+
+        gl_commit = await client.post(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{proj_id}/repository/commits",
+            headers=headers,
+            json={
+                "branch": "fix/direct-mr",
+                "start_sha": base_sha,
+                "commit_message": "fix: update app",
+                "actions": [
+                    {
+                        "action": "update",
+                        "file_path": "app.py",
+                        "content": "def get_cluster_version(raw: str) -> str:\n    return raw.strip()\n",
+                    }
+                ],
+            },
+        )
+        assert gl_commit.status_code == 201 and gl_commit.json()["id"]
+
+        direct_mr = await client.post(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{proj_id}/merge_requests",
+            headers=headers,
+            json={
+                "source_branch": "fix/direct-mr",
+                "target_branch": "main",
+                "title": "Draft: Fix version parsing",
+                "description": "Direct MR body",
+            },
+        )
+        assert direct_mr.status_code == 201
+        dmr = direct_mr.json()
+        assert dmr["iid"] >= 2 and dmr["draft"] is True
+        assert dmr["web_url"].endswith(
+            f"/gitlab/org/tests-repo/-/merge_requests/{dmr['iid']}"
+        )
+
+        # Fork GitLab MR flow (org/readonly-repo, access_level=20)
+        ro_resp = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/org%2Freadonly-repo",
+            headers=headers,
+        )
+        assert ro_resp.status_code == 200
+        ro_proj = ro_resp.json()
+        assert ro_proj["permissions"]["project_access"]["access_level"] == 20
+        ro_id = ro_proj["id"]
+
+        forks_before = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{ro_id}/forks",
+            params={"owned": "true"},
+            headers=headers,
+        )
+        assert forks_before.status_code == 200 and forks_before.json() == []
+
+        fork_resp = await client.post(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{ro_id}/fork",
+            headers=headers,
+        )
+        assert fork_resp.status_code == 201
+        fork_proj = fork_resp.json()
+        fork_id = fork_proj["id"]
+        assert fork_proj["path_with_namespace"] == "mock-gitlab-user/readonly-repo"
+        assert fork_proj["forked_from_project"] == {"id": ro_id}
+        assert fork_proj["import_status"] == "finished"
+
+        forks_after = await client.get(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{ro_id}/forks",
+            params={"owned": "true"},
+            headers=headers,
+        )
+        assert forks_after.status_code == 200
+        assert [f["id"] for f in forks_after.json()] == [fork_id]
+
+        fork_commit = await client.post(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{fork_id}/repository/commits",
+            headers=headers,
+            json={
+                "branch": "fix/fork-mr",
+                "start_branch": "main",
+                "start_project": ro_id,
+                "commit_message": "fix: fork update",
+                "actions": [
+                    {
+                        "action": "update",
+                        "file_path": "app.py",
+                        "content": "def get_cluster_version(raw: str) -> str:\n    return raw.split('-', 1)[0]\n",
+                    }
+                ],
+            },
+        )
+        assert fork_commit.status_code == 201
+
+        fork_mr = await client.post(
+            f"{MOCK_SERVERS}/gitlab/api/v4/projects/{fork_id}/merge_requests",
+            headers=headers,
+            json={
+                "source_branch": "fix/fork-mr",
+                "target_branch": "main",
+                "target_project_id": ro_id,
+                "title": "Fix via GitLab fork",
+                "description": "Cross-project fork MR body",
+            },
+        )
+        assert fork_mr.status_code == 201
+        fmr = fork_mr.json()
+        assert fmr["web_url"].endswith(
+            f"/gitlab/org/readonly-repo/-/merge_requests/{fmr['iid']}"
+        )
 
         # Request log records hashed PRIVATE-TOKEN across user + issues routes
         req_log = await _requests(client, ns)
