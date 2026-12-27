@@ -125,7 +125,7 @@ RUN uv sync --frozen --no-dev --extra kerberos \
     && find /app/.venv /app/src -not -type l -exec chmod g+w {} +
 
 # Production stage — plain python:3.14-slim-bookworm without shipping uv at runtime
-FROM python:3.14-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 WORKDIR /app
 

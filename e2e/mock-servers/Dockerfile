@@ -5,7 +5,7 @@
 # TLS key/cert material is generated at container startup by entrypoint.sh:
 #   - private key -> /run/mock-servers-tls/key.pem (container-private, 0600)
 #   - public cert + CA bundle -> /share/tls/{cert.pem,ca-bundle.crt} (shared volume)
-FROM python:3.14-slim
+FROM python:3.15-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 
