@@ -6,7 +6,7 @@ uvicorn==0.41.0
 pyyaml==6.0.3
 certifi==2026.2.25
 httpx==0.28.1
-cryptography==46.0.5
+cryptography==51.0.1
 joserfc==1.8.0
 pyspnego==0.13.0
 gssapi==1.12.0
