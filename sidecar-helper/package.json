@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "@myk-org/pi-sidecar": ">=7.2.0",
-    "@trailhq/trail-code": "^0.28.1"
+    "@trailhq/trail-code": "^0.32.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
