@@ -81,7 +81,7 @@ services:
   # Shares rootcoz's network namespace so both the host browser (via 127.0.0.1:18085 on
   # rootcoz-mock-servers) and the rootcoz backend reach http://localhost:18085/oidc.
   sso-loopback-bridge:
-    image: alpine/socat:1.8.0.1
+    image: alpine/socat:1.8.1.3
     network_mode: "service:rootcoz"
     depends_on:
       - rootcoz
