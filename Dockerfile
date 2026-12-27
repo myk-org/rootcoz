@@ -98,7 +98,7 @@ RUN uvx pi-docsite@latest --docs-dir /docs-src \
 # Keep current: the Node 22.23.0 keep-alive regression
 # (nodejs/node#63989, broke google-auth-library/gaxios/node-fetch@2) was fixed
 # in 22.23.4 — stay on >=22.23.4.
-FROM node:22.23.4-bookworm-slim AS node-runtime
+FROM node:26.15.1-bookworm-slim AS node-runtime
 
 FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim AS builder
 
