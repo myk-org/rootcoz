@@ -263,7 +263,7 @@ imageStream:
 
 # Helm test pod image (must include curl)
 tests:
-  image: curlimages/curl:8.12.1
+  image: curlimages/curl:8.24.0
 
 # Health alert CronJob (optional): scrapes /metrics every `schedule` and posts
 # one Slack message combining every failing check. Server errors (5xx) page; client
@@ -293,7 +293,7 @@ alerts:
   # Metrics endpoint; empty means http://<fullname>:8000/metrics
   metricsUrl: ""
   # Must provide sh, awk and curl. Pin by digest for production deployments.
-  image: curlimages/curl:8.12.1
+  image: curlimages/curl:8.24.0
   # Secret holding the Slack webhook; empty means the release credentials Secret
   slackSecretName: ""
   slackSecretKey: SLACK_WEBHOOK_URL  # pragma: allowlist secret
