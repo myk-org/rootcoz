@@ -53,6 +53,16 @@ def test_sidecar_requirements_match_across_registries() -> None:
     )
 
 
+def test_sidecar_locked_versions_match_across_registries() -> None:
+    """A lockfile-only update can leave matching ranges but ship different releases."""
+    npm = json.loads(
+        (REPO_ROOT / "sidecar-helper" / "package-lock.json").read_text(encoding="utf-8")
+    )
+    uv = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    versions = {p["version"] for p in uv["package"] if p["name"] == "pi-sidecar-client"}
+    assert versions == {npm["packages"]["node_modules/@myk-org/pi-sidecar"]["version"]}
+
+
 def test_sidecar_requirements_are_ranges_not_exact_pins() -> None:
     """An exact pin never moves, so no upstream fix can ever reach this repo."""
     for requirement, source in (
