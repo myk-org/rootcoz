@@ -38,7 +38,7 @@ jobs:
         run: >-
           uvx pi-docsite@latest --docs-dir docs
           --tagline "AI-powered CI failure analysis for Jenkins, Prow, and JUnit XML"
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: docs
 
