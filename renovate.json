@@ -1,25 +1,34 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    ":dependencyDashboard",
-    ":maintainLockFilesWeekly",
-    ":prHourlyLimitNone",
-    ":semanticCommitTypeAll(ci )"
-  ],
-  "prConcurrentLimit": 0,
-  "lockFileMaintenance": {
-    "enabled": true
-  },
+  "extends": [":dependencyDashboard", ":maintainLockFilesWeekly", ":semanticCommitTypeAll(ci)"],
+  "schedule": ["* 0-5 * * 1"],
+  "prConcurrentLimit": 5,
   "packageRules": [
     {
-      "matchManagers": ["pip_requirements", "pip-compile", "pep621"],
-      "matchPackagePatterns": ["*"],
-      "groupName": "python-deps"
+      "matchFileNames": ["frontend/package.json"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "frontend dependencies"
     },
     {
-      "matchManagers": ["npm"],
-      "matchPackageNames": ["@myk-org/pi-sidecar"],
-      "groupName": "npm-deps"
+      "matchDatasources": ["pypi"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Python dependencies"
+    },
+    {
+      "matchDatasources": ["docker"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "Docker images"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "matchPackageNames": ["@myk-org/pi-sidecar", "pi-sidecar-client"],
+      "rangeStrategy": "bump",
+      "groupName": "pi-sidecar",
+      "minimumGroupSize": 2
     }
   ]
 }

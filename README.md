@@ -4,6 +4,10 @@ AI-powered CI failure analysis -- classifies test failures as code issues or pro
 
 **[Documentation](https://myk-org.github.io/rootcoz/)** -- configuration, API reference, integrations, and more.
 
+## Dependency updates
+
+Renovate opens routine updates on Mondays from 00:00 to 06:00 UTC, with up to five open PRs. It groups frontend, Python, Docker and GitHub Actions updates separately. Major upgrades get individual PRs except for the paired sidecar packages. GitHub vulnerability alerts bypass the weekly schedule. All PRs require manual merge.
+
 ## Trail-code dependency decision
 
 The image includes `@trailhq/trail-code` as a ranged (lockfile-resolved) sidecar dependency; its `trail` CLI is on `PATH` from the copied `node_modules/.bin`, with no runtime `npx` install. We do not run `trail init` in the image or change its normal `.gitignore`/`.ignore` behavior with `--no-gitignore`, `--no-ignore`, or their environment equivalents. Trail-code's MIT notice is in [`third_party/graft-LICENSE`](third_party/graft-LICENSE) and copied into the image.
