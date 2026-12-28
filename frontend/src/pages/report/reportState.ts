@@ -1,6 +1,6 @@
 import { createContext, useContext, useMemo, type Dispatch } from 'react'
 import { reviewKey } from '@/lib/reviewKey'
-import { collectProviderIds, extractOriginalProviderIds, useProviderLabels } from '@/lib/providerCatalog'
+import { type useDefaultAiLookup, collectProviderIds, extractOriginalProviderIds, useProviderLabels } from '@/lib/providerCatalog'
 import type { SelectedGroup } from './failureUpdates'
 import { reconcileSelection, scopeKey } from './failureUpdates'
 import type { AnalysisResult, Capabilities, ChildJobAnalysis, ExporterInfo, FailureAnalysis, Comment, ReviewState, CommentsAndReviews, CommentEnrichment, AiModel, TrackedInEntry, PreviousAnalysis, JobMetadata, WaiverConfig } from '@/types'
@@ -326,6 +326,8 @@ export function exporterEnabled(exporters: ExporterInfo[], name: string): boolea
   return exporters.some((e) => e.name === name && e.enabled)
 }
 
+export const CommentDefaultsCtx = createContext<ReturnType<typeof useDefaultAiLookup> | undefined>(undefined)
+export const useCommentDefaults = () => useContext(CommentDefaultsCtx)
 export const StateCtx = createContext<ReportState>(initialState)
 export const DispatchCtx = createContext<Dispatch<ReportAction>>(() => {})
 export const RefreshEnrichmentsCtx = createContext<(jobId: string) => void>(() => {})

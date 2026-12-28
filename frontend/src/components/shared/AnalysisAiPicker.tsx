@@ -4,6 +4,7 @@ import { CredentialSourceLabel, ServerAccessHint, ServerAccessTooltip, Unverifie
 import { useId } from 'react'
 import { useAuth } from '@/lib/auth'
 import {
+  type DefaultAiStatus,
   allowsUnverified,
   analysisProviderIds,
   buildProviderOptions,
@@ -19,14 +20,15 @@ import {
 /** Radix SelectItem rejects an empty value, so the server default needs a sentinel. */
 const SERVER_DEFAULT = '__server_default__'
 
-export function AnalysisProviderSelect({ value, onChange, forceServer, label = 'AI Provider', allowDefault = false }: {
+export function AnalysisProviderSelect({ value, onChange, forceServer, label = 'AI Provider', defaultStatus }: {
   value: string
   onChange: (value: string) => void
   forceServer: boolean
   label?: string
   /** Offer "Server default" ('' — no override). Only where an empty pair is legal. */
-  allowDefault?: boolean
+  defaultStatus?: DefaultAiStatus
 }) {
+  const allowDefault = defaultStatus === 'available'
   const current = normalizeProvider(value)
   // Disambiguate against the full catalog (+ current value when unavailable) so
   // option labels, unavailable placeholders, and Chat/Report headers agree and
@@ -47,7 +49,7 @@ export function AnalysisProviderSelect({ value, onChange, forceServer, label = '
   const hasDeniedServer = !canUseServerProviders && !canUseFreeProviders && options.some((option) => credentialLabel(usableModels(providers, option.value, forceServer, providerStatus)).includes('Server'))
   return (
     <Select
-      value={allowDefault && !value ? SERVER_DEFAULT : available ? current : undefined}
+      value={allowDefault && !value ? SERVER_DEFAULT : available ? current : ''}
       onValueChange={(next) => onChange(next === SERVER_DEFAULT ? '' : next)}
     >
       {hasDeniedServer && <ServerAccessHint id={hintId} />}

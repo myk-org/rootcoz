@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { aiDefaults, personalCatalog } from '@/test/aiSelection'
 import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
@@ -14,48 +15,18 @@ const mockUserTokens = vi.fn(() => ({
   jira_sa_token: '',
 }))
 
-const defaultGet = (path?: string) =>
-  Promise.resolve(
-    path === '/api/user/tokens'
-      ? mockUserTokens()
-      : { providers: {}, provider_status: {} },
-  )
+async function defaultGet(path?: string) {
+  if (path === '/api/user/tokens') return mockUserTokens()
+  if (path === '/api/default-server-settings') return aiDefaults
+  if (path === '/api/ai-models') return personalCatalog
+  return {}
+}
 
-// Mock the api module
-vi.mock('@/lib/api', () => {
-  class _ApiError extends Error {
-    status: number
-    statusText: string
-    body: unknown
-    constructor(status: number, statusText: string, body: unknown) {
-      super(`API error ${status}: ${statusText}`)
-      this.status = status
-      this.statusText = statusText
-      this.body = body
-    }
-  }
-  return {
-    api: {
-      post: vi.fn(),
-      get: vi.fn((path?: string) => defaultGet(path)),
-    },
-    getRecentFailedCalls: vi.fn(() => []),
-    ApiError: _ApiError,
-    extractApiDetail: (err: unknown): string | null => {
-      if (err instanceof _ApiError) {
-        const detail = (err.body as { detail?: unknown })?.detail
-        if (typeof detail === 'string' && detail) return detail
-        if (Array.isArray(detail)) {
-          const msgs = detail
-            .map((item) => (typeof item?.msg === 'string' ? item.msg.replace(/^Value error, /, '') : ''))
-            .filter(Boolean)
-          return msgs.length > 0 ? msgs.join('; ') : null
-        }
-      }
-      return null
-    },
-  }
-})
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/api')>(),
+  api: { post: vi.fn(), get: vi.fn() },
+  getRecentFailedCalls: vi.fn(() => []),
+}))
 
 // Mock errorCapture
 vi.mock('@/lib/errorCapture', () => ({
@@ -63,9 +34,10 @@ vi.mock('@/lib/errorCapture', () => ({
 }))
 
 // The dialog is rendered bare, so it has no AuthProvider; the hook reads the user key.
+let admin = false
 vi.mock('@/lib/auth', () => ({
   useAuth: () => ({
-    username: 'alice', isAdmin: false, authenticated: true, loading: false,
+    username: 'alice', isAdmin: admin, authenticated: true, loading: false,
     canUseServerProviders: false, canUseFreeProviders: false,
   }),
 }))
@@ -73,6 +45,7 @@ vi.mock('@/lib/auth', () => ({
 // The picker needs auth context; its own behaviour is covered in BugCreationDialog tests.
 // The value is exposed so the chosen pair is assertable.
 vi.mock('@/components/shared/AnalysisAiPicker', () => ({
+  AnalysisModelNotice: () => null,
   AnalysisProviderSelect: ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
     <>
       <span data-testid="provider-value">{value}</span>
@@ -87,7 +60,7 @@ vi.mock('@/components/shared/AnalysisAiPicker', () => ({
   ),
 }))
 
-import { api, getRecentFailedCalls } from '@/lib/api'
+import { api, ApiError, getRecentFailedCalls } from '@/lib/api'
 
 const mockPost = api.post as ReturnType<typeof vi.fn>
 const mockGet = api.get as ReturnType<typeof vi.fn>
@@ -109,6 +82,7 @@ describe('FeedbackDialog', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    admin = false
     mockGet.mockImplementation((path?: string) => defaultGet(path))
   })
 
@@ -218,13 +192,60 @@ describe('FeedbackDialog', () => {
     }
   })
 
-  it('shows the preview failure with a Try Again that returns to the form', async () => {
-    mockPost.mockRejectedValue(new Error('Network error'))
+  it.each([true, false])('offers manual filing and role-appropriate settings when AI is unset (admin=%s)', async (isAdmin) => {
+    admin = isAdmin
+    mockGet.mockImplementation(async (path: string) => path === '/api/default-server-settings' ? {} : defaultGet(path))
+    render(<FeedbackDialog open onOpenChange={onOpenChange} />)
+    expect(await screen.findByRole('link', { name: /open a new issue/i })).toHaveAttribute('href', 'https://github.com/myk-org/rootcoz/issues/new')
+    expect(!!screen.queryByRole('link', { name: /server settings/i })).toBe(isAdmin)
+  })
+
+  it('recovers a failed default lookup without losing the draft', async () => {
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === '/api/default-server-settings') throw new Error('offline')
+      return defaultGet(path)
+    })
+    const user = userEvent.setup()
+    render(<FeedbackDialog open onOpenChange={onOpenChange} />)
+    await user.type(screen.getByLabelText('Description'), 'Broken page')
+    mockGet.mockImplementation(defaultGet)
+    await user.click(screen.getByRole('button', { name: /retry lookup/i }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /preview/i })).toBeEnabled())
+    expect(screen.getByLabelText('Description')).toHaveValue('Broken page')
+  })
+
+  it.each(['denied', 'pending', 'partial'])('blocks preview for a %s selection until a personal pair is complete', async (state) => {
+    mockGet.mockImplementation((path: string) => {
+      if (path !== '/api/default-server-settings' || state === 'partial') return defaultGet(path)
+      return state === 'pending' ? new Promise(() => {}) : Promise.resolve({ ai_provider: 'openai', ai_model: 'gpt-4o' })
+    })
+    const user = userEvent.setup()
+    render(<FeedbackDialog open onOpenChange={onOpenChange} />)
+    await user.type(screen.getByLabelText('Description'), 'Broken page')
+    const preview = screen.getByRole('button', { name: /preview/i })
+    if (state === 'partial') {
+      expect(preview).toBeEnabled()
+      await user.click(screen.getByLabelText('pick-provider'))
+    }
+    expect(preview).toBeDisabled()
+    await user.click(preview)
+    expect(mockPost).not.toHaveBeenCalled()
+    if (state !== 'partial') await user.click(screen.getByLabelText('pick-provider'))
+    await user.click(screen.getByLabelText('pick-model'))
+    expect(preview).toBeEnabled()
+  })
+
+  it.each([
+    [new ApiError(422, 'Unprocessable Entity', { detail: 'Server provider access was revoked' }), 'Server provider access was revoked'],
+    [new Error('Network error'), 'Network error'],
+    [null, 'Failed to generate preview'],
+  ] as const)('shows the preview failure %s and returns to the form on retry', async (error, message) => {
+    mockPost.mockRejectedValue(error)
     const user = userEvent.setup()
     render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Some feedback')
     await user.click(screen.getByRole('button', { name: /preview/i }))
-    await waitFor(() => expect(screen.getByText(/Network error/)).toBeInTheDocument())
+    expect(await screen.findByText(message)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /try again/i }))
     expect(screen.getByText('Send Feedback')).toBeInTheDocument()
     expect(screen.getByLabelText('Description')).toBeInTheDocument()
@@ -375,7 +396,7 @@ describe('FeedbackDialog', () => {
     mockGet.mockImplementation((path?: string) =>
       path === '/api/user/tokens'
         ? new Promise(() => {})
-        : Promise.resolve({ providers: {}, provider_status: {} }),
+        : defaultGet(path),
     )
     const { unmount } = render(<FeedbackDialog open={true} onOpenChange={onOpenChange} />)
     await user.type(screen.getByLabelText('Description'), 'Some feedback')

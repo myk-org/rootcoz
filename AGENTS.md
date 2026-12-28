@@ -452,6 +452,8 @@ The write helper is also shaped so it *cannot* resolve one: `bug_creation.create
 
 ### Feedback System
 
+Feedback, issue preview and comment intent share `useDefaultAiSelection` and `DefaultAiPicker`. Offer an empty override only for an exact eligible default pair. Share the default lookup across comment sections in a report, not across dialog openings. Keep manual feedback and ordinary comments available without AI.
+
 Users submit feedback (bugs, feature requests) via the FeedbackDialog component. Feedback is previewed with AI-generated issue content, then created as a GitHub issue. This replaces the old "Report Bug" flow.
 
 ### Pi SDK Sidecar

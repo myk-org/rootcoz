@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { resetProviderCatalogCache, useAiSelection } from '@/lib/providerCatalog'
+import { resetProviderCatalogCache, useAiSelection, useDefaultAiSelection } from '@/lib/providerCatalog'
 import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { AnalysisProviderSelect } from '@/components/shared/AnalysisAiPicker'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -105,6 +105,85 @@ afterEach(() => {
   vi.restoreAllMocks()
   localStorage.clear()
   act(() => resetProviderCatalogCache())
+})
+
+describe('useDefaultAiSelection', () => {
+  const endpoint = '/api/default-server-settings'
+  const defaults = { ai_provider: 'Claude', ai_model: 'sonnet' }
+  const server = SERVER_CATALOG.providers.claude[0]
+  const free = { ...server, free: true }
+  const manualCatalog = {
+    providers: { claude: [{ ...USER_CATALOG.providers.claude[0], verified: false }] },
+    provider_status: { claude: { modelListingSupported: false, has_api_key: true } },
+  }
+
+  it.each([
+    ['full grant', SERVER_CATALOG, true, false, true],
+    ['exact free grant', { providers: { claude: [free] } }, false, true, true],
+    ['different free model', { providers: { claude: [server, { ...free, id: 'other' }] } }, false, true, false],
+    ['free without grant', { providers: { claude: [free] } }, false, false, false],
+    ['personal key', USER_CATALOG, false, false, true],
+    ['no grant', SERVER_CATALOG, false, false, false],
+    ['missing pair despite grant', NO_CLAUDE_CATALOG, true, false, false],
+    ['unverified suggestion', manualCatalog, false, false, false],
+    ['unsupported session', { providers: { claude: [{ ...server, session_supported: false }] } }, true, false, false],
+  ] as const)('checks the exact configured pair: %s', async (_, models, fullGrant, freeGrant, allowed) => {
+    auth.canUseServerProviders = fullGrant
+    auth.canUseFreeProviders = freeGrant
+    get.mockImplementation(async (path) => path === endpoint ? defaults : models)
+    const { result } = renderHook(() => useDefaultAiSelection(true))
+    await waitFor(() => expect(result.current.defaultStatus).toBe(allowed ? 'available' : 'unavailable'))
+    expect(result.current).toMatchObject({ aiProvider: '', aiModel: '', aiUnavailable: !allowed })
+  })
+
+  it.each(['pending', 'failed', 'missing'])('accepts manual overrides independently of %s defaults', async (state) => {
+    get.mockImplementation(async (path) => {
+      if (path !== endpoint) return manualCatalog
+      if (state === 'failed') throw new Error('settings unavailable')
+      return state === 'pending' ? new Promise(() => {}) : { ai_provider: 'claude', ai_model: '' }
+    })
+    const { result } = renderHook(() => useDefaultAiSelection(true))
+    expect(result.current.aiUnavailable).toBe(true)
+    act(() => result.current.setAiPair('claude', 'custom-model'))
+    await waitFor(() => expect(result.current.aiUnavailable).toBe(false))
+    expect(result.current.defaultStatus).toBe(state === 'pending' ? 'pending' : 'unavailable')
+    act(() => result.current.resetAiPair())
+    expect(result.current.aiUnavailable).toBe(true)
+    expect(readLastAiPair('alice')).toBeNull()
+  })
+
+  it('rechecks the same default when the server grant changes', async () => {
+    get.mockImplementation(async (path) => path === endpoint ? defaults : SERVER_CATALOG)
+    const { result, rerender } = renderHook(() => useDefaultAiSelection(true))
+    await waitFor(() => expect(result.current.defaultStatus).toBe('unavailable'))
+    auth.canUseServerProviders = true
+    rerender()
+    await waitFor(() => expect(result.current.aiUnavailable).toBe(false))
+    auth.canUseServerProviders = false
+    rerender()
+    expect(result.current.aiUnavailable).toBe(true)
+  })
+
+  it.each(['account switch', 'close and reopen'])('ignores stale settings after %s', async (transition) => {
+    const replies: Array<(settings: typeof defaults) => void> = []
+    get.mockImplementation(async (path) => path === endpoint
+      ? new Promise<typeof defaults>((resolve) => replies.push(resolve)) : USER_CATALOG)
+    const { result, rerender } = renderHook((enabled) => useDefaultAiSelection(enabled), { initialProps: false })
+    expect(requestedPaths()).not.toContain(endpoint)
+    rerender(true)
+    await waitFor(() => expect(replies).toHaveLength(1))
+    if (transition === 'account switch') auth.username = 'bob'
+    else rerender(false)
+    rerender(true)
+    await waitFor(() => expect(replies).toHaveLength(2))
+    await act(async () => replies[0](defaults))
+    expect(result.current).toMatchObject({ defaultStatus: 'pending', aiUnavailable: true })
+    await act(async () => replies[1](defaults))
+    await waitFor(() => expect(result.current).toMatchObject({ defaultStatus: 'available', aiUnavailable: false }))
+    rerender(false)
+    rerender(true)
+    expect(result.current).toMatchObject({ defaultStatus: 'pending', aiUnavailable: true })
+  })
 })
 
 describe('useAiSelection', () => {
