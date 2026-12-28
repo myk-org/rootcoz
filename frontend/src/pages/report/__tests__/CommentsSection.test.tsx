@@ -4,7 +4,7 @@ import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { useEffect } from 'react'
 import { CommentsSection, MENTION_RE } from '../CommentsSection'
 import { useReportDispatch } from '@/pages/report/reportState'
-import { ReportProvider } from '../ReportContext'
+import { CommentDefaultsProvider, ReportProvider } from '../ReportContext'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
 import type { Comment } from '@/types'
 
@@ -97,6 +97,15 @@ beforeEach(async () => {
   // Reset mention cache between tests
   const { _resetMentionCache } = await import('../mentionUsers')
   _resetMentionCache()
+})
+
+it('shares one default lookup across expanded failures', async () => {
+  await act(async () => {
+    render(<ReportProvider><CommentDefaultsProvider>
+      {['a', 'b'].map(name => <CommentsSection key={name} jobId="job-1" testNames={[name]} />)}
+    </CommentDefaultsProvider></ReportProvider>)
+  })
+  expect(mockGet.mock.calls.filter(([path]) => path === '/api/default-server-settings')).toHaveLength(1)
 })
 
 describe('CommentsSection – delete confirmation', () => {

@@ -1007,38 +1007,54 @@ export function useAiSelection(
 
 export type DefaultAiStatus = 'pending' | 'available' | 'unavailable'
 
-/** Empty overrides are safe only when the configured pair is usable by this account. */
-export function useDefaultAiSelection(enabled: boolean) {
-  const selection = useAiSelection()
-  const { username, authenticated, loading, canUseServerProviders, canUseFreeProviders } = useAuth()
-  const { providers, providerStatus, settled } = useProviderCatalog()
+export function useDefaultAiLookup(enabled: boolean) {
+  const { username, authenticated, loading } = useAuth()
+  const [attempt, setAttempt] = useState(0)
   const owner = enabled && authenticated && !loading ? username : ''
   // Reopening for the same account must not reuse the previous dialog's answer.
-  const lookup = useMemo(() => owner ? Symbol() : null, [owner])
-  const [defaults, setDefaults] = useState<{ lookup: symbol; pair: AiPair | null }>()
+  const lookup = useMemo(() => owner ? { attempt } : null, [owner, attempt])
+  const [defaults, setDefaults] = useState<{ lookup: typeof lookup; pair: AiPair | null }>()
   useEffect(() => {
     if (!lookup) return
     const controller = new AbortController()
     const { signal } = controller
     api.get<DefaultServerSettings>('/api/default-server-settings', { signal })
       .then(({ ai_provider, ai_model }) => {
-        if (!signal.aborted) setDefaults({ lookup, pair: { provider: normalizeProvider(ai_provider), model: ai_model?.trim() } })
+        if (!signal.aborted) setDefaults({ lookup, pair: { provider: normalizeProvider(ai_provider ?? ''), model: ai_model?.trim() ?? '' } })
       })
       .catch(() => {
-        if (!signal.aborted) setDefaults({ lookup, pair: null })
+        if (signal.aborted) return
+        console.warn('Could not load the server AI default')
+        setDefaults({ lookup, pair: null })
       })
     return () => controller.abort()
   }, [lookup])
 
-  const pair = defaults?.lookup === lookup ? defaults.pair : undefined
+  return useMemo(() => ({
+    pair: defaults?.lookup === lookup ? defaults.pair : undefined,
+    retryDefault: () => setAttempt(n => n + 1),
+  }), [defaults, lookup])
+}
+
+/** Empty overrides are safe only when the configured pair is usable by this account. */
+export function useDefaultAiSelection(enabled: boolean, shared?: ReturnType<typeof useDefaultAiLookup>) {
+  const selection = useAiSelection()
+  const { authenticated, loading, canUseServerProviders, canUseFreeProviders } = useAuth()
+  const { providers, providerStatus, settled } = useProviderCatalog()
+  const local = useDefaultAiLookup(enabled && !shared)
+  const { pair, retryDefault } = shared ?? local
   // A manually entered model may be valid even if unlisted. Never assume that for an implicit choice.
   const defaultStatus: DefaultAiStatus = !settled || pair === undefined ? 'pending'
     : pair?.provider && pair.model && usableModels(providers, pair.provider, false, providerStatus, canUseServerProviders, canUseFreeProviders)
       .some(m => m.id === pair.model && m.verified !== false && m.session_supported !== false)
       ? 'available' : 'unavailable'
   const { aiProvider, aiModel } = selection
-  const aiUnavailable = !owner || (aiProvider || aiModel
+  const aiUnavailable = !enabled || !authenticated || loading || (aiProvider || aiModel
     ? !isAnalysisAiAvailable(providers, providerStatus, aiProvider, aiModel, false, canUseServerProviders, canUseFreeProviders)
     : defaultStatus !== 'available')
-  return { ...selection, defaultStatus, aiUnavailable }
+  return {
+    ...selection, defaultStatus, aiUnavailable, retryDefault,
+    lookupFailed: pair === null,
+    unconfigured: !!pair && (!pair.provider || !pair.model),
+  }
 }

@@ -34,9 +34,10 @@ vi.mock('@/lib/errorCapture', () => ({
 }))
 
 // The dialog is rendered bare, so it has no AuthProvider; the hook reads the user key.
+let admin = false
 vi.mock('@/lib/auth', () => ({
   useAuth: () => ({
-    username: 'alice', isAdmin: false, authenticated: true, loading: false,
+    username: 'alice', isAdmin: admin, authenticated: true, loading: false,
     canUseServerProviders: false, canUseFreeProviders: false,
   }),
 }))
@@ -81,6 +82,7 @@ describe('FeedbackDialog', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    admin = false
     mockGet.mockImplementation((path?: string) => defaultGet(path))
   })
 
@@ -188,6 +190,28 @@ describe('FeedbackDialog', () => {
         { status: 500, endpoint: '/api/test', error: 'server error' },
       ])
     }
+  })
+
+  it.each([true, false])('offers manual filing and role-appropriate settings when AI is unset (admin=%s)', async (isAdmin) => {
+    admin = isAdmin
+    mockGet.mockImplementation(async (path: string) => path === '/api/default-server-settings' ? {} : defaultGet(path))
+    render(<FeedbackDialog open onOpenChange={onOpenChange} />)
+    expect(await screen.findByRole('link', { name: /open a new issue/i })).toHaveAttribute('href', 'https://github.com/myk-org/rootcoz/issues/new')
+    expect(!!screen.queryByRole('link', { name: /server settings/i })).toBe(isAdmin)
+  })
+
+  it('recovers a failed default lookup without losing the draft', async () => {
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === '/api/default-server-settings') throw new Error('offline')
+      return defaultGet(path)
+    })
+    const user = userEvent.setup()
+    render(<FeedbackDialog open onOpenChange={onOpenChange} />)
+    await user.type(screen.getByLabelText('Description'), 'Broken page')
+    mockGet.mockImplementation(defaultGet)
+    await user.click(screen.getByRole('button', { name: /retry lookup/i }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /preview/i })).toBeEnabled())
+    expect(screen.getByLabelText('Description')).toHaveValue('Broken page')
   })
 
   it.each(['denied', 'pending', 'partial'])('blocks preview for a %s selection until a personal pair is complete', async (state) => {

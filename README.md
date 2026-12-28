@@ -16,7 +16,7 @@ The published package's `postinstall` records an install event and spawns a tele
 
 ## Prerequisites
 
-Feedback, issue previews and comment review suggestions offer **Server default** only when your account can use the configured provider and model. Otherwise, choose a free model or use your own key. You can still post comments without AI.
+Feedback, issue previews and comment review suggestions offer **Server default** only when your account can use the configured provider and model. Otherwise, choose a free model or use your own key. You can still post comments without AI or open a feedback issue manually.
 
 Provider IDs and models are discovered from Pi-sidecar. Configure the API or Vertex AI credentials for the providers you want to use; see [docs](https://myk-org.github.io/rootcoz/configuration-reference.html) for setup details. Users can manage their own session-scoped API keys in Settings → AI provider keys or via `rootcoz auth ai-keys list|set|delete` (use `set --stdin` for piped input). Keys are encrypted at rest, never displayed again, and override server credentials only for a matching provider; without a user key, server authentication still applies. Only providers explicitly advertising session API-key capability appear. Vertex ADC/service accounts and OAuth logins remain server-managed. This feature requires pi-sidecar 4.6.0 or newer for session-key support and provider capability metadata ([pi-config #830](https://github.com/myk-org/pi-config/issues/830)); when that metadata is unavailable, key configuration fails closed.
 

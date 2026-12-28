@@ -1,13 +1,22 @@
 import { useRef, useCallback, useReducer, type ReactNode } from 'react'
+import { useAuth } from '@/lib/auth'
+import { useDefaultAiLookup } from '@/lib/providerCatalog'
 import { api } from '@/lib/api'
 import type { CommentEnrichment } from '@/types'
 import {
+  CommentDefaultsCtx,
   DispatchCtx,
   RefreshEnrichmentsCtx,
   StateCtx,
   initialState,
   reportReducer,
 } from './reportState'
+
+export function CommentDefaultsProvider({ children }: { children: ReactNode }) {
+  const { role } = useAuth()
+  const defaults = useDefaultAiLookup(role !== 'viewer')
+  return <CommentDefaultsCtx value={defaults}>{children}</CommentDefaultsCtx>
+}
 
 export function ReportProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reportReducer, initialState)

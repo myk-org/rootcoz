@@ -45,6 +45,19 @@ interface FeedbackDialogProps {
   capabilities?: Capabilities | null
 }
 
+function ManualIssueLink() {
+  return (
+    <a
+      href="https://github.com/myk-org/rootcoz/issues/new"
+      target="_blank"
+      rel="noopener noreferrer"
+      className="flex items-center gap-1 text-sm text-text-link hover:underline"
+    >
+      Open a new issue <ExternalLink className="h-3.5 w-3.5" />
+    </a>
+  )
+}
+
 export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDialogProps) {
   const [description, setDescription] = useState('')
   // Empty = server default (resolved server-side). Scoped to this dialog instance only.
@@ -288,6 +301,7 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
         {phase === 'form' && (
           <div className="space-y-4">
             <DefaultAiPicker selection={selection} purpose="feedback" />
+            {selection.aiUnavailable && selection.defaultStatus !== 'pending' && <ManualIssueLink />}
             {/* Description */}
             <div className="space-y-2">
               <label htmlFor="feedback-description" className="text-xs font-display uppercase tracking-widest text-text-tertiary">
@@ -408,14 +422,7 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
         {phase === 'ai-not-configured' && (
           <div className="flex flex-col items-center gap-4 py-8">
             <p className="text-sm text-text-secondary">AI is not configured on this server. You can open an issue manually:</p>
-            <a
-              href="https://github.com/myk-org/rootcoz/issues/new"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1 text-sm text-text-link hover:underline"
-            >
-              Open a new issue <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            <ManualIssueLink />
           </div>
         )}
 

@@ -10,7 +10,7 @@ import { useExpandCollapseAll } from '@/lib/useExpandCollapseAll'
 import type { ResultResponse, CommentsAndReviews, AiModelsResponse } from '@/types'
 import { useReportState, useReportDispatch, useRefreshEnrichments, useReportProviderLabels } from '@/pages/report/reportState'
 import { reviewKey } from '@/lib/reviewKey'
-import { ReportProvider } from './report/ReportContext'
+import { CommentDefaultsProvider, ReportProvider } from './report/ReportContext'
 import { FailureCard } from './report/FailureCard'
 import { BulkUpdateBar } from './report/BulkUpdateBar'
 import { GroupSelectAll } from './report/GroupSelectAll'
@@ -47,7 +47,9 @@ export function ReportPage() {
   const { jobId } = useParams<{ jobId: string }>()
   return (
     <ReportProvider key={jobId ?? 'unknown'}>
-      <ReportContent />
+      <CommentDefaultsProvider>
+        <ReportContent />
+      </CommentDefaultsProvider>
     </ReportProvider>
   )
 }

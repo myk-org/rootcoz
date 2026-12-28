@@ -1,3 +1,5 @@
+import { useAuth } from '@/lib/auth'
+import { Button } from '@/components/ui/button'
 import type { useDefaultAiSelection } from '@/lib/providerCatalog'
 import { AnalysisModelNotice, AnalysisModelSelect, AnalysisProviderSelect } from './AnalysisAiPicker'
 
@@ -6,6 +8,7 @@ export function DefaultAiPicker({ selection, purpose }: {
   purpose?: 'feedback' | 'comment intent'
 }) {
   const { aiProvider, aiModel, setAiPair, defaultStatus, aiUnavailable } = selection
+  const { isAdmin } = useAuth()
   const suffix = purpose ? ` for ${purpose}` : ''
   const comment = purpose === 'comment intent'
   return (
@@ -36,8 +39,19 @@ export function DefaultAiPicker({ selection, purpose }: {
         <p role="status" className="text-xs text-text-tertiary">Checking server default…</p>
       ) : (
         <p role="alert" className="text-xs text-signal-amber">
-          {aiProvider ? 'Choose an available model.' : 'Server default is unavailable.'}{' '}
-          Select a free model, add your own API key in Profile Settings, or ask an admin for server access.
+          {aiProvider ? 'Choose an available model.' : selection.lookupFailed ? (
+            <>
+              Could not load the server default.{' '}
+              <Button type="button" variant="outline" size="sm" onClick={selection.retryDefault}>Retry lookup</Button>
+            </>
+          ) : (
+            <>
+              {selection.unconfigured ? 'No server default is configured.' : 'Server default is unavailable.'}{' '}
+              {isAdmin ? <a href="/admin/settings" className="text-text-link hover:underline">Check Server Settings → AI.</a>
+                : selection.unconfigured ? 'Ask an admin to configure AI.' : 'Ask an admin for server access.'}
+            </>
+          )}{' '}
+          Select a free model or add your own API key in Profile Settings.
           {comment && ' You can still post without AI review.'}
         </p>
       ))}

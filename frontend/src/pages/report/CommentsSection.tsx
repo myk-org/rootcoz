@@ -4,7 +4,7 @@ import { formatTimestamp } from '@/lib/utils'
 import { isCommentInScope } from '@/lib/grouping'
 import { getUsername } from '@/lib/cookies'
 import { useAuth } from '@/lib/auth'
-import { useReportState, useReportDispatch, useRefreshEnrichments } from '@/pages/report/reportState'
+import { useCommentDefaults, useReportState, useReportDispatch, useRefreshEnrichments } from '@/pages/report/reportState'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { LinkedText } from '@/components/shared/LinkedText'
@@ -77,7 +77,7 @@ export function CommentsSection({ jobId, testNames, childJobName, childBuildNumb
 
   const { role } = useAuth()
   const isViewer = role === 'viewer'
-  const selection = useDefaultAiSelection(!isViewer)
+  const selection = useDefaultAiSelection(!isViewer, useCommentDefaults())
   const { showSuggestion, loading: reviewLoading, error: reviewError, maybeSuggest, dismissSuggestion, confirmSuggestion } = useReviewSuggestion({
     jobId,
     testName: testNames[0],
