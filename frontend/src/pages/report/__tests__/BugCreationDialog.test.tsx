@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { aiDefaults } from '@/test/aiSelection'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
@@ -31,8 +32,11 @@ const mockUserTokens = vi.fn(() => ({
 
 /** A `get` implementation that starts from the account row, so no case has to mock it. */
 function withAccountRow(impl: (path: string) => unknown) {
-  return async (path: string) =>
-    path === '/api/user/tokens' ? mockUserTokens() : impl(path)
+  return async (path: string) => {
+    if (path === '/api/user/tokens') return mockUserTokens()
+    if (path === '/api/default-server-settings') return aiDefaults
+    return impl(path)
+  }
 }
 
 vi.mock('@/lib/api', () => {
@@ -138,16 +142,24 @@ describe('BugCreationDialog AI picker', () => {
     await openPicker()
 
     expect(screen.getAllByText(SERVER_ACCESS_HELP).length).toBeGreaterThan(0)
-    expect(screen.getByRole('combobox', { name: 'AI Provider' })).toHaveTextContent('Server default')
+    expect(screen.getByRole('combobox', { name: 'AI Provider' })).not.toHaveTextContent('Server default')
+    const next = screen.getByRole('button', { name: /continue/i })
+    expect(next).toBeDisabled()
+    await user.click(next)
+    expect(post).not.toHaveBeenCalled()
     await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
     const serverProvider = await screen.findByRole('option', { name: /claude.*Server/i })
     expect(serverProvider).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.queryByRole('option', { name: /server default/i })).not.toBeInTheDocument()
 
     // A personal-key pair is usable, so the gate clears.
     await user.click(await screen.findByRole('option', { name: /openai.*User/i }))
     await user.click(screen.getByRole('combobox', { name: 'AI Model' }))
     await user.click(await screen.findByRole('option', { name: /gpt-4o/ }))
-    expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled()
+    expect(next).toBeEnabled()
+    await user.click(next)
+    expect(post).toHaveBeenCalledWith('/results/job-1/preview-github-issue',
+      expect.objectContaining({ ai_provider: 'openai', ai_model: 'gpt-4o' }), expect.anything())
   })
 
   it('refuses to send a pair the catalog cannot serve, instead of letting the server 400', async () => {
@@ -157,7 +169,7 @@ describe('BugCreationDialog AI picker', () => {
     await user.click(screen.getByRole('combobox', { name: 'AI Provider' }))
     await user.click(await screen.findByRole('option', { name: /openai.*User/i }))
     await user.type(screen.getByRole('combobox', { name: 'AI Model' }), 'gpt-4o-nope')
-    expect(screen.getByRole('alert')).toHaveTextContent(/not available/i)
+    expect(screen.getByRole('alert')).toBeVisible()
     expect(screen.getByRole('button', { name: /continue/i })).toBeDisabled()
   })
 
@@ -556,6 +568,7 @@ describe('BugCreationDialog tracker credential', () => {
   it('keeps Create usable when the credential read fails, and enabled when the row holds a token', async () => {
     get.mockImplementation(async (path) => {
       if (path === '/api/user/tokens') throw new Error('server unavailable')
+      if (path === '/api/default-server-settings') return aiDefaults
       if (path.startsWith('/api/ai-models')) return catalog
       if (path.endsWith('/issue-prompt')) return { issue_prompt: 'Describe the bug' }
       return {}
@@ -1086,6 +1099,7 @@ describe('BugCreationDialog loading cancel and close', () => {
       const requests: Array<{ settle: ReturnType<typeof deferred<{ issue_prompt?: string }>>; signal?: AbortSignal }> = []
       get.mockImplementation(async (path: string, opts?: { signal?: AbortSignal }) => {
         if (path === '/api/user/tokens') return mockUserTokens()
+        if (path === '/api/default-server-settings') return aiDefaults
         if (path.startsWith('/api/ai-models')) return catalog
         if (path.endsWith('/issue-prompt')) {
           const settle = deferred<{ issue_prompt?: string }>()

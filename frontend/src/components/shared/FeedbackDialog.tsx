@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { api, getRecentFailedCalls } from '@/lib/api'
+import { api, extractApiDetail, getRecentFailedCalls } from '@/lib/api'
 import { createIssueFailureMessage, createOutcomeUnknown } from '@/lib/issueCreateError'
 import { getRecentErrors } from '@/lib/errorCapture'
 import { IssueCreateError } from '@/components/shared/IssueCreateError'
@@ -24,9 +24,9 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { LoadingSpinner } from '@/components/shared/LoadingSpinner'
 import { TokenRequiredBanner } from '@/components/shared/TokenRequiredBanner'
-import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
+import { DefaultAiPicker } from '@/components/shared/DefaultAiPicker'
 import { CheckCircle2, ExternalLink } from 'lucide-react'
-import { completeAiPairOverride, formatProviderModelLabel, useAiSelection, useCatalogProviderLabels } from '@/lib/providerCatalog'
+import { completeAiPairOverride, formatProviderModelLabel, useCatalogProviderLabels, useDefaultAiSelection } from '@/lib/providerCatalog'
 import type {
   Capabilities,
   FeedbackRequest,
@@ -48,7 +48,8 @@ interface FeedbackDialogProps {
 export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDialogProps) {
   const [description, setDescription] = useState('')
   // Empty = server default (resolved server-side). Scoped to this dialog instance only.
-  const { aiProvider, aiModel, setAiPair, resetAiPair } = useAiSelection()
+  const selection = useDefaultAiSelection(open)
+  const { aiProvider, aiModel, resetAiPair, aiUnavailable } = selection
   const [phase, setPhase] = useState<Phase>('form')
   const [issueUrl, setIssueUrl] = useState('')
   const [attachments, setAttachments] = useState<File[]>([])
@@ -143,7 +144,7 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
   }
 
   async function handlePreview() {
-    if (!description.trim()) return
+    if (!description.trim() || aiUnavailable) return
 
     const gen = generationRef.current
     // A create error belongs to the issue it failed on; a new preview must not
@@ -163,7 +164,6 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
         })),
         page_state: collectPageState(),
         user_agent: navigator.userAgent,
-        // Incomplete selection = no selection; the server resolves the pair.
         ...completeAiPairOverride(aiProvider, aiModel),
       }
 
@@ -176,7 +176,7 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
       setPhase('preview')
     } catch (err) {
       if (gen !== generationRef.current) return
-      const msg = err instanceof Error ? err.message : 'Failed to generate preview'
+      const msg = extractApiDetail(err) ?? (err instanceof Error ? err.message : 'Failed to generate preview')
       if (/ai\s*(is)?\s*not\s*configured/i.test(msg)) {
         setPhase('ai-not-configured')
       } else {
@@ -287,33 +287,7 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
         {/* Phase 1: Form */}
         {phase === 'form' && (
           <div className="space-y-4">
-            {/* AI for issue generation */}
-            <div className="space-y-2">
-              <span className="text-xs font-display uppercase tracking-widest text-text-tertiary">
-                AI for issue generation
-              </span>
-              <div className="grid grid-cols-2 gap-2">
-                <AnalysisProviderSelect
-                  value={aiProvider}
-                  onChange={(v) => setAiPair(v, '')}
-                  forceServer={false}
-                  label="AI Provider for feedback"
-                  allowDefault
-                />
-                <AnalysisModelSelect
-                  provider={aiProvider}
-                  value={aiModel}
-                  onChange={(model) => setAiPair(aiProvider, model, { commit: false })}
-                  onCommit={(model) => setAiPair(aiProvider, model)}
-                  forceServer={false}
-                  label="AI Model for feedback"
-                />
-              </div>
-              <p className="text-xs text-text-tertiary">
-                Leave unset to use this server&rsquo;s default AI.
-              </p>
-            </div>
-
+            <DefaultAiPicker selection={selection} purpose="feedback" />
             {/* Description */}
             <div className="space-y-2">
               <label htmlFor="feedback-description" className="text-xs font-display uppercase tracking-widest text-text-tertiary">
@@ -463,7 +437,7 @@ export function FeedbackDialog({ open, onOpenChange, capabilities }: FeedbackDia
           {phase === 'form' && (
             <div className="flex gap-2 sm:ml-auto">
               <Button variant="outline" onClick={() => handleClose(false)}>Cancel</Button>
-              <Button onClick={handlePreview} disabled={!description.trim()}>Preview</Button>
+              <Button onClick={handlePreview} disabled={!description.trim() || aiUnavailable}>Preview</Button>
             </div>
           )}
           {phase === 'preview' && (

@@ -11,8 +11,8 @@ import { LinkedText } from '@/components/shared/LinkedText'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { MentionTextarea } from './MentionTextarea'
 import { useReviewSuggestion } from './useReviewSuggestion'
-import { useAiSelection } from '@/lib/providerCatalog'
-import { AnalysisModelNotice, AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
+import { useDefaultAiSelection } from '@/lib/providerCatalog'
+import { DefaultAiPicker } from '@/components/shared/DefaultAiPicker'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { Trash2, MessageSquare } from 'lucide-react'
 import type { Comment } from '@/types'
@@ -75,21 +75,22 @@ export function CommentsSection({ jobId, testNames, childJobName, childBuildNumb
   const scopedChildJobName = childJobName ?? ''
   const scopedChildBuildNumber = childBuildNumber ?? 0
 
-  const { aiProvider, aiModel, setAiPair } = useAiSelection()
+  const { role } = useAuth()
+  const isViewer = role === 'viewer'
+  const selection = useDefaultAiSelection(!isViewer)
   const { showSuggestion, loading: reviewLoading, error: reviewError, maybeSuggest, dismissSuggestion, confirmSuggestion } = useReviewSuggestion({
     jobId,
     testName: testNames[0],
     childJobName,
     childBuildNumber,
-    aiProvider,
-    aiModel,
+    aiProvider: selection.aiProvider,
+    aiModel: selection.aiModel,
+    aiUnavailable: selection.aiUnavailable,
   })
 
   const { comments, enrichments } = useReportState()
   const dispatch = useReportDispatch()
   const refreshEnrichments = useRefreshEnrichments()
-  const { role } = useAuth()
-  const isViewer = role === 'viewer'
   const [text, setText] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
@@ -271,18 +272,7 @@ export function CommentsSection({ jobId, testNames, childJobName, childBuildNumb
               Post
             </Button>
           </div>
-          {/* Where the review suggestion is triggered, so pick the AI that reads it. */}
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-text-tertiary">AI for comment intent</span>
-            <div className="w-[160px]">
-              <AnalysisProviderSelect value={aiProvider} onChange={(v) => setAiPair(v, '')} forceServer={false} label="AI Provider for comment intent" allowDefault />
-            </div>
-            <div className="w-[240px]">
-              <AnalysisModelSelect provider={aiProvider} value={aiModel} onChange={(model) => setAiPair(aiProvider, model, { commit: false })} onCommit={(model) => setAiPair(aiProvider, model)} forceServer={false} label="AI Model for comment intent" hideNotice />
-            </div>
-          </div>
-          {/* Below the whole provider+model row, so it cannot distort the controls. */}
-          <AnalysisModelNotice provider={aiProvider} forceServer={false} />
+          <DefaultAiPicker selection={selection} purpose="comment intent" />
           {submitError && (
             <span role="alert" className="text-signal-red text-xs">
               {submitError}

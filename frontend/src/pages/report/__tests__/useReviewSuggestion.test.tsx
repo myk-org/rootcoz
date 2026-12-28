@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { aiDefaults, personalCatalog } from '@/test/aiSelection'
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { useEffect } from 'react'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
-import { useAiSelection } from '@/lib/providerCatalog'
+import { useDefaultAiSelection } from '@/lib/providerCatalog'
 import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { useReviewSuggestion } from '../useReviewSuggestion'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -16,7 +17,7 @@ vi.mock('@/lib/cookies', () => ({
   getUsername: () => 'testuser',
 }))
 
-// useAiSelection reads the per-user store through useAuth.
+// The selection hook scopes picks to the authenticated account.
 vi.mock('@/lib/auth', () => ({
   useAuth: () => ({
     username: 'testuser', isAdmin: false, authenticated: true, loading: false,
@@ -31,7 +32,11 @@ vi.mock('@/lib/api', () => ({
   api: {
     put: (...args: unknown[]) => mockPut(...args),
     post: (...args: unknown[]) => mockPost(...args),
-    get: vi.fn().mockResolvedValue({ users: [] }),
+    get: vi.fn(async (path: string) => {
+      if (path === '/api/default-server-settings') return aiDefaults
+      if (path === '/api/ai-models') return personalCatalog
+      return { users: [] }
+    }),
   },
 }))
 
@@ -40,11 +45,12 @@ vi.mock('@/lib/api', () => ({
 /* ------------------------------------------------------------------ */
 
 /** Test harness that exposes hook state and actions via rendered UI. */
-function HookHarness({ setReviewed }: { setReviewed?: boolean }) {
+function HookHarness({ setReviewed, aiUnavailable }: { setReviewed?: boolean; aiUnavailable?: boolean }) {
   const dispatch = useReportDispatch()
   const { showSuggestion, loading, error, maybeSuggest, dismissSuggestion, confirmSuggestion } = useReviewSuggestion({
     jobId: 'job-1',
     testName: 'test-a',
+    aiUnavailable,
   })
 
   // Optionally pre-set the review state
@@ -78,7 +84,7 @@ function HookHarness({ setReviewed }: { setReviewed?: boolean }) {
   )
 }
 
-function renderHarness(props: { setReviewed?: boolean } = {}) {
+function renderHarness(props: { setReviewed?: boolean; aiUnavailable?: boolean } = {}) {
   return render(
     <ReportProvider>
       <HookHarness {...props} />
@@ -131,6 +137,16 @@ describe('useReviewSuggestion hook', () => {
       expectDialog: false,
     },
     {
+      name: 'does not request intent when AI is unavailable',
+      mock: () => mockPost.mockResolvedValue({ suggests_reviewed: true }),
+      aiUnavailable: true,
+      preReviewed: false,
+      click: true,
+      expectShow: false,
+      expectCalled: false,
+      expectDialog: false,
+    },
+    {
       name: 'does not call API when already reviewed',
       mock: () => mockPost.mockResolvedValue({ suggests_reviewed: true, reason: 'Match' }),
       preReviewed: true,
@@ -139,9 +155,9 @@ describe('useReviewSuggestion hook', () => {
       expectCalled: false,
       expectDialog: false,
     },
-  ])('$name', async ({ mock, preReviewed, click, expectShow, expectCalled, expectDialog }) => {
+  ])('$name', async ({ mock, preReviewed, aiUnavailable, click, expectShow, expectCalled, expectDialog }) => {
     mock()
-    renderHarness({ setReviewed: preReviewed || undefined })
+    renderHarness({ setReviewed: preReviewed || undefined, aiUnavailable })
 
     if (click) {
       await act(async () => {
@@ -366,8 +382,8 @@ describe('useReviewSuggestion – out-of-order intent responses', () => {
 /* ------------------------------------------------------------------ */
 
 function AiHarness() {
-  const { aiProvider, aiModel, setAiPair } = useAiSelection()
-  const { maybeSuggest } = useReviewSuggestion({ jobId: 'job-1', testName: 'test-a', aiProvider, aiModel })
+  const { aiProvider, aiModel, setAiPair, aiUnavailable } = useDefaultAiSelection(true)
+  const { maybeSuggest } = useReviewSuggestion({ jobId: 'job-1', testName: 'test-a', aiProvider, aiModel, aiUnavailable })
   return (
     <>
       <span>{aiProvider}/{aiModel}</span>
@@ -385,25 +401,26 @@ describe('scoped comment-intent AI selection', () => {
   })
 
   it.each([
+    ['eligible default', null, {}],
     ['selected complete pair', 'pick', { ai_provider: 'claude', ai_model: 'sonnet' }],
-    ['provider without a model', 'pick-provider-only', {}],
-  ])('handles %s on analyze-comment-intent without persisting to localStorage', async (_label, buttonId, expectedOverride) => {
+    ['provider without a model', 'pick-provider-only', null],
+  ] as const)('handles %s on analyze-comment-intent without persisting to localStorage', async (_label, buttonId, expectedOverride) => {
     writeLastAiPair('testuser', { provider: 'openai', model: 'gpt-4o' })
-    render(<ReportProvider><AiHarness /></ReportProvider>)
+    await act(async () => { render(<ReportProvider><AiHarness /></ReportProvider>) })
     // Starts on server default, ignoring remembered chat pair.
     expect(screen.getByText('/')).toBeDefined()
 
-    fireEvent.click(screen.getByTestId(buttonId))
+    if (buttonId) fireEvent.click(screen.getByTestId(buttonId))
     await act(async () => {
       fireEvent.click(screen.getByTestId('suggest'))
     })
-    await waitFor(() => {
+    if (expectedOverride) {
       expect(mockPost).toHaveBeenCalledWith('/api/analyze-comment-intent', {
-        comment: 'fixed in PR #1',
-        job_id: 'job-1',
-        ...expectedOverride,
+        comment: 'fixed in PR #1', job_id: 'job-1', ...expectedOverride,
       })
-    })
+    } else {
+      expect(mockPost).not.toHaveBeenCalled()
+    }
     // Never overwrites the user's chat-remembered pair.
     expect(readLastAiPair('testuser')?.pair).toEqual({
       provider: 'openai',

@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { NewAnalysisPage } from '@/pages/NewAnalysisPage'
-import { AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
+import { AnalysisModelSelect, AnalysisProviderSelect } from '@/components/shared/AnalysisAiPicker'
 import { ReAnalyzeDialog } from '@/pages/report/ReAnalyzeDialog'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
 import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
@@ -53,6 +53,22 @@ function setup() {
 afterEach(() => { grant = true; act(() => resetProviderCatalogCache()); get.mockReset(); post.mockReset(); localStorage.clear() })
 
 describe('analysis credential-scoped pickers', () => {
+  it.each([undefined, 'pending', 'unavailable', 'available'] as const)(
+    'offers and selects the empty override only for available defaults (status: %s)', async (defaultStatus) => {
+      setup()
+      const user = userEvent.setup()
+      render(<AnalysisProviderSelect value="" onChange={vi.fn()} forceServer={false} defaultStatus={defaultStatus} />)
+      const trigger = screen.getByRole('combobox', { name: 'AI Provider' })
+      if (defaultStatus === 'available') expect(trigger).toHaveTextContent(/server default/i)
+      else expect(trigger).not.toHaveTextContent(/server default/i)
+      await user.click(trigger)
+      await screen.findByRole('option', { name: /openai.*user/i })
+      const option = screen.queryByRole('option', { name: /server default/i })
+      if (defaultStatus === 'available') expect(option).toBeInTheDocument()
+      else expect(option).not.toBeInTheDocument()
+    },
+  )
+
   it('offers catalog-backed server and own-key sources, and submits the chosen pair', async () => {
     setup()
     const user = userEvent.setup()

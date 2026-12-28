@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { aiDefaults, personalCatalog } from '@/test/aiSelection'
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { useEffect } from 'react'
 import { CommentsSection, MENTION_RE } from '../CommentsSection'
 import { useReportDispatch } from '@/pages/report/reportState'
 import { ReportProvider } from '../ReportContext'
+import { resetProviderCatalogCache } from '@/lib/providerCatalog'
 import type { Comment } from '@/types'
 
 /* ------------------------------------------------------------------ */
@@ -17,7 +19,8 @@ vi.mock('@/lib/cookies', () => ({
 }))
 
 vi.mock('@/lib/auth', () => ({
-  useAuth: () => ({ role: 'reviewer', isAdmin: false, canViewReports: false, username: mockUsername }),
+  useAuth: () => ({ role: 'reviewer', isAdmin: false, canViewReports: false, username: mockUsername,
+    authenticated: true, loading: false, canUseServerProviders: false, canUseFreeProviders: false }),
 }))
 
 const mockDelete = vi.fn()
@@ -82,12 +85,15 @@ function renderWithComments(comments: Comment[]) {
 /* ------------------------------------------------------------------ */
 
 beforeEach(async () => {
+  resetProviderCatalogCache()
   vi.clearAllMocks()
   mockDelete.mockResolvedValue({})
   mockPost.mockResolvedValue({ id: 1 })
-  mockGet.mockImplementation(async (url: string) =>
-    url === '/results/job-1/enrich-comments' ? { enrichments: {} } : { users: [] },
-  )
+  mockGet.mockImplementation(async (url: string) => {
+    if (url === '/api/default-server-settings') return aiDefaults
+    if (url === '/api/ai-models') return personalCatalog
+    return url === '/results/job-1/enrich-comments' ? { enrichments: {} } : { users: [] }
+  })
   // Reset mention cache between tests
   const { _resetMentionCache } = await import('../mentionUsers')
   _resetMentionCache()
@@ -141,6 +147,20 @@ describe('CommentsSection – delete confirmation', () => {
 })
 
 describe('CommentsSection – review suggestion errors', () => {
+  it.each(['pending', 'denied'])('posts the comment without intent when the default is %s', async (status) => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/api/default-server-settings') return status === 'pending'
+        ? new Promise(() => {}) : aiDefaults
+      if (url === '/api/ai-models') return { providers: {}, provider_status: {} }
+      return { users: [], enrichments: {} }
+    })
+    await act(async () => { renderWithComments([]) })
+    fireEvent.change(screen.getByPlaceholderText('Add a comment...'), { target: { value: 'already fixed' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Post' }))
+    expect(await screen.findByText('already fixed')).toBeInTheDocument()
+    expect(mockPost).toHaveBeenCalledExactlyOnceWith('/results/job-1/comments', expect.objectContaining({ comment: 'already fixed' }))
+  })
+
   it('shows an error when the comment-intent request fails', async () => {
     mockPost.mockImplementation((url: string) =>
       url === '/api/analyze-comment-intent'
@@ -148,6 +168,7 @@ describe('CommentsSection – review suggestion errors', () => {
         : Promise.resolve({ id: 2 }),
     )
     renderWithComments([makeComment()])
+    await waitFor(() => expect(screen.getByLabelText('AI Provider for comment intent')).toHaveTextContent(/server default/i))
 
     fireEvent.change(screen.getByPlaceholderText('Add a comment...'), { target: { value: 'already fixed' } })
     fireEvent.click(screen.getByRole('button', { name: 'Post' }))
@@ -173,6 +194,7 @@ describe('CommentsSection – review suggestion errors', () => {
       return Promise.resolve({ id: intentCalls + 1 })
     })
     renderWithComments([makeComment()])
+    await waitFor(() => expect(screen.getByLabelText('AI Provider for comment intent')).toHaveTextContent(/server default/i))
 
     const textarea = screen.getByPlaceholderText('Add a comment...')
     fireEvent.change(textarea, { target: { value: 'first comment' } })

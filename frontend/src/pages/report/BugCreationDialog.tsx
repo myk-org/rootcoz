@@ -39,8 +39,8 @@ import type {
 } from '@/types'
 import { useUserTokenPresence } from '@/lib/useUserTokens'
 import { useReportDispatch, useRefreshEnrichments, useReportState } from '@/pages/report/reportState'
-import { isAnalysisAiAvailable, useAiSelection, useProviderCatalog } from '@/lib/providerCatalog'
-import { AnalysisProviderSelect, AnalysisModelSelect } from '@/components/shared/AnalysisAiPicker'
+import { useDefaultAiSelection } from '@/lib/providerCatalog'
+import { DefaultAiPicker } from '@/components/shared/DefaultAiPicker'
 import { IssueMatchList } from './IssueMatchList'
 import { useAuth } from '@/lib/auth'
 
@@ -88,10 +88,10 @@ export function BugCreationDialog({
   const dispatch = useReportDispatch()
   const refreshEnrichments = useRefreshEnrichments()
   const { capabilities: reportCapabilities, capabilitiesLoaded } = useReportState()
-  const { username, canUseServerProviders, canUseFreeProviders } = useAuth()
+  const { username } = useAuth()
   // Empty = server default (resolved server-side). Scoped to this dialog instance only.
-  const { aiProvider, aiModel, setAiPair, resetAiPair } = useAiSelection()
-  const { providers, providerStatus } = useProviderCatalog()
+  const selection = useDefaultAiSelection(open)
+  const { aiProvider, aiModel, resetAiPair, aiUnavailable } = selection
   const [phase, setPhase] = useState<Phase>('idle')
   // The issue prompt belongs to the dialog session (open + job) that requested
   // it; keying it means a stale prompt is never carried into another job.
@@ -137,8 +137,6 @@ export function BugCreationDialog({
 
   const JIRA_ISSUE_TYPES = ['Bug', 'Task', 'Story', 'Epic', 'Sub-task']
 
-  /** No provider selected = server default (resolved server-side), so only gate an explicit pair. */
-  const aiUnavailable = aiProvider.trim() !== '' && !isAnalysisAiAvailable(providers, providerStatus, aiProvider, aiModel, false, canUseServerProviders, canUseFreeProviders)
 
   const previewPath = target === 'github' ? 'preview-github-issue' : 'preview-jira-bug'
   const createPath = target === 'github' ? 'create-github-issue' : 'create-jira-bug'
@@ -242,6 +240,7 @@ export function BugCreationDialog({
   }, [open, jobId, phase, promptKey])
 
   function handleContinueFromPrompt() {
+    if (aiUnavailable) return
     abortPreview()
     const requestId = previewRequestIdRef.current
     const controller = new AbortController()
@@ -428,30 +427,7 @@ export function BugCreationDialog({
         {/* Prompt */}
         {promptPhase === 'prompt' && (
           <div className="space-y-4">
-            {/* AI for issue generation */}
-            <div className="space-y-2">
-              <span className="text-xs font-display uppercase tracking-widest text-text-tertiary">AI for issue generation</span>
-              <div className="grid grid-cols-2 gap-3">
-                <AnalysisProviderSelect
-                  value={aiProvider}
-                  onChange={(v) => setAiPair(v, '')}
-                  forceServer={false}
-                  allowDefault
-                />
-                <AnalysisModelSelect
-                  provider={aiProvider}
-                  value={aiModel}
-                  onChange={(model) => setAiPair(aiProvider, model, { commit: false })}
-                  onCommit={(model) => setAiPair(aiProvider, model)}
-                  forceServer={false}
-                />
-              </div>
-              {aiUnavailable && (
-                <p role="alert" className="text-xs text-signal-amber">
-                  The selected AI pair is not available with your credentials. Pick a pair backed by your own AI key, or ask an admin for server access.
-                </p>
-              )}
-            </div>
+            <DefaultAiPicker selection={selection} />
             <div className="space-y-2">
               <label htmlFor="bug-issue-prompt" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Issue Prompt</label>
               <p className="text-xs text-text-tertiary">Customize the prompt used to generate the issue title and body. Edit or leave as-is, then continue.</p>

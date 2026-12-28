@@ -16,6 +16,7 @@ interface UseReviewSuggestionOptions {
   childBuildNumber?: number
   aiProvider?: string
   aiModel?: string
+  aiUnavailable?: boolean
 }
 
 export function useReviewSuggestion({
@@ -25,6 +26,7 @@ export function useReviewSuggestion({
   childBuildNumber,
   aiProvider = '',
   aiModel = '',
+  aiUnavailable = false,
 }: UseReviewSuggestionOptions) {
   const { reviews } = useReportState()
   const dispatch = useReportDispatch()
@@ -45,6 +47,7 @@ export function useReviewSuggestion({
       const requestId = ++latestIntent.current
       // A stale failure from an earlier comment must not survive into this analysis.
       setError(null)
+      if (aiUnavailable) return
       try {
         const res = await api.post<{ suggests_reviewed: boolean; reason: string }>(
           '/api/analyze-comment-intent',
@@ -66,7 +69,7 @@ export function useReviewSuggestion({
         setError(err instanceof Error ? err.message : 'Failed to analyze comment intent')
       }
     },
-    [isAlreadyReviewed, jobId, aiProvider, aiModel],
+    [isAlreadyReviewed, jobId, aiProvider, aiModel, aiUnavailable],
   )
 
   const dismissSuggestion = useCallback(() => {

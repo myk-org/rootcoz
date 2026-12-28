@@ -3,7 +3,7 @@ import { api } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
 import { readLastAiPair, subscribeLastAiPair, writeLastAiPair, type AiPair, type AiPairEntry } from '@/lib/lastAiPair'
 import type { ModelOption } from '@/components/shared/ModelCombobox'
-import type { AiModel, AiModelsResponse, ProviderStatus } from '@/types'
+import type { AiModel, AiModelsResponse, DefaultServerSettings, ProviderStatus } from '@/types'
 
 export type { ProviderStatus }
 
@@ -1003,4 +1003,42 @@ export function useAiSelection(
     setAiPair,
     resetAiPair,
   }
+}
+
+export type DefaultAiStatus = 'pending' | 'available' | 'unavailable'
+
+/** Empty overrides are safe only when the configured pair is usable by this account. */
+export function useDefaultAiSelection(enabled: boolean) {
+  const selection = useAiSelection()
+  const { username, authenticated, loading, canUseServerProviders, canUseFreeProviders } = useAuth()
+  const { providers, providerStatus, settled } = useProviderCatalog()
+  const owner = enabled && authenticated && !loading ? username : ''
+  // Reopening for the same account must not reuse the previous dialog's answer.
+  const lookup = useMemo(() => owner ? Symbol() : null, [owner])
+  const [defaults, setDefaults] = useState<{ lookup: symbol; pair: AiPair | null }>()
+  useEffect(() => {
+    if (!lookup) return
+    const controller = new AbortController()
+    const { signal } = controller
+    api.get<DefaultServerSettings>('/api/default-server-settings', { signal })
+      .then(({ ai_provider, ai_model }) => {
+        if (!signal.aborted) setDefaults({ lookup, pair: { provider: normalizeProvider(ai_provider), model: ai_model?.trim() } })
+      })
+      .catch(() => {
+        if (!signal.aborted) setDefaults({ lookup, pair: null })
+      })
+    return () => controller.abort()
+  }, [lookup])
+
+  const pair = defaults?.lookup === lookup ? defaults.pair : undefined
+  // A manually entered model may be valid even if unlisted. Never assume that for an implicit choice.
+  const defaultStatus: DefaultAiStatus = !settled || pair === undefined ? 'pending'
+    : pair?.provider && pair.model && usableModels(providers, pair.provider, false, providerStatus, canUseServerProviders, canUseFreeProviders)
+      .some(m => m.id === pair.model && m.verified !== false && m.session_supported !== false)
+      ? 'available' : 'unavailable'
+  const { aiProvider, aiModel } = selection
+  const aiUnavailable = !owner || (aiProvider || aiModel
+    ? !isAnalysisAiAvailable(providers, providerStatus, aiProvider, aiModel, false, canUseServerProviders, canUseFreeProviders)
+    : defaultStatus !== 'available')
+  return { ...selection, defaultStatus, aiUnavailable }
 }
