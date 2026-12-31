@@ -14,7 +14,12 @@ vi.mock('@/lib/auth', () => ({ useAuth: () => auth }))
 
 const bugCreationDialogSpy = vi.fn()
 vi.mock('../BugCreationDialog', () => ({
-  BugCreationDialog: (props: { open: boolean; target: string; availableRepos?: Array<{ name: string; url: string; ref?: string }> }) => {
+  BugCreationDialog: (props: {
+    open: boolean
+    target: string
+    availableRepos?: Array<{ name: string; url: string; ref?: string }>
+    defaultRepoMatched?: boolean
+  }) => {
     bugCreationDialogSpy(props)
     return props.open ? <div data-testid="bug-creation-dialog" data-target={props.target} /> : null
   },
@@ -501,6 +506,7 @@ describe('FailureCard issue buttons and GitLab routing', () => {
         open: true,
         target: 'gitlab',
         availableRepos: [expect.objectContaining({ url: repoUrl })],
+        defaultRepoMatched: true,
       }),
     )
   })
@@ -516,6 +522,7 @@ describe('FailureCard issue buttons and GitLab routing', () => {
         { name: 'gl-app', url: 'https://gitlab.example.com/group/product-repo', ref: 'main' },
       ],
       expectedUrls: ['https://github.com/org/tests-repo', 'https://github.com/org/app-repo'],
+      defaultRepoMatched: true,
     },
     {
       label: 'GitLab tests_repo_url filters to GitLab repos',
@@ -527,8 +534,46 @@ describe('FailureCard issue buttons and GitLab routing', () => {
         { name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' },
       ],
       expectedUrls: ['https://gitlab.example.com/group/tests-repo', 'https://gitlab.example.com/group/product-repo'],
+      defaultRepoMatched: true,
     },
-  ])('passes same-host availableRepos to BugCreationDialog when $label', async ({ buttonLabel, target, testsRepoUrl, additionalRepos, expectedUrls }) => {
+    {
+      label: 'empty tests_repo_url with GitHub additional_repos passes compatible GitHub repos with defaultRepoMatched=false',
+      buttonLabel: 'GitHub Issue',
+      target: 'github',
+      testsRepoUrl: '',
+      additionalRepos: [{ name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' }],
+      expectedUrls: ['https://github.com/org/app-repo'],
+      defaultRepoMatched: false,
+    },
+    {
+      label: 'empty tests_repo_url with GitLab-only additional_repos passes empty repos with defaultRepoMatched=false',
+      buttonLabel: 'GitHub Issue',
+      target: 'github',
+      testsRepoUrl: '',
+      additionalRepos: [{ name: 'gl-app', url: 'https://gitlab.example.com/group/product-repo', ref: 'main' }],
+      expectedUrls: [],
+      defaultRepoMatched: false,
+    },
+    {
+      label: 'different-host GitLab tests_repo_url with compatible GitLab additional_repos passes compatible repos with defaultRepoMatched=false',
+      buttonLabel: 'GitLab Issue',
+      target: 'gitlab',
+      testsRepoUrl: 'https://gitlab-other.example.com/group/tests-repo',
+      additionalRepos: [
+        { name: 'gl-app', url: 'https://gitlab.example.com/group/app-repo', ref: 'main' },
+        { name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' },
+      ],
+      expectedUrls: ['https://gitlab.example.com/group/app-repo'],
+      defaultRepoMatched: false,
+    },
+  ])('passes filtered availableRepos and defaultRepoMatched to BugCreationDialog when $label', async ({
+    buttonLabel,
+    target,
+    testsRepoUrl,
+    additionalRepos,
+    expectedUrls,
+    defaultRepoMatched,
+  }) => {
     const user = userEvent.setup()
     renderCardWithState({
       githubIssuesEnabled: true,
@@ -546,59 +591,7 @@ describe('FailureCard issue buttons and GitLab routing', () => {
         open: true,
         target,
         availableRepos: expectedUrls.map((url) => expect.objectContaining({ url })),
-      }),
-    )
-  })
-
-  it.each([
-    {
-      label: 'GitLab-only additional_repos',
-      additionalRepos: [{ name: 'gl-app', url: 'https://gitlab.example.com/group/product-repo', ref: 'main' }],
-    },
-    {
-      label: 'GitHub-only additional_repos',
-      additionalRepos: [{ name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' }],
-    },
-  ])('passes undefined availableRepos for GitHub Issue when tests_repo_url is empty with $label', async ({ additionalRepos }) => {
-    const user = userEvent.setup()
-    renderCardWithState({
-      githubIssuesEnabled: true,
-      gitlabIssuesEnabled: true,
-      gitlabUrl: 'https://gitlab.example.com',
-      requestParams: {
-        tests_repo_url: '',
-        additional_repos: additionalRepos,
-      },
-    })
-
-    await user.click(screen.getByRole('button', { name: 'GitHub Issue' }))
-    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        open: true,
-        target: 'github',
-        availableRepos: undefined,
-      }),
-    )
-  })
-
-  it('passes undefined availableRepos for GitLab Issue when tests_repo_url is on a different host than gitlabUrl', async () => {
-    const user = userEvent.setup()
-    renderCardWithState({
-      githubIssuesEnabled: true,
-      gitlabIssuesEnabled: true,
-      gitlabUrl: 'https://gitlab.example.com',
-      requestParams: {
-        tests_repo_url: 'https://gitlab-other.example.com/group/tests-repo',
-        additional_repos: [{ name: 'gl-app', url: 'https://gitlab.example.com/group/app-repo', ref: 'main' }],
-      },
-    })
-
-    await user.click(screen.getByRole('button', { name: 'GitLab Issue' }))
-    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        open: true,
-        target: 'gitlab',
-        availableRepos: undefined,
+        defaultRepoMatched,
       }),
     )
   })

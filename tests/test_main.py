@@ -4818,6 +4818,136 @@ class TestCreateIssueEndpoints:
         assert await storage.get_issue_attachment(deleted_ids[0]) is None
 
     @pytest.mark.asyncio
+    async def test_create_gitlab_issue_504_retains_hosted_attachments(
+        self, test_client
+    ):
+        """Upstream 504 may have already filed the issue: returns 502 and retains hosted attachments."""
+        import re
+        from uuid import uuid4
+
+        from rootcoz import issue_attachments
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        caller_token = (
+            "$$GLTOKEN_gateway504$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user("gl-gateway-504", gitlab_token=caller_token)
+
+        req = httpx.Request(
+            "POST",
+            "https://gitlab.example.com/api/v4/projects/group%2Fproject/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            504, text="Gateway Timeout", request=req
+        )
+
+        deleted_ids: list[str] = []
+        orig_delete = issue_attachments.delete_stored
+
+        async def _spy_delete(rows):
+            deleted_ids.extend(row["id"] for row in rows)
+            return await orig_delete(rows)
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch("rootcoz.issue_attachments.delete_stored", side_effect=_spy_delete),
+            _with_gitlab_issue_config(PUBLIC_BASE_URL="https://rootcoz.example.com"),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "attachments": [
+                        {
+                            "filename": "evidence.log",
+                            "data_b64": base64.b64encode(b"trace").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 502, response.text
+        assert "not filed" not in response.json()["detail"]
+        assert deleted_ids == []
+        posted_desc = fake_client.post.call_args.kwargs["json"]["description"]
+        match = re.search(
+            r"https://rootcoz\.example\.com/api/issue-attachments/([0-9a-f-]+)",
+            posted_desc,
+        )
+        assert match is not None
+        att_id = match.group(1)
+        assert await storage.get_issue_attachment(att_id) is not None
+        dl = test_client.get(f"/api/issue-attachments/{att_id}", headers=headers)
+        assert dl.status_code == 200
+        assert dl.content == b"trace"
+
+    @pytest.mark.asyncio
+    async def test_create_gitlab_issue_non_ascii_caller_token_refused_pre_send(
+        self, test_client
+    ):
+        """Non-ASCII caller token fails pre-send validation (400) even when deployment GITLAB_TOKEN is set."""
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        headers = await _tracker_user(
+            "gl-non-ascii",
+            gitlab_token="glpat-héllo-token",  # pragma: allowlist secret
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch(
+                "rootcoz.storage.reserve_issue_attachments",
+                wraps=storage.reserve_issue_attachments,
+            ) as reserve_spy,
+            _with_gitlab_issue_config(
+                GITLAB_TOKEN="$$GLTOKEN_deploy_ascii$$",  # pragma: allowlist secret  # gitleaks:allow
+                PUBLIC_BASE_URL="https://rootcoz.example.com",
+            ),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "attachments": [
+                        {
+                            "filename": "evidence.log",
+                            "data_b64": base64.b64encode(b"trace").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 400, response.text
+        assert "Invalid GitLab token format" in response.json()["detail"]
+        fake_client.post.assert_not_called()
+        reserve_spy.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_create_gitlab_issue_invalid_url_returns_400_without_echoing_and_rolls_back_attachments(
         self, test_client
     ):
@@ -15551,6 +15681,122 @@ class TestIntegrationConnectionEndpoints:
         assert "not filed" not in refusal.detail
         assert "dropped the connection" in refusal.detail
         assert "may have been filed" in refusal.detail
+
+    @pytest.mark.parametrize("status_code", [500, 504])
+    def test_gitlab_issue_refusal_5xx_marks_issue_may_exist(
+        self, status_code: int
+    ) -> None:
+        from rootcoz.main import _create_may_have_filed, _gitlab_issue_refusal
+
+        req = httpx.Request(
+            "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
+        )
+        exc = httpx.HTTPStatusError(
+            f"HTTP {status_code}",
+            request=req,
+            response=httpx.Response(status_code, request=req),
+        )
+        refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        refusal.__cause__ = exc
+        assert refusal.status_code == 502
+        assert getattr(refusal, "issue_may_exist", False) is True
+        assert _create_may_have_filed(refusal) is True
+        assert "not filed" not in refusal.detail
+
+    @pytest.mark.parametrize(
+        ("caller_token", "deploy_token", "expected_exc"),
+        [
+            pytest.param(
+                "glpat-héllo",  # pragma: allowlist secret
+                "glpat-deploy-ascii",  # pragma: allowlist secret
+                ValueError,
+                id="non-ascii-caller-raises-value-error-before-compare",
+            ),
+            pytest.param(
+                "glpat-valid-ascii",  # pragma: allowlist secret
+                "glpat-déploy-non-ascii",  # pragma: allowlist secret
+                None,
+                id="non-ascii-deployment-with-valid-caller-no-type-error",
+            ),
+            pytest.param(
+                "glpat-deploy-exact",  # pragma: allowlist secret
+                "glpat-deploy-exact",  # pragma: allowlist secret
+                "deployment_refused",
+                id="exact-deployment-token-still-refused",
+            ),
+        ],
+    )
+    def test_prepare_gitlab_issue_target_token_validation_and_utf8_compare(
+        self,
+        caller_token: str,
+        deploy_token: str,
+        expected_exc: type[Exception] | str | None,
+    ) -> None:
+        from rootcoz.gitlab import (
+            GitLabDeploymentCredentialRefused,
+            prepare_gitlab_issue_target,
+        )
+
+        with patch(
+            "rootcoz.gitlab.get_settings",
+            return_value=Settings(gitlab_token=SecretStr(deploy_token)),
+        ):
+            if expected_exc == "deployment_refused":
+                with pytest.raises(GitLabDeploymentCredentialRefused):
+                    prepare_gitlab_issue_target(
+                        "https://gitlab.example.com/group/proj",
+                        "https://gitlab.example.com",
+                        caller_token,
+                    )
+            elif expected_exc is ValueError:
+                with pytest.raises(
+                    ValueError, match="Invalid GitLab token format"
+                ) as exc_info:
+                    prepare_gitlab_issue_target(
+                        "https://gitlab.example.com/group/proj",
+                        "https://gitlab.example.com",
+                        caller_token,
+                    )
+                assert not isinstance(exc_info.value, GitLabDeploymentCredentialRefused)
+            else:
+                base_url, project_path, clean = prepare_gitlab_issue_target(
+                    "https://gitlab.example.com/group/proj",
+                    "https://gitlab.example.com",
+                    caller_token,
+                )
+                assert (base_url, project_path, clean) == (
+                    "https://gitlab.example.com",
+                    "group/proj",
+                    caller_token,
+                )
+
+    @pytest.mark.parametrize(
+        ("url", "gitlab_url", "expected"),
+        [
+            ("https://gitlab.atlassian.net/browse/PROJ-1", "", "jira"),
+            ("https://gitlab.atlassian.com/browse/PROJ-1", "", "jira"),
+            ("https://jira.gitlab.example.com/browse/PROJ-1", "", "jira"),
+            ("https://gitlab.example.com/group/proj/-/issues/42", "", "gitlab"),
+            ("https://gitlab.example.com/group/proj", "", "gitlab"),
+            ("https://gitlab.atlassian.net/group/proj/-/issues/42", "", "gitlab"),
+            (
+                "https://code.internal.example/group/proj",
+                "https://code.internal.example",
+                "gitlab",
+            ),
+            ("https://github.com/org/gitlab/-/issues/1", "", "github"),
+            ("https://enterprise.github.com/org/repo/issues/1", "", "github"),
+            ("https://example.com/github.com/not-github", "", ""),
+            ("github.com/org/repo/issues/1", "", "github"),
+            ("https://example.com/issues/1", "", ""),
+        ],
+    )
+    def test_detect_tracker_type_precedence(
+        self, url: str, gitlab_url: str, expected: str
+    ) -> None:
+        from rootcoz.main import _detect_tracker_type
+
+        assert _detect_tracker_type(url, gitlab_url) == expected
 
     def test_greenwave_basic_mode_authenticated_request(self, test_client) -> None:
         """A non-bearer mode: the basic strategy authenticates the probe."""

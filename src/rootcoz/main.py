@@ -12175,18 +12175,20 @@ def _resolve_gitlab_repo_url(
     settings: Settings,
     result_data: dict[str, Any] | None = None,
     override_url: str = "",
+    *,
+    gitlab_url: str = "",
 ) -> str:
     """Resolve target GitLab repo URL: explicit override -> job repo -> server default."""
     explicit = (override_url or "").strip()
     if explicit:
         return explicit
-    gitlab_url = str(getattr(settings, "gitlab_url", "") or "")
-    if not gitlab_url:
+    effective_gitlab_url = gitlab_url or str(getattr(settings, "gitlab_url", "") or "")
+    if not effective_gitlab_url:
         return ""
     return _resolve_git_repo_url(
         settings,
         result_data=result_data,
-        validator=lambda url: parse_gitlab_repo_url(url, gitlab_url),
+        validator=lambda url: parse_gitlab_repo_url(url, effective_gitlab_url),
     )
 
 
@@ -13980,13 +13982,19 @@ def _release_issue_draft(confirmation_id: str, draft: dict[str, Any]) -> None:
 def _create_may_have_filed(exc: BaseException) -> bool:
     """True when a failed create cannot prove the tracker filed nothing.
 
-    Only a failure that provably happened BEFORE the request reached the
-    tracker hands the draft back: a connect error never sent it, and a refusal
-    (an ``HTTPStatusError``, or a gate raised before the create call) is its own
-    "nothing filed". Everything after the POST — a timeout, a connection dropped
-    while reading the answer, an answer that could not be parsed — may have
-    filed the issue, and spending the draft is what stops the same confirmation
-    from filing it a second time.
+    Exceptions marked with ``issue_may_exist = True`` (such as a GitLab 5xx
+    response, a tracker answer carrying no issue URL, or a post-create
+    bookkeeping failure) short-circuit to ``True`` even when their
+    ``__cause__`` is an ``HTTPStatusError``.
+
+    Otherwise, only a failure that provably happened BEFORE the request reached
+    the tracker — or was unambiguously refused — returns ``False`` and hands
+    the draft back: a connect error never sent it, an ``HTTPStatusError``
+    without ``issue_may_exist`` refused it, and pre-call gates or configuration
+    errors raise before the POST. Everything else after the POST (a timeout, a
+    dropped connection while reading the answer, an unparseable response) may
+    have filed the issue, so returning ``True`` spends the draft and prevents a
+    duplicate filing.
     """
     if getattr(exc, "issue_may_exist", False):
         return True
@@ -14020,6 +14028,7 @@ def _issue_destination(
     target: Literal["github", "gitlab", "jira"],
     repo: str = "",
     job_id: str = "",
+    gitlab_url: str = "",
     jira_project_key: str = "",
     jira_security_level: str = "",
     jira_issue_type: str = "",
@@ -14029,12 +14038,14 @@ def _issue_destination(
     Bound into the draft at propose time and compared at create time, so a
     confirmation id approves "this text in this destination" and can never be
     reused to file the same text somewhere else (another run's repo, another
-    Jira project or visibility). ``repo`` must already be a slug, and every
-    value here is already resolved: an omitted field is shown and bound as the
-    default it falls back to, never as "".
+    GitLab instance, another Jira project or visibility). ``repo`` must already
+    be a slug, and every value here is already resolved: an omitted field is
+    shown and bound as the default it falls back to, never as "".
     """
-    if target in ("github", "gitlab"):
+    if target == "github":
         return {"repo": repo, "job_id": job_id}
+    if target == "gitlab":
+        return {"repo": repo, "job_id": job_id, "gitlab_url": gitlab_url}
     return {
         "jira_project_key": jira_project_key,
         "jira_security_level": jira_security_level,
@@ -14333,8 +14344,15 @@ async def _store_issue_draft(
     }
     _chat_issue_drafts[draft_id] = draft
     kind = TRACKER_LABELS[target]
-    if target in ("github", "gitlab"):
+    if target == "github":
         where = f"Destination: {kind} repository {destination['repo']}"
+    elif target == "gitlab":
+        gitlab_instance = destination.get("gitlab_url", "")
+        where = (
+            f"Destination: {kind} repository {destination['repo']} ({gitlab_instance})"
+            if gitlab_instance
+            else f"Destination: {kind} repository {destination['repo']}"
+        )
     else:
         where = (
             f"Destination: Jira project {destination['jira_project_key']}, "
@@ -14671,6 +14689,7 @@ async def _create_issue_from_text(
     jira_issue_type: str = "Bug",
     github_repo_url: str = "",
     gitlab_repo_url: str = "",
+    gitlab_url: str = "",
     repo_resolver: Callable[[], str] | None = None,
     via: str = "rootcoz",
     subject: str = "bug report",
@@ -14756,6 +14775,7 @@ async def _create_issue_from_text(
         attribution if attribution is not None else AiProvenance(ai_used=True)
     )
 
+    effective_gitlab_url = gitlab_url or settings.gitlab_url
     tests_repo_url = ""
     if github:
         tests_repo_url = github_repo_url or (
@@ -14776,7 +14796,7 @@ async def _create_issue_from_text(
         tests_repo_url = gitlab_repo_url or (
             repo_resolver()
             if repo_resolver is not None
-            else _resolve_gitlab_repo_url(settings)
+            else _resolve_gitlab_repo_url(settings, gitlab_url=effective_gitlab_url)
         )
         if not tests_repo_url:
             raise HTTPException(
@@ -14804,7 +14824,7 @@ async def _create_issue_from_text(
     named_repo = (
         (_github_repo_slug(tests_repo_url) if from_non_default_gh else "")
         if github
-        else (_gitlab_repo_slug(tests_repo_url, settings.gitlab_url) if gitlab else "")
+        else (_gitlab_repo_slug(tests_repo_url, effective_gitlab_url) if gitlab else "")
     )
     effective_repo_setting = (
         ("github_repo_url" if github_repo_url else "GitHub repository URL")
@@ -14846,7 +14866,7 @@ async def _create_issue_from_text(
                     title=title,
                     body=issue_body,
                     repo_url=tests_repo_url,
-                    gitlab_url=settings.gitlab_url,
+                    gitlab_url=effective_gitlab_url,
                     gitlab_token=gitlab_token.strip(),
                     labels=labels,
                     verify_ssl=settings.gitlab_ssl_verify,
@@ -14891,7 +14911,7 @@ async def _create_issue_from_text(
                 "repo": (
                     _github_repo_slug(tests_repo_url)
                     if github
-                    else _gitlab_repo_slug(tests_repo_url, settings.gitlab_url)
+                    else _gitlab_repo_slug(tests_repo_url, effective_gitlab_url)
                 ),
                 "title": title,
             }
@@ -14932,7 +14952,7 @@ async def _create_issue_from_text(
             parse_github_repo_url(tests_repo_url)
         elif gitlab:
             prepare_gitlab_issue_target(
-                tests_repo_url, settings.gitlab_url, gitlab_token
+                tests_repo_url, effective_gitlab_url, gitlab_token
             )
         else:
             jira_conn = resolve_jira_connection(effective_jira_settings)
@@ -15559,15 +15579,22 @@ async def _chat_issue_resolved_destination(
         # repository in play and can name it.
         if body.target == "github":
             slug = _github_repo_slug(repo_url or _resolve_github_repo_url(settings))
+            gitlab_url = ""
         else:
+            gitlab_url = normalize_gitlab_url(settings.gitlab_url)
             slug = _gitlab_repo_slug(
-                repo_url or _resolve_gitlab_repo_url(settings),
-                settings.gitlab_url,
+                repo_url or _resolve_gitlab_repo_url(settings, gitlab_url=gitlab_url),
+                gitlab_url,
             )
         if not slug:
             raise _tracker_refusal(body.target, "no_repository")
         return (
-            _issue_destination(target=body.target, repo=slug, job_id=body.job_id),
+            _issue_destination(
+                target=body.target,
+                repo=slug,
+                job_id=body.job_id,
+                gitlab_url=gitlab_url,
+            ),
             repo_url,
         )
     effective = _build_effective_jira_settings(
@@ -15780,6 +15807,9 @@ async def create_chat_issue(
                 jira_issue_type=destination.get("jira_issue_type", "Bug"),
                 github_repo_url=resolved_repo_url if tracker == "github" else "",
                 gitlab_repo_url=resolved_repo_url if tracker == "gitlab" else "",
+                gitlab_url=(
+                    destination.get("gitlab_url", "") if tracker == "gitlab" else ""
+                ),
                 via="rootcoz chat",
                 subject="issue",
                 attachments=body.attachments,
@@ -16130,19 +16160,32 @@ def _detect_tracker_type(url: str, gitlab_url: str = "") -> str:
     Returns ``'github'``, ``'gitlab'``, ``'jira'``, or ``''`` when unrecognized.
     String-only — no HTTP requests (SSRF-safe).
     """
-    url_lower = url.lower()
-    if "github.com" in url_lower:
-        return "github"
-    parsed = _parse_valid_url(url, allowed_schemes=("http", "https"))
+    trimmed = url.strip()
+    url_lower = trimmed.lower()
+    parsed = _parse_valid_url(trimmed, allowed_schemes=("http", "https"))
     host_lower = (parsed.hostname or "").lower() if parsed is not None else ""
-    if "gitlab" in host_lower or "/-/issues/" in url_lower:
+    if (
+        host_lower == "github.com"
+        or host_lower.endswith(".github.com")
+        or (parsed is None and "github.com" in url_lower)
+    ):
+        return "github"
+    if "/-/issues/" in url_lower:
         return "gitlab"
     if gitlab_url:
         try:
-            parse_gitlab_repo_url(url.split("/-/", 1)[0], gitlab_url)
+            parse_gitlab_repo_url(trimmed.split("/-/", 1)[0], gitlab_url)
             return "gitlab"
         except ValueError:
             pass
+    if (
+        host_lower in ("atlassian.net", "atlassian.com")
+        or host_lower.endswith((".atlassian.net", ".atlassian.com"))
+        or "jira" in host_lower
+    ):
+        return "jira"
+    if "gitlab" in host_lower:
+        return "gitlab"
     if "jira" in url_lower or "atlassian" in url_lower:
         return "jira"
     if "gitlab" in url_lower:
@@ -28172,11 +28215,17 @@ def _gitlab_issue_refusal(
                 ),
             )
         if response.status_code >= 500:
-            return HTTPException(
+            err = HTTPException(
                 status_code=502,
-                detail=f"GitLab is unavailable right now, so your {subject} was "
-                "not filed. Try again in a few minutes.",
+                detail=(
+                    f"GitLab returned a server error (HTTP {response.status_code}): "
+                    f"the request may have been accepted and your {subject} may "
+                    "already be filed. Check the project before retrying — filing "
+                    "it again could create a duplicate."
+                ),
             )
+            err.issue_may_exist = True
+            return err
         return HTTPException(
             status_code=502, detail=f"GitLab API error: {response.status_code}"
         )

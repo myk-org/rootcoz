@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, call, patch
 
+import httpx
 import pytest
 from pi_sidecar_client import AIResult
 
@@ -3556,6 +3557,8 @@ class TestGitLabChatIssues:
             draft = prop.json()
             assert draft["target"] == "gitlab"
             assert "create_gitlab_issue" in draft["preview"]
+            assert self._GITLAB_URL in draft["preview"]
+            assert draft["destination"]["gitlab_url"] == self._GITLAB_URL
             assert draft["repo"] == expected_url.removeprefix(f"{self._GITLAB_URL}/")
 
             created = test_client.post(
@@ -3573,7 +3576,116 @@ class TestGitLabChatIssues:
         assert created.json()["repo"] == draft["repo"]
         mock_create.assert_awaited_once()
         assert mock_create.call_args.kwargs["repo_url"] == expected_url
+        assert mock_create.call_args.kwargs["gitlab_url"] == self._GITLAB_URL
         assert mock_create.call_args.kwargs["gitlab_token"] == "glpat-caller-123"
+
+    @pytest.mark.parametrize(
+        "new_gitlab_url",
+        [
+            pytest.param("https://gitlab-b.example.com:8443/sub", id="different-host"),
+            pytest.param("https://gitlab-a.example.com:9443/sub", id="different-port"),
+            pytest.param(
+                "https://gitlab-a.example.com:8443/other", id="different-base-path"
+            ),
+        ],
+    )
+    async def test_gitlab_url_change_between_propose_and_create_invalidates_draft(
+        self, test_client, new_gitlab_url: str
+    ):
+        headers = await self._user(
+            f"gl-url-shift-{abs(hash(new_gitlab_url)) % 10000}", role="admin"
+        )
+        initial_url = "https://gitlab-a.example.com:8443/sub"
+        body = {
+            "target": "gitlab",
+            "title": "GitLab failure",
+            "body": "Details",
+            "repo": "team/tests",
+        }
+        with self._gitlab_env(GITLAB_URL=f"{initial_url}/"):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            assert draft["destination"]["gitlab_url"] == initial_url
+            assert initial_url in draft["preview"]
+
+        with (
+            self._gitlab_env(GITLAB_URL=new_gitlab_url),
+            patch(
+                "rootcoz.main.create_gitlab_issue", new_callable=AsyncMock
+            ) as mock_create,
+        ):
+            resp = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+
+        assert resp.status_code == 400, resp.text
+        mock_create.assert_not_awaited()
+
+    async def test_gitlab_chat_issue_504_spends_confirmation(self, test_client):
+        headers = await self._user("gl-chat-504", role="admin")
+        body = {
+            "target": "gitlab",
+            "title": "Gateway timeout failure",
+            "body": "Details",
+            "repo": "team/tests",
+        }
+        req = httpx.Request(
+            "POST",
+            f"{self._GITLAB_URL}/api/v4/projects/team%2Ftests/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            504, text="Gateway Timeout", request=req
+        )
+
+        with (
+            self._gitlab_env(),
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+
+            confirm_payload = {
+                **body,
+                "confirmation_id": draft["confirmation_id"],
+                "confirmation_code": draft["confirmation_code"],
+            }
+            first = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+            assert first.status_code == 502, first.text
+            assert "not filed" not in first.json()["detail"]
+
+            # The 504 may have already filed the issue, so the confirmation is spent.
+            fake_client.post.return_value = httpx.Response(
+                201,
+                json={
+                    "iid": 99,
+                    "title": body["title"],
+                    "web_url": f"{self._GITLAB_URL}/team/tests/-/issues/99",
+                },
+                request=req,
+            )
+            retry = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+
+        assert retry.status_code == 400, retry.text
+        assert fake_client.post.await_count == 1
 
     @pytest.mark.parametrize(
         "bad_repo",

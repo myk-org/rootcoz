@@ -83,6 +83,7 @@ type JiraSecurityLevel = { id: string; name: string; description: string }
 
 const EMPTY_PROJECTS: JiraProject[] = []
 const EMPTY_SECURITY_LEVELS: JiraSecurityLevel[] = []
+const DEFAULT_REPO_SENTINEL = '__default__'
 
 
 
@@ -96,6 +97,7 @@ interface BugCreationDialogProps {
   childBuildNumber?: number
   includeLinks?: boolean
   availableRepos?: RepoEntry[]
+  defaultRepoMatched?: boolean
   defaultProjectKey?: string
   capabilities?: Capabilities | null
   /** Called after a bug issue is successfully created (with the issue URL). */
@@ -112,6 +114,7 @@ export function BugCreationDialog({
   childBuildNumber,
   includeLinks = false,
   availableRepos,
+  defaultRepoMatched = true,
   defaultProjectKey,
   capabilities,
   onIssueCreated,
@@ -150,7 +153,9 @@ export function BugCreationDialog({
   const guardSubmit = useSubmitGuard()
   const repoOptions = useMemo(() => buildRepoOptions(availableRepos), [availableRepos])
   const [selectedRepoKey, setSelectedRepoKey] = useState('')
-  const selectedRepoOption = repoOptions.find((r) => r.value === selectedRepoKey) ?? repoOptions[0]
+  const selectedRepoOption = defaultRepoMatched
+    ? (repoOptions.find((r) => r.value === selectedRepoKey) ?? repoOptions[0])
+    : repoOptions.find((r) => r.value === selectedRepoKey)
   const [jiraProjectKey, setJiraProjectKey] = useState(defaultProjectKey || '')
   const [confirmedProjectKey, setConfirmedProjectKey] = useState(defaultProjectKey || '')
   // Project search results belong to the query they were fetched for.
@@ -207,6 +212,13 @@ export function BugCreationDialog({
       resetAiPair()
     }
   }, [open, abortPreview, resetAiPair])
+
+  useEffect(() => {
+    if (!open) return
+    return () => {
+      setSelectedRepoKey('')
+    }
+  }, [open, target])
 
   function getTrackerChoices() {
     return {
@@ -494,14 +506,20 @@ export function BugCreationDialog({
                 {attachments.length > 0 && ' Selected files remain listed below for inspection.'}
               </p>
             )}
-            {isGitTarget && repoOptions.length > 1 && (
+            {isGitTarget && (defaultRepoMatched ? repoOptions.length > 1 : repoOptions.length > 0) && (
               <div className="space-y-2">
                 <label htmlFor="bug-repo" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Repository</label>
-                <Select value={selectedRepoOption?.value ?? ''} onValueChange={setSelectedRepoKey}>
+                <Select
+                  value={selectedRepoOption?.value ?? (defaultRepoMatched ? '' : DEFAULT_REPO_SENTINEL)}
+                  onValueChange={(value) => setSelectedRepoKey(value === DEFAULT_REPO_SENTINEL ? '' : value)}
+                >
                   <SelectTrigger id="bug-repo">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
+                    {!defaultRepoMatched && (
+                      <SelectItem value={DEFAULT_REPO_SENTINEL}>Default (server / job)</SelectItem>
+                    )}
                     {repoOptions.map((r) => (
                       <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
                     ))}

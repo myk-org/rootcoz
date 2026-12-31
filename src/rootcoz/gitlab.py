@@ -65,7 +65,9 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
         return
     server_secret = get_settings().gitlab_token
     server_token = server_secret.get_secret_value().strip() if server_secret else ""
-    if server_token and hmac.compare_digest(clean_token, server_token):
+    if server_token and hmac.compare_digest(
+        clean_token.encode("utf-8"), server_token.encode("utf-8")
+    ):
         logger.warning(
             "Refusing to create a GitLab issue with the deployment's own GitLab token"
         )
@@ -266,9 +268,9 @@ def prepare_gitlab_issue_target(
         ValueError: Invalid token format, GitLab URL, or repository URL.
     """
     clean_token = (gitlab_token or "").strip()
-    require_caller_gitlab_token(clean_token)
     if not is_sendable_bearer_value(clean_token):
         raise ValueError("Invalid GitLab token format")
+    require_caller_gitlab_token(clean_token)
     base_url, project_path = parse_gitlab_repo_url(repo_url, gitlab_url)
     return base_url, project_path, clean_token
 

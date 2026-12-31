@@ -1039,6 +1039,7 @@ describe('BugCreationDialog repository picker', () => {
     user: ReturnType<typeof userEvent.setup>,
     target: 'github' | 'gitlab',
     availableRepos: Array<{ name: string; url: string; ref?: string }>,
+    defaultRepoMatched?: boolean,
   ) {
     render(
       <MemoryRouter>
@@ -1050,6 +1051,7 @@ describe('BugCreationDialog repository picker', () => {
             testName="test-a"
             target={target}
             availableRepos={availableRepos}
+            defaultRepoMatched={defaultRepoMatched}
           />
         </ReportProvider>
       </MemoryRouter>,
@@ -1116,6 +1118,128 @@ describe('BugCreationDialog repository picker', () => {
       createPathFor('gitlab'),
       expect.objectContaining({ gitlab_repo_url: secondUrl }),
     )
+  })
+
+  it.each([
+    {
+      target: 'github' as const,
+      repoName: 'gh-app',
+      repoUrl: 'https://github.com/org/app-repo',
+      payloadKey: 'github_repo_url',
+    },
+    {
+      target: 'gitlab' as const,
+      repoName: 'gl-app',
+      repoUrl: 'https://gitlab.example.com/group/app-repo',
+      payloadKey: 'gitlab_repo_url',
+    },
+  ])(
+    'when defaultRepoMatched is false for $target with 1 compatible repo, omits $payloadKey by default and sends it only when explicitly selected',
+    async ({ target, repoName, repoUrl, payloadKey }) => {
+      const user = userEvent.setup()
+
+      // First pass: default unset omits repo URL on both preview and create.
+      const { unmount } = render(
+        <MemoryRouter>
+          <ReportProvider>
+            <BugCreationDialog
+              open
+              onOpenChange={() => {}}
+              jobId="job-1"
+              testName="test-a"
+              target={target}
+              availableRepos={[{ name: repoName, url: repoUrl, ref: 'main' }]}
+              defaultRepoMatched={false}
+            />
+          </ReportProvider>
+        </MemoryRouter>,
+      )
+      await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled())
+      await user.click(screen.getByRole('button', { name: /continue/i }))
+      await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+
+      const previewBody = post.mock.calls.find(([path]) => path === previewPathFor(target))?.[1] as Record<string, unknown>
+      expect(previewBody).toBeDefined()
+      expect(previewBody).not.toHaveProperty(payloadKey)
+
+      const picker = screen.getByRole('combobox', { name: 'Repository' })
+      expect(picker).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
+      await waitFor(() => expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument())
+
+      const defaultCreateBody = post.mock.calls.find(([path]) => path === createPathFor(target))?.[1] as Record<string, unknown>
+      expect(defaultCreateBody).toBeDefined()
+      expect(defaultCreateBody).not.toHaveProperty(payloadKey)
+
+      unmount()
+      post.mockClear()
+
+      // Second pass: explicitly choosing the compatible repo submits its URL on create.
+      await openGitPreviewWithRepos(
+        user,
+        target,
+        [{ name: repoName, url: repoUrl, ref: 'main' }],
+        false,
+      )
+      const secondPicker = screen.getByRole('combobox', { name: 'Repository' })
+      await user.click(secondPicker)
+      await user.click(await screen.findByRole('option', { name: repoName }))
+
+      await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
+      await waitFor(() => expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument())
+      expect(post).toHaveBeenCalledWith(
+        createPathFor(target),
+        expect.objectContaining({ [payloadKey]: repoUrl }),
+      )
+    },
+  )
+
+  it('resets selected repository when dialog closes or target changes', async () => {
+    const user = userEvent.setup()
+    const ghRepo = { name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' }
+    const glRepo = { name: 'gl-app', url: 'https://gitlab.example.com/group/app-repo', ref: 'main' }
+
+    const renderDialog = (open: boolean, target: 'github' | 'gitlab') => (
+      <MemoryRouter>
+        <ReportProvider>
+          <BugCreationDialog
+            open={open}
+            onOpenChange={() => {}}
+            jobId="job-1"
+            testName="test-a"
+            target={target}
+            availableRepos={target === 'github' ? [ghRepo] : [glRepo]}
+            defaultRepoMatched={false}
+          />
+        </ReportProvider>
+      </MemoryRouter>
+    )
+
+    const { rerender } = render(renderDialog(true, 'github'))
+    await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: /continue/i }))
+    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+
+    // Explicitly select gh-app, then close and reopen via props — selection must reset to default.
+    await user.click(screen.getByRole('combobox', { name: 'Repository' }))
+    await user.click(await screen.findByRole('option', { name: 'gh-app' }))
+    expect(screen.getByRole('combobox', { name: 'Repository' })).toHaveTextContent('gh-app')
+
+    rerender(renderDialog(false, 'github'))
+    rerender(renderDialog(true, 'github'))
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Repository' })).not.toHaveTextContent('gh-app'))
+
+    // Select gh-app again, switch target to gitlab and back — selection must not leak or revive.
+    await user.click(screen.getByRole('combobox', { name: 'Repository' }))
+    await user.click(await screen.findByRole('option', { name: 'gh-app' }))
+    expect(screen.getByRole('combobox', { name: 'Repository' })).toHaveTextContent('gh-app')
+
+    rerender(renderDialog(true, 'gitlab'))
+    expect(screen.getByRole('combobox', { name: 'Repository' })).not.toHaveTextContent('gl-app')
+    expect(screen.getByRole('combobox', { name: 'Repository' })).not.toHaveTextContent('gh-app')
+
+    rerender(renderDialog(true, 'github'))
+    expect(screen.getByRole('combobox', { name: 'Repository' })).not.toHaveTextContent('gh-app')
   })
 })
 

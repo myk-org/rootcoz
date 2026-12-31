@@ -269,11 +269,17 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
         ? 'GitLab issues are disabled on this server'
         : undefined
   const dialogRepos =
-    bugTarget === 'gitlab' && isGitLabRepoUrl(testsRepoUrl, gitlabUrl)
+    bugTarget === 'gitlab'
       ? gitlabRepos
-      : bugTarget === 'github' && isGitHubRepoUrl(testsRepoUrl)
+      : bugTarget === 'github'
         ? githubRepos
         : undefined
+  const defaultRepoMatched =
+    bugTarget === 'gitlab'
+      ? isGitLabRepoUrl(testsRepoUrl, gitlabUrl)
+      : bugTarget === 'github'
+        ? isGitHubRepoUrl(testsRepoUrl)
+        : true
 
   const scopedReviewKey = (testName: string) =>
     reviewKey(testName, scopedChildJobName, scopedChildBuildNumber)
@@ -852,6 +858,7 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
           childBuildNumber={scopedChildBuildNumber}
           defaultProjectKey={serverJiraProjectKey}
           availableRepos={dialogRepos}
+          defaultRepoMatched={defaultRepoMatched}
           onIssueCreated={(url) => {
             // Refetch tracked-in to get real data from server
             getTrackedIn(jobId)

@@ -282,6 +282,14 @@ describe('detectTrackerType', () => {
     ['Jira browse URL when gitlabUrl is configured to another host', 'https://jira.example.com/browse/PROJ-123', 'https://git.example.com', 'jira'],
     ['Jira browse URL', 'https://jira.example.com/browse/PROJ-123', undefined, 'jira'],
     ['Atlassian Cloud URL', 'https://org.atlassian.net/browse/PROJ-123', undefined, 'jira'],
+    ['Atlassian Cloud host with gitlab subdomain', 'https://gitlab.atlassian.net/browse/PROJ-1', undefined, 'jira'],
+    ['Atlassian.com host with gitlab subdomain', 'https://gitlab.atlassian.com/browse/PROJ-1', undefined, 'jira'],
+    ['Jira host containing gitlab', 'https://jira-gitlab.example.com/browse/PROJ-1', undefined, 'jira'],
+    ['GitLab host with explicit /-/issues/ path', 'https://gitlab.example.com/group/proj/-/issues/42', undefined, 'gitlab'],
+    ['GitLab host without /-/issues/ path', 'https://gitlab.example.com/group/proj', undefined, 'gitlab'],
+    ['GitLab URL containing github.com in path', 'https://gitlab.example.com/github.com-mirror/proj/-/issues/5', undefined, 'gitlab'],
+    ['Enterprise GitHub subdomain', 'https://sub.github.com/org/repo/issues/1', undefined, 'github'],
+    ['Non-URL fallback with github.com', 'github.com/org/repo/issues/1', undefined, 'github'],
     ['unknown tracker URL', 'https://tracker.example.com/tickets/1', undefined, ''],
   ])('%s -> %j', (_label, url, gitlabUrl, expected) => {
     expect(detectTrackerType(url, gitlabUrl)).toBe(expected)
