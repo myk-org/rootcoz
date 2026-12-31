@@ -15,9 +15,11 @@ from rootcoz.url_utils import (
     is_safe_navigation_url,
     mask_stored_url,
     mask_url_value,
+    normalize_default_port,
     sanitize_clone_url,
     sanitize_http_href,
     strip_nonprintable,
+    strip_trailing_dot_git,
     validate_http_url,
     validate_public_https_url,
 )
@@ -410,3 +412,41 @@ class TestValidatePublicHttpsUrl:
         assert "Push endpoint" in message
         assert "s3cr3t" not in message
         assert "127.0.0.1" not in message
+
+
+class TestNormalizeDefaultPort:
+    @pytest.mark.parametrize(
+        ("scheme", "port", "expected"),
+        [
+            ("http", 80, None),
+            ("https", 443, None),
+            ("HTTPS", 443, None),
+            ("https", None, None),
+            ("http", None, None),
+            ("http", 443, 443),
+            ("https", 80, 80),
+            ("git", 443, 443),
+            ("https", 8443, 8443),
+        ],
+    )
+    def test_normalize_default_port(
+        self, scheme: str, port: int | None, expected: int | None
+    ) -> None:
+        assert normalize_default_port(scheme, port) == expected
+
+
+class TestStripTrailingDotGit:
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("team/repo.git", "team/repo"),
+            ("team/repo.GIT", "team/repo"),
+            ("team/repo.Git", "team/repo"),
+            ("team/repo.git.git", "team/repo.git"),
+            ("team/repo", "team/repo"),
+            (".git", ""),
+            ("", ""),
+        ],
+    )
+    def test_strip_trailing_dot_git(self, path: str, expected: str) -> None:
+        assert strip_trailing_dot_git(path) == expected

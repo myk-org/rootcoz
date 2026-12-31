@@ -31,13 +31,16 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
   const [keyCopied, setKeyCopied] = useState(false)
   // Empty until the server answers: the browser keeps no trailer-token copy.
   const [githubToken, setGithubTokenValue] = useState('')
+  const [gitlabToken, setGitlabTokenValue] = useState('')
   const [jiraEmail, setJiraEmailValue] = useState('')
   const [jiraToken, setJiraTokenValue] = useState('')
   const [jiraSaToken, setJiraSaTokenValue] = useState('')
   const [validatingGithub, setValidatingGithub] = useState(false)
+  const [validatingGitlab, setValidatingGitlab] = useState(false)
   const [validatingJira, setValidatingJira] = useState(false)
   const [validatingJiraSa, setValidatingJiraSa] = useState(false)
   const [githubValidation, setGithubValidation] = useState<TokenValidationResult | null>(null)
+  const [gitlabValidation, setGitlabValidation] = useState<TokenValidationResult | null>(null)
   const [jiraValidation, setJiraValidation] = useState<TokenValidationResult | null>(null)
   const [jiraSaValidation, setJiraSaValidation] = useState<TokenValidationResult | null>(null)
 
@@ -52,13 +55,21 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
   /** Token values as last returned by the server. A save only re-validates what
    *  differs from these, so an untouched stored credential is not re-checked and
    *  a stale browser-cached one is (#294). */
-  const [baseline, setBaseline] = useState({ gh: '', je: '', jt: '', jst: '' })
+  const [baseline, setBaseline] = useState({ gh: '', gl: '', je: '', jt: '', jst: '' })
+  const [gitlabUrl, setGitlabUrl] = useState('')
 
   const hydrateTokensFromServer = useCallback(async () => {
     try {
-      const tokens = await api.get<{ github_token: string; jira_email: string; jira_token: string; jira_sa_token: string }>('/api/user/tokens')
+      const tokens = await api.get<{
+        github_token: string
+        gitlab_token?: string
+        jira_email: string
+        jira_token: string
+        jira_sa_token: string
+      }>('/api/user/tokens')
       const server = {
         gh: (tokens.github_token || '').trim(),
+        gl: (tokens.gitlab_token || '').trim(),
         je: (tokens.jira_email || '').trim(),
         jt: (tokens.jira_token || '').trim(),
         jst: (tokens.jira_sa_token || '').trim(),
@@ -72,6 +83,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       // Only fill a field the user has not typed into yet (empty): a slow read
       // must not throw away an edit started before it landed.
       setGithubTokenValue((prev) => prev || server.gh)
+      setGitlabTokenValue((prev) => prev || server.gl)
       setJiraEmailValue((prev) => prev || server.je)
       setJiraTokenValue((prev) => prev || server.jt)
       setJiraSaTokenValue((prev) => prev || server.jst)
@@ -99,6 +111,25 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     hydrateTokensFromServer().finally(() => setTokensLoaded(true))
   // eslint-disable-next-line react-hooks/exhaustive-deps -- initialUsername (lazy useState) and hydrateTokensFromServer (useCallback) are stable; run once on mount
   }, [])
+
+  useEffect(() => {
+    if (isViewer) return
+    let ignore = false
+    api
+      .get<{ gitlab_url?: string }>('/api/default-server-settings')
+      .then((settings) => {
+        if (!ignore) setGitlabUrl(settings?.gitlab_url ?? '')
+      })
+      .catch((err) => {
+        // Best-effort: never disrupt token hydration or save.
+        if (!isExpectedTokenSyncError(err)) {
+          console.debug('Failed to load default server settings for GitLab token link:', err)
+        }
+      })
+    return () => {
+      ignore = true
+    }
+  }, [isViewer])
 
   async function refreshTokensFromServer() {
     await hydrateTokensFromServer()
@@ -143,10 +174,11 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       // Every field is sent, including empty ones: the server reads an empty
       // field as a clear for that credential (#294).
       const gh = githubToken.trim()
+      const gl = gitlabToken.trim()
       const je = jiraEmail.trim()
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
-      await persistTokensToServer(gh, je, jt, jst)
+      await persistTokensToServer(gh, gl, je, jt, jst)
     }
 
     // Validate only what this save introduces. A stored token the user never
@@ -154,6 +186,8 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     // clearing a different field (#294).
     const needsGithubValidation =
       !!githubToken.trim() && githubToken.trim() !== baseline.gh && (!githubValidation || !githubValidation.valid)
+    const needsGitlabValidation =
+      !!gitlabToken.trim() && gitlabToken.trim() !== baseline.gl && (!gitlabValidation || !gitlabValidation.valid)
     // Jira authenticates with email + token, so a new pair is worth checking.
     // Clearing the email is not: with no email the backend falls back to bearer
     // auth, so validating that would test a different credential than the one
@@ -170,17 +204,19 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       jiraSaToken.trim() !== baseline.jst &&
       (!jiraSaValidation || !jiraSaValidation.valid)
 
-    if (!isViewer && (needsGithubValidation || needsJiraValidation || needsJiraSaValidation)) {
+    if (!isViewer && (needsGithubValidation || needsGitlabValidation || needsJiraValidation || needsJiraSaValidation)) {
       const validations = await Promise.allSettled([
         needsGithubValidation ? validateGithub() : Promise.resolve(),
+        needsGitlabValidation ? validateGitlab() : Promise.resolve(),
         needsJiraValidation ? validateJira() : Promise.resolve(),
         needsJiraSaValidation ? validateJiraSa() : Promise.resolve(),
       ])
 
       const results = validations.map((r) => r.status === 'fulfilled' ? r.value : false)
       if (needsGithubValidation && results[0] === false) { setSaving(false); return }
-      if (needsJiraValidation && results[1] === false) { setSaving(false); return }
-      if (needsJiraSaValidation && results[2] === false) { setSaving(false); return }
+      if (needsGitlabValidation && results[1] === false) { setSaving(false); return }
+      if (needsJiraValidation && results[2] === false) { setSaving(false); return }
+      if (needsJiraSaValidation && results[3] === false) { setSaving(false); return }
     }
 
     try {
@@ -194,7 +230,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
   }
 
   async function validateToken(
-    tokenType: 'github' | 'jira',
+    tokenType: 'github' | 'gitlab' | 'jira',
     payload: Record<string, string>,
     setValidating: (v: boolean) => void,
     setValidation: (r: TokenValidationResult | null) => void,
@@ -220,6 +256,10 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     return validateToken('github', { token: githubToken.trim() }, setValidatingGithub, setGithubValidation)
   }
 
+  function validateGitlab(): Promise<boolean> {
+    return validateToken('gitlab', { token: gitlabToken.trim() }, setValidatingGitlab, setGitlabValidation)
+  }
+
   function validateJira(): Promise<boolean> {
     const email = jiraEmail.trim()
     return validateToken('jira', email ? { token: jiraToken.trim(), email } : { token: jiraToken.trim() }, setValidatingJira, setJiraValidation)
@@ -235,7 +275,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     <Card className="border-border-muted">
       <CardContent className="p-5">
         <form onSubmit={handleSubmit} className="space-y-4">
-          <fieldset disabled={saving || validatingGithub || validatingJira || validatingJiraSa} className="space-y-4">
+          <fieldset disabled={saving || validatingGithub || validatingGitlab || validatingJira || validatingJiraSa} className="space-y-4">
           {/* Username field */}
           <div className="space-y-1.5">
             <label
@@ -313,6 +353,8 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
           {!isViewer && <TrackerTokensFields
             githubToken={githubToken}
             onGithubTokenChange={(v) => { setGithubTokenValue(v); setGithubValidation(null) }}
+            gitlabToken={gitlabToken}
+            onGitlabTokenChange={(v) => { setGitlabTokenValue(v); setGitlabValidation(null) }}
             jiraEmail={jiraEmail}
             onJiraEmailChange={(v) => { setJiraEmailValue(v); setJiraValidation(null) }}
             jiraToken={jiraToken}
@@ -321,12 +363,15 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
             onJiraSaTokenChange={(v) => { setJiraSaTokenValue(v); setJiraSaValidation(null) }}
             jiraSaValidation={jiraSaValidation}
             githubValidation={githubValidation}
+            gitlabValidation={gitlabValidation}
             jiraValidation={jiraValidation}
             newPasswordAutoComplete
             testable
             tokensHydrated={tokensHydrated}
+            gitlabUrl={gitlabUrl}
             unsaved={{
               github: githubToken.trim() !== baseline.gh,
+              gitlab: gitlabToken.trim() !== baseline.gl,
               jira:
                 jiraEmail.trim() !== baseline.je ||
                 jiraToken.trim() !== baseline.jt ||
@@ -343,7 +388,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
             </div>
           )}
 
-          <Button type="submit" className="w-full" disabled={(!readOnlyUsername && !username.trim()) || saving || validatingGithub || validatingJira || validatingJiraSa || !tokensLoaded}>
+          <Button type="submit" className="w-full" disabled={(!readOnlyUsername && !username.trim()) || saving || validatingGithub || validatingGitlab || validatingJira || validatingJiraSa || !tokensLoaded}>
             {saving ? 'Saving...' : 'Save'}
           </Button>
           </fieldset>

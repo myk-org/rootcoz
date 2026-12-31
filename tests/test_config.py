@@ -23,6 +23,7 @@ from rootcoz.config import (
     jira_method_missing_fields,
     jira_unavailable_reason,
     normalize_domain_list,
+    normalize_gitlab_url,
     parse_additional_repos,
     parse_peer_configs,
     parse_repo_ref,
@@ -771,6 +772,180 @@ class TestGitHubIssuesSettings:
         self, env: dict[str, str], expected: bool
     ) -> None:
         assert _settings_from_env(env).github_issues_enabled is expected
+
+
+class TestGitLabSettings:
+    """Tests for GitLab URL normalization/validation, token stripping, and SSL verify default."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("", ""),
+            ("   ", ""),
+            ("https://gitlab.com", "https://gitlab.com"),
+            ("  https://gitlab.example.com/  ", "https://gitlab.example.com"),
+            ("http://gitlab.internal:8080///", "http://gitlab.internal:8080"),
+            (
+                "https://gitlab.example.com/sub/path/",
+                "https://gitlab.example.com/sub/path",
+            ),
+            (
+                "https://user:urlpass@gitlab.example.com/",  # pragma: allowlist secret
+                "https://gitlab.example.com",
+            ),
+            (
+                "https://oauth2:glpat_secret@gitlab.example.com/nested/",  # pragma: allowlist secret
+                "https://gitlab.example.com/nested",
+            ),
+        ],
+    )
+    def test_gitlab_url_normalization(self, raw: str, expected: str) -> None:
+        assert _settings_from_env({"GITLAB_URL": raw}).gitlab_url == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "secret_marker", "check_warning_no_marker"),
+        [
+            (
+                "ftp://user:secret_sentinel@gitlab.example.com/",  # pragma: allowlist secret
+                "secret_sentinel",
+                True,
+            ),
+            (
+                "javascript:alert(1)?token=secret_sentinel",
+                "secret_sentinel",
+                True,
+            ),
+            (
+                "user:secret_sentinel@gitlab.example.com/group",  # pragma: allowlist secret
+                "secret_sentinel",
+                True,
+            ),
+            (
+                "https://gitlab.example.com?token=secret_sentinel",
+                "secret_sentinel",
+                True,
+            ),
+            (
+                "https://gitlab.example.com#secret_sentinel",
+                "secret_sentinel",
+                True,
+            ),
+            ("https://gitlab.example.com?", "gitlab.example.com", False),
+            ("https://gitlab.example.com#", "gitlab.example.com", False),
+            (
+                "https://user:secret_sentinel@gitlab.example.com/\npath",  # pragma: allowlist secret
+                "secret_sentinel",
+                True,
+            ),
+            (
+                "https://user:secret_sentinel@gitlab.example.com/\rpath",  # pragma: allowlist secret
+                "secret_sentinel",
+                True,
+            ),
+            (
+                "https://user:secret_sentinel@gitlab.example.com/\x00path",  # pragma: allowlist secret
+                "secret_sentinel",
+                True,
+            ),
+            (
+                "https://user:secret_sentinel@gitlab.example.com/\tpath",  # pragma: allowlist secret
+                "secret_sentinel",
+                True,
+            ),
+        ],
+    )
+    def test_gitlab_url_invalid_rejected_without_echo(
+        self,
+        raw: str,
+        secret_marker: str,
+        check_warning_no_marker: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with pytest.raises(ValueError) as raw_exc:
+            normalize_gitlab_url(raw)
+        assert str(raw_exc.value)
+        assert secret_marker not in str(raw_exc.value)
+
+        with capture_main_logs(
+            caplog, logging.WARNING, "rootcoz.config", bypass_duplicate_filter=True
+        ):
+            assert Settings(_env_file=None, gitlab_url=raw).gitlab_url == ""
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if "Ignoring malformed stored GITLAB_URL:" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert all(ch.isprintable() for ch in warnings[0])
+        if check_warning_no_marker:
+            assert secret_marker not in warnings[0]
+
+    def test_gitlab_url_none_and_non_string(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with capture_main_logs(
+            caplog, logging.WARNING, "rootcoz.config", bypass_duplicate_filter=True
+        ):
+            assert Settings(_env_file=None, gitlab_url=None).gitlab_url == ""  # type: ignore[arg-type]
+        assert "Ignoring malformed stored GITLAB_URL:" not in caplog.text
+
+        with pytest.raises(ValueError):
+            normalize_gitlab_url(12345)
+
+        caplog.clear()
+        with capture_main_logs(
+            caplog, logging.WARNING, "rootcoz.config", bypass_duplicate_filter=True
+        ):
+            assert Settings(_env_file=None, gitlab_url=12345).gitlab_url == ""  # type: ignore[arg-type]
+        assert "Ignoring malformed stored GITLAB_URL:" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("env", "expected_token", "expected_ssl"),
+        [
+            ({}, None, True),
+            ({"GITLAB_TOKEN": "   "}, None, True),
+            (
+                {"GITLAB_TOKEN": "  glpat-trimmed-123  "},  # pragma: allowlist secret
+                "glpat-trimmed-123",
+                True,
+            ),
+            ({"GITLAB_SSL_VERIFY": "false"}, None, False),
+        ],
+    )
+    def test_gitlab_token_stripping_and_ssl_verify_default(
+        self,
+        env: dict[str, str],
+        expected_token: str | None,
+        expected_ssl: bool,
+    ) -> None:
+        s = _settings_from_env(env)
+        actual_token = s.gitlab_token.get_secret_value() if s.gitlab_token else None
+        assert actual_token == expected_token
+        assert s.gitlab_ssl_verify is expected_ssl
+
+    @pytest.mark.parametrize(
+        ("enable_gitlab_issues", "gitlab_url", "expected"),
+        [
+            (None, "", False),
+            (None, "https://gitlab.example.com", True),
+            (True, "", False),
+            (True, "https://gitlab.example.com", True),
+            (False, "", False),
+            (False, "https://gitlab.example.com", False),
+        ],
+    )
+    def test_gitlab_issues_enabled_matrix(
+        self,
+        enable_gitlab_issues: bool | None,
+        gitlab_url: str,
+        expected: bool,
+    ) -> None:
+        env: dict[str, str] = {}
+        if gitlab_url:
+            env["GITLAB_URL"] = gitlab_url
+        if enable_gitlab_issues is not None:
+            env["ENABLE_GITLAB_ISSUES"] = str(enable_gitlab_issues).lower()
+        assert _settings_from_env(env).gitlab_issues_enabled is expected
 
 
 _OPENAI_GPT54_BRACKETED = "gpt-5.4[context=272k,reasoning=medium,fast=false]"

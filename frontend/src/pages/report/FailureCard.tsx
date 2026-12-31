@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { useClipboard } from '@/lib/useClipboard'
 import type { GroupedFailure, PreviousAnalysis } from '@/types'
 import { buildFileUrl, buildRepoUrls, isSafeHref, matchRepo, type RepoUrl } from '@/lib/autoLink'
+import { isGitHubRepoUrl, isGitLabRepoUrl, isNonGitHubRepoUrl } from '@/lib/repoOptions'
 import { isCommentInScope } from '@/lib/grouping'
 import { expandKey } from '@/lib/childJobHash'
 import { api, extractApiDetail } from '@/lib/api'
@@ -25,7 +26,7 @@ import { ReviewToggle } from './ReviewToggle'
 import { CommentsSection } from './CommentsSection'
 import { ClassificationSelect } from './ClassificationSelect'
 import { PatternSelect } from './PatternSelect'
-import { BugCreationDialog } from './BugCreationDialog'
+import { BugCreationDialog, type BugTarget } from './BugCreationDialog'
 import { IssueMatchList } from './IssueMatchList'
 import { TrackInDialog, TrackerIcon } from './TrackedInBadge'
 import { ReAnalyzeDialog } from './ReAnalyzeDialog'
@@ -107,14 +108,15 @@ function PreviousAnalysisEntry({ prev, index, repoUrls, originalIds, providerLab
   )
 }
 
-function IssueButton({ disabled, tooltip, label, onClick }: {
+function IssueButton({ disabled, disabledReason, tooltip, label, onClick }: {
   disabled: boolean
+  disabledReason?: string
   tooltip: string | undefined
   label: string
   onClick: () => void
 }) {
   const button = (
-    <Button variant="outline" size="sm" onClick={onClick} disabled={disabled}>
+    <Button variant="outline" size="sm" onClick={onClick} disabled={disabled} data-disabled-reason={disabledReason}>
       <Bug className="h-3.5 w-3.5 mr-1" /> {label}
     </Button>
   )
@@ -197,7 +199,7 @@ interface FailureCardProps {
 export function FailureCard({ group, jobId, childJobName, childBuildNumber, index, activeHash }: FailureCardProps) {
   const scopedChildJobName = childJobName ?? ''
   const scopedChildBuildNumber = childBuildNumber ?? 0
-  const { githubIssuesEnabled, jiraIssuesEnabled, serverJiraProjectKey, comments, reviews, result, classifications, trackedIn, selection } = useReportState()
+  const { githubIssuesEnabled, gitlabIssuesEnabled, gitlabUrl, jiraIssuesEnabled, serverJiraProjectKey, comments, reviews, result, classifications, trackedIn, selection } = useReportState()
   const { originalProviderIds, catalogProviderIds, providerLabels } = useReportProviderLabels(group.tests)
   const dispatch = useReportDispatch()
   const { role, isOperator, isAdmin, username } = useAuth()
@@ -218,7 +220,7 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
       expandedByHashRef.current = false
     }
   }, [activeHash, group.id, expanded, setExpanded])
-  const [bugTarget, setBugTarget] = useState<'github' | 'jira' | null>(null)
+  const [bugTarget, setBugTarget] = useState<BugTarget | null>(null)
   const [trackInOpen, setTrackInOpen] = useState(false)
   const [trackedLinkError, setTrackedLinkError] = useState<string | null>(null)
   const [reviewingAll, setReviewingAll] = useState(false)
@@ -246,6 +248,32 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
     () => buildRepoUrls(result?.request_params),
     [result?.request_params],
   )
+  const githubRepos = useMemo(
+    () => repoUrls.filter((r) => isGitHubRepoUrl(r.url)),
+    [repoUrls],
+  )
+  const gitlabRepos = useMemo(
+    () => repoUrls.filter((r) => isGitLabRepoUrl(r.url, gitlabUrl)),
+    [repoUrls, gitlabUrl],
+  )
+  const testsRepoUrl = result?.request_params?.tests_repo_url ?? ''
+  const showGitLabButton = isNonGitHubRepoUrl(testsRepoUrl)
+  const showGitHubButton = !showGitLabButton
+  const gitlabDisabledReason = !gitlabIssuesEnabled
+    ? (!gitlabUrl ? 'gitlab_url_unset' : 'gitlab_issues_disabled')
+    : undefined
+  const gitlabDisabledTooltip =
+    gitlabDisabledReason === 'gitlab_url_unset'
+      ? 'GitLab URL is not configured on this server'
+      : gitlabDisabledReason === 'gitlab_issues_disabled'
+        ? 'GitLab issues are disabled on this server'
+        : undefined
+  const dialogRepos =
+    bugTarget === 'gitlab' && isGitLabRepoUrl(testsRepoUrl, gitlabUrl)
+      ? gitlabRepos
+      : bugTarget === 'github' && isGitHubRepoUrl(testsRepoUrl)
+        ? githubRepos
+        : undefined
 
   const scopedReviewKey = (testName: string) =>
     reviewKey(testName, scopedChildJobName, scopedChildBuildNumber)
@@ -678,19 +706,32 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
                   Re-analyze
                 </Button>
               )}
-              <IssueButton
-                disabled={!githubIssuesEnabled}
-                tooltip={!githubIssuesEnabled ? 'GitHub issues are disabled on this server' : undefined}
-                label="GitHub Issue"
-                onClick={() => setBugTarget('github')}
-              />
+              {showGitHubButton && (
+                <IssueButton
+                  disabled={!githubIssuesEnabled}
+                  disabledReason={!githubIssuesEnabled ? 'github_issues_disabled' : undefined}
+                  tooltip={!githubIssuesEnabled ? 'GitHub issues are disabled on this server' : undefined}
+                  label="GitHub Issue"
+                  onClick={() => setBugTarget('github')}
+                />
+              )}
+              {showGitLabButton && (
+                <IssueButton
+                  disabled={!gitlabIssuesEnabled}
+                  disabledReason={gitlabDisabledReason}
+                  tooltip={gitlabDisabledTooltip}
+                  label="GitLab Issue"
+                  onClick={() => setBugTarget('gitlab')}
+                />
+              )}
               <IssueButton
                 disabled={!jiraIssuesEnabled}
+                disabledReason={!jiraIssuesEnabled ? 'jira_issues_disabled' : undefined}
                 tooltip={!jiraIssuesEnabled ? 'Jira issues are disabled on this server' : undefined}
                 label="Jira Ticket"
                 onClick={() => setBugTarget('jira')}
               />
-              {(githubIssuesEnabled || jiraIssuesEnabled) && (
+              {(githubIssuesEnabled || gitlabIssuesEnabled || jiraIssuesEnabled) && (
                 <label className="flex items-center gap-1.5 text-xs text-text-secondary cursor-pointer">
                   <input
                     type="checkbox"
@@ -810,7 +851,7 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
           childJobName={scopedChildJobName}
           childBuildNumber={scopedChildBuildNumber}
           defaultProjectKey={serverJiraProjectKey}
-          availableRepos={repoUrls.length > 0 ? repoUrls : undefined}
+          availableRepos={dialogRepos}
           onIssueCreated={(url) => {
             // Refetch tracked-in to get real data from server
             getTrackedIn(jobId)

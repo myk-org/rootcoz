@@ -396,6 +396,7 @@ export interface IssueAttachmentsCapability {
   max_owner_bytes: number
   types: string[]
   report_github: IssueAttachmentSurfaceCapability
+  report_gitlab?: IssueAttachmentSurfaceCapability
   report_jira: IssueAttachmentSurfaceCapability
   feedback: IssueAttachmentSurfaceCapability
   chat_ui: IssueAttachmentSurfaceCapability
@@ -583,9 +584,12 @@ export interface ResultResponse {
   waiver?: WaiverConfig | null
   capabilities?: {
     github_issues_enabled: boolean
+    gitlab_issues_enabled?: boolean
+    gitlab_url?: string
     jira_issues_enabled: boolean
     issue_attachments: IssueAttachmentsCapability
     server_github_token?: boolean
+    server_gitlab_token?: boolean
     server_jira_token?: boolean
     server_jira_email?: boolean
     server_jira_project_key?: string

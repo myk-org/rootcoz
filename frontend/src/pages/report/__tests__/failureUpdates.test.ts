@@ -7,6 +7,7 @@ import {
   widenToSignatureGroups,
   type SelectedGroup,
 } from '../failureUpdates'
+import { detectTrackerType } from '../trackerType'
 import { scopedGroups } from '@/lib/grouping'
 import { reviewKey } from '@/lib/reviewKey'
 import type { AnalysisResult, ChildJobAnalysis, FailureAnalysis } from '@/types'
@@ -265,5 +266,24 @@ describe('trackedInUrlError', () => {
     const err = trackedInUrlError(url)
     if (valid) expect(err).toBeNull()
     else expect(err).toEqual(expect.any(String))
+  })
+})
+
+describe('detectTrackerType', () => {
+  it.each([
+    ['GitHub issue URL', 'https://github.com/org/repo/issues/42', undefined, 'github'],
+    ['GitLab.com issue URL', 'https://gitlab.com/group/project/-/issues/7', undefined, 'gitlab'],
+    ['GitLab.com URL without /-/issues/', 'https://gitlab.com/group/project/issues/7', undefined, 'gitlab'],
+    ['self-hosted GitLab /-/issues/ URL', 'https://git.corp.internal/team/sub/project/-/issues/99', undefined, 'gitlab'],
+    ['uppercase self-hosted GitLab /-/issues/ URL', 'HTTPS://GIT.EXAMPLE.COM/GROUP/PROJ/-/ISSUES/12', undefined, 'gitlab'],
+    ['self-hosted GitLab host containing gitlab with jira in path', 'https://gitlab.corp.internal/jira-team/proj', undefined, 'gitlab'],
+    ['self-hosted GitLab URL containing jira in path when gitlabUrl matches', 'https://git.example.com/jira-team/proj', 'https://git.example.com', 'gitlab'],
+    ['self-hosted GitLab URL with subpath and jira in path when gitlabUrl matches', 'https://git.example.com/gitlab/jira-team/proj/-/merge_requests/3', 'https://git.example.com/gitlab', 'gitlab'],
+    ['Jira browse URL when gitlabUrl is configured to another host', 'https://jira.example.com/browse/PROJ-123', 'https://git.example.com', 'jira'],
+    ['Jira browse URL', 'https://jira.example.com/browse/PROJ-123', undefined, 'jira'],
+    ['Atlassian Cloud URL', 'https://org.atlassian.net/browse/PROJ-123', undefined, 'jira'],
+    ['unknown tracker URL', 'https://tracker.example.com/tickets/1', undefined, ''],
+  ])('%s -> %j', (_label, url, gitlabUrl, expected) => {
+    expect(detectTrackerType(url, gitlabUrl)).toBe(expected)
   })
 })

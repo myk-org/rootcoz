@@ -13,6 +13,12 @@ logger = get_child_logger(__name__)
 # enough to keep a multi-KB provider error out of the log line.
 LOG_ERROR_PREVIEW_CHARS = 200
 
+TRACKER_LABELS: dict[str, str] = {
+    "github": "GitHub",
+    "gitlab": "GitLab",
+    "jira": "Jira",
+}
+
 
 def make_user_friendly_error(error: str | Exception) -> str:
     """Convert internal errors to user-friendly messages.
@@ -167,10 +173,10 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
     sentence names an auth method or a setting the reader cannot change.
 
     Args:
-        tracker: ``"github"`` or ``"jira"``.
+        tracker: ``"github"``, ``"gitlab"``, or ``"jira"``.
         reason: The reason code from the chat tracker state.
     """
-    kind = "GitHub" if tracker == "github" else "Jira"
+    kind = TRACKER_LABELS.get(tracker, "Jira")
     if reason == "server_unconfigured":
         # Verbatim the sentence #536 requirement 4 mandates: em dash, lowercase
         # "an". Pinned by tests and docs, so it is one string, not a style call.
@@ -185,13 +191,13 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
         )
     if reason == "no_repository":
         return (
-            "Nowhere to file this issue: this chat has no GitHub repository it "
+            f"Nowhere to file this issue: this chat has no {kind} repository it "
             "may use. Name a repository the run may file in, or ask an "
             "administrator to configure a server test repository."
         )
     if reason == "no_run_repository":
         return (
-            "Nowhere to file this issue: this run has no GitHub test repository "
+            f"Nowhere to file this issue: this run has no {kind} test repository "
             "and no additional repo, and an issue from job chat may only go to "
             "them. A token cannot add one."
         )

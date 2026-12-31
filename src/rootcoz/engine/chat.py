@@ -26,7 +26,11 @@ from rootcoz.ai_client import (
     format_ai_diagnostic,
     normalize_thinking_level,
 )
-from rootcoz.error_messages import tracker_credential_message, unavailable_sentence
+from rootcoz.error_messages import (
+    TRACKER_LABELS,
+    tracker_credential_message,
+    unavailable_sentence,
+)
 from rootcoz.jira import (
     JiraConnection,
     classify_jira_secret,
@@ -613,6 +617,7 @@ def _tracker_issue_tools(
     auth_headers: dict[str, str],
     targets: tuple[str, ...],
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
     job_id: str = "",
     conversation: str = "",
 ) -> list[dict[str, Any]]:
@@ -626,16 +631,36 @@ def _tracker_issue_tools(
     ``targets`` names only the trackers the server enables, can file in, *and*
     the user's account holds a token for; empty means no tool is advertised.
 
-    ``issue_repos`` are the repos this session may file a GitHub issue in and
-    ``job_id`` is the run they belong to — both empty for an admin chat, whose
-    repo choice the server does not cap. ``conversation`` is hardcoded into the
-    proposal so the draft belongs to THIS chat: the one the user replies in.
+    ``issue_repos`` and ``gitlab_issue_repos`` are the repos this session may
+    file a GitHub or GitLab issue in and ``job_id`` is the run they belong to —
+    both empty for an admin chat, whose repo choice the server does not cap.
+    ``conversation`` is hardcoded into the proposal so the draft belongs to THIS
+    chat: the one the user replies in.
     """
     if not targets:
         return []
     github = "github" in targets
-    repo_body = {"repo": "{repo}"} if github else {}
-    repo_properties = {"repo": _issue_repo_param(issue_repos)} if github else {}
+    gitlab = "gitlab" in targets
+    has_git = github or gitlab
+    repo_body = {"repo": "{repo}"} if has_git else {}
+    if github and gitlab:
+        propose_repo_properties = {
+            "repo": _issue_repo_param(
+                issue_repos, tracker="both", gitlab_issue_repos=gitlab_issue_repos
+            )
+        }
+    elif github:
+        propose_repo_properties = {
+            "repo": _issue_repo_param(issue_repos, tracker="github")
+        }
+    elif gitlab:
+        propose_repo_properties = {
+            "repo": _issue_repo_param(
+                tracker="gitlab", gitlab_issue_repos=gitlab_issue_repos
+            )
+        }
+    else:
+        propose_repo_properties = {}
     # The run a job chat belongs to, hardcoded so the model cannot name another
     # one: the draft binds it and a create naming a different run is refused.
     job_body = {"job_id": job_id} if job_id else {}
@@ -675,7 +700,7 @@ def _tracker_issue_tools(
                             "context the user asked about"
                         ),
                     },
-                    **repo_properties,
+                    **propose_repo_properties,
                 },
                 "required": ["target", "title", "body"],
             },
@@ -700,22 +725,33 @@ def _tracker_issue_tools(
         }
     ]
     for target in targets:
-        kind = "GitHub" if target == "github" else "Jira"
-        if target != "github":
+        kind = TRACKER_LABELS.get(target, "Jira")
+        is_git = target in ("github", "gitlab")
+        target_repos = issue_repos if target == "github" else gitlab_issue_repos
+        if not is_git:
             repo_rule = (
                 "You do not choose the Jira project: the server files it in the "
                 "configured one. "
             )
-        elif issue_repos:
-            repo_rule = (
-                "You may only name this run's test repo or one of its "
-                "additional repos as repo; leave it empty for the test repo. "
-            )
+            target_repo_properties: dict[str, Any] = {}
         else:
-            repo_rule = (
-                "You may name any GitHub repository as repo; leave it empty for "
-                "the server's configured test repo. "
-            )
+            if target_repos:
+                repo_rule = (
+                    "You may only name this run's test repo or one of its "
+                    "additional repos as repo; leave it empty for the test repo. "
+                )
+            else:
+                repo_rule = (
+                    f"You may name any {kind} repository as repo; leave it empty for "
+                    "the server's configured test repo. "
+                )
+            target_repo_properties = {
+                "repo": _issue_repo_param(
+                    issue_repos,
+                    tracker="github" if target == "github" else "gitlab",
+                    gitlab_issue_repos=gitlab_issue_repos,
+                )
+            }
         tools.append(
             {
                 "name": f"create_{target}_issue",
@@ -758,7 +794,7 @@ def _tracker_issue_tools(
                                 "replied with it"
                             ),
                         },
-                        **(repo_properties if target == "github" else {}),
+                        **target_repo_properties,
                     },
                     "required": [
                         "title",
@@ -782,9 +818,9 @@ def _tracker_issue_tools(
                         "body": "{body}",
                         "confirmation_id": "{confirmation_id}",
                         "confirmation_code": "{confirmation_code}",
-                        **(repo_body if target == "github" else {}),
+                        **(repo_body if is_git else {}),
                         # The run that bounds the repo choice, empty for admin chat.
-                        **(job_body if target == "github" else {}),
+                        **(job_body if is_git else {}),
                     },
                 },
             }
@@ -806,6 +842,7 @@ def build_chat_custom_tools(
     jira_connection: JiraConnection | None = None,
     tracker_targets: tuple[str, ...] = (),
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """Build HTTP-backed custom tools for a chat session.
 
@@ -1079,6 +1116,7 @@ def build_chat_custom_tools(
             auth_headers=auth_headers,
             targets=tracker_targets,
             issue_repos=issue_repos,
+            gitlab_issue_repos=gitlab_issue_repos,
             job_id=job_id,
             # This chat: the user's reply with the code has to land here.
             conversation=job_id,
@@ -1491,7 +1529,7 @@ def build_welcome_message(
     )
 
 
-_COMMON_RULES = """- Do NOT modify any data — read-only. The one exception is a tracker issue tool in your tool list (`propose_tracker_issue` plus `create_github_issue` / `create_jira_issue`), and only once the user has approved the draft you proposed
+_COMMON_RULES = """- Do NOT modify any data — read-only. The one exception is a tracker issue tool in your tool list (`propose_tracker_issue` plus `create_github_issue` / `create_gitlab_issue` / `create_jira_issue`), and only once the user has approved the draft you proposed
 - Do NOT run arbitrary curl commands — use the provided tools"""
 
 #: Where a user adds a tracker token. Only the prompt reason below reads it —
@@ -1515,7 +1553,7 @@ _TRACKER_UNAVAILABLE_REASONS = {
         "will not help"
     ),
     "no_run_repository": (
-        "this run has no GitHub test repository and no additional repo, and a "
+        "this run has no {kind} test repository and no additional repo, and a "
         "job chat files only into this run's repos — the fix is a run that names "
         "one, not a token or a server setting"
     ),
@@ -1568,8 +1606,11 @@ _NOT_A_REQUEST = re.compile(
 
 #: The trackers a message can name. A filing request that names none posts no
 #: notice: there is no single tracker it could be about.
-_NAMED_TRACKERS: tuple[tuple[Literal["github", "jira"], re.Pattern[str]], ...] = (
+_NAMED_TRACKERS: tuple[
+    tuple[Literal["github", "gitlab", "jira"], re.Pattern[str]], ...
+] = (
     ("github", re.compile(r"\bgithub\b", re.IGNORECASE)),
+    ("gitlab", re.compile(r"\bgitlab\b", re.IGNORECASE)),
     ("jira", re.compile(r"\bjira\b", re.IGNORECASE)),
 )
 
@@ -1579,7 +1620,7 @@ def _mention_gap(request: tuple[int, int], mention: tuple[int, int]) -> int:
     return max(0, max(request[0], mention[0]) - min(request[1], mention[1]))
 
 
-def asked_issue_tracker(message: str) -> Literal["", "github", "jira"]:
+def asked_issue_tracker(message: str) -> Literal["", "github", "gitlab", "jira"]:
     """The tracker *message* asks to file an issue in, ``""`` when it asks nothing.
 
     The trigger half of the server's own no-credential answer: it fires only when
@@ -1644,21 +1685,59 @@ def credential_blocked_issue_notice(tracker: str, reason: str) -> str:
     unnameable tracker or an empty reason.
 
     Args:
-        tracker: ``"github"`` or ``"jira"`` — the one the user asked for.
+        tracker: ``"github"``, ``"gitlab"``, or ``"jira"`` — the one the user asked for.
         reason: Its code from the chat tracker state.
     """
-    if tracker not in {"github", "jira"} or not reason:
+    if tracker not in {"github", "gitlab", "jira"} or not reason:
         return ""
     return unavailable_sentence(tracker, reason)
 
 
-def _issue_repo_param(issue_repos: tuple[str, ...]) -> dict[str, Any]:
-    """The ``repo`` argument of a GitHub issue tool, with its real limits.
+def _issue_repo_param(
+    issue_repos: tuple[str, ...] = (),
+    *,
+    tracker: Literal["github", "gitlab", "both"] = "github",
+    gitlab_issue_repos: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """The ``repo`` argument of a GitHub/GitLab issue tool, with its real limits.
 
     A job chat is capped at the run's own repos, so the model is told them;
     an admin chat gets the unbounded wording instead.
     """
-    if issue_repos:
+    if tracker == "both":
+        parts = [
+            (
+                f"GitHub ('owner/name', allowed: {', '.join(issue_repos)})"
+                if issue_repos
+                else "GitHub ('owner/name')"
+            ),
+            (
+                f"GitLab ('group/project' or 'group/subgroup/project', allowed: {', '.join(gitlab_issue_repos)})"
+                if gitlab_issue_repos
+                else "GitLab ('group/project' or 'group/subgroup/project')"
+            ),
+        ]
+        text = (
+            "Repository to file in for "
+            + " or ".join(parts)
+            + ". Leave empty to use the default test repo."
+        )
+    elif tracker == "gitlab":
+        if gitlab_issue_repos:
+            allowed = ", ".join(gitlab_issue_repos)
+            text = (
+                "GitLab project to file in, as 'group/project' (or "
+                "'group/subgroup/project'). Must be this run's test repo or one "
+                f"of its additional repos: {allowed}. Leave empty to use the test "
+                "repo."
+            )
+        else:
+            text = (
+                "GitLab project to file in, as 'group/project' (or "
+                "'group/subgroup/project'). Any project may be named here. Leave "
+                "empty to use the server's configured test repo."
+            )
+    elif issue_repos:
         allowed = ", ".join(issue_repos)
         text = (
             "GitHub repository to file in, as 'owner/name'. Must be this run's "
@@ -1678,6 +1757,7 @@ def _issue_create_rules(
     unavailable: dict[str, str] | None = None,
     *,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
     admin: bool = False,
 ) -> str:
     """The issue-creation rules, with the real reason each tracker is absent.
@@ -1688,13 +1768,13 @@ def _issue_create_rules(
     Only the credential cases are fixed in Profile Settings, so the prompt
     states which one applies instead of always pointing at the token.
 
-    ``issue_repos`` names the repos a job chat may file in; ``admin`` says the
-    caller is not capped by any run's repo set.
+    ``issue_repos`` and ``gitlab_issue_repos`` name the repos a job chat may
+    file in; ``admin`` says the caller is not capped by any run's repo set.
     """
     unavailable = unavailable or {}
     reasons = []
     for tracker, reason in sorted(unavailable.items()):
-        kind = "GitHub" if tracker == "github" else "Jira"
+        kind = TRACKER_LABELS.get(tracker, "Jira")
         detail = _TRACKER_UNAVAILABLE_REASONS.get(
             reason, "this account has no usable {kind} credential saved."
         )
@@ -1706,17 +1786,28 @@ def _issue_create_rules(
     )
     if admin:
         repo_rule = (
-            "- You may name any GitHub repository (`owner/name`) as `repo`; "
+            "- You may name any GitHub repository (`owner/name`) or GitLab "
+            "project (`group/project` or `group/subgroup/project`) as `repo`; "
             "leave it empty to use the server's configured test repo. The repo "
             "is part of the draft you propose, so the user approves where the "
             "issue goes."
         )
-    elif issue_repos:
-        repo_rule = (
-            "- You may only file a GitHub issue in this run's repos, named as "
-            f"`owner/name`: {', '.join(issue_repos)}. Leave `repo` empty to use "
-            "the test repo. Any other repository is refused — do not promise it."
-        )
+    elif issue_repos or gitlab_issue_repos:
+        repo_lines: list[str] = []
+        if issue_repos:
+            repo_lines.append(
+                "- You may only file a GitHub issue in this run's repos, named as "
+                f"`owner/name`: {', '.join(issue_repos)}. Leave `repo` empty to use "
+                "the test repo. Any other repository is refused — do not promise it."
+            )
+        if gitlab_issue_repos:
+            repo_lines.append(
+                "- You may only file a GitLab issue in this run's repos, named as "
+                "`group/project` or `group/subgroup/project`: "
+                f"{', '.join(gitlab_issue_repos)}. Leave `repo` empty to use "
+                "the test repo. Any other repository is refused — do not promise it."
+            )
+        repo_rule = "\n".join(repo_lines)
     else:
         repo_rule = (
             "- You never pick the repository or Jira project: the server files "
@@ -1727,7 +1818,7 @@ def _issue_create_rules(
 - You never file an issue on your own judgement: the user files it. A create call files nothing until the user has confirmed the draft in their own words, by replying in this chat with the confirmation code the preview showed them.
 - Step 1: call `propose_tracker_issue` with the target, title and body. It files nothing and returns a `confirmation_id`, a `confirmation_code` and a preview naming the tracker, the destination (repository, or Jira project and issue type), the exact title and body, and that code.
 - Step 2: the server posts the whole preview to this chat itself — where it would be filed, the proposal id, the title, the body and the code. Tell the user it is below and ask them to reply in this chat with the code. Do not rewrite the preview as if your own wording were what they are approving, and never ask for the code outside this chat.
-- Step 3: only after the user's reply contains that code, call `create_github_issue` / `create_jira_issue` with that `confirmation_id`, that `confirmation_code` and the same title and body — copy them from the preview the server posted, never from memory. A create without them files nothing, a create the user has not confirmed fails with the step you skipped, and a paraphrased body is refused. The id and code are single-use and expire after 10 minutes, so propose again after any edit.
+- Step 3: only after the user's reply contains that code, call `create_github_issue` / `create_gitlab_issue` / `create_jira_issue` with that `confirmation_id`, that `confirmation_code` and the same title and body — copy them from the preview the server posted, never from memory. A create without them files nothing, a create the user has not confirmed fails with the step you skipped, and a paraphrased body is refused. The id and code are single-use and expire after 10 minutes, so propose again after any edit.
 - Never send the code on the user's behalf and never ask for it anywhere but this chat: the server only accepts a code that arrived in a message from the user. Do not claim a draft is confirmed until such a reply exists.
 - If the user declines, do not call the create tool — acknowledge and stop.
 - Chat model tools cannot attach files or read local file paths; never pass attachment or path arguments. If the user wants to attach files, direct them to the report dialog, the feedback dialog, or the `rootcoz` CLI `--attach` option.
@@ -1748,11 +1839,12 @@ def build_system_prompt(
     ci_build_data_available: bool = False,
     tracker_unavailable: dict[str, str] | None = None,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
 ) -> str:
     """Build a system prompt that scopes the AI to a specific analyzed job.
 
-    ``issue_repos`` are the repos this run may file a GitHub issue in, so the
-    model reads them instead of guessing.
+    ``issue_repos`` and ``gitlab_issue_repos`` are the repos this run may file
+    a GitHub or GitLab issue in, so the model reads them instead of guessing.
     """
     tools_section = _build_tools_section(custom_tools)
     unavailable_section = _build_unavailable_section(custom_tools)
@@ -1791,7 +1883,7 @@ You have structured tools that you can call directly:
 {tools_section}
 
 **IMPORTANT:** Use these tools to get data when the user asks a question. Do NOT call tools proactively — only fetch data that's relevant to what the user is asking about.{repos_note}{unavailable_section}
-{_issue_create_rules(tracker_unavailable, issue_repos=issue_repos)}
+{_issue_create_rules(tracker_unavailable, issue_repos=issue_repos, gitlab_issue_repos=gitlab_issue_repos)}
 
 ## Rules — STRICT
 - You MUST only discuss this specific job and its failures
@@ -2030,6 +2122,7 @@ async def init_chat_session(
     repos_available: bool = False,
     ci_build_data_available: bool = False,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
     tracker_unavailable: dict[str, str] | None = None,
     pinned_credential_source: str | None = None,
     thinking_level: str = DEFAULT_THINKING_LEVEL,
@@ -2043,6 +2136,7 @@ async def init_chat_session(
         repos_available=repos_available,
         ci_build_data_available=ci_build_data_available,
         issue_repos=issue_repos,
+        gitlab_issue_repos=gitlab_issue_repos,
         tracker_unavailable=tracker_unavailable,
     )
     return await _create_chat_session(
@@ -2305,6 +2399,7 @@ async def chat_with_ai(
     ci_build_data_available: bool = False,
     tracker_unavailable: dict[str, str] | None = None,
     issue_repos: tuple[str, ...] = (),
+    gitlab_issue_repos: tuple[str, ...] = (),
     on_delta: Callable[[str], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
     pinned_credential_source: str | None = None,
@@ -2322,6 +2417,7 @@ async def chat_with_ai(
             ci_build_data_available=ci_build_data_available,
             tracker_unavailable=tracker_unavailable,
             issue_repos=issue_repos,
+            gitlab_issue_repos=gitlab_issue_repos,
         )
 
     return await _chat_with_ai_impl(

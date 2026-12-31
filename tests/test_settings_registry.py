@@ -163,6 +163,81 @@ def test_dashboard_and_ci_sources_sections_metadata() -> None:
     )
 
 
+def test_git_providers_sections_and_gitlab_settings_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub and GitLab live as sub-tab sections under 'Git providers' (#824)."""
+    from rootcoz.encryption import SENSITIVE_KEYS
+
+    assert "Git providers" in settings_registry.CATEGORY_ORDER
+    assert "GitHub issues" not in settings_registry.CATEGORY_ORDER
+
+    specs = [
+        spec
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Git providers"
+    ]
+    assert [spec.key for spec in specs] == [
+        "enable_github_issues",
+        "github_token",
+        "feedback_repo_url",
+        "enable_gitlab_issues",
+        "gitlab_url",
+        "gitlab_token",
+        "gitlab_ssl_verify",
+    ]
+    assert all(spec.section_collapsible is True for spec in specs)
+
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+    for section, label, keys in (
+        (
+            "git_github",
+            "GitHub",
+            ("enable_github_issues", "github_token", "feedback_repo_url"),
+        ),
+        (
+            "git_gitlab",
+            "GitLab",
+            ("enable_gitlab_issues", "gitlab_url", "gitlab_token", "gitlab_ssl_verify"),
+        ),
+    ):
+        for key in keys:
+            row = by_key[key]
+            assert row["category"] == "Git providers", key
+            assert row["section"] == section, key
+            assert row["section_label"] == label, key
+            assert row["section_collapsible"] is True, key
+            assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    # Git providers section IDs must never collide with Auth & Security SSO sections.
+    auth_sections = {
+        spec.section
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Auth & Security" and spec.section
+    }
+    git_sections = {spec.section for spec in specs if spec.section}
+    assert git_sections.isdisjoint(auth_sections)
+
+    specs_by_key = {spec.key: spec for spec in specs}
+    assert specs_by_key["gitlab_url"].pre_validate_model is True
+    assert specs_by_key["gitlab_url"].defaults_hidden is False
+    assert specs_by_key["gitlab_url"].optional_string_default is True
+    assert specs_by_key["enable_gitlab_issues"].defaults_hidden is True
+    for env_var in ("GITLAB_URL", "GITLAB_TOKEN", "ENABLE_GITLAB_ISSUES"):
+        monkeypatch.delenv(env_var, raising=False)
+    default_payload = settings_registry.get_default_server_settings_payload(
+        Settings(_env_file=None),
+        lambda settings: ("claude", "claude-sonnet"),
+    )
+    assert default_payload["gitlab_url"] == ""
+    assert "gitlab_token" not in default_payload
+    assert "enable_gitlab_issues" not in default_payload
+    assert by_key["gitlab_token"]["sensitive"] is True
+    assert "gitlab_token" in SENSITIVE_KEYS
+    assert by_key["gitlab_ssl_verify"]["type"] == "boolean"
+    assert by_key["gitlab_ssl_verify"]["default"] == "true"
+
+
 def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
 
@@ -192,7 +267,8 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     for category, section, first_key in (
         ("Server", "support_chat", "enable_support_chat"),
         ("Jira", None, "enable_jira"),
-        ("GitHub issues", None, "enable_github_issues"),
+        ("Git providers", "git_github", "enable_github_issues"),
+        ("Git providers", "git_gitlab", "enable_gitlab_issues"),
         ("Results exporters", "datadog", "enable_datadog"),
         ("Results exporters", "greenwave", "enable_greenwave"),
         ("Results exporters", "reportportal", "enable_reportportal"),
@@ -935,3 +1011,54 @@ async def test_enable_jira_issues_defaults_true_and_respects_false_override(
     overridden = get_settings()
     assert overridden.enable_jira_issues is False
     assert main._jira_issue_creation_enabled(overridden) is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_valid", "secret_marker"),
+    [
+        ("https://gitlab.example.com/", "https://gitlab.example.com", None),
+        (
+            "https://user:glpass@gitlab.example.com/sub/",  # pragma: allowlist secret
+            "https://gitlab.example.com/sub",
+            None,
+        ),
+        ("", "", None),
+        (
+            "ftp://user:glsecret@gitlab.example.com/",  # pragma: allowlist secret
+            None,
+            "glsecret",
+        ),
+        ("https://gitlab.example.com?token=glsecret", None, "glsecret"),
+        ("https://gitlab.example.com#glsecret", None, "glsecret"),
+        ("https://gitlab.example.com/\nglsecret", None, "glsecret"),
+        (12345, None, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_validate_settings_updates_gitlab_url_strict_on_write(
+    registry_db,
+    raw: object,
+    expected_valid: str | None,
+    secret_marker: str | None,
+) -> None:
+    """Admin writes strictly validate gitlab_url without echoing secrets."""
+    hooks, _ = _recording_hooks()
+    updates: dict[str, object] = {"gitlab_url": raw}
+    errs = await settings_registry.validate_settings_updates(updates, hooks=hooks)
+    if expected_valid is not None:
+        assert errs == []
+        assert updates["gitlab_url"] == expected_valid
+    else:
+        assert len(errs) == 1
+        assert "gitlab_url" in errs[0]
+        if secret_marker is not None:
+            assert secret_marker not in errs[0]
+        with pytest.raises(HTTPException) as exc_info:
+            await settings_registry.import_settings(
+                {"version": 1, "settings": {"gitlab_url": raw}},
+                "admin",
+                hooks=hooks,
+            )
+        assert exc_info.value.status_code == 422
+        if secret_marker is not None:
+            assert secret_marker not in str(exc_info.value.detail)

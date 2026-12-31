@@ -21,7 +21,13 @@ from tests.conftest import CLI_TEST_BASE_URL as BASE_URL
 from tests.conftest import make_test_client as _make_client
 
 #: Tracker-credential keys no CLI request body may carry (server reads account token).
-_CREDENTIAL_KEYS = {"github_token", "jira_token", "jira_email", "jira_sa_token"}
+_CREDENTIAL_KEYS = {
+    "github_token",
+    "gitlab_token",
+    "jira_token",
+    "jira_email",
+    "jira_sa_token",
+}
 _SAME = object()
 _OK: dict[str, Any] = {"ok": True}
 _TEST_KEY = "not-a-real-key"  # pragma: allowlist secret
@@ -485,6 +491,7 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         body={"version": 1, "settings": {"a": "b"}, "dry_run": True},
     ),
     _c("test_integration", "POST", "/api/admin/settings/test/jenkins", ("jenkins",)),
+    _c("test_integration", "POST", "/api/admin/settings/test/gitlab", ("gitlab",)),
     _c(
         "admin_set_tag_facets",
         "PUT",
@@ -794,6 +801,36 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         },
     ),
     _c(
+        "preview_gitlab_issue",
+        "POST",
+        "/results/j1/preview-gitlab-issue",
+        ("j1", "t1"),
+        body={"test_name": "t1"},
+    ),
+    _c(
+        "preview_gitlab_issue",
+        "POST",
+        "/results/j1/preview-gitlab-issue",
+        ("j1", "t1"),
+        {
+            "child_job_name": "c",
+            "child_build_number": 5,
+            "ai_provider": "claude",
+            "ai_model": "opus",
+            "gitlab_repo_url": "https://gitlab.example.com/group/repo",
+            "issue_prompt": "v",
+        },
+        body={
+            "test_name": "t1",
+            "ai_provider": "claude",
+            "ai_model": "opus",
+            "gitlab_repo_url": "https://gitlab.example.com/group/repo",
+            "issue_prompt": "v",
+            "child_job_name": "c",
+            "child_build_number": 5,
+        },
+    ),
+    _c(
         "preview_jira_bug",
         "POST",
         "/results/j1/preview-jira-bug",
@@ -812,6 +849,20 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         "/results/j1/create-github-issue",
         ("j1", "t1", "Bug", "Body"),
         body={"test_name": "t1", "title": "Bug", "body": "Body"},
+        status=201,
+    ),
+    _c(
+        "create_gitlab_issue",
+        "POST",
+        "/results/j1/create-gitlab-issue",
+        ("j1", "t1", "Bug", "Body"),
+        {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+        body={
+            "test_name": "t1",
+            "title": "Bug",
+            "body": "Body",
+            "gitlab_repo_url": "https://gitlab.example.com/group/repo",
+        },
         status=201,
     ),
     _c(
@@ -877,9 +928,42 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         },
         status=201,
     ),
+    _c(
+        "propose_chat_issue",
+        "POST",
+        "/api/chat-issue/propose",
+        ("gitlab", "T", "B"),
+        {"repo": "group/sub/r", "job_id": "j1"},
+        body={
+            "target": "gitlab",
+            "title": "T",
+            "body": "B",
+            "repo": "group/sub/r",
+            "job_id": "j1",
+        },
+        status=201,
+    ),
+    _c(
+        "create_chat_issue",
+        "POST",
+        "/api/chat-issue",
+        ("gitlab", "T", "B", "d1", "CODE"),
+        {"repo": "group/sub/r", "job_id": "j1"},
+        body={
+            "target": "gitlab",
+            "title": "T",
+            "body": "B",
+            "confirmation_id": "d1",
+            "confirmation_code": "CODE",
+            "repo": "group/sub/r",
+            "job_id": "j1",
+        },
+        status=201,
+    ),
     # -- User tokens, validation, Jira metadata, exporters --
     _c("get_user_tokens", "GET", "/api/user/tokens"),
     _c("test_user_token", "POST", "/api/user/tokens/test/github", ("github",)),
+    _c("test_user_token", "POST", "/api/user/tokens/test/gitlab", ("gitlab",)),
     _c("test_user_token", "POST", "/api/user/tokens/test/jira", ("jira",)),
     _c(
         "validate_token",
@@ -887,6 +971,13 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         "/api/validate-token",
         ("github", "tok"),
         body={"token_type": "github", "token": "tok"},
+    ),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
+        ("gitlab", "tok"),
+        body={"token_type": "gitlab", "token": "tok"},
     ),
     _c(
         "validate_token",
@@ -1445,6 +1536,25 @@ _OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
         {"jira_sa_token": "ATST-tok"},
         body={"jira_sa_token": "ATST-tok"},
     ),
+    # save_user_tokens gitlab_token sentinel: None omits, "" clears, non-empty sets
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": None},
+        body={},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": ""},
+        body={"gitlab_token": ""},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
+        body={"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
+    ),
     # Reports filter forwarding & omission (tags/exclude_tags CSV, test_name_mode, test_result)
     _opt(
         "report_totals",
@@ -1895,6 +2005,7 @@ class TestTrackerSecurityInvariants:
         bodies: list[dict[str, Any]] = []
         created_suffixes = (
             "/create-github-issue",
+            "/create-gitlab-issue",
             "/create-jira-bug",
             "/api/chat-issue/propose",
             "/api/chat-issue",
@@ -1915,6 +2026,12 @@ class TestTrackerSecurityInvariants:
         client.create_github_issue(
             "j1", "t1", "Bug", "D", github_repo_url="https://github.com/o/r"
         )
+        client.preview_gitlab_issue(
+            "j1", "t1", gitlab_repo_url="https://gitlab.example.com/g/r"
+        )
+        client.create_gitlab_issue(
+            "j1", "t1", "Bug", "D", gitlab_repo_url="https://gitlab.example.com/g/r"
+        )
         client.preview_jira_bug(
             "j1", "t1", jira_project_key="P", jira_security_level="R"
         )
@@ -1927,15 +2044,17 @@ class TestTrackerSecurityInvariants:
         client.create_chat_issue("jira", "T", "B", "d1", "CODE12", jira_project_key="P")
         client.feedback_create("T", "B")
 
-        assert len(bodies) == 9
+        assert len(bodies) == 11
         for body in bodies:
             assert _CREDENTIAL_KEYS.isdisjoint(body), body
         assert bodies[0]["github_repo_url"] == "https://github.com/o/r"
         assert bodies[1]["github_repo_url"] == "https://github.com/o/r"
-        assert bodies[2]["jira_project_key"] == "P"
-        assert bodies[3]["jira_security_level"] == "R"
-        assert bodies[4]["query"] == "PRO"
-        assert bodies[5]["project_key"] == "PROJ"
+        assert bodies[2]["gitlab_repo_url"] == "https://gitlab.example.com/g/r"
+        assert bodies[3]["gitlab_repo_url"] == "https://gitlab.example.com/g/r"
+        assert bodies[4]["jira_project_key"] == "P"
+        assert bodies[5]["jira_security_level"] == "R"
+        assert bodies[6]["query"] == "PRO"
+        assert bodies[7]["project_key"] == "PROJ"
 
     def test_feedback_create_direct_and_signed_preview_body_shape(self) -> None:
         seen: list[dict[str, Any]] = []
@@ -2144,6 +2263,12 @@ _ATTACHMENT_METHODS = [
         "create_github_issue",
         ("job-1", "test_case", "Title", "Body"),
         "/results/job-1/create-github-issue",
+        True,
+    ),
+    (
+        "create_gitlab_issue",
+        ("job-1", "test_case", "Title", "Body"),
+        "/results/job-1/create-gitlab-issue",
         True,
     ),
     (

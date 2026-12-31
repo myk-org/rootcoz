@@ -1046,7 +1046,10 @@ async def test_initial_chat_handler_revokes_session_rotated_before_insert(
                 ai_provider="p",
                 ai_model="m",
                 enable_github_issues=False,
+                enable_gitlab_issues=False,
                 enable_jira_issues=False,
+                gitlab_url="",
+                tests_repo_url="",
             ),
         )
         result = await main.init_admin_chat(

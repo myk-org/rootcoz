@@ -1643,7 +1643,7 @@ def set_tracked_in_cmd(
         ..., "--url", "-u", help="Tracking issue URL (empty to clear)."
     ),
     tracked_type: str = typer.Option(
-        "", "--type", help="Tracker type: jira, github, or omit to auto-detect."
+        "", "--type", help="Tracker type: jira, github, gitlab, or omit to auto-detect."
     ),
     child_job_name: str = typer.Option("", "--child-job"),
     child_build_number: int = typer.Option(0, "--child-build"),
@@ -3547,7 +3547,8 @@ def _resolve_tracker_tokens(
     jira_project_key: str = "",
     github_repo_url: str = "",
     jira_security_level: str = "",
-) -> tuple[str, str, str]:
+    gitlab_repo_url: str = "",
+) -> tuple[str, str, str, str]:
     """Resolve the tracker destination choices with config fallback.
 
     Only choices are resolved: the credential is the account token saved in
@@ -3560,26 +3561,38 @@ def _resolve_tracker_tokens(
         github_repo_url.strip() or ((cfg.github_repo_url or "").strip() if cfg else ""),
         jira_security_level.strip()
         or ((cfg.jira_security_level or "").strip() if cfg else ""),
+        gitlab_repo_url.strip() or ((cfg.gitlab_repo_url or "").strip() if cfg else ""),
     )
 
 
-def _validate_issue_type(issue_type: str, option: str = "--type") -> str:
-    """Validate and normalize issue type, exit on invalid input."""
-    normalized = issue_type.lower()
-    if normalized not in ("github", "jira"):
+def _validate_choice(value: str, allowed: tuple[str, ...], label: str) -> str:
+    """Validate and normalize a case-insensitive choice, exiting on invalid input."""
+    normalized = value.lower()
+    if normalized not in allowed:
+        quoted = [f"'{item}'" for item in allowed]
+        expected = (
+            f"{', '.join(quoted[:-1])}, or {quoted[-1]}"
+            if len(quoted) > 2
+            else " or ".join(quoted)
+        )
         typer.echo(
-            f"Error: {option} must be 'github' or 'jira', got '{issue_type}'",
+            f"Error: {label} must be {expected}, got '{value}'",
             err=True,
         )
         raise typer.Exit(code=1)
     return normalized
 
 
+def _validate_issue_type(issue_type: str, option: str = "--type") -> str:
+    """Validate and normalize issue type, exit on invalid input."""
+    return _validate_choice(issue_type, ("github", "gitlab", "jira"), option)
+
+
 @app.command("preview-issue")
 def preview_issue(
     job_id: str = typer.Argument(help="Job ID."),
     test_name: str = typer.Option(..., "--test", "-t", help="Test name."),
-    issue_type: str = typer.Option(..., "--type", help="github or jira."),
+    issue_type: str = typer.Option(..., "--type", help="github, gitlab, or jira."),
     child_job_name: str = typer.Option("", "--child-job"),
     child_build_number: int = typer.Option(0, "--child-build"),
     include_links: bool = typer.Option(
@@ -3595,6 +3608,11 @@ def preview_issue(
         "",
         "--github-repo-url",
         help="GitHub repository URL (overrides server config).",
+    ),
+    gitlab_repo_url: str = typer.Option(
+        "",
+        "--gitlab-repo-url",
+        help="GitLab repository URL (overrides server config).",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -3613,7 +3631,7 @@ def preview_issue(
     ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
-    """Preview generated issue content (GitHub or Jira).
+    """Preview generated issue content (GitHub, GitLab, or Jira).
 
     The tracker credential is the account token saved in Profile Settings; this
     command sends none.
@@ -3625,10 +3643,12 @@ def preview_issue(
         _jira_project_key,
         _github_repo_url,
         _jira_security_level,
+        _gitlab_repo_url,
     ) = _resolve_tracker_tokens(
         jira_project_key,
         github_repo_url,
         jira_security_level,
+        gitlab_repo_url,
     )
     try:
         client = _get_client()
@@ -3642,6 +3662,18 @@ def preview_issue(
                 ai_provider=ai_provider,
                 ai_model=ai_model,
                 github_repo_url=_github_repo_url,
+                issue_prompt=issue_prompt,
+            )
+        elif normalized_type == "gitlab":
+            data = client.preview_gitlab_issue(
+                job_id=job_id,
+                test_name=test_name,
+                child_job_name=child_job_name,
+                child_build_number=child_build_number,
+                include_links=include_links,
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                gitlab_repo_url=_gitlab_repo_url,
                 issue_prompt=issue_prompt,
             )
         else:
@@ -3935,7 +3967,7 @@ def delete_attachment(
 def create_issue(
     job_id: str = typer.Argument(help="Job ID."),
     test_name: str = typer.Option(..., "--test", "-t", help="Test name."),
-    issue_type: str = typer.Option(..., "--type", help="github or jira."),
+    issue_type: str = typer.Option(..., "--type", help="github, gitlab, or jira."),
     title: str = typer.Option(..., "--title", help="Issue title."),
     body: str = typer.Option(..., "--body", help="Issue body."),
     child_job_name: str = typer.Option("", "--child-job"),
@@ -3944,6 +3976,11 @@ def create_issue(
         "",
         "--github-repo-url",
         help="GitHub repository URL (overrides server config).",
+    ),
+    gitlab_repo_url: str = typer.Option(
+        "",
+        "--gitlab-repo-url",
+        help="GitLab repository URL (overrides server config).",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -3963,7 +4000,7 @@ def create_issue(
     attach: list[str] | None = _ATTACH_OPTION,
     json_output: bool = _JSON_OPTION,
 ) -> None:
-    """Create a GitHub issue or Jira bug from a failure analysis.
+    """Create a GitHub issue, GitLab issue, or Jira bug from a failure analysis.
 
     The tracker credential is the account token saved in Profile Settings; this
     command sends none. Browser chat cannot attach local files; pass repeatable
@@ -3976,10 +4013,12 @@ def create_issue(
         _jira_project_key,
         _github_repo_url,
         _jira_security_level,
+        _gitlab_repo_url,
     ) = _resolve_tracker_tokens(
         jira_project_key,
         github_repo_url,
         jira_security_level,
+        gitlab_repo_url,
     )
     try:
         client = _get_client()
@@ -3992,6 +4031,17 @@ def create_issue(
                 child_job_name=child_job_name,
                 child_build_number=child_build_number,
                 github_repo_url=_github_repo_url,
+                **({"attachments": attach} if attach else {}),
+            )
+        elif normalized_type == "gitlab":
+            data = client.create_gitlab_issue(
+                job_id=job_id,
+                test_name=test_name,
+                title=title,
+                body=body,
+                child_job_name=child_job_name,
+                child_build_number=child_build_number,
+                gitlab_repo_url=_gitlab_repo_url,
                 **({"attachments": attach} if attach else {}),
             )
         else:
@@ -4023,18 +4073,21 @@ def create_issue(
 
 @app.command("propose-chat-issue")
 def propose_chat_issue(
-    target: str = typer.Option(..., "--target", help="github or jira."),
+    target: str = typer.Option(..., "--target", help="github, gitlab, or jira."),
     title: str = typer.Option(..., "--title", help="Issue title."),
     body: str = typer.Option(..., "--body", help="Issue body."),
     repo: str = typer.Option(
         "",
         "--repo",
-        help="GitHub repository to file in, as owner/name (empty: the default).",
+        help=(
+            "Repository to file in: GitHub owner/name or GitLab group/project "
+            "(empty: the default)."
+        ),
     ),
     job_id: str = typer.Option(
         "",
         "--job-id",
-        help="Job whose repos bound a non-admin GitHub issue.",
+        help="Job whose repos bound a non-admin GitHub or GitLab issue.",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -4062,7 +4115,9 @@ def propose_chat_issue(
     reread files before filing.
     """
     _set_json(json_output)
-    normalized_target = _validate_issue_type(target, option="--target")
+    normalized_target = _validate_choice(
+        target, ("github", "gitlab", "jira"), "--target"
+    )
     try:
         client = _get_client()
         data = client.propose_chat_issue(
@@ -4123,7 +4178,9 @@ def propose_chat_issue(
 
 @app.command("create-chat-issue")
 def create_chat_issue(
-    target: str = typer.Option(..., "--target", help="github or jira, as proposed."),
+    target: str = typer.Option(
+        ..., "--target", help="github, gitlab, or jira, as proposed."
+    ),
     confirmation_id: str = typer.Option(
         ...,
         "--confirmation-id",
@@ -4139,12 +4196,15 @@ def create_chat_issue(
     repo: str = typer.Option(
         "",
         "--repo",
-        help="GitHub repository to file in, as proposed (empty: the default).",
+        help=(
+            "Repository to file in: GitHub owner/name or GitLab group/project, "
+            "as proposed (empty: the default)."
+        ),
     ),
     job_id: str = typer.Option(
         "",
         "--job-id",
-        help="Job whose repos bound a non-admin GitHub issue, as proposed.",
+        help="Job whose repos bound a non-admin GitHub or GitLab issue, as proposed.",
     ),
     jira_project_key: str = typer.Option(
         "",
@@ -4172,7 +4232,9 @@ def create_chat_issue(
     approved local files, and any byte or order change requires a new proposal.
     """
     _set_json(json_output)
-    normalized_target = _validate_issue_type(target, option="--target")
+    normalized_target = _validate_choice(
+        target, ("github", "gitlab", "jira"), "--target"
+    )
     try:
         client = _get_client()
         data = client.create_chat_issue(
@@ -4202,15 +4264,17 @@ def create_chat_issue(
 
 @app.command("validate-token")
 def validate_token_cmd(
-    token_type: str = typer.Argument(help="Token type: 'github' or 'jira'"),
+    token_type: str = typer.Argument(help="Token type: 'github', 'gitlab', or 'jira'"),
     token: str = typer.Option(
         ..., help="Token value to validate", prompt=True, hide_input=True
     ),
     email: str = typer.Option("", help="Email for Jira Cloud auth"),
     json_output: bool = _JSON_OPTION,
 ) -> None:
-    """Validate a GitHub or Jira token."""
-    token_type = _validate_issue_type(token_type)
+    """Validate a GitHub, GitLab, or Jira token."""
+    token_type = _validate_choice(
+        token_type, ("github", "gitlab", "jira"), "token_type"
+    )
     data = _run_client_command(
         json_output,
         lambda c: c.validate_token(token_type=token_type, token=token, email=email),
@@ -4593,7 +4657,9 @@ def ai_keys_delete(
 
 @user_tokens_app.command("test")
 def user_tokens_test(
-    integration: str = typer.Argument(help="Integration to test (github, jira)."),
+    integration: str = typer.Argument(
+        help="Integration to test (github, gitlab, jira)."
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Test the tracker token saved in your account (tests what is SAVED)."""
@@ -5520,7 +5586,7 @@ def admin_settings_import(
 @admin_settings_app.command("test")
 def admin_settings_test(
     integration: str = typer.Argument(
-        help="Integration to test (jenkins, jira, github, reportportal, datadog, greenwave, prow)."
+        help="Integration to test (jenkins, jira, github, gitlab, reportportal, datadog, greenwave, prow)."
     ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
@@ -7900,7 +7966,7 @@ def reports_issues(
     test_name_mode: str = _REPORT_TEST_NAME_MODE_OPTION,
     json_output: bool = _JSON_OPTION,
 ) -> None:
-    """Show GitHub/Jira issues created from analyses."""
+    """Show GitHub/GitLab/Jira issues created from analyses."""
     _set_json(json_output)
     tag_list = _split_csv(tags) if tags else None
     exclude_tag_list = _split_csv(exclude_tags) if exclude_tags else None

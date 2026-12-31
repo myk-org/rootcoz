@@ -76,6 +76,7 @@ from rootcoz.config import (
     jira_site_url_error,
     normalize_domain_list,
     normalize_feedback_repo_url,
+    normalize_gitlab_url,
     normalize_greenwave_auth_mode,
     parse_additional_repos,
     parse_peer_configs,
@@ -144,22 +145,6 @@ SSO_GENERIC_SETTINGS: tuple[str, ...] = (
     "sso_device_poll_interval_seconds",
 )
 
-# Optional string fields coerced from None -> "" in /api/default-server-settings
-# while preserving None for booleans and non-string fields.
-_DEFAULT_SETTINGS_OPTIONAL_STRINGS: frozenset[str] = frozenset(
-    {
-        "tests_repo_url",
-        "jira_cloud_url",
-        "jira_server_url",
-        "jira_project_key",
-        "jenkins_url",
-        "prow_url",
-        "gcs_bucket",
-        "reportportal_url",
-        "reportportal_project",
-    }
-)
-
 # Serializes validate+write+diff operations on ``tag_facets`` so concurrent
 # admin saves cannot observe a stale vanished-tag baseline and reintroduce
 # removed dead-tag options.
@@ -217,6 +202,7 @@ _LABEL_ACRONYMS: frozenset[str] = frozenset(
 # Brand casing for acronym words that are not written all-caps.
 _LABEL_PROPER_CASE: dict[str, str] = {
     "GITHUB": "GitHub",
+    "GITLAB": "GitLab",
     "REPORTPORTAL": "ReportPortal",
     "ROOTCOZ": "RootCoz",
     "DATADOG": "Datadog",
@@ -404,6 +390,7 @@ class SettingSpec:
     server_only: bool = False
     derived: bool = False
     defaults_hidden: bool = False
+    optional_string_default: bool = False
     restart_required: bool = False
     empty_override_forbidden: bool = False
     db_only: bool = False
@@ -546,12 +533,19 @@ def _mode_visible(key: str, modes: list[str]) -> dict[str, Any]:
     return {"key": key, "in": modes}
 
 
-def _exporter_section(
-    section_id: str, label: str, specs: tuple[SettingSpec, ...]
+def _section(
+    section_id: str,
+    label: str,
+    specs: tuple[SettingSpec, ...],
 ) -> tuple[SettingSpec, ...]:
-    """Stamp one exporter's specs into its own sub-tab section (#183)."""
+    """Stamp a group of specs into a named sub-tab section (#183)."""
     return tuple(
-        replace(spec, section=section_id, section_label=label, section_collapsible=True)
+        replace(
+            spec,
+            section=section_id,
+            section_label=label,
+            section_collapsible=True,
+        )
         for spec in specs
     )
 
@@ -637,6 +631,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             # Jenkins sub-tab section (rendered as a horizontal sub-tab in Server Settings)
             SettingSpec(
                 "jenkins_url",
+                optional_string_default=True,
                 section="jenkins",
                 section_label="Jenkins",
                 section_collapsible=True,
@@ -701,6 +696,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "prow_url",
                 label_override="Prow Deck URL",
+                optional_string_default=True,
                 section="prow",
                 section_label="Prow",
                 section_collapsible=True,
@@ -709,6 +705,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "gcs_bucket",
                 label_override="GCS bucket",
+                optional_string_default=True,
                 section="prow",
                 section_label="Prow",
                 section_collapsible=True,
@@ -792,7 +789,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 jira_verified_invalidating=True,
             ),
             SettingSpec("enable_jira_issues"),
-            SettingSpec("jira_project_key"),
+            SettingSpec("jira_project_key", optional_string_default=True),
             SettingSpec("jira_site_url"),
             SettingSpec("jira_max_results"),
             # basic (Jira Cloud email + API token)
@@ -810,6 +807,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             ),
             SettingSpec(
                 "jira_cloud_url",
+                optional_string_default=True,
                 visible_when=_mode_visible("jira_auth_mode", ["basic"]),
                 jira_verified_invalidating=True,
             ),
@@ -828,6 +826,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             ),
             SettingSpec(
                 "jira_server_url",
+                optional_string_default=True,
                 visible_when=_mode_visible("jira_auth_mode", ["pat"]),
                 jira_verified_invalidating=True,
             ),
@@ -871,20 +870,40 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         ),
     ),
     (
-        "GitHub issues",
+        "Git providers",
         (
-            SettingSpec("enable_github_issues", defaults_hidden=True),
-            SettingSpec("github_token", sensitive=True),
-            SettingSpec(
-                "feedback_repo_url",
-                label_override="Feedback repository URL",
+            *_section(
+                "git_github",
+                "GitHub",
+                (
+                    SettingSpec("enable_github_issues", defaults_hidden=True),
+                    SettingSpec("github_token", sensitive=True),
+                    SettingSpec(
+                        "feedback_repo_url",
+                        label_override="Feedback repository URL",
+                    ),
+                ),
+            ),
+            *_section(
+                "git_gitlab",
+                "GitLab",
+                (
+                    SettingSpec("enable_gitlab_issues", defaults_hidden=True),
+                    SettingSpec(
+                        "gitlab_url",
+                        optional_string_default=True,
+                        pre_validate_model=True,
+                    ),
+                    SettingSpec("gitlab_token", sensitive=True),
+                    SettingSpec("gitlab_ssl_verify"),
+                ),
             ),
         ),
     ),
     (
         "Results exporters",
         (
-            *_exporter_section(
+            *_section(
                 "datadog",
                 "Datadog",
                 (
@@ -904,7 +923,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     SettingSpec("dd_allow_unreviewed_push", defaults_hidden=True),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "greenwave",
                 "Greenwave",
                 (
@@ -984,14 +1003,14 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     ),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "reportportal",
                 "Report Portal",
                 (
                     SettingSpec("enable_reportportal", defaults_hidden=True),
-                    SettingSpec("reportportal_url"),
+                    SettingSpec("reportportal_url", optional_string_default=True),
                     SettingSpec("reportportal_api_token", sensitive=True),
-                    SettingSpec("reportportal_project"),
+                    SettingSpec("reportportal_project", optional_string_default=True),
                     SettingSpec("reportportal_verify_ssl"),
                     SettingSpec("rp_push_classifications", defaults_hidden=True),
                     SettingSpec("rp_push_rootcoz_url", defaults_hidden=True),
@@ -1251,6 +1270,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "tests_repo_url",
                 label_override="Tests repository URL",
+                optional_string_default=True,
             ),
             SettingSpec("tests_repo_token", sensitive=True),
             SettingSpec("additional_repos"),
@@ -1447,6 +1467,11 @@ def is_support_chat_setting_blocked(key: str) -> bool:
 
 DEFAULTS_HIDDEN_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.defaults_hidden
+)
+# Optional string fields coerced from None -> "" in /api/default-server-settings
+# while preserving None for booleans and non-string fields.
+_DEFAULT_SETTINGS_OPTIONAL_STRINGS: frozenset[str] = frozenset(
+    spec.key for spec in SETTINGS_SPECS if spec.optional_string_default
 )
 RESTART_REQUIRED_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.restart_required
@@ -2561,6 +2586,8 @@ async def validate_settings_updates(
         try:
             if key == "prow_url":
                 settings_updates[key] = normalize_prow_url(value)
+            elif key == "gitlab_url":
+                settings_updates[key] = normalize_gitlab_url(value)
             else:
                 validated = validate_effective_setting({key: value})
                 settings_updates[key] = getattr(validated, key)
@@ -2622,6 +2649,7 @@ async def validate_settings_updates(
                 settings_updates[key] = canonical
         if key in (
             "prow_url",
+            "gitlab_url",
             "gcs_bucket",
             "default_user_role",
             # greenwave_url is NOT skipped: its STRUCTURAL problems

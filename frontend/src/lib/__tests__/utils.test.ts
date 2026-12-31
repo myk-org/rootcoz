@@ -3,6 +3,7 @@ import {
   ciSourceLabel,
   formatDuration,
   formatTimestamp,
+  hasWhitespaceOrControl,
   INVALID_DATE_FALLBACK,
   isAnalysisTimeout,
   parseApiTimestamp,
@@ -26,6 +27,28 @@ describe('ciSourceLabel', () => {
     [{ analysis_type: 'unknown_ci' }, 'Jenkins'],
   ])('ciSourceLabel(%j) -> %s', (requestParams, expected) => {
     expect(ciSourceLabel(requestParams)).toBe(expected)
+  })
+})
+
+describe('hasWhitespaceOrControl', () => {
+  it.each([
+    ['', false],
+    ['https://example.com/path?a=1&b=2#frag', false],
+    ['hello-world_123', false],
+    ['café日本語', false],
+    [' ', true],
+    ['\t', true],
+    ['\n', true],
+    ['\r', true],
+    ['\u00a0', true],
+    ['\x00', true],
+    ['\x1f', true],
+    ['\x7f', true],
+    ['\u200b', true],
+    ['\u202e', true],
+    ['https://example.com/a b', true],
+  ])('hasWhitespaceOrControl(%j) -> %s', (value, expected) => {
+    expect(hasWhitespaceOrControl(value)).toBe(expected)
   })
 })
 

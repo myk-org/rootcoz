@@ -32,6 +32,7 @@ from rootcoz.url_utils import (
     has_whitespace_or_control,
     is_safe_navigation_url,
     mask_stored_url,
+    strip_url_userinfo,
     validate_http_url,
 )
 from rootcoz.utils import sanitize_gating_free_text, strip_gating_text
@@ -377,6 +378,11 @@ def invalid_bearer_token_error(key: str, value: str) -> str | None:
         f"Invalid {key.upper()}: cannot be sent in an HTTP header "
         "(contains whitespace, control characters, or non-ASCII)"
     )
+
+
+def invalid_token_result(message: str) -> dict[str, Any]:
+    """Build a standardized invalid-token validation response."""
+    return {"valid": False, "username": "", "message": message}
 
 
 def greenwave_token_shape_error(settings: Settings, mode: str) -> str | None:
@@ -727,6 +733,39 @@ def normalize_feedback_repo_url(value: str | None) -> str:
     return (value or "").strip() or DEFAULT_FEEDBACK_REPO_URL
 
 
+def normalize_gitlab_url(value: object) -> str:
+    """Validate and normalize a GitLab base URL (empty allowed when unconfigured).
+
+    Strips surrounding whitespace, rejects control characters and malformed
+    ``http(s)://`` URLs without echoing the input, strips embedded userinfo,
+    and trims trailing slashes.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(  # noqa: TRY004
+            "gitlab_url must be a valid http:// or https:// URL"
+        )
+    if any(not ch.isprintable() for ch in value):
+        raise ValueError("gitlab_url must be a valid http:// or https:// URL")
+    validated = validate_http_url(
+        value, field_name="gitlab_url", allowed_schemes=("http", "https")
+    )
+    if not validated:
+        return ""
+    cleaned = strip_url_userinfo(validated).rstrip("/")
+    parsed = _parse_valid_url(
+        cleaned,
+        allowed_schemes=("http", "https"),
+        reject_userinfo=True,
+    )
+    if parsed is None:
+        raise ValueError("gitlab_url must be a valid http:// or https:// URL")
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError("gitlab_url must not contain a query string or fragment")
+    return cleaned
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -884,6 +923,15 @@ class Settings(BaseSettings):
             "Enable GitHub issue creation (TESTS_REPO_URL/job repo, user token), "
             "feedback (feedback_repo_url, user token), and duplicate search "
             "(tests/additional repos, GITHUB_TOKEN); on unless false."
+        ),
+    )
+
+    # Explicit GitLab issue creation toggle (optional)
+    enable_gitlab_issues: bool | None = Field(
+        default=None,
+        description=(
+            "Enable GitLab issue creation (job repo, user token) and duplicate "
+            "search; on when GITLAB_URL is set unless false."
         ),
     )
 
@@ -1391,6 +1439,34 @@ class Settings(BaseSettings):
         default=None,
         description="GitHub token for PR enrichment and issue lookups.",
     )
+
+    # GitLab (optional) -- base URL, server token, and TLS verification
+    gitlab_url: str = Field(
+        default="",
+        description="GitLab base URL (e.g. https://gitlab.com). Empty disables GitLab integration.",
+    )
+    gitlab_token: SecretStr | None = Field(
+        default=None,
+        description="Server GitLab token for server-scoped API access.",
+    )
+    gitlab_ssl_verify: bool = Field(
+        default=True,
+        description="Verify TLS certificates for GitLab API connections; off for self-signed certs.",
+    )
+
+    @field_validator("gitlab_url", mode="before")
+    @classmethod
+    def _validate_gitlab_url(cls, v: object) -> str:
+        try:
+            return normalize_gitlab_url(v)
+        except ValueError, TypeError:
+            # Rule 2 of #562: a stored value degrades (one credential-free
+            # line) instead of invalidating startup, settings import, or every
+            # ``get_settings()`` refresh.
+            logger.warning(
+                "Ignoring malformed stored GITLAB_URL: %s", mask_stored_url(str(v))
+            )
+            return ""
 
     # Report Portal integration (optional)
     # Flat fields for env var + settings UI compatibility; use `rp` property for typed access.
@@ -2104,6 +2180,7 @@ class Settings(BaseSettings):
             "gcs_bucket",
             "jira_cloud_url",
             "jira_server_url",
+            "gitlab_url",
             "greenwave_krb5_service",
         ):
             value = getattr(self, field_name)
@@ -2133,6 +2210,7 @@ class Settings(BaseSettings):
         # Strip whitespace from secret fields; blank becomes None
         for field_name in (
             "github_token",
+            "gitlab_token",
             "tests_repo_token",
             "jira_api_token",
             "jira_pat",
@@ -2238,6 +2316,17 @@ class Settings(BaseSettings):
                     "enable_github_issues is True but GITHUB_TOKEN is not configured"
                 )
         return bool(tests_repo_url and github_token)
+
+    @property
+    def gitlab_issues_enabled(self) -> bool:
+        """Check if GitLab issue creation is enabled and configured."""
+        if self.enable_gitlab_issues is False:
+            return False
+        if self.enable_gitlab_issues is True and not self.gitlab_url:
+            logger.warning(
+                "enable_gitlab_issues is True but GITLAB_URL is not configured"
+            )
+        return bool(self.gitlab_url)
 
     @property
     def feedback_enabled(self) -> bool:

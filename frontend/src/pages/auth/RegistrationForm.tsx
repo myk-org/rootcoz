@@ -13,6 +13,8 @@ export function RegistrationForm({
   onUsernameChange,
   githubToken,
   onGithubTokenChange,
+  gitlabToken,
+  onGitlabTokenChange,
   jiraEmail,
   onJiraEmailChange,
   jiraToken,
@@ -31,6 +33,8 @@ export function RegistrationForm({
   onUsernameChange: (value: string) => void
   githubToken: string
   onGithubTokenChange: (value: string) => void
+  gitlabToken: string
+  onGitlabTokenChange: (value: string) => void
   jiraEmail: string
   onJiraEmailChange: (value: string) => void
   jiraToken: string
@@ -59,10 +63,11 @@ export function RegistrationForm({
       const isPending = result.status === 'pending'
 
       const gh = githubToken.trim()
+      const gl = gitlabToken.trim()
       const je = jiraEmail.trim()
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
-      if (gh || je || jt || jst) await persistTokensToServer(gh, je, jt, jst)
+      if (gh || gl || je || jt || jst) await persistTokensToServer(gh, gl, je, jt, jst)
 
       onRegistered(result.api_key, isPending)
     } catch (err) {
@@ -101,6 +106,8 @@ export function RegistrationForm({
         <TrackerTokensFields
           githubToken={githubToken}
           onGithubTokenChange={onGithubTokenChange}
+          gitlabToken={gitlabToken}
+          onGitlabTokenChange={onGitlabTokenChange}
           jiraEmail={jiraEmail}
           onJiraEmailChange={onJiraEmailChange}
           jiraToken={jiraToken}
