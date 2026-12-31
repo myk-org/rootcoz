@@ -216,6 +216,7 @@ from rootcoz.engine.core import (
 )
 from rootcoz.error_messages import (
     GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE,
+    GITLAB_TOKEN_UNREADABLE_MESSAGE,
     TRACKER_LABELS,
     jira_api_base_unresolved_message,
     make_user_friendly_error,
@@ -13448,6 +13449,13 @@ def _gitlab_instance_mismatch_refusal() -> tuple[str, HTTPException]:
     )
 
 
+def _gitlab_token_unreadable_refusal() -> tuple[str, HTTPException]:
+    return (
+        "gitlab_token_unreadable",
+        HTTPException(status_code=400, detail=GITLAB_TOKEN_UNREADABLE_MESSAGE),
+    )
+
+
 def _gitlab_token_matches_instance(stored_url: str, target_gitlab_url: str) -> bool:
     """Return True iff *stored_url* and *target_gitlab_url* name the same GitLab instance.
 
@@ -13487,9 +13495,15 @@ def _expected_gitlab_url_matches_current(
 
 
 def _resolve_gitlab_token_binding(
-    raw_token: str, stored_url: str, target_gitlab_url: str
-) -> tuple[Literal["ok", "missing", "instance_mismatch"], str]:
+    raw_token: str,
+    stored_url: str,
+    target_gitlab_url: str,
+    *,
+    unreadable: bool = False,
+) -> tuple[Literal["ok", "missing", "instance_mismatch", "unreadable"], str]:
     """Validate a stored GitLab token and its binding URL against *target_gitlab_url*."""
+    if unreadable:
+        return "unreadable", ""
     token = (raw_token or "").strip()
     if not token:
         return "missing", ""
@@ -13500,10 +13514,14 @@ def _resolve_gitlab_token_binding(
 
 async def _resolve_user_gitlab_token(
     username: str, target_gitlab_url: str
-) -> tuple[Literal["ok", "missing", "instance_mismatch"], str]:
+) -> tuple[Literal["ok", "missing", "instance_mismatch", "unreadable"], str]:
     """Resolve a user's stored GitLab token bound to *target_gitlab_url*."""
-    raw_token, stored_url = await storage.get_user_gitlab_token_with_url(username)
-    return _resolve_gitlab_token_binding(raw_token, stored_url, target_gitlab_url)
+    raw_token, stored_url, unreadable = await storage.get_user_gitlab_token_state(
+        username
+    )
+    return _resolve_gitlab_token_binding(
+        raw_token, stored_url, target_gitlab_url, unreadable=unreadable
+    )
 
 
 def _chat_tracker_gate(
@@ -13515,7 +13533,10 @@ def _chat_tracker_gate(
     gitlab_repo_available: bool = True,
     job_chat: bool = False,
     gitlab_token_url: str | None = None,
-    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
+    gitlab_token_unreadable: bool = False,
     target_gitlab_url: str = "",
 ) -> tuple[str, HTTPException | None]:
     """``(reason, refusal)``: why chat cannot file in ``target``, else ``('', None)``.
@@ -13542,6 +13563,7 @@ def _chat_tracker_gate(
         job_chat=job_chat,
         gitlab_token_url=gitlab_token_url,
         gitlab_token_status=gitlab_token_status,
+        gitlab_token_unreadable=gitlab_token_unreadable,
         target_gitlab_url=target_gitlab_url,
     )
     repo_missing = (target == "github" and not github_repo_available) or (
@@ -13562,7 +13584,10 @@ def _chat_tracker_gate_uncorrected(
     gitlab_repo_available: bool = True,
     job_chat: bool = False,
     gitlab_token_url: str | None = None,
-    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
+    gitlab_token_unreadable: bool = False,
     target_gitlab_url: str = "",
 ) -> tuple[str, HTTPException | None]:
     """The endpoint's own order, without :func:`_chat_tracker_gate`'s correction.
@@ -13601,11 +13626,15 @@ def _chat_tracker_gate_uncorrected(
                 "gitlab", "server_unconfigured"
             )
         if gitlab_token_status is not None:
+            if gitlab_token_status == "unreadable":
+                return _gitlab_token_unreadable_refusal()
             if gitlab_token_status == "missing":
                 return "no_token", None
             if gitlab_token_status == "instance_mismatch":
                 return _gitlab_instance_mismatch_refusal()
         else:
+            if gitlab_token_unreadable:
+                return _gitlab_token_unreadable_refusal()
             if not (user_tokens.get("gitlab_token") or "").strip():
                 return "no_token", None
             if gitlab_token_url is not None and not _gitlab_token_matches_instance(
@@ -13703,7 +13732,10 @@ async def _require_tracker_can_file(
     gitlab_repo_available: bool = True,
     job_chat: bool = False,
     gitlab_token_url: str | None = None,
-    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
+    gitlab_token_unreadable: bool = False,
     target_gitlab_url: str = "",
 ) -> dict[str, str]:
     """Raise the refusal ``tracker`` cannot file with, else return *user_tokens*.
@@ -13723,6 +13755,7 @@ async def _require_tracker_can_file(
         job_chat=job_chat,
         gitlab_token_url=gitlab_token_url,
         gitlab_token_status=gitlab_token_status,
+        gitlab_token_unreadable=gitlab_token_unreadable,
         target_gitlab_url=target_gitlab_url,
     )
     if reason == "no_token":
@@ -13746,6 +13779,7 @@ def _chat_tracker_state(
     has_profile: bool = True,
     job_chat: bool = False,
     gitlab_token_url: str | None = None,
+    gitlab_token_unreadable: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """``(trackers chat may offer this user, why each other tracker is absent)``.
 
@@ -13773,6 +13807,7 @@ def _chat_tracker_state(
             gitlab_repo_available=gitlab_repo_available,
             job_chat=job_chat,
             gitlab_token_url=gitlab_token_url,
+            gitlab_token_unreadable=gitlab_token_unreadable,
         )
         if reason:
             unavailable[target] = (
@@ -14279,9 +14314,11 @@ async def _issue_blocked_notice(
         tracker = asked_issue_tracker(message)
         if not tracker:
             return ""
-        user_tokens, gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
-            username
-        )
+        (
+            user_tokens,
+            gitlab_token_url,
+            gitlab_token_unreadable,
+        ) = await storage.get_user_tokens_with_gitlab_state(username)
         _targets, unavailable = _chat_tracker_state(
             settings,
             user_tokens,
@@ -14290,6 +14327,7 @@ async def _issue_blocked_notice(
             has_profile=await _account_has_profile(username),
             job_chat=job_chat,
             gitlab_token_url=gitlab_token_url,
+            gitlab_token_unreadable=gitlab_token_unreadable,
         )
         reason = unavailable.get(tracker, "")
         notice = credential_blocked_issue_notice(tracker, reason)
@@ -14812,7 +14850,9 @@ async def _create_issue_from_text(
     github_repo_url: str = "",
     gitlab_repo_url: str = "",
     gitlab_url: str = "",
-    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
     repo_resolver: Callable[[], str] | None = None,
     via: str = "rootcoz",
     subject: str = "bug report",
@@ -15303,7 +15343,9 @@ async def _create_git_report_issue(
             tracker,
             body.test_name,
         )
-        gl_status: Literal["ok", "missing", "instance_mismatch"] | None = None
+        gl_status: (
+            Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+        ) = None
         if tracker == "github":
             user_tokens = await storage.get_user_tokens(username)
             caller_token = user_tokens.get("github_token", "") or ""
@@ -15678,15 +15720,18 @@ async def _chat_issue_tracker_tokens(
     request's destination and refuses with a wording that names the run, the
     allow-list or ``TESTS_REPO_URL``, which a yes/no could not.
     """
-    user_tokens, gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
-        username
-    )
-    gl_status: Literal["ok", "missing", "instance_mismatch"] | None = None
+    (
+        user_tokens,
+        gitlab_token_url,
+        gl_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
+    gl_status: Literal["ok", "missing", "instance_mismatch", "unreadable"] | None = None
     if tracker == "gitlab":
         gl_status, gl_token = _resolve_gitlab_token_binding(
             user_tokens.get("gitlab_token", ""),
             gitlab_token_url,
             settings.gitlab_url,
+            unreadable=gl_unreadable,
         )
         user_tokens = {**user_tokens, "gitlab_token": gl_token}
     return await _require_tracker_can_file(
@@ -22780,7 +22825,9 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
 
     Each field is set independently: an omitted field is left unchanged, an
     empty string or ``null`` clears that one field, and a string sets it.
-    Clearing one field never touches the others.
+    Clearing one field never touches the others. An empty ``gitlab_token`` in a
+    multi-field save preserves an unreadable stored token (clear it with a
+    single-field ``{"gitlab_token": ""}`` request).
     """
     username = auth_principal.get_principal(request).username
     message = f"User '{username}' saved tracker tokens"
@@ -22857,48 +22904,61 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
         # value (or clearing one that was never set) must not write a row. Read
         # the stored values first — afterwards every submitted value trivially
         # "matches".
-        stored, stored_gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
-            username
-        )
+        (
+            stored,
+            stored_gitlab_token_url,
+            gitlab_token_unreadable,
+        ) = await storage.get_user_tokens_with_gitlab_state(username)
         changed = {
             field: value for field, value in kwargs.items() if value != stored[field]
         }
         save_kwargs: dict[str, str] = dict(kwargs)
         if "gitlab_token" in kwargs:
             submitted_gitlab_token = kwargs["gitlab_token"]
-            current_gitlab_url = normalize_gitlab_url_or_empty(
-                get_settings().gitlab_url
-            )
-            is_binding_gitlab_token = submitted_gitlab_token != "" and (
-                submitted_gitlab_token != stored["gitlab_token"]
-                or (len(kwargs) == 1 and bool(current_gitlab_url))
-            )
-            if (
-                is_binding_gitlab_token
-                and expected_gitlab_url is not None
-                and not _expected_gitlab_url_matches_current(
-                    expected_gitlab_url, current_gitlab_url
-                )
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "The server's GitLab URL changed while this page was open. "
-                        "Refresh the page before saving your GitLab token."
-                    ),
-                )
-            if submitted_gitlab_token == "":
-                save_kwargs["gitlab_token_url"] = ""
-            elif submitted_gitlab_token != stored["gitlab_token"]:
-                save_kwargs["gitlab_token_url"] = current_gitlab_url
-            elif len(kwargs) == 1 and current_gitlab_url:
-                save_kwargs["gitlab_token_url"] = current_gitlab_url
-                if current_gitlab_url != stored_gitlab_token_url:
-                    changed["gitlab_token"] = submitted_gitlab_token
+            if gitlab_token_unreadable and submitted_gitlab_token == "":
+                if len(kwargs) > 1:
+                    # Multi-field form save (e.g. ProfileForm saving unrelated
+                    # tokens after a key rotation): GET returned "" for the
+                    # unreadable token, so do not silently wipe the ciphertext.
+                    save_kwargs.pop("gitlab_token", None)
+                else:
+                    # Explicit single-field clear {"gitlab_token": ""} clears it.
+                    changed["gitlab_token"] = ""
+                    save_kwargs["gitlab_token_url"] = ""
             else:
-                # Multi-field form saves (ProfileForm submits all 5 fields) or
-                # temporarily unset GITLAB_URL must preserve existing binding.
-                save_kwargs["gitlab_token_url"] = stored_gitlab_token_url
+                current_gitlab_url = normalize_gitlab_url_or_empty(
+                    get_settings().gitlab_url
+                )
+                is_binding_gitlab_token = submitted_gitlab_token != "" and (
+                    submitted_gitlab_token != stored["gitlab_token"]
+                    or (len(kwargs) == 1 and bool(current_gitlab_url))
+                )
+                if (
+                    is_binding_gitlab_token
+                    and expected_gitlab_url is not None
+                    and not _expected_gitlab_url_matches_current(
+                        expected_gitlab_url, current_gitlab_url
+                    )
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "The server's GitLab URL changed while this page was open. "
+                            "Refresh the page before saving your GitLab token."
+                        ),
+                    )
+                if submitted_gitlab_token == "":
+                    save_kwargs["gitlab_token_url"] = ""
+                elif submitted_gitlab_token != stored["gitlab_token"]:
+                    save_kwargs["gitlab_token_url"] = current_gitlab_url
+                elif len(kwargs) == 1 and current_gitlab_url:
+                    save_kwargs["gitlab_token_url"] = current_gitlab_url
+                    if current_gitlab_url != stored_gitlab_token_url:
+                        changed["gitlab_token"] = submitted_gitlab_token
+                else:
+                    # Multi-field form saves (ProfileForm submits all 5 fields) or
+                    # temporarily unset GITLAB_URL must preserve existing binding.
+                    save_kwargs["gitlab_token_url"] = stored_gitlab_token_url
         await storage.save_user_tokens(username, **save_kwargs)
     except HTTPException as exc:
         # One row for the attempt, never one per submitted field, and never the
@@ -27345,6 +27405,11 @@ async def _rejected_gitlab_instance_mismatch() -> dict[str, Any]:
     return _test_result(False, GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE)
 
 
+async def _rejected_gitlab_unreadable_token() -> dict[str, Any]:
+    """A test result for a saved GitLab token that cannot be decrypted."""
+    return _test_result(False, GITLAB_TOKEN_UNREADABLE_MESSAGE)
+
+
 async def _gitlab_url_unconfigured() -> dict[str, Any]:
     """A test result when GITLAB_URL is not configured on the server."""
     return _test_result(False, "GitLab URL is not configured")
@@ -27380,7 +27445,11 @@ async def test_user_token_connection(
             status_code=400, detail=f"Unknown integration: {integration}"
         )
     username = auth_principal.get_principal(request).username
-    tokens, stored_gitlab_url = await storage.get_user_tokens_with_gitlab_url(username)
+    (
+        tokens,
+        stored_gitlab_url,
+        gl_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
     if key == "github":
         token = (tokens.get("github_token") or "").strip()
         probe = (
@@ -27394,8 +27463,11 @@ async def test_user_token_connection(
             tokens.get("gitlab_token", ""),
             stored_gitlab_url,
             settings.gitlab_url,
+            unreadable=gl_unreadable,
         )
-        if gl_status == "missing":
+        if gl_status == "unreadable":
+            probe = _rejected_gitlab_unreadable_token()
+        elif gl_status == "missing":
             probe = _no_saved_credential(username, "GitLab")
         elif not (settings.gitlab_url or "").strip():
             probe = _gitlab_url_unconfigured()

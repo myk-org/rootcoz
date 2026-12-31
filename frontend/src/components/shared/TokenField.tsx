@@ -40,7 +40,12 @@ export function TokenField({ id, label, value, onChange, show, onToggleShow, val
         )}
       </div>
       {validation && (
-        <p className={`text-xs ${validation.valid ? 'text-signal-green' : 'text-signal-red'}`}>{validation.message}</p>
+        <p
+          role={validation.valid ? undefined : 'alert'}
+          className={`text-xs ${validation.valid ? 'text-signal-green' : 'text-signal-red'}`}
+        >
+          {validation.message}
+        </p>
       )}
       {error && (
         <p className="text-xs text-signal-red">{error}</p>

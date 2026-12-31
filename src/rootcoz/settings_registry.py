@@ -2959,7 +2959,6 @@ async def save_settings_to_db(
         else:
             db_values[key] = str_value
 
-    clear_gitlab_token_url = False
     if "gitlab_token" in normalized_updates:
         if normalized_updates["gitlab_token"].strip():
             effective_gitlab_url = (
@@ -2972,18 +2971,12 @@ async def save_settings_to_db(
                 )
             )
             bound_gitlab_url = normalize_gitlab_url_or_empty(effective_gitlab_url)
-            if bound_gitlab_url:
-                db_values["gitlab_token_url"] = bound_gitlab_url
-                normalized_updates["gitlab_token_url"] = bound_gitlab_url
-            else:
-                clear_gitlab_token_url = True
         else:
-            clear_gitlab_token_url = True
+            bound_gitlab_url = ""
+        db_values["gitlab_token_url"] = bound_gitlab_url
+        normalized_updates["gitlab_token_url"] = bound_gitlab_url
 
     await storage.set_server_settings_batch(db_values, updated_by=username)
-
-    if clear_gitlab_token_url:
-        await _clear_internal_setting("gitlab_token_url", deleted_by=username)
 
     if settings_updates.keys() & JIRA_VERIFIED_INVALIDATING_KEYS:
         await _clear_internal_setting("jira_verified_method", deleted_by=username)

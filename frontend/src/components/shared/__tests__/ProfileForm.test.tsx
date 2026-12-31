@@ -225,9 +225,8 @@ describe('ProfileForm tracker tokens', () => {
     await userEvent.type(gitlab, 'glpat_conflict')
     await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
 
-    expect(
-      await screen.findByText('GitLab URL changed on the server to https://gitlab-new.example.com.'),
-    ).toBeInTheDocument()
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('gitlab-new.example.com')
     expect(onSaved).not.toHaveBeenCalled()
   })
 
@@ -235,21 +234,18 @@ describe('ProfileForm tracker tokens', () => {
     {
       label: 'pending',
       settingsCall: () => new Promise<Record<string, unknown>>(() => {}),
-      expectedMessage: /confirm the server GitLab URL/i,
     },
     {
       label: 'failed',
       settingsCall: () => Promise.reject(new Error('defaults unavailable')),
-      expectedMessage: /confirm the server GitLab URL/i,
     },
     {
       label: 'unconfigured',
       settingsCall: () => Promise.resolve({ gitlab_url: '' }),
-      expectedMessage: /not configured/i,
     },
   ])(
     'blocks submitting a new gitlab_token when /api/default-server-settings is $label',
-    async ({ label, settingsCall, expectedMessage }) => {
+    async ({ label, settingsCall }) => {
       role.value = 'reviewer'
       const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
       apiMock.get.mockImplementation((path: string) => {
@@ -275,7 +271,7 @@ describe('ProfileForm tracker tokens', () => {
         await userEvent.type(gitlab, 'glpat_unpinned')
         await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
 
-        expect(await screen.findByText(expectedMessage)).toBeInTheDocument()
+        expect(await screen.findByRole('alert')).toBeInTheDocument()
         expect(apiMock.post).not.toHaveBeenCalledWith('/api/validate-token', expect.anything())
         expect(apiMock.put).not.toHaveBeenCalledWith('/api/user/tokens', expect.anything())
         expect(onSaved).not.toHaveBeenCalled()

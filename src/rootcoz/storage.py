@@ -12932,10 +12932,16 @@ async def save_user_tokens(
         await db.commit()
 
 
-async def get_user_tokens_with_gitlab_url(username: str) -> tuple[dict[str, str], str]:
-    """Get decrypted user tokens and the GitLab instance URL the GitLab token is bound to.
+async def get_user_tokens_with_gitlab_state(
+    username: str,
+) -> tuple[dict[str, str], str, bool]:
+    """Get decrypted user tokens, GitLab binding URL, and unreadability flag.
 
-    Returns ``(tokens_dict, gitlab_token_url)`` in a single query.
+    Returns ``(tokens_dict, gitlab_token_url, gitlab_token_unreadable)`` in a
+    single query. When ``gitlab_token_enc`` is non-empty but cannot be
+    decrypted (e.g. after an encryption key rotation),
+    ``tokens_dict["gitlab_token"]`` is ``""`` (never raw ciphertext) and
+    ``gitlab_token_unreadable`` is ``True``.
     """
     async with _connect_db() as db:
         cursor = await db.execute(
@@ -12955,16 +12961,29 @@ async def get_user_tokens_with_gitlab_url(username: str) -> tuple[dict[str, str]
                     "jira_sa_token": "",
                 },
                 "",
+                False,
             )
+        raw_gitlab_enc = row[1] or ""
+        gitlab_token_unreadable = False
+        if raw_gitlab_enc:
+            decrypted_gl = decrypt_value_or_none(raw_gitlab_enc)
+            if decrypted_gl is None:
+                gitlab_token = ""
+                gitlab_token_unreadable = True
+            else:
+                gitlab_token = decrypted_gl
+        else:
+            gitlab_token = ""
         return (
             {
                 "github_token": decrypt_value(row[0] or ""),
-                "gitlab_token": decrypt_value(row[1] or ""),
+                "gitlab_token": gitlab_token,
                 "jira_email": decrypt_value(row[2] or ""),
                 "jira_token": decrypt_value(row[3] or ""),
                 "jira_sa_token": decrypt_value(row[4] or ""),
             },
             (row[5] or "").strip(),
+            gitlab_token_unreadable,
         )
 
 
@@ -12973,14 +12992,16 @@ async def get_user_tokens(username: str) -> dict[str, str]:
 
     Returns dict with github_token, gitlab_token, jira_email, jira_token, jira_sa_token.
     """
-    tokens, _ = await get_user_tokens_with_gitlab_url(username)
+    tokens, _, _ = await get_user_tokens_with_gitlab_state(username)
     return tokens
 
 
-async def get_user_gitlab_token_with_url(username: str) -> tuple[str, str]:
-    """Get decrypted user GitLab token and the GitLab instance URL it is bound to."""
-    tokens, gitlab_token_url = await get_user_tokens_with_gitlab_url(username)
-    return tokens["gitlab_token"], gitlab_token_url
+async def get_user_gitlab_token_state(username: str) -> tuple[str, str, bool]:
+    """Get decrypted user GitLab token, binding URL, and unreadability flag."""
+    tokens, gitlab_token_url, unreadable = await get_user_tokens_with_gitlab_state(
+        username
+    )
+    return tokens["gitlab_token"], gitlab_token_url, unreadable
 
 
 class UnreadableAiCredentialsError(ValueError):

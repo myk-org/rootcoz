@@ -26,6 +26,12 @@ GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE = (
     "before re-entering it)."
 )
 
+GITLAB_TOKEN_UNREADABLE_MESSAGE = (
+    "Your saved GitLab token could not be read (for example after an "
+    "encryption key rotation). Enter and save a new GitLab token in "
+    "Profile Settings."
+)
+
 
 def make_user_friendly_error(error: str | Exception) -> str:
     """Convert internal errors to user-friendly messages.
@@ -217,6 +223,8 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
         return tracker_credential_message(kind, has_profile=False)
     if reason == "gitlab_instance_mismatch":
         return GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE
+    if reason == "gitlab_token_unreadable":
+        return GITLAB_TOKEN_UNREADABLE_MESSAGE
     if reason == "unusable_credential":
         return (
             f"Your saved {kind} credential was rejected. Re-save it in Profile "

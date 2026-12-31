@@ -353,6 +353,7 @@ def _default_chat_tracker_state(
     has_profile: bool = True,
     job_chat: bool = False,
     gitlab_token_url: str | None = None,
+    gitlab_token_unreadable: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     return (), {}
 
@@ -367,9 +368,11 @@ async def _load_chat_tracker_state(
     job_chat: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """Load the user's tracker tokens + GitLab instance binding for chat tool gating."""
-    user_tokens, gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
-        username
-    )
+    (
+        user_tokens,
+        gitlab_token_url,
+        gitlab_token_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
     return host.chat_tracker_state(
         settings,
         user_tokens,
@@ -378,6 +381,7 @@ async def _load_chat_tracker_state(
         has_profile=await host.account_has_profile(username),
         job_chat=job_chat,
         gitlab_token_url=gitlab_token_url,
+        gitlab_token_unreadable=gitlab_token_unreadable,
     )
 
 

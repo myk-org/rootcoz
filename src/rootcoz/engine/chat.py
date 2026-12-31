@@ -28,6 +28,7 @@ from rootcoz.ai_client import (
 )
 from rootcoz.error_messages import (
     GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE,
+    GITLAB_TOKEN_UNREADABLE_MESSAGE,
     TRACKER_LABELS,
     tracker_credential_message,
     unavailable_sentence,
@@ -1582,6 +1583,11 @@ _TRACKER_UNAVAILABLE_REASONS = {
         "(or was saved before GITLAB_URL was configured), so no issue can be filed "
         "with it. Tell the user the fix in these words: "
         + GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE
+    ),
+    "gitlab_token_unreadable": (
+        "this account's saved {kind} token could not be read (for example after "
+        "an encryption key rotation), so no issue can be filed with it. Tell the "
+        "user the fix in these words: " + GITLAB_TOKEN_UNREADABLE_MESSAGE
     ),
 }
 

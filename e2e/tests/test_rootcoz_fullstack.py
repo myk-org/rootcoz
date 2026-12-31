@@ -862,6 +862,7 @@ def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
     modified: list[str] = []
     gitlab_base_url = f"{MOCK_SERVERS}/gitlab"
     gitlab_other_url = f"{MOCK_SERVERS}/gitlab-other"
+    deploy_gl_token = f"{ctx.run_id}-gl-deploy-t58"
     user_gl_token = f"{ctx.run_id}-gl-t58"
 
     def _record_modified(updates: dict[str, Any]) -> None:
@@ -872,10 +873,12 @@ def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
     with httpx.Client(timeout=20.0) as client:
         try:
             # 1. Deployment gitlab_token instance binding
-            _mock_request(ctx.container, "POST", "/__meta/reset", {"ns": ctx.run_id})
+            _mock_request(
+                ctx.container, "POST", "/__meta/reset", {"ns": deploy_gl_token}
+            )
             gl_settings: dict[str, Any] = {
                 "gitlab_url": gitlab_base_url,
-                "gitlab_token": ctx.run_id,
+                "gitlab_token": deploy_gl_token,
                 "gitlab_ssl_verify": True,
                 "enable_gitlab_issues": True,
             }
@@ -893,7 +896,7 @@ def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
 
             deploy_before = len(
                 _mock_request(
-                    ctx.container, "GET", "/__meta/requests", {"ns": ctx.run_id}
+                    ctx.container, "GET", "/__meta/requests", {"ns": deploy_gl_token}
                 )["requests"]
             )
             ctx.update_settings(client, {"gitlab_url": gitlab_other_url})
@@ -907,7 +910,7 @@ def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
             assert test_mismatch.json()["ok"] is False, test_mismatch.json()
             deploy_after = len(
                 _mock_request(
-                    ctx.container, "GET", "/__meta/requests", {"ns": ctx.run_id}
+                    ctx.container, "GET", "/__meta/requests", {"ns": deploy_gl_token}
                 )["requests"]
             )
             assert deploy_after == deploy_before
@@ -945,7 +948,7 @@ def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
             )
             deploy_after_import = len(
                 _mock_request(
-                    ctx.container, "GET", "/__meta/requests", {"ns": ctx.run_id}
+                    ctx.container, "GET", "/__meta/requests", {"ns": deploy_gl_token}
                 )["requests"]
             )
             assert deploy_after_import == deploy_before
@@ -1111,7 +1114,7 @@ def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
                 f"{ctx.base_url}/api/user/tokens",
                 headers=ctx.admin_headers,
                 json={
-                    "gitlab_token": ctx.run_id,
+                    "gitlab_token": deploy_gl_token,
                     "expected_gitlab_url": gitlab_base_url,
                 },
             )

@@ -1230,8 +1230,8 @@ class TestServerIssueBlockedNotice:
 
         with (
             patch(
-                "rootcoz.storage.get_user_tokens_with_gitlab_url",
-                AsyncMock(return_value=(tok or {}, "")),
+                "rootcoz.storage.get_user_tokens_with_gitlab_state",
+                AsyncMock(return_value=(tok or {}, "", False)),
             ),
             patch("rootcoz.main._account_has_profile", AsyncMock(return_value=prof)),
         ):
@@ -1336,7 +1336,7 @@ class TestServerIssueBlockedNotice:
         from rootcoz.main import _issue_blocked_notice
 
         with patch(
-            "rootcoz.storage.get_user_tokens_with_gitlab_url",
+            "rootcoz.storage.get_user_tokens_with_gitlab_state",
             AsyncMock(side_effect=RuntimeError("db is gone")),
         ):
             assert (
@@ -1411,8 +1411,8 @@ class TestTheNoticeRendersAboveTheAnswer:
         ):
             monkeypatch.setattr(main, attr, val)
         monkeypatch.setattr(
-            "rootcoz.storage.get_user_tokens_with_gitlab_url",
-            AsyncMock(return_value=(tokens, "")),
+            "rootcoz.storage.get_user_tokens_with_gitlab_state",
+            AsyncMock(return_value=(tokens, "", False)),
         )
         req = SimpleNamespace(
             state=principal_state(username="alice", is_admin=admin, role="admin")
