@@ -5196,10 +5196,11 @@ class TestCreateIssueEndpoints:
             _single_failure_result("test_login_success"),
         )
 
-        # GET /api/user/tokens returns "" (never raw ciphertext).
+        # GET /api/user/tokens returns "" (never raw ciphertext) and flags unreadable state.
         get_resp = test_client.get("/api/user/tokens", headers=headers)
         assert get_resp.status_code == 200, get_resp.text
         assert get_resp.json()["gitlab_token"] == ""
+        assert get_resp.json()["gitlab_token_unreadable"] is True
         assert unreadable_cipher not in get_resp.text
 
         with (
@@ -5285,6 +5286,10 @@ class TestCreateIssueEndpoints:
             ) = await storage.get_user_tokens_with_gitlab_state(username)
             assert tokens_after_multi["github_token"] == "ghp_after"
             assert still_unreadable is True
+            after_multi_get = test_client.get("/api/user/tokens", headers=headers)
+            assert after_multi_get.status_code == 200, after_multi_get.text
+            assert after_multi_get.json()["gitlab_token"] == ""
+            assert after_multi_get.json()["gitlab_token_unreadable"] is True
 
             # Saving a new gitlab_token replaces the unreadable ciphertext cleanly.
             replacement_token = (
@@ -5301,6 +5306,34 @@ class TestCreateIssueEndpoints:
                 gitlab_url,
                 False,
             )
+            after_replace_get = test_client.get("/api/user/tokens", headers=headers)
+            assert after_replace_get.status_code == 200, after_replace_get.text
+            assert after_replace_get.json()["gitlab_token"] == replacement_token
+            assert after_replace_get.json()["gitlab_token_unreadable"] is False
+
+            # Re-seed unreadable ciphertext and verify single-field {"gitlab_token": ""} clears it.
+            async with storage._connect_db() as db:
+                await db.execute(
+                    "UPDATE users SET gitlab_token_enc = ?, gitlab_token_url = ? WHERE username = ?",
+                    (unreadable_cipher, gitlab_url, username),
+                )
+                await db.commit()
+            assert (
+                test_client.get("/api/user/tokens", headers=headers).json()[
+                    "gitlab_token_unreadable"
+                ]
+                is True
+            )
+            clear_resp = test_client.put(
+                "/api/user/tokens",
+                json={"gitlab_token": ""},
+                headers=headers,
+            )
+            assert clear_resp.status_code == 200, clear_resp.text
+            after_clear_get = test_client.get("/api/user/tokens", headers=headers)
+            assert after_clear_get.status_code == 200, after_clear_get.text
+            assert after_clear_get.json()["gitlab_token"] == ""
+            assert after_clear_get.json()["gitlab_token_unreadable"] is False
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -6196,6 +6229,69 @@ class TestCreateIssueEndpoints:
                 assert create_resp.status_code == 400, create_resp.text
                 assert "additional_repos" not in create_resp.json()["detail"]
                 mock_create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "invalid_url",
+        [
+            "https://github.com/./..",
+            "https://github.com/org/..",
+            "https://github.com/-bad/repo",
+        ],
+    )
+    async def test_github_issue_endpoints_reject_invalid_owner_repo_without_http_call(
+        self, test_client, invalid_url: str
+    ):
+        """Invalid GitHub owner/repo overrides return 400 on preview/create without outbound GitHub HTTP calls."""
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        headers = await _tracker_user(
+            f"gh-badslug-{uuid4().hex[:8]}",
+            github_token="ghp_badslug123",  # pragma: allowlist secret  # gitleaks:allow
+        )
+
+        with (
+            patch("rootcoz.bug_creation.httpx.AsyncClient") as mock_create_client,
+            patch("rootcoz.github_issues.httpx.AsyncClient") as mock_search_client,
+            patch(
+                "rootcoz.main.generate_github_issue_content",
+                new_callable=AsyncMock,
+                return_value={"title": "Draft", "body": "Body"},
+            ),
+            _with_github_issue_config(
+                TESTS_REPO_URL="https://github.com/org/server-default"
+            ),
+        ):
+            preview_resp = test_client.post(
+                f"/results/{job_id}/preview-github-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "github_repo_url": invalid_url,
+                },
+                headers=headers,
+            )
+            create_resp = test_client.post(
+                f"/results/{job_id}/create-github-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "github_repo_url": invalid_url,
+                },
+                headers=headers,
+            )
+
+        assert preview_resp.status_code == 400, preview_resp.text
+        assert create_resp.status_code == 400, create_resp.text
+        mock_create_client.assert_not_called()
+        mock_search_client.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -7469,15 +7565,18 @@ class TestCreateGithubIssueApiErrors:
     @pytest.mark.parametrize(
         "bad_slug",
         [
-            # >512 chars (6 * 90 + 5 slashes = 545 chars, each segment <= 100)
+            # >512 chars (6 * 90 + 5 slashes = 545 chars, each segment <= 255)
             "/".join(["a" * 90] * 6),
+            # >255-char segment (exceeds GitLab's per-segment limit)
+            "group/" + "a" * 256,
             # >21 segments (22 segments exceeds GitLab's 20-level subgroup cap)
             "/".join(["g"] * 22),
-            # bare .git segment (including uppercase and double .git)
+            # bare .git segment (including uppercase, double .git, and traversal before .git)
             "group/.git",
             "group/.GIT",
             "group/.git.git",
             "group/repo.git.git",
+            "group/repo..git",
             "group/.git/project",
             ".git/project",
         ],
@@ -7485,7 +7584,7 @@ class TestCreateGithubIssueApiErrors:
     async def test_gitlab_repo_slug_bounds_and_refused_audit_details(
         self, bad_slug: str
     ):
-        """Overlong (>512 chars), >21-segment, and bare `.git` slugs are rejected and never enter audit details."""
+        """Overlong (>512 chars or >255-char segment), >21-segment, and bare `.git` slugs are rejected and never enter audit details."""
         from rootcoz.main import _refused_issue_details
         from rootcoz.models import ChatIssueProposeRequest, _validate_gitlab_repo_slug
 
@@ -7497,12 +7596,15 @@ class TestCreateGithubIssueApiErrors:
         )
         assert _refused_issue_details(body, "gitlab", "propose")["repo"] == ""
 
-        # Boundary checks: exactly 21 segments and exactly 512 chars remain valid.
+        # Boundary checks: 21 segments, 512 total chars, and 255-char segment (with or without .git).
         max_segments = "/".join(["g"] * 21)
         assert _validate_gitlab_repo_slug(max_segments) == max_segments
         max_len_slug = "/".join(["a" * 80] * 6) + "/" + "b" * 26
         assert len(max_len_slug) == 512
         assert _validate_gitlab_repo_slug(max_len_slug) == max_len_slug
+        max_seg_slug = f"group/{'a' * 255}"
+        assert _validate_gitlab_repo_slug(max_seg_slug) == max_seg_slug
+        assert _validate_gitlab_repo_slug(f"{max_seg_slug}.git") == max_seg_slug
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -7751,44 +7853,67 @@ class TestGitLabChatIssueSlugs:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "tests_repo_url",
+        ("tests_repo_url", "request_repo", "expected_slug"),
         [
-            "https://gitlab.example.com/team/repo.git",
-            "https://gitlab.example.com/team/repo",
+            (
+                "https://gitlab.example.com/team/repo.git",
+                "team/repo.git",
+                "team/repo",
+            ),
+            (
+                "https://gitlab.example.com/team/repo",
+                "team/repo.git",
+                "team/repo",
+            ),
+            (
+                f"https://gitlab.example.com/team/{'p' * 120}",
+                f"team/{'p' * 120}",
+                f"team/{'p' * 120}",
+            ),
+            (
+                f"https://gitlab.example.com/team/{'p' * 255}",
+                f"team/{'p' * 255}.git",
+                f"team/{'p' * 255}",
+            ),
         ],
     )
-    async def test_gitlab_chat_issue_accepts_dot_git_repo_slug(
-        self, test_client, tests_repo_url: str
+    async def test_gitlab_chat_issue_accepts_dot_git_and_long_repo_slugs(
+        self,
+        test_client,
+        tests_repo_url: str,
+        request_repo: str,
+        expected_slug: str,
     ):
-        """Job chat propose+create with `repo='team/repo.git'` matches a job's GitLab repo with or without `.git`."""
+        """Job chat propose+create accepts `.git` suffixes and >100-char (up to 255) GitLab project segments."""
         from uuid import uuid4
 
-        job_id = f"job-gl-dotgit-{uuid4().hex[:8]}"
+        canonical_repo_url = f"https://gitlab.example.com/{expected_slug}"
+        job_id = f"job-gl-slug-{uuid4().hex[:8]}"
         await storage.save_result(
             job_id,
-            "http://jenkins/job/gl-dotgit/1/",
+            "http://jenkins/job/gl-slug/1/",
             "completed",
             {
-                "job_name": "gl-dotgit",
+                "job_name": "gl-slug",
                 "build_number": 1,
                 "request_params": {
                     "analysis_type": "jenkins",
-                    "job_name": "gl-dotgit",
+                    "job_name": "gl-slug",
                     "build_number": 1,
                     "tests_repo_url": tests_repo_url,
                 },
             },
         )
         headers = await _tracker_user(
-            f"gl-dotgit-{uuid4().hex[:8]}",
-            gitlab_token="glpat-caller-dotgit",  # pragma: allowlist secret  # gitleaks:allow
+            f"gl-slug-{uuid4().hex[:8]}",
+            gitlab_token="glpat-caller-slug",  # pragma: allowlist secret  # gitleaks:allow
             gitlab_token_url="https://gitlab.example.com",
         )
         propose_body = {
             "target": "gitlab",
-            "title": "Dot-git slug test",
+            "title": "GitLab slug test",
             "body": "Failure details",
-            "repo": "team/repo.git",
+            "repo": request_repo,
             "job_id": job_id,
         }
         with (
@@ -7797,9 +7922,9 @@ class TestGitLabChatIssueSlugs:
                 "rootcoz.main.create_gitlab_issue",
                 new_callable=AsyncMock,
                 return_value={
-                    "url": "https://gitlab.example.com/team/repo/-/issues/9",
+                    "url": f"{canonical_repo_url}/-/issues/9",
                     "number": 9,
-                    "title": "Dot-git slug test",
+                    "title": "GitLab slug test",
                 },
             ) as mock_create,
         ):
@@ -7808,7 +7933,7 @@ class TestGitLabChatIssueSlugs:
             )
             assert prop.status_code == 201, prop.text
             draft = prop.json()
-            assert draft["repo"] == "team/repo"
+            assert draft["repo"] == expected_slug
 
             created = test_client.post(
                 "/api/chat-issue",
@@ -7821,12 +7946,9 @@ class TestGitLabChatIssueSlugs:
             )
 
         assert created.status_code == 201, created.text
-        assert created.json()["repo"] == "team/repo"
+        assert created.json()["repo"] == expected_slug
         mock_create.assert_awaited_once()
-        assert (
-            mock_create.call_args.kwargs["repo_url"]
-            == "https://gitlab.example.com/team/repo"
-        )
+        assert mock_create.call_args.kwargs["repo_url"] == canonical_repo_url
 
 
 class TestChatIssueEndpoint:
@@ -17126,6 +17248,32 @@ class TestIntegrationConnectionEndpoints:
             ("https://example.com/github.com/not-github", "", ""),
             ("github.com/org/repo/issues/1", "", "github"),
             ("https://example.com/issues/1", "", ""),
+            (
+                "https://jira.example.com/browse/PROJ-1?ref=https://gitlab.example.com/group/repo/-/issues/123",
+                "",
+                "jira",
+            ),
+            (
+                "https://jira.example.com/browse/PROJ-1?ref=https://gitlab.example.com/group/repo/-/issues/123",
+                "https://gitlab.example.com",
+                "jira",
+            ),
+            (
+                "https://example.atlassian.net/browse/PROJ-1#/-/issues/9",
+                "",
+                "jira",
+            ),
+            (
+                "https://code.internal.example/group/proj/-/issues/42?note=1#note_2",
+                "https://code.internal.example",
+                "gitlab",
+            ),
+            (
+                "https://code.internal.example/group/proj?ref=foo/-/bar#top",
+                "https://code.internal.example",
+                "gitlab",
+            ),
+            ("git://code.example.com/group/repo", "https://code.example.com", "gitlab"),
         ],
     )
     def test_detect_tracker_type_precedence(

@@ -516,6 +516,7 @@ class TestUserTokens:
             "jira_email": "a@b.com",
             "jira_token": "jira_tok",
             "jira_sa_token": "ATOA-user-secret",
+            "gitlab_token_unreadable": False,
         }
 
         # ATST-prefixed scoped SA token is also accepted.
@@ -571,7 +572,10 @@ class TestUserTokens:
         empty = client.put("/api/user/tokens", json={}, cookies=cookies)
         assert empty.status_code == 200
         assert empty.json() == {"ok": True, "saved": False}
-        assert client.get("/api/user/tokens", cookies=cookies).json() == initial
+        assert client.get("/api/user/tokens", cookies=cookies).json() == {
+            **initial,
+            "gitlab_token_unreadable": False,
+        }
 
         # Partial update & single-field empty-string clear leave siblings (including gitlab_token) intact.
         assert (
@@ -588,6 +592,7 @@ class TestUserTokens:
             "jira_email": "orig@test.com",
             "jira_token": "jira_orig",
             "jira_sa_token": "",
+            "gitlab_token_unreadable": False,
         }
 
         # Clearing gitlab_token with "" removes it while preserving siblings.
@@ -618,6 +623,7 @@ class TestUserTokens:
             "jira_email": "",
             "jira_token": "",
             "jira_sa_token": "",
+            "gitlab_token_unreadable": False,
         }
         assert "None" not in json.dumps(after_null)
 
@@ -640,6 +646,7 @@ class TestUserTokens:
             "jira_email": "",
             "jira_token": "",
             "jira_sa_token": "",
+            "gitlab_token_unreadable": False,
         }
 
     def test_bootstrap_admin_tokens_behavior(self, client):
@@ -653,6 +660,7 @@ class TestUserTokens:
             "jira_email": "",
             "jira_token": "",
             "jira_sa_token": "",
+            "gitlab_token_unreadable": False,
         }
         put_resp = client.put(
             "/api/user/tokens",

@@ -345,6 +345,20 @@ def strip_trailing_dot_git(path: str) -> str:
     return path[:-4] if path.lower().endswith(".git") else path
 
 
+#: ``owner/name`` shape of a GitHub repository slug (never a URL). GitHub allows
+#: ``[A-Za-z0-9._-]`` in each half, an owner starts with a letter or digit, and
+#: neither half may be a dot path (``.`` or ``..``, which a checkout would treat
+#: as a directory) nor start with ``-``; an owner is at most 39 characters while
+#: a repository name is at most 100.
+GITHUB_REPO_SLUG_RE = re.compile(
+    # Owner: GitHub caps it at 39 characters, and it starts with a letter or digit.
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,38}/"
+    # Name: at most 100, no leading '-', and not a dot path ('.' / '..'), which a
+    # checkout reads as a directory rather than a repository.
+    r"(?!-)(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
+)
+
+
 # git:// is a supported clone scheme (RepositoryManager.clone_into
 # allowlist: https/git only) — its URLs carry userinfo too (#361 Qodo r2).
 # RFC 3986 §3.1 schemes are case-insensitive (HTTPS://, HTTP://, GIT://).

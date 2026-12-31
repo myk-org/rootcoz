@@ -58,12 +58,15 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
   const [baseline, setBaseline] = useState({ gh: '', gl: '', je: '', jt: '', jst: '' })
   const [gitlabUrl, setGitlabUrl] = useState('')
   const [gitlabUrlLoaded, setGitlabUrlLoaded] = useState(false)
+  const [gitlabTokenUnreadable, setGitlabTokenUnreadable] = useState(false)
+  const [clearingUnreadableGitlab, setClearingUnreadableGitlab] = useState(false)
 
   const hydrateTokensFromServer = useCallback(async () => {
     try {
       const tokens = await api.get<{
         github_token: string
         gitlab_token?: string
+        gitlab_token_unreadable?: boolean
         jira_email: string
         jira_token: string
         jira_sa_token: string
@@ -79,6 +82,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       // and the baseline a save compares against, so an untouched credential is
       // never re-validated and a stale value cannot win (#294).
       setBaseline(server)
+      setGitlabTokenUnreadable(Boolean(tokens.gitlab_token_unreadable))
       setTokensHydrated(true)
       setTokensError(null)
       // Only fill a field the user has not typed into yet (empty): a slow read
@@ -139,6 +143,28 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     await hydrateTokensFromServer()
   }
 
+  async function handleClearUnreadableGitlabToken() {
+    setClearingUnreadableGitlab(true)
+    setTokensError(null)
+    try {
+      await api.put('/api/user/tokens', { gitlab_token: '' })
+      setGitlabTokenUnreadable(false)
+      setGitlabTokenValue('')
+      setBaseline((prev) => ({ ...prev, gl: '' }))
+      setGitlabValidation(null)
+      setTokensError(null)
+    } catch (err) {
+      const detail = extractApiDetail(err)
+      setTokensError(
+        detail
+          ? `Could not clear the unreadable GitLab token: ${detail}`
+          : 'Could not clear the unreadable GitLab token.',
+      )
+    } finally {
+      setClearingUnreadableGitlab(false)
+    }
+  }
+
   async function handleRotateKey() {
     setRotating(true)
     setRotateError(null)
@@ -183,6 +209,9 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
       await persistTokensToServer(gh, gl, je, jt, jst, gitlabUrlLoaded ? gitlabUrl : undefined)
+      if (gl !== '') {
+        setGitlabTokenUnreadable(false)
+      }
     }
 
     // Block introducing a new GitLab token until the server's configured GitLab
@@ -310,7 +339,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     <Card className="border-border-muted">
       <CardContent className="p-5">
         <form onSubmit={handleSubmit} className="space-y-4">
-          <fieldset disabled={saving || validatingGithub || validatingGitlab || validatingJira || validatingJiraSa} className="space-y-4">
+          <fieldset disabled={saving || clearingUnreadableGitlab || validatingGithub || validatingGitlab || validatingJira || validatingJiraSa} className="space-y-4">
           {/* Username field */}
           <div className="space-y-1.5">
             <label
@@ -404,6 +433,9 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
             testable
             tokensHydrated={tokensHydrated}
             gitlabUrl={gitlabUrl}
+            gitlabTokenUnreadable={gitlabTokenUnreadable}
+            clearingUnreadableGitlab={clearingUnreadableGitlab}
+            onClearUnreadableGitlabToken={handleClearUnreadableGitlabToken}
             unsaved={{
               github: githubToken.trim() !== baseline.gh,
               gitlab: gitlabToken.trim() !== baseline.gl,
@@ -423,7 +455,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
             </div>
           )}
 
-          <Button type="submit" className="w-full" disabled={(!readOnlyUsername && !username.trim()) || saving || validatingGithub || validatingGitlab || validatingJira || validatingJiraSa || !tokensLoaded}>
+          <Button type="submit" className="w-full" disabled={(!readOnlyUsername && !username.trim()) || saving || clearingUnreadableGitlab || validatingGithub || validatingGitlab || validatingJira || validatingJiraSa || !tokensLoaded}>
             {saving ? 'Saving...' : 'Save'}
           </Button>
           </fieldset>

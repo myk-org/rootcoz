@@ -4,11 +4,13 @@ import { isGitLabRepoUrl } from '@/lib/repoOptions'
 export function detectTrackerType(url: string, gitlabUrl?: string): string {
   const trimmed = url.trim()
   const lower = trimmed.toLowerCase()
+  let parsed: URL | null = null
   let hostLower = ''
   try {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      hostLower = parsed.hostname.toLowerCase()
+    const candidate = new URL(trimmed)
+    if (candidate.protocol === 'http:' || candidate.protocol === 'https:') {
+      parsed = candidate
+      hostLower = candidate.hostname.toLowerCase()
     }
   } catch {
     // Non-URL strings fall back to substring matching below.
@@ -22,9 +24,15 @@ export function detectTrackerType(url: string, gitlabUrl?: string): string {
     return 'github'
   }
 
-  if (lower.includes('/-/issues/')) return 'gitlab'
+  if (
+    parsed !== null
+      ? parsed.pathname.toLowerCase().includes('/-/issues/')
+      : lower.includes('/-/issues/')
+  ) {
+    return 'gitlab'
+  }
   if (gitlabUrl) {
-    const repoPrefix = trimmed.split('/-/')[0]
+    const repoPrefix = (parsed !== null ? `${parsed.origin}${parsed.pathname}` : trimmed).split('/-/')[0]
     if (isGitLabRepoUrl(repoPrefix, gitlabUrl)) return 'gitlab'
   }
 

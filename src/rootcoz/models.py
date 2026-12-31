@@ -44,6 +44,7 @@ from rootcoz.prow_validation import (
 )
 from rootcoz.repository import RESERVED_REPO_NAMES
 from rootcoz.url_utils import (
+    GITHUB_REPO_SLUG_RE,
     MAX_BUILD_URL_LENGTH,
     mask_stored_url,
     normalize_build_url,
@@ -1674,18 +1675,8 @@ class CreateIssueRequest(_ChildJobFieldsValidator, _TrackerChoiceMixin):
     )
 
 
-#: ``owner/name`` shape of a GitHub repository slug (never a URL). GitHub allows
-#: ``[A-Za-z0-9._-]`` in each half, an owner starts with a letter or digit, and
-#: neither half may be a dot path (``.`` or ``..``, which a checkout would treat
-#: as a directory) nor start with ``-``; an owner is at most 39 characters while
-#: a repository name is at most 100.
-_REPO_SLUG_RE = re.compile(
-    # Owner: GitHub caps it at 39 characters, and it starts with a letter or digit.
-    r"[A-Za-z0-9][A-Za-z0-9._-]{0,38}/"
-    # Name: at most 100, no leading '-', and not a dot path ('.' / '..'), which a
-    # checkout reads as a directory rather than a repository.
-    r"(?!-)(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
-)
+#: Canonical ``owner/name`` GitHub repository slug pattern (shared with URL parsing).
+_REPO_SLUG_RE = GITHUB_REPO_SLUG_RE
 
 _REPO_SLUG_ERROR = (
     "repo must be a bare 'owner/name' GitHub repository (for example "
@@ -1707,12 +1698,13 @@ def _validate_repo_slug(v: str) -> str:
 
 #: ``group[/subgroup...]/project`` shape of a GitLab project path (never a URL).
 #: At least two `/`-separated segments (up to GitLab's 20-level subgroup limit,
-#: 21 segments total, <= 512 chars), no leading `-`, no `.`, `..`, or `.git`
-#: segments (or `..` anywhere), no whitespace/control chars, no URL/query/fragment/backslash.
+#: 21 segments total, <= 255 chars per segment, <= 512 chars overall), no leading
+#: `-`, no `.`, `..`, or `.git` segments (or `..` anywhere), no whitespace/control
+#: chars, no URL/query/fragment/backslash.
 _GITLAB_REPO_SLUG_MAX_LEN = 512
-_GITLAB_REPO_SEGMENT = r"(?!-)(?!\.(?:/|\Z))(?!(?i:\.git)(?:/|\Z))[A-Za-z0-9._-]{1,100}"
+_GITLAB_REPO_SEGMENT = r"(?!-)(?!\.(?:/|\Z))(?!(?i:\.git)(?:/|\Z))[A-Za-z0-9._-]{1,255}"
 _GITLAB_REPO_SLUG_RE = re.compile(
-    rf"(?=.{{1,{_GITLAB_REPO_SLUG_MAX_LEN}}}\Z)(?!.*\.\.){_GITLAB_REPO_SEGMENT}(?:/{_GITLAB_REPO_SEGMENT}){{1,20}}"
+    rf"(?!.*\.\.){_GITLAB_REPO_SEGMENT}(?:/{_GITLAB_REPO_SEGMENT}){{1,20}}"
 )
 
 _GITLAB_REPO_SLUG_ERROR = (
@@ -1727,16 +1719,16 @@ def _is_valid_gitlab_repo_slug(slug: str) -> bool:
 
     A single trailing `.git` suffix is tolerated (the stripped path must validate).
     """
-    if (
-        not slug
-        or len(slug) > _GITLAB_REPO_SLUG_MAX_LEN
-        or not _GITLAB_REPO_SLUG_RE.fullmatch(slug)
-    ):
+    if not slug or ".." in slug:
         return False
     stripped = strip_trailing_dot_git(slug)
-    if strip_trailing_dot_git(stripped) != stripped:
+    if (
+        not stripped
+        or strip_trailing_dot_git(stripped) != stripped
+        or len(stripped) > _GITLAB_REPO_SLUG_MAX_LEN
+    ):
         return False
-    return stripped == slug or bool(_GITLAB_REPO_SLUG_RE.fullmatch(stripped))
+    return bool(_GITLAB_REPO_SLUG_RE.fullmatch(stripped))
 
 
 def _validate_gitlab_repo_slug(v: str) -> str:

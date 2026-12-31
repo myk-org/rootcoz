@@ -945,7 +945,8 @@ describe('BugCreationDialog issue attachments', () => {
 
     await user.click(screen.getByRole('button', { name: /create github issue/i }))
 
-    const warning = await screen.findByRole('status')
+    await screen.findByRole('alert')
+    const warning = screen.getByRole('status')
     expect(warning).toHaveTextContent(/may already have been filed.*never resubmit blindly/i)
     expect(warning).toHaveTextContent(/Selected files remain listed below for inspection/i)
     expect(screen.getByText('evidence.log')).toBeInTheDocument()
@@ -1280,7 +1281,8 @@ describe('BugCreationDialog repository picker', () => {
 
     await user.click(screen.getByRole('button', { name: createButtonNameFor('github') }))
 
-    const warning = await screen.findByRole('status')
+    await screen.findByRole('alert')
+    const warning = screen.getByRole('status')
     expect(warning).toHaveTextContent(/may already have been filed.*never resubmit blindly/i)
     const lockedRepoPicker = screen.getByRole('combobox', { name: 'Repository' })
     expect(lockedRepoPicker).toHaveAttribute('id', 'bug-repo')

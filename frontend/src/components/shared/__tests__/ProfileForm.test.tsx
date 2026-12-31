@@ -566,6 +566,73 @@ describe('ProfileForm tracker tokens', () => {
       expect.objectContaining({ github_token: 'ghp_revoked', jira_token: '' }),
     )
   })
+
+  it('surfaces an unreadable saved GitLab token, keeps alert on clear error, and clears via single-field PUT', async () => {
+    role.value = 'reviewer'
+    apiMock.get.mockImplementation(async (path: string) =>
+      path === '/api/user/tokens'
+        ? {
+            github_token: '',
+            gitlab_token: '',
+            gitlab_token_unreadable: true,
+            jira_email: '',
+            jira_token: '',
+            jira_sa_token: '',
+          }
+        : {},
+    )
+
+    renderForm()
+
+    const alert = await screen.findByRole('alert')
+    const clearBtn = within(alert).getByRole('button', { name: /clear unreadable token/i })
+
+    // Clear error surfaces server detail and keeps the unreadable alert intact
+    apiMock.put.mockRejectedValueOnce(new ApiError(500, 'Internal Server Error', { detail: 'Database busy' }))
+    await userEvent.click(clearBtn)
+    expect(await screen.findByText(/Database busy/)).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toBeInTheDocument()
+
+    // Retry clear sends single-field { gitlab_token: '' } and dismisses alert and error
+    apiMock.put.mockResolvedValueOnce({})
+    await userEvent.click(clearBtn)
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(screen.queryByText(/Database busy/)).not.toBeInTheDocument()
+    expect(apiMock.put).toHaveBeenLastCalledWith('/api/user/tokens', { gitlab_token: '' })
+  })
+
+  it('sends all 5 fields on ordinary save without triggering single-field clear while GitLab token is unreadable', async () => {
+    role.value = 'reviewer'
+    apiMock.get.mockImplementation(async (path: string) =>
+      path === '/api/user/tokens'
+        ? {
+            github_token: '',
+            gitlab_token: '',
+            gitlab_token_unreadable: true,
+            jira_email: '',
+            jira_token: '',
+            jira_sa_token: '',
+          }
+        : {},
+    )
+
+    const onSaved = renderForm()
+    await screen.findByRole('alert')
+    const github = screen.getByLabelText(/GitHub Token/i)
+    await userEvent.type(github, 'ghp_other')
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+    expect(apiMock.put).toHaveBeenCalledTimes(1)
+    expect(apiMock.put).toHaveBeenCalledWith('/api/user/tokens', {
+      github_token: 'ghp_other',
+      gitlab_token: '',
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+      expected_gitlab_url: '',
+    })
+  })
 })
 
 describe('ProfileForm saved-token connection test (#537)', () => {

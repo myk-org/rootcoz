@@ -53,6 +53,12 @@ interface TrackerTokensFieldsProps {
   tokensHydrated?: boolean
   /** Configured GitLab instance base URL (used to render the "Generate token →" helper link). */
   gitlabUrl?: string
+  /** True when a stored GitLab token exists on the server but could not be decrypted. */
+  gitlabTokenUnreadable?: boolean
+  /** True while an explicit clear of the unreadable GitLab token is in flight. */
+  clearingUnreadableGitlab?: boolean
+  /** Explicitly clear an unreadable saved GitLab token via a single-field PUT. */
+  onClearUnreadableGitlabToken?: () => void
 }
 
 export function TrackerTokensFields({
@@ -76,6 +82,9 @@ export function TrackerTokensFields({
   unsaved = {},
   tokensHydrated = false,
   gitlabUrl,
+  gitlabTokenUnreadable = false,
+  clearingUnreadableGitlab = false,
+  onClearUnreadableGitlabToken,
 }: TrackerTokensFieldsProps) {
   const [showGithubToken, setShowGithubToken] = useState(false)
   const [showGitlabToken, setShowGitlabToken] = useState(false)
@@ -217,6 +226,28 @@ export function TrackerTokensFields({
               </>
             }
           />
+
+          {gitlabTokenUnreadable && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-signal-amber/30 bg-signal-amber/10 px-3 py-2"
+            >
+              <p className="text-xs text-signal-amber">
+                Your saved GitLab token could not be read (for example after an encryption key rotation). Enter a new token and save, or clear the unreadable token.
+              </p>
+              {onClearUnreadableGitlabToken && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={clearingUnreadableGitlab}
+                  onClick={onClearUnreadableGitlabToken}
+                >
+                  {clearingUnreadableGitlab ? 'Clearing...' : 'Clear unreadable token'}
+                </Button>
+              )}
+            </div>
+          )}
 
           {testControls('gitlab', 'GitLab')}
         </>

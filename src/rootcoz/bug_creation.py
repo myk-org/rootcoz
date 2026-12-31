@@ -40,6 +40,7 @@ from rootcoz.models import (
     ProductBugReport,
 )
 from rootcoz.url_utils import (
+    GITHUB_REPO_SLUG_RE,
     has_whitespace_or_control,
     mask_stored_url,
     normalize_default_port,
@@ -632,7 +633,11 @@ def parse_github_repo_url(repo_url: str) -> tuple[str, str]:
         _reject()
     owner, raw_repo = segments
     repo = strip_trailing_dot_git(raw_repo)
-    if not owner or not repo or "@" in owner or "@" in repo:
+    if (
+        not owner
+        or not repo
+        or GITHUB_REPO_SLUG_RE.fullmatch(f"{owner}/{repo}") is None
+    ):
         _reject()
     return owner, repo
 

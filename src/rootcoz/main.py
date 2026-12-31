@@ -16360,11 +16360,20 @@ def _detect_tracker_type(url: str, gitlab_url: str = "") -> str:
         or (parsed is None and "github.com" in url_lower)
     ):
         return "github"
-    if "/-/issues/" in url_lower:
+    if parsed is not None:
+        path_lower = (parsed.path or "").lower()
+        if "/-/issues/" in path_lower:
+            return "gitlab"
+    elif "/-/issues/" in url_lower:
         return "gitlab"
     if gitlab_url:
+        gitlab_candidate = (
+            f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            if parsed is not None
+            else trimmed
+        )
         try:
-            parse_gitlab_repo_url(trimmed.split("/-/", 1)[0], gitlab_url)
+            parse_gitlab_repo_url(gitlab_candidate.split("/-/", 1)[0], gitlab_url)
             return "gitlab"
         except ValueError:
             pass
@@ -22809,12 +22818,19 @@ async def get_user_tokens_endpoint(request: Request) -> JSONResponse:
     user = await storage.get_user_by_username(username)
     if not user:
         return JSONResponse(
-            content={field: "" for field in _TRACKER_TOKEN_FIELDS},
+            content={
+                **{field: "" for field in _TRACKER_TOKEN_FIELDS},
+                "gitlab_token_unreadable": False,
+            },
             headers={"Cache-Control": "no-store"},
         )
-    tokens = await storage.get_user_tokens(username)
+    (
+        tokens,
+        _,
+        gitlab_token_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
     return JSONResponse(
-        content=tokens,
+        content={**tokens, "gitlab_token_unreadable": gitlab_token_unreadable},
         headers={"Cache-Control": "no-store"},
     )
 

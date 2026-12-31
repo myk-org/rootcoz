@@ -217,6 +217,12 @@ class TestParseGitHubRepoUrl:
             ("not-a-url", None),
             ("https://github.com/org/repo OR org:secret", None),
             ("https://github.com/org/\x1b[31mrepo\r\n", None),
+            ("https://github.com/./..", None),
+            ("https://github.com/org/..", None),
+            ("https://github.com/org/.", None),
+            ("https://github.com/-bad/repo", None),
+            ("https://github.com/org/-bad", None),
+            ("https://github.com/org/.git", None),
         ],
     )
     def test_parse_github_repo_url(
