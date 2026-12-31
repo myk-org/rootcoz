@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 import unicodedata
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import jenkins
 import requests.exceptions
@@ -276,3 +279,30 @@ def sanitize_gating_free_text(value: str | None) -> str | None:
     if not normalized:
         return None
     return normalize_gating_free_text(strip_url_userinfo_in_text(normalized))
+
+
+#: Shorter keys are not safe to replace inside ordinary text.
+MIN_SAFE_REDACT_KEY = 8
+
+
+def redact_key_echo(text: str | None, key: str | None) -> str | None:
+    """Remove predictable renderings of a key from text a remote service returned."""
+    if text is None or not key:
+        return text
+    # Legacy short keys are not safe for global replacement; never expose their output.
+    if len(key) < MIN_SAFE_REDACT_KEY:
+        return "[REDACTED]"
+    encoded = key.encode()
+    variants = {
+        key,
+        quote(key, safe=""),
+        quote(key, safe="").lower(),
+        json.dumps(key, ensure_ascii=True)[1:-1],
+        base64.b64encode(encoded).decode(),
+        base64.urlsafe_b64encode(encoded).decode(),
+    }
+    variants |= {v.rstrip("=") for v in variants if v.endswith("=")}
+    variants |= {v.replace("/", "\\/") for v in variants if "/" in v}
+    for value in sorted(variants, key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    return text

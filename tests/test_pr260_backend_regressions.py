@@ -235,7 +235,7 @@ def test_traceback_frames_never_include_secret():
 
 
 def test_key_redaction_rejects_short_inputs_without_corrupting_valid_output():
-    assert ai_client._redact_key_echo("ordinary analysis", "a") == "[REDACTED]"
-    assert ai_client._redact_key_echo(
+    assert ai_client.redact_key_echo("ordinary analysis", "a") == "[REDACTED]"
+    assert ai_client.redact_key_echo(
         "ordinary analysis valid-key-value", "valid-key-value"
     ) == ("ordinary analysis [REDACTED]")

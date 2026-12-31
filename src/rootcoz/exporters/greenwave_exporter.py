@@ -23,9 +23,11 @@ Push flow:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -56,12 +58,15 @@ from rootcoz.models import FailureAnalysis, WaiverConfig
 from rootcoz.storage import AI_SYSTEM_USERNAME, effective_override
 from rootcoz.url_utils import (
     has_whitespace_or_control,
+    redact_urls_in_text,
     sanitize_http_href,
     strip_url_userinfo_in_text,
 )
 from rootcoz.utils import (
+    redact_key_echo,
     sanitize_gating_free_text,
     sanitize_gating_identifier,
+    single_line_diagnostic,
     strip_control_chars,
     strip_gating_text,
 )
@@ -79,6 +84,10 @@ _MAX_WAIVER_STATUS_PAGES = 5
 
 #: Maximum response body size (bytes) accepted per WaiverDB status page.
 _MAX_WAIVER_STATUS_PAGE_BYTES = 5 * 1024 * 1024
+
+#: Maximum response body size (bytes) read from a refused WaiverDB request. A
+#: larger body is not a reason meant for a person, so only the status is shown.
+_MAX_WAIVER_ERROR_BYTES = 64 * 1024
 
 #: Clear prerequisite error when a job lacks waiver metadata.
 _MISSING_WAIVER_METADATA_ERROR = "This job has no waiver metadata. Send a waiver object when submitting the analysis."
@@ -276,11 +285,18 @@ def _build_result_details(
 
 def _validation_error_summary(exc: ValidationError) -> str:
     """Human-readable, input-free summary of a pydantic ``ValidationError``."""
+    return _validation_entries_summary(exc.errors()) or "schema validation failed"
+
+
+def _validation_entries_summary(entries: Iterable[Mapping[str, Any]]) -> str:
+    """Join pydantic error entries as ``"<loc>: <msg>"``, never their input."""
     parts: list[str] = []
-    for err in exc.errors():
-        loc = ".".join(str(part) for part in err.get("loc", ()))
+    for err in entries:
+        loc = err.get("loc", ())
+        if isinstance(loc, (list, tuple)):
+            loc = ".".join(str(part) for part in loc)
         parts.append(f"{loc or '<root>'}: {err.get('msg', 'invalid value')}")
-    return "; ".join(parts) or "schema validation failed"
+    return "; ".join(parts)
 
 
 def _coerce_failure(raw: Any) -> tuple[FailureAnalysis | None, str]:
@@ -390,6 +406,39 @@ async def _read_bounded_json(response: httpx.Response, max_bytes: int) -> Any:
         raise RuntimeError("WaiverDB returned invalid JSON") from exc
 
 
+def _refusal_reason(payload: Any) -> str:
+    """Return the reason in a WaiverDB error body, or ``""`` when it has none.
+
+    WaiverDB answers ``{"message": "<text>"}``, or ``{"validation_error":
+    [{"loc": [...], "msg": "<text>"}, ...]}`` for an invalid request. Any other
+    body comes from something else, such as a proxy, and is never echoed.
+    """
+    if not isinstance(payload, dict):
+        return ""
+    message = payload.get("message")
+    if isinstance(message, str):
+        return message
+    entries = payload.get("validation_error")
+    if isinstance(entries, list):
+        return _validation_entries_summary(e for e in entries if isinstance(e, dict))
+    return ""
+
+
+def _sent_credentials(request: httpx.Request) -> list[str]:
+    """Return the secret parts of the request's ``Authorization`` header."""
+    scheme, _, value = request.headers.get("authorization", "").partition(" ")
+    value = value.strip()
+    if not value:
+        return []
+    if scheme.lower() != "basic":
+        return [value]
+    try:
+        password = base64.b64decode(value).decode().partition(":")[2]
+    except binascii.Error, UnicodeDecodeError:
+        return [value]
+    return [value, password]
+
+
 def _record_sort_key(record: dict[str, Any]) -> tuple[str, int]:
     """Chronological tie-breaker ``(timestamp, id)`` for WaiverDB records."""
     raw_ts = record.get("timestamp")
@@ -477,6 +526,27 @@ class GreenwaveExporter(Exporter):
         """Sanitize an exception message and scrub configured Greenwave paths."""
         return scrub_greenwave_paths(_sanitize_error(exc), self._path_placeholders)
 
+    async def _refusal(self, response: httpx.Response) -> str:
+        """Describe a refused request: the HTTP status and WaiverDB's own reason.
+
+        The reason is remote text, so everything that could be a secret is
+        removed before it reaches a log or a caller.
+        """
+        message = f"WaiverDB returned HTTP {response.status_code}"
+        try:
+            payload = await _read_bounded_json(response, _MAX_WAIVER_ERROR_BYTES)
+        except RuntimeError, httpx.HTTPError:
+            return message
+        reason = single_line_diagnostic(_refusal_reason(payload))
+        if not reason:
+            return message
+        for secret in _sent_credentials(response.request):
+            reason = redact_key_echo(reason, secret) or ""
+        reason = scrub_greenwave_paths(
+            redact_urls_in_text(reason), self._path_placeholders
+        )
+        return f"{message}: {reason}"
+
     # -- Validation & Status ---------------------------------------------------
 
     @classmethod
@@ -560,9 +630,7 @@ class GreenwaveExporter(Exporter):
                         )
                     async with stream_ctx as raw_response:
                         if raw_response.status_code != 200:
-                            raise RuntimeError(
-                                f"WaiverDB returned HTTP {raw_response.status_code}"
-                            )
+                            raise RuntimeError(await self._refusal(raw_response))
                         payload = await _read_bounded_json(
                             raw_response, _MAX_WAIVER_STATUS_PAGE_BYTES
                         )
@@ -903,22 +971,21 @@ class GreenwaveExporter(Exporter):
                         "comment": waiver_comment,
                     }
                     try:
-                        raw_response = await active_client.post(
+                        async with active_client.stream(
+                            "POST",
                             waiver_url,
                             json=waiver_payload,
                             auth=auth,
-                        )
-                        logger.debug(
-                            "Greenwave waiver %s: POST %s -> HTTP %s",
-                            tc,
-                            waiver_url,
-                            raw_response.status_code,
-                        )
-                        if raw_response.status_code not in (200, 201):
-                            raw_response.raise_for_status()
-                            raise ValueError(
-                                f"WaiverDB returned unexpected HTTP {raw_response.status_code}"
+                        ) as raw_response:
+                            logger.debug(
+                                "Greenwave waiver %s: POST %s -> HTTP %s",
+                                tc,
+                                waiver_url,
+                                raw_response.status_code,
                             )
+                            if raw_response.status_code not in (200, 201):
+                                raise RuntimeError(await self._refusal(raw_response))
+                            await raw_response.aread()
                         waiver_id = _positive_integer_response_id(raw_response)
                         if waiver_id is None:
                             raise ValueError(
