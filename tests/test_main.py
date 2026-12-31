@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import sys
@@ -16077,6 +16078,76 @@ class TestIntegrationConnectionEndpoints:
         sent_headers = fake_client.post.call_args.kwargs["headers"]
         assert sent_headers["PRIVATE-TOKEN"] == raw_token.strip()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(
+                {"web_url": "not-a-url", "iid": 1, "title": "t"},
+                id="invalid-web-url",
+            ),
+            pytest.param(
+                {"web_url": {"href": "https://x"}, "iid": 1, "title": "t"},
+                id="non-string-web-url",
+            ),
+            pytest.param(
+                {"web_url": "", "iid": 1, "title": "t"},
+                id="empty-web-url",
+            ),
+            pytest.param(
+                {
+                    "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                    "iid": True,
+                    "title": "t",
+                },
+                id="bool-iid",
+            ),
+            pytest.param(
+                {
+                    "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                    "iid": "1",
+                    "title": "t",
+                },
+                id="string-iid",
+            ),
+            pytest.param(
+                {
+                    "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                    "iid": 1,
+                    "title": 123,
+                },
+                id="non-string-title",
+            ),
+        ],
+    )
+    async def test_create_gitlab_issue_invalid_2xx_fields_raise_unreadable(
+        self, payload: dict[str, Any]
+    ) -> None:
+        from rootcoz.gitlab import (
+            GitLabUnreadableResponseError,
+            create_gitlab_issue,
+        )
+
+        req = httpx.Request(
+            "POST",
+            "https://gitlab.example.com/api/v4/projects/group%2Fproj/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(201, json=payload, request=req)
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            pytest.raises(GitLabUnreadableResponseError),
+        ):
+            await create_gitlab_issue(
+                title="Bug",
+                body="Details",
+                repo_url="https://gitlab.example.com/group/proj",
+                gitlab_url="https://gitlab.example.com",
+                gitlab_token="$$GLTOKEN_invalid2xx$$",  # pragma: allowlist secret  # gitleaks:allow
+            )
+
     @pytest.mark.parametrize(
         "exc_kind",
         ["redirect", "ssl", "connect_error"],
@@ -16084,7 +16155,7 @@ class TestIntegrationConnectionEndpoints:
     def test_gitlab_issue_refusal_marks_not_filed(self, exc_kind: str) -> None:
         import ssl
 
-        from rootcoz.main import _gitlab_issue_refusal
+        from rootcoz.main import _create_may_have_filed, _gitlab_issue_refusal
 
         req = httpx.Request(
             "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
@@ -16103,15 +16174,19 @@ class TestIntegrationConnectionEndpoints:
             exc = httpx.ConnectError("refused", request=req)
 
         refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        refusal.__cause__ = exc
         assert refusal.status_code == 502
-        assert "so your bug report was not filed" in refusal.detail
+        assert getattr(refusal, "issue_may_exist", False) is False
+        assert _create_may_have_filed(refusal) is False
+        # Cross-layer contract with frontend createOutcomeUnknown (issueCreateError.ts).
+        assert re.search(r"\bnot filed\b", refusal.detail, re.IGNORECASE)
 
     def test_gitlab_issue_refusal_post_send_ssl_drop_warns_may_have_filed(
         self,
     ) -> None:
         import ssl
 
-        from rootcoz.main import _gitlab_issue_refusal
+        from rootcoz.main import _create_may_have_filed, _gitlab_issue_refusal
 
         req = httpx.Request(
             "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
@@ -16120,10 +16195,10 @@ class TestIntegrationConnectionEndpoints:
         exc.__cause__ = ssl.SSLEOFError("eof")
 
         refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        refusal.__cause__ = exc
         assert refusal.status_code == 502
-        assert "not filed" not in refusal.detail
-        assert "dropped the connection" in refusal.detail
-        assert "may have been filed" in refusal.detail
+        assert _create_may_have_filed(refusal) is True
+        assert not re.search(r"\bnot filed\b", refusal.detail, re.IGNORECASE)
 
     @pytest.mark.parametrize("status_code", [500, 504])
     def test_gitlab_issue_refusal_5xx_marks_issue_may_exist(
@@ -16144,7 +16219,33 @@ class TestIntegrationConnectionEndpoints:
         assert refusal.status_code == 502
         assert getattr(refusal, "issue_may_exist", False) is True
         assert _create_may_have_filed(refusal) is True
-        assert "not filed" not in refusal.detail
+        assert not re.search(r"\bnot filed\b", refusal.detail, re.IGNORECASE)
+
+    @pytest.mark.parametrize("status_code", [400, 422])
+    def test_gitlab_issue_refusal_4xx_returns_400_without_echoing_body(
+        self, status_code: int
+    ) -> None:
+        from rootcoz.main import _create_may_have_filed, _gitlab_issue_refusal
+
+        req = httpx.Request(
+            "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
+        )
+        exc = httpx.HTTPStatusError(
+            f"HTTP {status_code}",
+            request=req,
+            response=httpx.Response(
+                status_code,
+                text="secret-upstream-validation-detail",
+                request=req,
+            ),
+        )
+        refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        refusal.__cause__ = exc
+        assert refusal.status_code == 400
+        assert getattr(refusal, "issue_may_exist", False) is False
+        assert _create_may_have_filed(refusal) is False
+        assert "secret-upstream-validation-detail" not in refusal.detail
+        assert re.search(r"\bnot filed\b", refusal.detail, re.IGNORECASE)
 
     @pytest.mark.parametrize(
         ("caller_token", "deploy_token", "expected_exc"),

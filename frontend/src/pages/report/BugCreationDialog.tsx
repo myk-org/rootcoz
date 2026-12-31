@@ -454,19 +454,18 @@ export function BugCreationDialog({
   const selectedRepoValue = selectedRepoOption?.value ?? (defaultRepoMatched ? '' : DEFAULT_REPO_SENTINEL)
 
   function handleRepoChange(value: string) {
-    if (value === selectedRepoValue) return
+    if (createMaybeFiled || value === selectedRepoValue) return
     setSelectedRepoKey(value === DEFAULT_REPO_SENTINEL ? '' : value)
     if (promptPhase === 'preview') {
       setSimilar([])
       setCreateError('')
-      setCreateMaybeFiled(false)
     }
   }
 
   const repoPicker = isGitTarget && (defaultRepoMatched ? repoOptions.length > 1 : repoOptions.length > 0) ? (
     <div className="space-y-2">
       <label htmlFor="bug-repo" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Repository</label>
-      <Select value={selectedRepoValue} onValueChange={handleRepoChange}>
+      <Select value={selectedRepoValue} onValueChange={handleRepoChange} disabled={createMaybeFiled}>
         <SelectTrigger id="bug-repo">
           <SelectValue />
         </SelectTrigger>

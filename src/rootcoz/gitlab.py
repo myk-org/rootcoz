@@ -23,6 +23,7 @@ from rootcoz.url_utils import (
     normalize_default_port,
     strip_trailing_dot_git,
     strip_url_credentials,
+    validate_http_url,
 )
 
 logger = get_child_logger(__name__)
@@ -349,8 +350,21 @@ async def create_gitlab_issue(
         if not isinstance(data, dict):
             raise TypeError("Expected JSON object in GitLab issue response")
         issue_url = data["web_url"]
+        if not isinstance(issue_url, str):
+            raise TypeError("Expected string web_url in GitLab issue response")
+        validated_url = validate_http_url(issue_url, field_name="GitLab issue web_url")
+        if not validated_url:
+            raise ValueError("Empty GitLab issue web_url")
         issue_number = data["iid"]
+        if (
+            not isinstance(issue_number, int)
+            or isinstance(issue_number, bool)
+            or issue_number <= 0
+        ):
+            raise TypeError("Expected positive integer iid in GitLab issue response")
         issue_title = data["title"]
+        if not isinstance(issue_title, str):
+            raise TypeError("Expected string title in GitLab issue response")
     except (ValueError, KeyError, TypeError) as exc:
         logger.warning(
             "GitLab returned an unreadable response after accepting issue in %s: %s",
@@ -366,7 +380,7 @@ async def create_gitlab_issue(
         project_path,
     )
     return {
-        "url": issue_url,
+        "url": validated_url,
         "number": issue_number,
         "title": issue_title,
     }

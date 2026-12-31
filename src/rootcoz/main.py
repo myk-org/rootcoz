@@ -28403,6 +28403,15 @@ def _gitlab_issue_refusal(
                     "Settings."
                 ),
             )
+        if 400 <= response.status_code < 500:
+            return HTTPException(
+                status_code=400,
+                detail=(
+                    f"GitLab rejected the {subject} (HTTP {response.status_code}), "
+                    f"so your {subject} was not filed. Check the title, description, "
+                    "or project settings and try again."
+                ),
+            )
         if response.status_code >= 500:
             err = HTTPException(
                 status_code=502,

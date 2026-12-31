@@ -1040,6 +1040,7 @@ describe('BugCreationDialog repository picker', () => {
     target: 'github' | 'gitlab',
     availableRepos: Array<{ name: string; url: string; ref?: string }>,
     defaultRepoMatched?: boolean,
+    capabilities?: Capabilities | null,
   ) {
     render(
       <MemoryRouter>
@@ -1052,6 +1053,7 @@ describe('BugCreationDialog repository picker', () => {
             target={target}
             availableRepos={availableRepos}
             defaultRepoMatched={defaultRepoMatched}
+            capabilities={capabilities}
           />
         </ReportProvider>
       </MemoryRouter>,
@@ -1228,7 +1230,7 @@ describe('BugCreationDialog repository picker', () => {
           }
         }
         if (path === createPathFor(target)) {
-          throw new ApiError(502, 'Bad Gateway', { detail: 'Upstream tracker unavailable' })
+          throw new ApiError(400, 'Bad Request', { detail: 'Repository rejected the request; issue was not filed.' })
         }
         return {}
       })
@@ -1245,7 +1247,7 @@ describe('BugCreationDialog repository picker', () => {
 
       await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
       expect(await screen.findByRole('alert')).toBeInTheDocument()
-      expect(screen.getByRole('status')).toBeInTheDocument()
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
       expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument()
 
       await user.click(screen.getByRole('combobox', { name: 'Repository' }))
@@ -1259,6 +1261,70 @@ describe('BugCreationDialog repository picker', () => {
       expect(screen.getByLabelText('Body')).toHaveValue('Edited issue body')
     },
   )
+
+  it('locks #bug-repo on ambiguous 502 create failure with attachment, and keeps it enabled on definitive 400 refusal', async () => {
+    const user = userEvent.setup()
+    const repos = [
+      { name: 'tests-repo', url: 'https://github.com/org/tests-repo', ref: 'main' },
+      { name: 'product-repo', url: 'https://github.com/org/product-repo', ref: 'main' },
+    ]
+
+    // Ambiguous 502 with an attached file: #bug-repo is disabled, unknown-outcome warning and disabled Retry stay intact.
+    mockCreateFlow('github', new ApiError(502, 'Bad Gateway', { detail: 'GitHub did not answer.' }))
+    await openGitPreviewWithRepos(user, 'github', repos, undefined, makeAttachmentCapabilities())
+    fireEvent.change(screen.getByLabelText('Issue attachments'), {
+      target: { files: [new File(['evidence'], 'evidence.log')] },
+    })
+
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('github') }))
+
+    const warning = await screen.findByRole('status')
+    expect(warning).toHaveTextContent(/may already have been filed.*never resubmit blindly/i)
+    const lockedRepoPicker = screen.getByRole('combobox', { name: 'Repository' })
+    expect(lockedRepoPicker).toHaveAttribute('id', 'bug-repo')
+    expect(lockedRepoPicker).toBeDisabled()
+    expect(screen.getByRole('button', { name: /retry/i })).toBeDisabled()
+
+    await user.click(lockedRepoPicker)
+    expect(screen.getByRole('status')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /retry/i })).toBeDisabled()
+    expect(lockedRepoPicker).toHaveTextContent('tests-repo')
+
+    cleanup()
+    post.mockClear()
+
+    // Definitive 400 ("was not filed") with an attached file: #bug-repo stays enabled and user can switch repo, edit, and resubmit.
+    mockCreateFlow('github', new ApiError(400, 'Bad Request', { detail: 'Repository rejected the request; issue was not filed.' }))
+    await openGitPreviewWithRepos(user, 'github', repos, undefined, makeAttachmentCapabilities())
+    fireEvent.change(screen.getByLabelText('Issue attachments'), {
+      target: { files: [new File(['evidence'], 'evidence.log')] },
+    })
+
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('github') }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/was not filed/i)
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    const enabledRepoPicker = screen.getByRole('combobox', { name: 'Repository' })
+    expect(enabledRepoPicker).toHaveAttribute('id', 'bug-repo')
+    expect(enabledRepoPicker).toBeEnabled()
+    expect(screen.getByRole('button', { name: /retry/i })).toBeEnabled()
+
+    await user.click(enabledRepoPicker)
+    await user.click(await screen.findByRole('option', { name: 'product-repo' }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Updated title' } })
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('github') }))
+    await waitFor(() => expect(screen.getByText(createdSuccessTextFor('github'))).toBeInTheDocument())
+    expect(post).toHaveBeenCalledWith(
+      createPathFor('github'),
+      expect.objectContaining({
+        title: 'Updated title',
+        github_repo_url: repos[1].url,
+        attachments: [{ filename: 'evidence.log', data_b64: btoa('evidence') }],
+      }),
+    )
+  })
 
   it('resets selected repository when dialog closes or target changes', async () => {
     const user = userEvent.setup()
