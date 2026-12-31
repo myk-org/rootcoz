@@ -97,7 +97,7 @@ PUBLIC_EXACT_PATHS: frozenset[str] = frozenset(
         "/favicon.ico",
         "/favicon.svg",
         "/sw.js",
-        # Intentional public API-discovery surfaces (issue #200 / AGENTS.md).
+        # Intentional public API-discovery surfaces (issue #200 / dev-docs/auth.md).
         "/openapi.json",
         "/docs",
         "/redoc",

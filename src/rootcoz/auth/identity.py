@@ -12,7 +12,7 @@ The rules, and why each one exists:
 * With ``ALLOWED_USERS`` set, a **new** account is refused unless its name is
   listed — the same bound registration applies. The check runs only at creation:
   a local account that is not on the list can still claim itself, because that
-  list bounds who may write, not who may sign in (see ``AGENTS.md``).
+  list bounds who may write, not who may sign in (see ``dev-docs/settings.md``).
 * Email is never used to merge accounts: two providers can both claim the same
   address, and auto-merging on it is an account-takeover primitive. The address
   *domain* is used for exactly one thing: the deployment's optional
