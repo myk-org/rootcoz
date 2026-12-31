@@ -150,7 +150,7 @@ For every available command and flag, see [CLI Command Reference](cli-reference.
   The chat session only starts once a valid provider and model pair is selected in the header. Pick both, type a message, and wait for any in-flight reply to finish.
 
 - A model shows `NO SESSION` and cannot be picked, or `Start` answers `422 AI session refused`.  
-  The sidecar will not open a session with that model, so RootCoz refuses it instead of failing with a server error. The `422` detail names the cause: declare the model in that provider's `models.json`, or raise `free_models_max_thinking_level` when a free model needs a higher thinking level, or re-enter the key, or ask an administrator to check the server log. See [Configuration Reference](configuration-reference.html#adding-a-custom-provider) for the `models.json` rule.
+  The sidecar will not open a session with that model, so RootCoz refuses it instead of failing with a server error. The `422` detail names the cause: declare the model in that provider's `models.json`, or re-enter the key, or ask an administrator to check the server log. See [Configuration Reference](configuration-reference.html#adding-a-custom-provider) for the `models.json` rule.
 
 - Admin chat `Start` answers `500 The chat workspace could not be prepared. Start it again.`  
   The server could not mint the internal tools token, and an admin chat without `db_schema`, `db_query` and `save_report` cannot read results or the database — so it refuses instead of starting a chat that looks healthy and cannot do its job. The server log carries `Admin chat init: internal tools token failed for …` with the cause. Job chat reports the same fault as a failed message in the transcript. Start it again once the storage fault is fixed.
