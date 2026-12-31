@@ -358,6 +358,14 @@ GITHUB_REPO_SLUG_RE = re.compile(
     r"(?!-)(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
 )
 
+#: ``owner/name`` shape parsed from a GitHub repository URL. Unlike
+#: :data:`GITHUB_REPO_SLUG_RE` (used for chat slug inputs), GitHub permits a
+#: leading ``-`` in repository names, while still forbidding ``.``, ``..``,
+#: invalid characters, overlong names, and a leading ``-`` in the owner.
+GITHUB_REPO_URL_SLUG_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,38}/(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
+)
+
 
 # git:// is a supported clone scheme (RepositoryManager.clone_into
 # allowlist: https/git only) — its URLs carry userinfo too (#361 Qodo r2).

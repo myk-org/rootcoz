@@ -910,28 +910,72 @@ class TestGitLabSettings:
         assert all(all(ch.isprintable() for ch in msg) for msg in warnings)
 
     @pytest.mark.parametrize(
-        ("env", "expected_token", "expected_ssl"),
+        ("env", "expected_url", "expected_token", "expected_ssl"),
         [
-            ({}, None, True),
-            ({"GITLAB_TOKEN": "   "}, None, True),
+            ({}, "", None, True),
+            ({"GITLAB_URL": "   "}, "", None, True),
+            (
+                {"GITLAB_URL": "  https://gitlab.example.com  "},
+                "https://gitlab.example.com",
+                None,
+                True,
+            ),
+            ({"GITLAB_TOKEN": "   "}, "", None, True),
             (
                 {"GITLAB_TOKEN": "  glpat-trimmed-123  "},  # pragma: allowlist secret
+                "",
                 "glpat-trimmed-123",
                 True,
             ),
-            ({"GITLAB_SSL_VERIFY": "false"}, None, False),
+            ({"GITLAB_SSL_VERIFY": "false"}, "", None, False),
         ],
     )
     def test_gitlab_token_stripping_and_ssl_verify_default(
         self,
         env: dict[str, str],
+        expected_url: str,
         expected_token: str | None,
         expected_ssl: bool,
     ) -> None:
         s = _settings_from_env(env)
+        assert s.gitlab_url == expected_url
         actual_token = s.gitlab_token.get_secret_value() if s.gitlab_token else None
         assert actual_token == expected_token
         assert s.gitlab_ssl_verify is expected_ssl
+
+    @pytest.mark.parametrize(
+        ("raw_url", "raw_token", "expected_url", "expected_token"),
+        [
+            ("   ", SecretStr("   "), "", None),
+            (
+                "  https://gitlab.example.com  ",
+                SecretStr("  glpat-trimmed-123  "),  # pragma: allowlist secret
+                "https://gitlab.example.com",
+                "glpat-trimmed-123",
+            ),
+        ],
+    )
+    def test_strip_git_provider_fields_derived_from_specs(
+        self,
+        raw_url: str,
+        raw_token: SecretStr,
+        expected_url: str,
+        expected_token: str | None,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from rootcoz.settings_registry import strip_git_provider_fields
+
+        obj = SimpleNamespace(
+            gitlab_url=raw_url,
+            gitlab_token=raw_token,
+            gitlab_ssl_verify=True,
+        )
+        strip_git_provider_fields(obj)
+        assert obj.gitlab_url == expected_url
+        actual = obj.gitlab_token.get_secret_value() if obj.gitlab_token else None
+        assert actual == expected_token
+        assert obj.gitlab_ssl_verify is True
 
     @pytest.mark.parametrize(
         ("enable_gitlab_issues", "gitlab_url", "expected"),

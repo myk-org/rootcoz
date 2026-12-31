@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import re
 import ssl
 from typing import Any
@@ -16,6 +15,7 @@ from rootcoz.config import (
     get_settings,
     invalid_token_result,
     is_sendable_bearer_value,
+    matches_deployment_secret,
     normalize_gitlab_url,
 )
 from rootcoz.url_utils import (
@@ -81,14 +81,7 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
         GitLabDeploymentCredentialRefused: When *gitlab_token* matches the
             configured deployment token.
     """
-    clean_token = (gitlab_token or "").strip()
-    if not clean_token:
-        return
-    server_secret = get_settings().gitlab_token
-    server_token = server_secret.get_secret_value().strip() if server_secret else ""
-    if server_token and hmac.compare_digest(
-        clean_token.encode("utf-8"), server_token.encode("utf-8")
-    ):
+    if matches_deployment_secret(gitlab_token, get_settings().gitlab_token):
         logger.warning(
             "Refusing to create a GitLab issue with the deployment's own GitLab token"
         )

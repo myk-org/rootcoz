@@ -50,7 +50,6 @@ from rootcoz.backups import (
     SCHEDULE_WEEKDAYS,
     BackupConfigError,
     BackupDestination,
-    backup_destination_sensitive_settings,
     backup_destination_settings,
     get_destination,
     normalize_backup_destination,
@@ -260,18 +259,6 @@ def sso_provider_settings(
     )
 
 
-def sso_sensitive_settings(
-    providers: Sequence[type[SSOProvider]] | None = None,
-) -> frozenset[str]:
-    """Return declared secret fields across all registered SSO providers."""
-    classes = auth_sso.PROVIDER_CLASSES if providers is None else providers
-    return frozenset(
-        name
-        for provider in classes
-        for name in getattr(provider, "sensitive_settings", ())
-    )
-
-
 def sso_restart_required_settings(
     providers: Sequence[type[SSOProvider]] | None = None,
 ) -> frozenset[str]:
@@ -307,6 +294,20 @@ def sso_url_field_rules(
     return rules
 
 
+def _strip_settings_field(settings_obj: Any, field_name: str) -> None:
+    """Strip whitespace from a string or SecretStr field on a Settings-like object."""
+    value = getattr(settings_obj, field_name)
+    if isinstance(value, SecretStr):
+        stripped = value.get_secret_value().strip()
+        object.__setattr__(
+            settings_obj,
+            field_name,
+            SecretStr(stripped) if stripped else None,
+        )
+    elif isinstance(value, str):
+        object.__setattr__(settings_obj, field_name, value.strip())
+
+
 def validate_and_strip_sso_fields(
     settings_obj: Settings,
     providers: Sequence[type[SSOProvider]] | None = None,
@@ -317,23 +318,11 @@ def validate_and_strip_sso_fields(
     ``auth/sso/`` requires no edits to hardcoded field/secret/URL tuples in
     ``config.py``.
     """
-    sensitive = sso_sensitive_settings(providers)
     url_rules = sso_url_field_rules(providers)
 
     for field_name in sso_provider_settings(providers):
-        if not hasattr(settings_obj, field_name):
-            continue
-        value = getattr(settings_obj, field_name)
-        if field_name in sensitive or isinstance(value, SecretStr):
-            if isinstance(value, SecretStr):
-                stripped = value.get_secret_value().strip()
-                object.__setattr__(
-                    settings_obj,
-                    field_name,
-                    SecretStr(stripped) if stripped else None,
-                )
-        elif isinstance(value, str):
-            object.__setattr__(settings_obj, field_name, value.strip())
+        if hasattr(settings_obj, field_name):
+            _strip_settings_field(settings_obj, field_name)
 
     error_details: list[InitErrorDetails] = []
     for field_name, (noun, allow_path) in url_rules.items():
@@ -460,21 +449,18 @@ def validate_and_strip_backup_destination_fields(
     destinations: Sequence[type[BackupDestination]] | None = None,
 ) -> None:
     """Strip whitespace for all registered backup destination Settings fields."""
-    sensitive = backup_destination_sensitive_settings(destinations)
     for field_name in backup_destination_settings(destinations):
-        if not hasattr(settings_obj, field_name):
-            continue
-        value = getattr(settings_obj, field_name)
-        if field_name in sensitive or isinstance(value, SecretStr):
-            if isinstance(value, SecretStr):
-                stripped = value.get_secret_value().strip()
-                object.__setattr__(
-                    settings_obj,
-                    field_name,
-                    SecretStr(stripped) if stripped else None,
-                )
-        elif isinstance(value, str):
-            object.__setattr__(settings_obj, field_name, value.strip())
+        if hasattr(settings_obj, field_name):
+            _strip_settings_field(settings_obj, field_name)
+
+
+def strip_git_provider_fields(settings_obj: Any) -> None:
+    """Strip whitespace for all registered Git provider (GitHub/GitLab) Settings fields."""
+    for spec in SETTINGS_SPECS:
+        if spec.section in ("git_github", "git_gitlab") and hasattr(
+            settings_obj, spec.key
+        ):
+            _strip_settings_field(settings_obj, spec.key)
 
 
 def _build_backup_destination_specs(
@@ -1995,9 +1981,14 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
             if env_val is not None:
                 item["has_env_var"] = True
                 if not item["sensitive"]:
-                    item["env_var_value"] = (
-                        strip_url_userinfo(env_val) if "://" in env_val else env_val
-                    )
+                    if key == "gitlab_url":
+                        normalized_env = normalize_gitlab_url_or_empty(env_val)
+                        if normalized_env or not env_val.strip():
+                            item["env_var_value"] = normalized_env
+                    else:
+                        item["env_var_value"] = (
+                            strip_url_userinfo(env_val) if "://" in env_val else env_val
+                        )
         elif settings_env_value(key, dotenv) is not None:
             item["source"] = "env"
         else:
@@ -2470,6 +2461,8 @@ def normalize_setting_override(key: str, value: str) -> str:
     """Normalize persisted setting overrides before saving or reading back."""
     if key == "feedback_repo_url":
         return normalize_feedback_repo_url(value)
+    if key == "gitlab_url":
+        return normalize_gitlab_url_or_empty(value)
     if key == "greenwave_default_waiver_comment":
         return sanitize_gating_free_text(value) or ""
     if (
@@ -3505,18 +3498,21 @@ async def import_settings(
                 ),
             )
         gitlab_token_url_override = normalized_meta_url
-    updates = {
-        str(k): normalize_setting_override(str(k), "" if v is None else str(v))
-        for k, v in raw_settings.items()
+    raw_updates: dict[str, Any] = {
+        str(k): "" if v is None else str(v) for k, v in raw_settings.items()
     }
 
     async with settings_mutation_lock():
         errors = await validate_settings_updates(
-            updates,
+            raw_updates,
             allow_missing_facet_tags=True,
             hooks=hooks,
             check_support_chat_pair=False,
         )
+        updates: dict[str, str] = {
+            key: normalize_setting_override(key, "" if value is None else str(value))
+            for key, value in raw_updates.items()
+        }
         for key, value in updates.items():
             if key in DERIVED_SETTINGS:
                 errors.append(

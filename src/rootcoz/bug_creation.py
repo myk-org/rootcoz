@@ -16,7 +16,7 @@ from rootcoz.ai_client import (
     make_once_usage_recorder,
 )
 from rootcoz.attribution import AiProvenance, apply_ai_attribution, build_ai_attribution
-from rootcoz.config import Settings
+from rootcoz.config import Settings, get_settings, matches_deployment_secret
 from rootcoz.error_messages import jira_api_base_unresolved_message
 from rootcoz.jira import (
     JiraClient,
@@ -40,7 +40,7 @@ from rootcoz.models import (
     ProductBugReport,
 )
 from rootcoz.url_utils import (
-    GITHUB_REPO_SLUG_RE,
+    GITHUB_REPO_URL_SLUG_RE,
     has_whitespace_or_control,
     mask_stored_url,
     normalize_default_port,
@@ -49,6 +49,37 @@ from rootcoz.url_utils import (
 )
 
 logger = get_child_logger(__name__)
+
+
+class GitHubDeploymentCredentialRefused(ValueError):
+    """A GitHub WRITE presented the deployment's own ``GITHUB_TOKEN``.
+
+    Subclasses ``ValueError`` so refusal mapping answers 400 with ``str(exc)``
+    and ``_create_may_have_filed`` classifies it as provably not filed, while
+    allowing audit handlers to record ``outcome="denied"``.
+    """
+
+
+def require_caller_github_token(github_token: str) -> None:
+    """Refuse a GitHub write whose token equals the deployment's own GitHub token.
+
+    Resolves :func:`rootcoz.config.get_settings` inside the guard so callers
+    cannot weaken the check by passing a stripped ``Settings`` object. Never
+    echoes the token value.
+
+    Raises:
+        GitHubDeploymentCredentialRefused: When *github_token* matches the
+            configured deployment token.
+    """
+    if matches_deployment_secret(github_token, get_settings().github_token):
+        logger.warning(
+            "Refusing to create a GitHub issue with the deployment's own GitHub token"
+        )
+        raise GitHubDeploymentCredentialRefused(
+            "Refusing to create a GitHub issue with the deployment's own GitHub token. "
+            "Configure your personal GitHub token in Profile Settings."
+        )
+
 
 # AI attribution footers appended to all generated issues.
 GITHUB_AI_FOOTER = build_ai_attribution(AiProvenance(ai_used=True))
@@ -636,7 +667,7 @@ def parse_github_repo_url(repo_url: str) -> tuple[str, str]:
     if (
         not owner
         or not repo
-        or GITHUB_REPO_SLUG_RE.fullmatch(f"{owner}/{repo}") is None
+        or GITHUB_REPO_URL_SLUG_RE.fullmatch(f"{owner}/{repo}") is None
     ):
         _reject()
     return owner, repo
@@ -742,8 +773,12 @@ async def create_github_issue(
 
     Returns dict with url, number, and title keys.
 
-    Raises httpx.HTTPStatusError on failure.
+    Raises:
+        GitHubDeploymentCredentialRefused: When *github_token* matches the
+            deployment's own ``GITHUB_TOKEN``.
+        httpx.HTTPStatusError: On failure.
     """
+    require_caller_github_token(github_token)
     owner, repo = parse_github_repo_url(repo_url)
 
     body = apply_ai_attribution(body, attribution or AiProvenance(ai_used=False))

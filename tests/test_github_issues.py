@@ -221,7 +221,7 @@ class TestParseGitHubRepoUrl:
             ("https://github.com/org/..", None),
             ("https://github.com/org/.", None),
             ("https://github.com/-bad/repo", None),
-            ("https://github.com/org/-bad", None),
+            ("https://github.com/org/-repo", ("org", "-repo")),
             ("https://github.com/org/.git", None),
         ],
     )

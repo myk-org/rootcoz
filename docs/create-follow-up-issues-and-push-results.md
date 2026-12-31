@@ -73,6 +73,7 @@ This generates and reviews issue content, creates the issue, confirms which expo
 
    | GitHub answered | Detail shown | What it means for you |
    | --- | --- | --- |
+   | nothing reached GitHub (checked before the request) | `Refusing to create a GitHub issue with the deployment's own GitHub token. Configure your personal GitHub token in Profile Settings.` — a `400` | The token saved on your account matches the server's own deployment `GITHUB_TOKEN`. A deployment credential is read-only by design, so configure a personal GitHub token in Profile Settings and retry. |
    | `5xx` | `GitHub is unavailable right now, so your bug report was not filed. Try again in a few minutes.` (or `feedback`) — a `502` | An outage. Nothing is wrong with your draft or your token: `Retry` later. |
    | timeout | `GitHub did not answer before the request timed out: the request may have been sent and your bug report may already be filed. Check the repository before retrying — filing it again could create a duplicate.` — a `502` | A timeout can mean the issue was created after the answer was lost: check GitHub before `Retry`, or you may file it twice. On a failure report the dialog first re-reads the failure's tracked-in links and adopts the issue that was filed instead of creating a second one. |
    | no connection at all | `GitHub API unreachable: <error>` — the same `502` class | Also worth a `Retry`; the request never reached GitHub. |

@@ -130,11 +130,13 @@ from rootcoz.auth.sso import flows as auth_sso_flows
 from rootcoz.auth.sso import state as auth_sso_state
 from rootcoz.auth.sso import tokens as auth_sso_tokens
 from rootcoz.bug_creation import (
+    GitHubDeploymentCredentialRefused,
     create_github_issue,
     create_jira_bug,
     generate_github_issue_content,
     generate_jira_bug_content,
     parse_github_repo_url,
+    require_caller_github_token,
     search_github_duplicates,
     search_jira_duplicates,
 )
@@ -13318,7 +13320,7 @@ def _map_create_refusal(
     github = target == "github"
     gitlab = target == "gitlab"
     label = TRACKER_LABELS[target]
-    if isinstance(exc, JiraOAuthMintError):
+    if isinstance(exc, (JiraOAuthMintError, GitHubDeploymentCredentialRefused)):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, (json.JSONDecodeError, TypeError, KeyError)):
         # The tracker answered and its answer could not be read, so it may have
@@ -15114,6 +15116,7 @@ async def _create_issue_from_text(
     jira_conn: JiraConnection | None = None
     try:
         if github:
+            require_caller_github_token(github_token)
             parse_github_repo_url(tests_repo_url)
         elif gitlab:
             prepare_gitlab_issue_target(
@@ -15394,19 +15397,21 @@ async def _create_git_report_issue(
         )
     except HTTPException as exc:
         is_deployment_denial = isinstance(
-            exc.__cause__, GitLabDeploymentCredentialRefused
+            exc.__cause__,
+            (GitHubDeploymentCredentialRefused, GitLabDeploymentCredentialRefused),
         )
         ref_details: dict[str, Any] = {
             "tracker": tracker,
             **_attachment_refusal_audit_details(body.attachments),
         }
         upstream_status = _upstream_status(exc)
-        if upstream_status is not None:
+        if upstream_status is not None and not is_deployment_denial:
             ref_details["upstream_status"] = upstream_status
         await _record_refused_attempt(
             action="issue.create",
             request=request,
             denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             exc=exc,
             message=refusal_msg,
             target_type="job",
@@ -16018,7 +16023,11 @@ async def create_chat_issue(
     except HTTPException as exc:
         is_deployment_denial = isinstance(
             exc.__cause__,
-            (GitLabDeploymentCredentialRefused, JiraDeploymentCredentialRefused),
+            (
+                GitHubDeploymentCredentialRefused,
+                GitLabDeploymentCredentialRefused,
+                JiraDeploymentCredentialRefused,
+            ),
         )
         details: dict[str, Any] = _refused_issue_details(body, tracker, "create")
         upstream_status = _upstream_status(exc)
@@ -16030,6 +16039,7 @@ async def create_chat_issue(
             action="issue.create",
             request=request,
             denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             message=message,
             target_type="chat",
             exc=exc,
@@ -28743,16 +28753,25 @@ async def create_feedback(
                 "GitHub", str(result["url"]), exc
             ) from exc
     except HTTPException as exc:
+        is_deployment_denial = isinstance(
+            exc.__cause__, GitHubDeploymentCredentialRefused
+        )
         details: dict[str, Any] = {
             "kind": "github_issue",
             **_attachment_refusal_audit_details(body.attachments),
         }
         upstream_status = _upstream_status(exc)
-        if upstream_status is not None and upstream_status not in (401, 403, 429):
+        if (
+            upstream_status is not None
+            and upstream_status not in (401, 403, 429)
+            and not is_deployment_denial
+        ):
             details["upstream_status"] = upstream_status
         await _record_refused_attempt(
             action="feedback.create",
             request=request,
+            denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             message=message,
             target_type="feedback",
             exc=exc,

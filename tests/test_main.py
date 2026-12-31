@@ -4768,6 +4768,87 @@ class TestCreateIssueEndpoints:
         assert len(matching) == 1
         assert matching[0]["outcome"] == "denied"
         assert matching[0]["details"].get("tracker") == "gitlab"
+        assert matching[0]["details"].get("reason") == "deployment_credential_refused"
+
+    @pytest.mark.asyncio
+    async def test_create_github_issue_refuses_deployment_token_without_http_call(
+        self, test_client
+    ):
+        """Caller token matching deployment GITHUB_TOKEN is refused (400) even on explicit non-default repo, makes no HTTP call, never echoes token, and audits."""
+        from uuid import uuid4
+
+        from rootcoz.bug_creation import (
+            GitHubDeploymentCredentialRefused,
+            create_github_issue,
+        )
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        server_token = (
+            "$$GHTOKEN_deploy9999$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user(
+            "gh-same-as-deploy",
+            github_token=server_token,
+        )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+
+        with (
+            patch("rootcoz.bug_creation.httpx.AsyncClient", return_value=fake_client),
+            _with_github_issue_config(
+                GITHUB_TOKEN=server_token,
+                TESTS_REPO_URL="https://github.com/org/server-default",
+                PUBLIC_BASE_URL="https://rootcoz.example.com",
+            ),
+        ):
+            with pytest.raises(GitHubDeploymentCredentialRefused) as direct_exc:
+                await create_github_issue(
+                    title="Bug",
+                    body="Details",
+                    repo_url="https://github.com/other-org/custom-repo",
+                    github_token=server_token,
+                )
+            assert str(direct_exc.value)
+            assert server_token not in str(direct_exc.value)
+
+            response = test_client.post(
+                f"/results/{job_id}/create-github-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "github_repo_url": "https://github.com/other-org/custom-repo",
+                    "attachments": [
+                        {
+                            "filename": "trace.log",
+                            "data_b64": base64.b64encode(b"line").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 400, response.text
+        detail = response.json()["detail"]
+        assert detail
+        assert server_token not in detail
+        fake_client.post.assert_not_called()
+
+        events = (await storage.list_audit_events(action="issue.create"))["events"]
+        matching = [e for e in events if e["target_id"] == job_id]
+        assert len(matching) == 1
+        assert matching[0]["outcome"] == "denied"
+        assert matching[0]["details"].get("reason") == "deployment_credential_refused"
+        assert matching[0]["details"].get("tracker") == "github"
+        assert server_token not in json.dumps(matching[0])
 
     @pytest.mark.asyncio
     async def test_create_gitlab_issue_connect_timeout_unreachable_and_rolls_back_attachments(
@@ -6099,6 +6180,14 @@ class TestCreateIssueEndpoints:
                 id="no-github-candidate-returns-empty",
             ),
             pytest.param(
+                "https://github.com/org/-repo",
+                [],
+                "https://github.com/org/server-default",
+                "",
+                "https://github.com/org/-repo",
+                id="job-repo-leading-hyphen",
+            ),
+            pytest.param(
                 "https://github.com/org/job-repo",
                 [],
                 "https://github.com/org/server-default",
@@ -6136,6 +6225,7 @@ class TestCreateIssueEndpoints:
         """GitHub preview/create honor explicit override -> job repo -> server default (skipping additional_repos)."""
         from uuid import uuid4
 
+        from rootcoz.bug_creation import parse_github_repo_url
         from rootcoz.config import get_settings
         from rootcoz.main import _resolve_github_repo_url
 
@@ -6216,6 +6306,9 @@ class TestCreateIssueEndpoints:
                 assert create_resp.status_code == 201, create_resp.text
                 mock_create.assert_awaited_once()
                 assert mock_create.call_args.kwargs["repo_url"] == expected
+                assert create_resp.json()["repo"] == "/".join(
+                    parse_github_repo_url(expected)
+                )
             elif override_url:
                 assert preview_resp.status_code == 400, preview_resp.text
                 assert create_resp.status_code == 400, create_resp.text

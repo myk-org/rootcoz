@@ -14,17 +14,22 @@ describe('useUserTokenPresence', () => {
     {
       label: 'gitlab token only',
       response: { github_token: '', gitlab_token: 'glpat_123', jira_token: '', jira_sa_token: '' },
-      expected: { github: false, gitlab: true, jira: false, loaded: true },
+      expected: { github: false, gitlab: true, gitlabUnreadable: false, jira: false, loaded: true },
     },
     {
       label: 'github, gitlab, and jira tokens present',
       response: { github_token: 'ghp_1', gitlab_token: 'glpat_1', jira_sa_token: 'ATST_1' },
-      expected: { github: true, gitlab: true, jira: true, loaded: true },
+      expected: { github: true, gitlab: true, gitlabUnreadable: false, jira: true, loaded: true },
     },
     {
       label: 'no tokens stored',
       response: { github_token: '', gitlab_token: '', jira_token: '', jira_sa_token: '' },
-      expected: { github: false, gitlab: false, jira: false, loaded: true },
+      expected: { github: false, gitlab: false, gitlabUnreadable: false, jira: false, loaded: true },
+    },
+    {
+      label: 'unreadable gitlab token',
+      response: { github_token: '', gitlab_token: '', gitlab_token_unreadable: true, jira_token: '', jira_sa_token: '' },
+      expected: { github: false, gitlab: false, gitlabUnreadable: true, jira: false, loaded: true },
     },
   ])('reports presence for $label', async ({ response, expected }) => {
     apiMock.get.mockResolvedValueOnce(response)
@@ -36,7 +41,13 @@ describe('useUserTokenPresence', () => {
     apiMock.get.mockRejectedValueOnce(new Error('network error'))
     const { result } = renderHook(() => useUserTokenPresence(true))
     await waitFor(() =>
-      expect(result.current).toEqual({ github: true, gitlab: true, jira: true, loaded: true }),
+      expect(result.current).toEqual({
+        github: true,
+        gitlab: true,
+        gitlabUnreadable: false,
+        jira: true,
+        loaded: true,
+      }),
     )
   })
 
@@ -49,7 +60,13 @@ describe('useUserTokenPresence', () => {
       { initialProps: { open: true } },
     )
     await waitFor(() =>
-      expect(result.current).toEqual({ github: true, gitlab: true, jira: false, loaded: true }),
+      expect(result.current).toEqual({
+        github: true,
+        gitlab: true,
+        gitlabUnreadable: false,
+        jira: false,
+        loaded: true,
+      }),
     )
 
     rerender({ open: false })
@@ -57,6 +74,12 @@ describe('useUserTokenPresence', () => {
 
     // The previous answer belongs to the last opening: until this read lands the
     // row is unknown, not "no token" and not the stale one.
-    expect(result.current).toEqual({ github: false, gitlab: false, jira: false, loaded: false })
+    expect(result.current).toEqual({
+      github: false,
+      gitlab: false,
+      gitlabUnreadable: false,
+      jira: false,
+      loaded: false,
+    })
   })
 })

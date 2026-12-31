@@ -738,7 +738,10 @@ export function BugCreationDialog({
         )}
 
         {promptPhase === 'preview' && tokenMissing && (
-          <TokenRequiredBanner provider={provider} />
+          <TokenRequiredBanner
+            provider={provider}
+            unreadable={target === 'gitlab' && tokenPresence.gitlabUnreadable}
+          />
         )}
 
         <DialogFooter className="flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">

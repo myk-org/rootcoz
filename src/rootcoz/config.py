@@ -1,5 +1,6 @@
 """Configuration settings from environment variables."""
 
+import hmac
 import ipaddress
 import json
 import os
@@ -779,6 +780,25 @@ def normalize_gitlab_url_or_empty(value: object) -> str:
         return normalize_gitlab_url(value)
     except ValueError:
         return ""
+
+
+def matches_deployment_secret(
+    caller_token: str, server_secret: SecretStr | None
+) -> bool:
+    """Return True when *caller_token* matches a configured deployment secret.
+
+    Uses constant-time UTF-8 comparison after stripping surrounding whitespace.
+    Blank caller or server values never match.
+    """
+    clean_caller = (caller_token or "").strip()
+    if not clean_caller or server_secret is None:
+        return False
+    clean_server = server_secret.get_secret_value().strip()
+    if not clean_server:
+        return False
+    return hmac.compare_digest(
+        clean_caller.encode("utf-8"), clean_server.encode("utf-8")
+    )
 
 
 class Settings(BaseSettings):
@@ -2214,7 +2234,6 @@ class Settings(BaseSettings):
             "gcs_bucket",
             "jira_cloud_url",
             "jira_server_url",
-            "gitlab_url",
             "greenwave_krb5_service",
         ):
             value = getattr(self, field_name)
@@ -2243,8 +2262,6 @@ class Settings(BaseSettings):
             )
         # Strip whitespace from secret fields; blank becomes None
         for field_name in (
-            "github_token",
-            "gitlab_token",
             "tests_repo_token",
             "jira_api_token",
             "jira_pat",
@@ -2269,12 +2286,14 @@ class Settings(BaseSettings):
         # derived from auth.sso.PROVIDER_CLASSES via settings_registry so
         # adding a provider requires no edits to hardcoded tuples here.
         from rootcoz.settings_registry import (
+            strip_git_provider_fields,
             validate_and_strip_backup_destination_fields,
             validate_and_strip_sso_fields,
         )
 
         validate_and_strip_sso_fields(self)
         validate_and_strip_backup_destination_fields(self)
+        strip_git_provider_fields(self)
         # Auto-push depends on auto-review: failures are only pushed once
         # auto-review has marked them reviewed.  A deployment configuring
         # AUTO_PUSH_EXPORTERS with auto-review disabled is inert — warn,

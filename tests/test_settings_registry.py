@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1062,3 +1063,54 @@ async def test_validate_settings_updates_gitlab_url_strict_on_write(
         assert exc_info.value.status_code == 422
         if secret_marker is not None:
             assert secret_marker not in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_list_admin_settings_normalizes_gitlab_url_db_and_env_without_secret_leak(
+    registry_db, monkeypatch
+) -> None:
+    """list_admin_settings normalizes gitlab_url DB and env values and omits invalid env values."""
+    hooks, _ = _recording_hooks()
+    monkeypatch.setenv(
+        "GITLAB_URL",
+        "https://gitlab.example.com/?token=secret-env-token#frag",
+    )
+    clear_settings_cache()
+
+    await settings_registry.update_settings(
+        {"gitlab_url": "https://gitlab.db.example.com/"},
+        "admin",
+        hooks=hooks,
+    )
+    items = await settings_registry.list_admin_settings()
+    by_key = {item["key"]: item for item in items}
+    gl = by_key["gitlab_url"]
+    assert gl["source"] == "db"
+    assert gl["value"] == "https://gitlab.db.example.com"
+    assert gl["has_env_var"] is True
+    assert "env_var_value" not in gl
+    assert "secret-env-token" not in json.dumps(items)
+
+    await storage.set_server_settings_batch(
+        {"gitlab_url": "https://gitlab.db.example.com/?token=secret-db-token#frag"},
+        "admin",
+    )
+    corrupted_items = await settings_registry.list_admin_settings()
+    corrupted_gl = next(i for i in corrupted_items if i["key"] == "gitlab_url")
+    assert corrupted_gl["value"] == ""
+    assert corrupted_gl["has_env_var"] is True
+    assert "env_var_value" not in corrupted_gl
+    serialized = json.dumps(corrupted_items)
+    assert "secret-db-token" not in serialized
+    assert "secret-env-token" not in serialized
+
+    monkeypatch.setenv(
+        "GITLAB_URL",
+        "https://user:envpass@gitlab.env.example.com/sub/",  # pragma: allowlist secret
+    )
+    clear_settings_cache()
+    valid_env_items = await settings_registry.list_admin_settings()
+    valid_env_gl = next(i for i in valid_env_items if i["key"] == "gitlab_url")
+    assert valid_env_gl["has_env_var"] is True
+    assert valid_env_gl["env_var_value"] == "https://gitlab.env.example.com/sub"
+    assert "envpass" not in json.dumps(valid_env_items)

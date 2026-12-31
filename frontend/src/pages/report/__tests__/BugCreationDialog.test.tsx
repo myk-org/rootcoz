@@ -25,7 +25,14 @@ const post = vi.fn()
 let grant = true
 
 /** The caller's stored tracker credentials — the dialog's only token source. */
-const mockUserTokens = vi.fn(() => ({
+const mockUserTokens = vi.fn<() => {
+  github_token: string
+  gitlab_token: string
+  gitlab_token_unreadable?: boolean
+  jira_email: string
+  jira_token: string
+  jira_sa_token: string
+}>(() => ({
   github_token: 'ghp_test_token',
   gitlab_token: 'glpat_test_token',
   jira_email: '',
@@ -621,6 +628,26 @@ describe('BugCreationDialog tracker credential', () => {
       expect(screen.getByRole('button', { name: createButtonNameFor(target) })).toBeDisabled()
     },
   )
+
+  it('explains when a saved GitLab token could not be read and disables Create', async () => {
+    mockUserTokens.mockReturnValue({
+      github_token: '',
+      gitlab_token: '',
+      gitlab_token_unreadable: true,
+      jira_email: '',
+      jira_token: '',
+      jira_sa_token: '',
+    })
+    const user = userEvent.setup()
+    await openGeneratedPreview(user, 'gitlab')
+
+    const profileLink = await screen.findByRole('link', { name: /Open Profile Settings/ })
+    expect(profileLink).toHaveAttribute('href', '/settings')
+    expect(screen.getByText('GitLab token could not be read')).toBeInTheDocument()
+    expect(screen.getByText(/Your saved GitLab token could not be read/i)).toBeInTheDocument()
+    expect(screen.queryByText(/GitLab token required/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /create gitlab issue/i })).toBeDisabled()
+  })
 
   it('keeps Create usable when the credential read fails, and enabled when the row holds a token', async () => {
     get.mockImplementation(async (path) => {

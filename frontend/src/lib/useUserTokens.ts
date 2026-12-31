@@ -5,6 +5,7 @@ import { api } from './api'
 export interface UserTokenPresence {
   github: boolean
   gitlab: boolean
+  gitlabUnreadable: boolean
   jira: boolean
   loaded: boolean
 }
@@ -21,6 +22,7 @@ export function useUserTokenPresence(enabled: boolean): UserTokenPresence {
   const [presence, setPresence] = useState<UserTokenPresence>({
     github: false,
     gitlab: false,
+    gitlabUnreadable: false,
     jira: false,
     loaded: false,
   })
@@ -28,21 +30,26 @@ export function useUserTokenPresence(enabled: boolean): UserTokenPresence {
     if (!enabled) return
     let ignore = false
     api
-      .get<{ github_token?: string; gitlab_token?: string; jira_token?: string; jira_sa_token?: string }>(
-        '/api/user/tokens'
-      )
+      .get<{
+        github_token?: string
+        gitlab_token?: string
+        gitlab_token_unreadable?: boolean
+        jira_token?: string
+        jira_sa_token?: string
+      }>('/api/user/tokens')
       .then((tokens) => {
         if (ignore) return
         setPresence({
           github: !!tokens.github_token,
           gitlab: !!tokens.gitlab_token,
+          gitlabUnreadable: Boolean(tokens.gitlab_token_unreadable),
           jira: !!(tokens.jira_token || tokens.jira_sa_token),
           loaded: true,
         })
       })
       .catch(() => {
         if (ignore) return
-        setPresence({ github: true, gitlab: true, jira: true, loaded: true })
+        setPresence({ github: true, gitlab: true, gitlabUnreadable: false, jira: true, loaded: true })
       })
     return () => {
       ignore = true
@@ -50,7 +57,7 @@ export function useUserTokenPresence(enabled: boolean): UserTokenPresence {
       // invalidates it, so the next one starts pending instead of showing the
       // previous account state while its own read is in flight.
       setPresence((prev) =>
-        prev.loaded ? { github: false, gitlab: false, jira: false, loaded: false } : prev
+        prev.loaded ? { github: false, gitlab: false, gitlabUnreadable: false, jira: false, loaded: false } : prev
       )
     }
   }, [enabled])

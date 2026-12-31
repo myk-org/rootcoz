@@ -2538,6 +2538,10 @@ class RootCozClient:
         ``jira_sa_token`` and ``gitlab_token`` use ``None`` as the omission
         sentinel so callers can explicitly clear the stored token with an
         empty string — the API preserves omitted fields and clears empty ones.
+        When a stored ``gitlab_token`` is unreadable, clearing it requires
+        calling ``save_user_tokens(gitlab_token="")`` separately with no other
+        tracker arguments (a combined call preserves an unreadable GitLab
+        token).
         """
         body: dict[str, Any] = {}
         if github_token:
