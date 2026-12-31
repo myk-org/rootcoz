@@ -1120,7 +1120,7 @@ def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
         pytest.param(errno.EINVAL, id="lseek-einval"),
     ],
 )
-def test_clear_dir_fd_rewinds_previously_scanned_fd(
+def test_clear_dir_fd_rewinds_before_scanning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     lseek_errno: int | None,
