@@ -2692,7 +2692,8 @@ async def init_db() -> None:
                 api_key_hash TEXT UNIQUE,
                 role TEXT NOT NULL DEFAULT 'reviewer',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                gitlab_token_url TEXT NOT NULL DEFAULT ''
             )
         """)
 
@@ -2719,6 +2720,9 @@ async def init_db() -> None:
             "jira_sa_token_enc",
         ):
             await _migrate_add_column(db, "users", col, "TEXT NOT NULL DEFAULT ''")
+        await _migrate_add_column(
+            db, "users", "gitlab_token_url", "TEXT NOT NULL DEFAULT ''"
+        )
 
         await _migrate_add_column(
             db, "users", "ai_credentials_enc", "TEXT NOT NULL DEFAULT ''"
@@ -12876,6 +12880,7 @@ async def save_user_tokens(
     *,
     github_token: str | None = None,
     gitlab_token: str | None = None,
+    gitlab_token_url: str | None = None,
     jira_email: str | None = None,
     jira_token: str | None = None,
     jira_sa_token: str | None = None,
@@ -12883,6 +12888,10 @@ async def save_user_tokens(
     """Save encrypted user tokens. Only updates fields that are explicitly provided (not None).
 
     Pass empty string to clear a field. Omit (None) to leave unchanged.
+    Callers saving a non-empty ``gitlab_token`` should also pass
+    ``gitlab_token_url`` to bind the PAT to its issuing GitLab instance;
+    tokens persisted without a binding URL are rejected until bound to a
+    configured ``GITLAB_URL``.
     """
     updates = []
     params: list[str] = []
@@ -12890,8 +12899,17 @@ async def save_user_tokens(
         updates.append("github_token_enc = ?")
         params.append(encrypt_value(github_token))
     if gitlab_token is not None:
+        bound_url = (gitlab_token_url or "").strip() if gitlab_token else ""
+        if gitlab_token and not bound_url:
+            logger.warning(
+                "Saving non-empty gitlab_token for user '%s' without gitlab_token_url; "
+                "token will be rejected until bound to a GITLAB_URL",
+                username,
+            )
         updates.append("gitlab_token_enc = ?")
         params.append(encrypt_value(gitlab_token))
+        updates.append("gitlab_token_url = ?")
+        params.append(bound_url)
     if jira_email is not None:
         updates.append("jira_email_enc = ?")
         params.append(encrypt_value(jira_email))
@@ -12914,33 +12932,55 @@ async def save_user_tokens(
         await db.commit()
 
 
+async def get_user_tokens_with_gitlab_url(username: str) -> tuple[dict[str, str], str]:
+    """Get decrypted user tokens and the GitLab instance URL the GitLab token is bound to.
+
+    Returns ``(tokens_dict, gitlab_token_url)`` in a single query.
+    """
+    async with _connect_db() as db:
+        cursor = await db.execute(
+            "SELECT github_token_enc, gitlab_token_enc, jira_email_enc, "
+            "jira_token_enc, jira_sa_token_enc, gitlab_token_url "
+            "FROM users WHERE username = ?",
+            (username,),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            return (
+                {
+                    "github_token": "",
+                    "gitlab_token": "",
+                    "jira_email": "",
+                    "jira_token": "",
+                    "jira_sa_token": "",
+                },
+                "",
+            )
+        return (
+            {
+                "github_token": decrypt_value(row[0] or ""),
+                "gitlab_token": decrypt_value(row[1] or ""),
+                "jira_email": decrypt_value(row[2] or ""),
+                "jira_token": decrypt_value(row[3] or ""),
+                "jira_sa_token": decrypt_value(row[4] or ""),
+            },
+            (row[5] or "").strip(),
+        )
+
+
 async def get_user_tokens(username: str) -> dict[str, str]:
     """Get decrypted user tokens.
 
     Returns dict with github_token, gitlab_token, jira_email, jira_token, jira_sa_token.
     """
-    async with _connect_db() as db:
-        cursor = await db.execute(
-            "SELECT github_token_enc, gitlab_token_enc, jira_email_enc, "
-            "jira_token_enc, jira_sa_token_enc FROM users WHERE username = ?",
-            (username,),
-        )
-        row = await cursor.fetchone()
-        if not row:
-            return {
-                "github_token": "",
-                "gitlab_token": "",
-                "jira_email": "",
-                "jira_token": "",
-                "jira_sa_token": "",
-            }
-        return {
-            "github_token": decrypt_value(row[0] or ""),
-            "gitlab_token": decrypt_value(row[1] or ""),
-            "jira_email": decrypt_value(row[2] or ""),
-            "jira_token": decrypt_value(row[3] or ""),
-            "jira_sa_token": decrypt_value(row[4] or ""),
-        }
+    tokens, _ = await get_user_tokens_with_gitlab_url(username)
+    return tokens
+
+
+async def get_user_gitlab_token_with_url(username: str) -> tuple[str, str]:
+    """Get decrypted user GitLab token and the GitLab instance URL it is bound to."""
+    tokens, gitlab_token_url = await get_user_tokens_with_gitlab_url(username)
+    return tokens["gitlab_token"], gitlab_token_url
 
 
 class UnreadableAiCredentialsError(ValueError):

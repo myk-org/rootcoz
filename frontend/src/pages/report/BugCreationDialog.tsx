@@ -451,6 +451,37 @@ export function BugCreationDialog({
     handleCancel()
   }
 
+  const selectedRepoValue = selectedRepoOption?.value ?? (defaultRepoMatched ? '' : DEFAULT_REPO_SENTINEL)
+
+  function handleRepoChange(value: string) {
+    if (value === selectedRepoValue) return
+    setSelectedRepoKey(value === DEFAULT_REPO_SENTINEL ? '' : value)
+    if (promptPhase === 'preview') {
+      setSimilar([])
+      setCreateError('')
+      setCreateMaybeFiled(false)
+    }
+  }
+
+  const repoPicker = isGitTarget && (defaultRepoMatched ? repoOptions.length > 1 : repoOptions.length > 0) ? (
+    <div className="space-y-2">
+      <label htmlFor="bug-repo" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Repository</label>
+      <Select value={selectedRepoValue} onValueChange={handleRepoChange}>
+        <SelectTrigger id="bug-repo">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {!defaultRepoMatched && (
+            <SelectItem value={DEFAULT_REPO_SENTINEL}>Default (server / job)</SelectItem>
+          )}
+          {repoOptions.map((r) => (
+            <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  ) : null
+
   return (
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent hideCloseButton={isBusy} className="max-w-4xl max-h-[90vh] overflow-y-auto">
@@ -471,6 +502,7 @@ export function BugCreationDialog({
         {promptPhase === 'prompt' && (
           <div className="space-y-4">
             <DefaultAiPicker selection={selection} />
+            {repoPicker}
             <div className="space-y-2">
               <label htmlFor="bug-issue-prompt" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Issue Prompt</label>
               <p className="text-xs text-text-tertiary">Customize the prompt used to generate the issue title and body. Edit or leave as-is, then continue.</p>
@@ -506,27 +538,7 @@ export function BugCreationDialog({
                 {attachments.length > 0 && ' Selected files remain listed below for inspection.'}
               </p>
             )}
-            {isGitTarget && (defaultRepoMatched ? repoOptions.length > 1 : repoOptions.length > 0) && (
-              <div className="space-y-2">
-                <label htmlFor="bug-repo" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Repository</label>
-                <Select
-                  value={selectedRepoOption?.value ?? (defaultRepoMatched ? '' : DEFAULT_REPO_SENTINEL)}
-                  onValueChange={(value) => setSelectedRepoKey(value === DEFAULT_REPO_SENTINEL ? '' : value)}
-                >
-                  <SelectTrigger id="bug-repo">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {!defaultRepoMatched && (
-                      <SelectItem value={DEFAULT_REPO_SENTINEL}>Default (server / job)</SelectItem>
-                    )}
-                    {repoOptions.map((r) => (
-                      <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
+            {repoPicker}
             {target === 'jira' && (
               <div className="space-y-2">
                 <label htmlFor="bug-jira-project" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Jira Project</label>

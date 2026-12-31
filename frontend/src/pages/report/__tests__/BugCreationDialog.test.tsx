@@ -1134,12 +1134,10 @@ describe('BugCreationDialog repository picker', () => {
       payloadKey: 'gitlab_repo_url',
     },
   ])(
-    'when defaultRepoMatched is false for $target with 1 compatible repo, omits $payloadKey by default and sends it only when explicitly selected',
+    'when defaultRepoMatched is false for $target with 1 compatible repo, defaults to server/job in prompt step, omits $payloadKey by default, and sends it on preview and create when selected before Continue',
     async ({ target, repoName, repoUrl, payloadKey }) => {
       const user = userEvent.setup()
-
-      // First pass: default unset omits repo URL on both preview and create.
-      const { unmount } = render(
+      const renderDialog = () => render(
         <MemoryRouter>
           <ReportProvider>
             <BugCreationDialog
@@ -1154,7 +1152,11 @@ describe('BugCreationDialog repository picker', () => {
           </ReportProvider>
         </MemoryRouter>,
       )
+
+      // First pass: prompt picker defaults to server/job and omits repo URL on both preview and create.
+      const first = renderDialog()
       await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled())
+      expect(screen.getByRole('combobox', { name: 'Repository' })).toHaveTextContent('Default (server / job)')
       await user.click(screen.getByRole('button', { name: /continue/i }))
       await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
 
@@ -1163,7 +1165,7 @@ describe('BugCreationDialog repository picker', () => {
       expect(previewBody).not.toHaveProperty(payloadKey)
 
       const picker = screen.getByRole('combobox', { name: 'Repository' })
-      expect(picker).toBeInTheDocument()
+      expect(picker).toHaveTextContent('Default (server / job)')
       await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
       await waitFor(() => expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument())
 
@@ -1171,19 +1173,25 @@ describe('BugCreationDialog repository picker', () => {
       expect(defaultCreateBody).toBeDefined()
       expect(defaultCreateBody).not.toHaveProperty(payloadKey)
 
-      unmount()
+      first.unmount()
       post.mockClear()
 
-      // Second pass: explicitly choosing the compatible repo submits its URL on create.
-      await openGitPreviewWithRepos(
-        user,
-        target,
-        [{ name: repoName, url: repoUrl, ref: 'main' }],
-        false,
-      )
-      const secondPicker = screen.getByRole('combobox', { name: 'Repository' })
-      await user.click(secondPicker)
+      // Second pass: selecting the compatible repo in the prompt step sends its URL on preview and create.
+      renderDialog()
+      await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled())
+      const promptPicker = screen.getByRole('combobox', { name: 'Repository' })
+      expect(promptPicker).toHaveTextContent('Default (server / job)')
+      await user.click(promptPicker)
       await user.click(await screen.findByRole('option', { name: repoName }))
+
+      await user.click(screen.getByRole('button', { name: /continue/i }))
+      await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+      expect(post).toHaveBeenCalledWith(
+        previewPathFor(target),
+        expect.objectContaining({ [payloadKey]: repoUrl }),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      )
+      expect(screen.getByRole('combobox', { name: 'Repository' })).toHaveTextContent(repoName)
 
       await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
       await waitFor(() => expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument())
@@ -1191,6 +1199,64 @@ describe('BugCreationDialog repository picker', () => {
         createPathFor(target),
         expect.objectContaining({ [payloadKey]: repoUrl }),
       )
+    },
+  )
+
+  it.each([
+    {
+      target: 'github' as const,
+      firstUrl: 'https://github.com/org/tests-repo',
+      secondUrl: 'https://github.com/org/product-repo',
+    },
+    {
+      target: 'gitlab' as const,
+      firstUrl: 'https://gitlab.example.com/group/tests-repo',
+      secondUrl: 'https://gitlab.example.com/group/product-repo',
+    },
+  ])(
+    'changing Repository in the $target preview step clears stale similar issues and create errors while preserving edited title and body',
+    async ({ target, firstUrl, secondUrl }) => {
+      const user = userEvent.setup()
+      post.mockImplementation(async (path: string) => {
+        if (path === previewPathFor(target)) {
+          return {
+            title: 'Generated title',
+            body: 'Generated body',
+            similar_issues: [
+              { number: 42, key: '', title: 'Existing dup', url: `${firstUrl}/issues/42`, status: 'open' },
+            ],
+          }
+        }
+        if (path === createPathFor(target)) {
+          throw new ApiError(502, 'Bad Gateway', { detail: 'Upstream tracker unavailable' })
+        }
+        return {}
+      })
+
+      await openGitPreviewWithRepos(user, target, [
+        { name: 'tests-repo', url: firstUrl, ref: 'main' },
+        { name: 'product-repo', url: secondUrl, ref: 'main' },
+      ])
+
+      expect(screen.getByTestId('similar-issues')).toBeInTheDocument()
+
+      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Edited issue title' } })
+      fireEvent.change(screen.getByLabelText('Body'), { target: { value: 'Edited issue body' } })
+
+      await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
+      expect(await screen.findByRole('alert')).toBeInTheDocument()
+      expect(screen.getByRole('status')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument()
+
+      await user.click(screen.getByRole('combobox', { name: 'Repository' }))
+      await user.click(await screen.findByRole('option', { name: 'product-repo' }))
+
+      expect(screen.queryByTestId('similar-issues')).not.toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: createButtonNameFor(target) })).toBeInTheDocument()
+      expect(screen.getByLabelText('Title')).toHaveValue('Edited issue title')
+      expect(screen.getByLabelText('Body')).toHaveValue('Edited issue body')
     },
   )
 

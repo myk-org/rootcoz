@@ -37,6 +37,10 @@ class GitLabDeploymentCredentialRefused(ValueError):
     """
 
 
+class GitLabUnreadableResponseError(RuntimeError):
+    """GitLab returned an unreadable 2xx response after accepting a create request."""
+
+
 def is_ssl_error(exc: BaseException) -> bool:
     """Return True if *exc* or any chained cause/context is an ``ssl.SSLError``."""
     seen: set[int] = set()
@@ -340,16 +344,31 @@ async def create_gitlab_issue(
             response=resp,
         )
     resp.raise_for_status()
-    data = resp.json()
+    try:
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise TypeError("Expected JSON object in GitLab issue response")
+        issue_url = data["web_url"]
+        issue_number = data["iid"]
+        issue_title = data["title"]
+    except (ValueError, KeyError, TypeError) as exc:
+        logger.warning(
+            "GitLab returned an unreadable response after accepting issue in %s: %s",
+            project_path,
+            type(exc).__name__,
+        )
+        raise GitLabUnreadableResponseError(
+            "GitLab returned an unreadable response after accepting the issue."
+        ) from exc
     logger.info(
         "Created GitLab issue #%s in project %s",
-        data["iid"],
+        issue_number,
         project_path,
     )
     return {
-        "url": data["web_url"],
-        "number": data["iid"],
-        "title": data["title"],
+        "url": issue_url,
+        "number": issue_number,
+        "title": issue_title,
     }
 
 

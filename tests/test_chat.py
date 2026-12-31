@@ -1005,6 +1005,11 @@ class TestChatIssueTools:
                 "this run has no GitLab test repository",
                 "TESTS_REPO_URL",
             ),
+            (
+                {"gitlab": "gitlab_instance_mismatch"},
+                "clear and save first before re-entering it",
+                "re-save the GitLab credential",
+            ),
         ],
     )
     def test_prompt_issue_rules_matrix(self, unavail, inc, exc):
@@ -1108,6 +1113,16 @@ class TestCredentialBlockedIssueNotice:
                 "Your saved Jira credential was rejected. Re-save it in Profile Settings.",
             ),
             (
+                "gitlab",
+                "gitlab_instance_mismatch",
+                (
+                    "Your saved GitLab token is bound to a different GitLab instance "
+                    "(or was saved before GITLAB_URL was configured). Save a new GitLab "
+                    "token for this instance in Profile Settings (or clear and save first "
+                    "before re-entering it)."
+                ),
+            ),
+            (
                 "jira",
                 "server_unconfigured",
                 (
@@ -1150,7 +1165,12 @@ class TestCredentialBlockedIssueNotice:
             "no_run_repository",
             "some_future_reason",
         )
-        account_reasons = ("no_token", "unusable_credential", "no_token_no_profile")
+        account_reasons = (
+            "no_token",
+            "unusable_credential",
+            "no_token_no_profile",
+            "gitlab_instance_mismatch",
+        )
         for tracker in ("github", "gitlab", "jira"):
             for reason in server_reasons:
                 assert credential_blocked_issue_notice(tracker, reason)
@@ -1209,7 +1229,10 @@ class TestServerIssueBlockedNotice:
         from rootcoz.main import _issue_blocked_notice
 
         with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value=tok or {})),
+            patch(
+                "rootcoz.storage.get_user_tokens_with_gitlab_url",
+                AsyncMock(return_value=(tok or {}, "")),
+            ),
             patch("rootcoz.main._account_has_profile", AsyncMock(return_value=prof)),
         ):
             return await _issue_blocked_notice(
@@ -1313,7 +1336,7 @@ class TestServerIssueBlockedNotice:
         from rootcoz.main import _issue_blocked_notice
 
         with patch(
-            "rootcoz.storage.get_user_tokens",
+            "rootcoz.storage.get_user_tokens_with_gitlab_url",
             AsyncMock(side_effect=RuntimeError("db is gone")),
         ):
             assert (
@@ -1388,7 +1411,8 @@ class TestTheNoticeRendersAboveTheAnswer:
         ):
             monkeypatch.setattr(main, attr, val)
         monkeypatch.setattr(
-            "rootcoz.storage.get_user_tokens", AsyncMock(return_value=tokens)
+            "rootcoz.storage.get_user_tokens_with_gitlab_url",
+            AsyncMock(return_value=(tokens, "")),
         )
         req = SimpleNamespace(
             state=principal_state(username="alice", is_admin=admin, role="admin")
@@ -3466,13 +3490,18 @@ class TestGitLabChatIssues:
         *,
         role: str = "reviewer",
         gitlab_token: str = "glpat-caller-123",  # pragma: allowlist secret
+        gitlab_token_url: str = _GITLAB_URL,
     ) -> dict[str, str]:
         if role == "admin":
             _, api_key = await storage.create_admin_user(username)
         else:
             _, api_key = await storage.create_user(username, role=role)
         if gitlab_token:
-            await storage.save_user_tokens(username, gitlab_token=gitlab_token)
+            await storage.save_user_tokens(
+                username,
+                gitlab_token=gitlab_token,
+                gitlab_token_url=gitlab_token_url,
+            )
         return {"Authorization": f"Bearer {api_key}"}
 
     @staticmethod
@@ -3592,10 +3621,9 @@ class TestGitLabChatIssues:
     async def test_gitlab_url_change_between_propose_and_create_invalidates_draft(
         self, test_client, new_gitlab_url: str
     ):
-        headers = await self._user(
-            f"gl-url-shift-{abs(hash(new_gitlab_url)) % 10000}", role="admin"
-        )
         initial_url = "https://gitlab-a.example.com:8443/sub"
+        username = f"gl-url-shift-{abs(hash(new_gitlab_url)) % 10000}"
+        headers = await self._user(username, role="admin", gitlab_token_url=initial_url)
         body = {
             "target": "gitlab",
             "title": "GitLab failure",
@@ -3611,6 +3639,13 @@ class TestGitLabChatIssues:
             assert draft["destination"]["gitlab_url"] == initial_url
             assert initial_url in draft["preview"]
 
+        # Even if the caller re-binds their token to the new instance, the
+        # draft approved for initial_url must still be rejected as mismatched.
+        await storage.save_user_tokens(
+            username,
+            gitlab_token="glpat-caller-123",  # pragma: allowlist secret
+            gitlab_token_url=new_gitlab_url,
+        )
         with (
             self._gitlab_env(GITLAB_URL=new_gitlab_url),
             patch(
@@ -3806,6 +3841,170 @@ class TestGitLabChatIssues:
                     headers=headers,
                 )
                 assert resp.status_code == 403, (path, resp.text)
+
+    @pytest.mark.parametrize(
+        "stored_url",
+        [
+            pytest.param("https://gitlab-a.example.com", id="different-instance"),
+            pytest.param("", id="unbound-legacy-token"),
+        ],
+    )
+    async def test_gitlab_chat_issue_refuses_mismatched_or_unbound_token(
+        self, test_client, stored_url: str
+    ):
+        """Chat tracker gating, propose, and create refuse mismatched/unbound GitLab tokens with zero HTTP calls."""
+        from rootcoz.config import get_settings
+        from rootcoz.main import _chat_tracker_state
+
+        gitlab_b = "https://gitlab-b.example.com"
+        tok = "glpat-chat-bound-123"  # pragma: allowlist secret
+        username = f"gl-chat-bind-{'diff' if stored_url else 'unbound'}"
+        headers = await self._user(
+            username,
+            role="admin",
+            gitlab_token=tok,
+            gitlab_token_url=stored_url,
+        )
+        body = {
+            "target": "gitlab",
+            "title": "Flaky test",
+            "body": "Failure details",
+            "repo": "team/tests",
+        }
+
+        with (
+            self._gitlab_env(
+                GITLAB_URL=gitlab_b,
+                TESTS_REPO_URL=f"{gitlab_b}/team/tests",
+            ),
+            patch("rootcoz.gitlab.httpx.AsyncClient") as async_client,
+        ):
+            targets, unavailable = _chat_tracker_state(
+                get_settings(),
+                await storage.get_user_tokens(username),
+                github_repo_available=False,
+                gitlab_repo_available=True,
+                gitlab_token_url=stored_url,
+            )
+            assert "gitlab" not in targets
+            assert unavailable["gitlab"] == "gitlab_instance_mismatch"
+
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            create = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **body,
+                    "confirmation_id": "nonexistent",
+                    "confirmation_code": "ABCDEF",
+                },
+                headers=headers,
+            )
+            async_client.assert_not_called()
+            assert prop.status_code == 400, prop.text
+            assert "Profile Settings" in prop.json()["detail"]
+            assert create.status_code == 400, create.text
+            assert "Profile Settings" in create.json()["detail"]
+
+            # Re-saving under gitlab_b re-binds the token and unblocks propose + create.
+            resave = test_client.put(
+                "/api/user/tokens",
+                json={"gitlab_token": tok},
+                headers=headers,
+            )
+            assert resave.status_code == 200, resave.text
+            fake_client = AsyncMock()
+            fake_client.__aenter__.return_value = fake_client
+            fake_client.__aexit__.return_value = False
+            fake_client.post.return_value = httpx.Response(
+                201,
+                json={
+                    "web_url": f"{gitlab_b}/team/tests/-/issues/12",
+                    "iid": 12,
+                    "title": body["title"],
+                },
+                request=httpx.Request(
+                    "POST", f"{gitlab_b}/api/v4/projects/team%2Ftests/issues"
+                ),
+            )
+            async_client.return_value = fake_client
+
+            ok_prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert ok_prop.status_code == 201, ok_prop.text
+            draft = ok_prop.json()
+            ok_create = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+            assert ok_create.status_code == 201, ok_create.text
+            assert ok_create.json()["url"] == f"{gitlab_b}/team/tests/-/issues/12"
+
+    @pytest.mark.parametrize(
+        "raw_body",
+        [
+            pytest.param(b"\xff\xfe", id="invalid-utf8"),
+            pytest.param(b"{malformed-json", id="malformed-json"),
+        ],
+    )
+    async def test_gitlab_chat_issue_unreadable_2xx_returns_502_and_spends_draft(
+        self, test_client, raw_body: bytes
+    ):
+        """Undecodable/malformed 201 reply answers 502 with duplicate warning and keeps draft spent."""
+        headers = await self._user(f"gl-chat-unreadable-{len(raw_body)}", role="admin")
+        body = {
+            "target": "gitlab",
+            "title": "Flaky test",
+            "body": "Failure details",
+            "repo": "team/tests",
+        }
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            201,
+            content=raw_body,
+            request=httpx.Request(
+                "POST",
+                f"{self._GITLAB_URL}/api/v4/projects/team%2Ftests/issues",
+            ),
+        )
+        with (
+            self._gitlab_env(
+                TESTS_REPO_URL=f"{self._GITLAB_URL}/team/tests",
+            ),
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            confirm_payload = {
+                **body,
+                "confirmation_id": draft["confirmation_id"],
+                "confirmation_code": draft["confirmation_code"],
+            }
+            resp = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+            assert resp.status_code == 502, resp.text
+            assert "may already be filed" in resp.json()["detail"]
+            assert fake_client.post.await_count == 1
+
+            # Draft stays spent: replaying the same confirmation must fail with 400 and never re-POST.
+            retry = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+            assert retry.status_code == 400, retry.text
+            assert fake_client.post.await_count == 1
 
 
 class TestChatSessionToolRefreshAndFingerprint:

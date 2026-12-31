@@ -27,6 +27,7 @@ from rootcoz.ai_client import (
     normalize_thinking_level,
 )
 from rootcoz.error_messages import (
+    GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE,
     TRACKER_LABELS,
     tracker_credential_message,
     unavailable_sentence,
@@ -1575,6 +1576,12 @@ _TRACKER_UNAVAILABLE_REASONS = {
         "this account's saved {kind} credential cannot be used with the "
         "server's {kind} settings, so no issue can be filed with it. Tell the "
         "user the fix: Profile Settings → re-save the {kind} credential."
+    ),
+    "gitlab_instance_mismatch": (
+        "this account's saved {kind} token is bound to a different GitLab instance "
+        "(or was saved before GITLAB_URL was configured), so no issue can be filed "
+        "with it. Tell the user the fix in these words: "
+        + GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE
     ),
 }
 

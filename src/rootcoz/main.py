@@ -43,7 +43,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Literal, NoReturn, Self
 from urllib.parse import quote as _urlquote
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import aiosqlite
 import anyio
@@ -214,6 +214,7 @@ from rootcoz.engine.core import (
     tests_repo_target,
 )
 from rootcoz.error_messages import (
+    GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE,
     TRACKER_LABELS,
     jira_api_base_unresolved_message,
     make_user_friendly_error,
@@ -266,6 +267,7 @@ from rootcoz.github_issues import (
 )
 from rootcoz.gitlab import (
     GitLabDeploymentCredentialRefused,
+    GitLabUnreadableResponseError,
     create_gitlab_issue,
     is_ssl_error,
     parse_gitlab_repo_url,
@@ -474,6 +476,7 @@ from rootcoz.url_utils import (
     _parse_valid_url,
     is_same_origin,
     mask_url_value,
+    normalize_default_port,
     redact_urls_in_text,
     sanitize_http_href,
     strip_nonprintable,
@@ -12491,15 +12494,32 @@ async def _preview_git_issue(
 
         # Duplicate detection (best-effort: failures must not break preview)
         # Uses the caller's stored token — no body token, no server token.
-        # If no stored token, skip duplicate detection (preview still works).
-        user_tokens = await _read_user_tokens_for_preview(username, job_id)
+        # If no stored token (or GitLab token is bound to another instance),
+        # skip duplicate detection (preview still works).
         similar: list[dict[str, Any]] = []
         repo_url = (
             _resolve_github_repo_url(settings, result_data, body.github_repo_url)
             if tracker == "github"
             else _resolve_gitlab_repo_url(settings, result_data, body.gitlab_repo_url)
         )
-        caller_token = (user_tokens.get(f"{tracker}_token", "") or "").strip()
+        if tracker == "github":
+            user_tokens = await _read_user_tokens_for_preview(username, job_id)
+            caller_token = (user_tokens.get("github_token", "") or "").strip()
+        else:
+            try:
+                gl_status, caller_token = await _resolve_user_gitlab_token(
+                    username, settings.gitlab_url
+                )
+            except Exception:
+                logger.warning(
+                    "Could not read stored tracker tokens for job_id=%s — "
+                    "previewing without duplicate detection",
+                    job_id,
+                    exc_info=True,
+                )
+                gl_status, caller_token = "missing", ""
+            if gl_status != "ok":
+                caller_token = ""
         _debug_credential_source(tracker, bool(caller_token))
         if repo_url and caller_token:
             try:
@@ -13257,6 +13277,7 @@ async def _require_user_tracker_credential(username: str, kind: str) -> str:
 #: else is a real bug and stays a 500.
 _ISSUE_CREATE_REFUSALS: tuple[type[Exception], ...] = (
     JiraOAuthMintError,
+    GitLabUnreadableResponseError,
     ValueError,
     httpx.HTTPStatusError,
     httpx.RequestError,
@@ -13323,7 +13344,10 @@ def _map_create_refusal(
         )
     if github and isinstance(exc, (httpx.HTTPStatusError, httpx.RequestError)):
         return _github_issue_refusal(exc, subject=subject, repo=repo)
-    if gitlab and isinstance(exc, (httpx.HTTPStatusError, httpx.RequestError)):
+    if gitlab and isinstance(
+        exc,
+        (GitLabUnreadableResponseError, httpx.HTTPStatusError, httpx.RequestError),
+    ):
         return _gitlab_issue_refusal(exc, subject=subject, repo=repo)
     if target == "jira" and isinstance(exc, httpx.HTTPStatusError):
         return _jira_bug_refusal(exc)
@@ -13416,6 +13440,61 @@ def _jira_unavailable(
     return "unusable_credential", _tracker_refusal("jira", "unusable_credential")
 
 
+def _gitlab_instance_mismatch_refusal() -> tuple[str, HTTPException]:
+    return (
+        "gitlab_instance_mismatch",
+        HTTPException(status_code=400, detail=GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE),
+    )
+
+
+def _gitlab_token_matches_instance(stored_url: str, target_gitlab_url: str) -> bool:
+    """Return True iff *stored_url* and *target_gitlab_url* name the same GitLab instance.
+
+    Fails closed whenever either URL is empty or unparseable, or when they
+    normalize to different instances — never auto-binds an unassociated token.
+    """
+    if not (stored_url or "").strip() or not (target_gitlab_url or "").strip():
+        return False
+    try:
+        normalized_stored = normalize_gitlab_url(stored_url)
+        normalized_target = normalize_gitlab_url(target_gitlab_url)
+    except ValueError:
+        return False
+    if not normalized_stored or not normalized_target:
+        return False
+
+    def _canonical(url: str) -> tuple[str, str, int | None, str]:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme.lower(),
+            (parsed.hostname or "").lower(),
+            normalize_default_port(parsed.scheme, parsed.port),
+            parsed.path.rstrip("/"),
+        )
+
+    return _canonical(normalized_stored) == _canonical(normalized_target)
+
+
+def _resolve_gitlab_token_binding(
+    raw_token: str, stored_url: str, target_gitlab_url: str
+) -> tuple[Literal["ok", "missing", "instance_mismatch"], str]:
+    """Validate a stored GitLab token and its binding URL against *target_gitlab_url*."""
+    token = (raw_token or "").strip()
+    if not token:
+        return "missing", ""
+    if not _gitlab_token_matches_instance(stored_url, target_gitlab_url):
+        return "instance_mismatch", ""
+    return "ok", token
+
+
+async def _resolve_user_gitlab_token(
+    username: str, target_gitlab_url: str
+) -> tuple[Literal["ok", "missing", "instance_mismatch"], str]:
+    """Resolve a user's stored GitLab token bound to *target_gitlab_url*."""
+    raw_token, stored_url = await storage.get_user_gitlab_token_with_url(username)
+    return _resolve_gitlab_token_binding(raw_token, stored_url, target_gitlab_url)
+
+
 def _chat_tracker_gate(
     target: Literal["github", "gitlab", "jira"],
     settings: Settings,
@@ -13424,6 +13503,9 @@ def _chat_tracker_gate(
     github_repo_available: bool = True,
     gitlab_repo_available: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
+    target_gitlab_url: str = "",
 ) -> tuple[str, HTTPException | None]:
     """``(reason, refusal)``: why chat cannot file in ``target``, else ``('', None)``.
 
@@ -13447,6 +13529,9 @@ def _chat_tracker_gate(
         github_repo_available=github_repo_available,
         gitlab_repo_available=gitlab_repo_available,
         job_chat=job_chat,
+        gitlab_token_url=gitlab_token_url,
+        gitlab_token_status=gitlab_token_status,
+        target_gitlab_url=target_gitlab_url,
     )
     repo_missing = (target == "github" and not github_repo_available) or (
         target == "gitlab" and not gitlab_repo_available
@@ -13465,6 +13550,9 @@ def _chat_tracker_gate_uncorrected(
     github_repo_available: bool = True,
     gitlab_repo_available: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
+    target_gitlab_url: str = "",
 ) -> tuple[str, HTTPException | None]:
     """The endpoint's own order, without :func:`_chat_tracker_gate`'s correction.
 
@@ -13496,12 +13584,23 @@ def _chat_tracker_gate_uncorrected(
             return reason, _tracker_refusal("github", reason)
         return "", None
     if target == "gitlab":
-        if not settings.gitlab_url:
+        effective_gitlab_url = target_gitlab_url or settings.gitlab_url
+        if not effective_gitlab_url:
             return "server_unconfigured", _tracker_refusal(
                 "gitlab", "server_unconfigured"
             )
-        if not (user_tokens.get("gitlab_token") or "").strip():
-            return "no_token", None
+        if gitlab_token_status is not None:
+            if gitlab_token_status == "missing":
+                return "no_token", None
+            if gitlab_token_status == "instance_mismatch":
+                return _gitlab_instance_mismatch_refusal()
+        else:
+            if not (user_tokens.get("gitlab_token") or "").strip():
+                return "no_token", None
+            if gitlab_token_url is not None and not _gitlab_token_matches_instance(
+                gitlab_token_url, effective_gitlab_url
+            ):
+                return _gitlab_instance_mismatch_refusal()
         if not gitlab_repo_available:
             reason = "no_run_repository" if job_chat else "no_repository"
             return reason, _tracker_refusal("gitlab", reason)
@@ -13592,6 +13691,9 @@ async def _require_tracker_can_file(
     github_repo_available: bool = True,
     gitlab_repo_available: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
+    target_gitlab_url: str = "",
 ) -> dict[str, str]:
     """Raise the refusal ``tracker`` cannot file with, else return *user_tokens*.
 
@@ -13608,6 +13710,9 @@ async def _require_tracker_can_file(
         github_repo_available=github_repo_available,
         gitlab_repo_available=gitlab_repo_available,
         job_chat=job_chat,
+        gitlab_token_url=gitlab_token_url,
+        gitlab_token_status=gitlab_token_status,
+        target_gitlab_url=target_gitlab_url,
     )
     if reason == "no_token":
         raise HTTPException(
@@ -13629,6 +13734,7 @@ def _chat_tracker_state(
     gitlab_repo_available: bool = True,
     has_profile: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """``(trackers chat may offer this user, why each other tracker is absent)``.
 
@@ -13655,6 +13761,7 @@ def _chat_tracker_state(
             github_repo_available=github_repo_available,
             gitlab_repo_available=gitlab_repo_available,
             job_chat=job_chat,
+            gitlab_token_url=gitlab_token_url,
         )
         if reason:
             unavailable[target] = (
@@ -14161,13 +14268,17 @@ async def _issue_blocked_notice(
         tracker = asked_issue_tracker(message)
         if not tracker:
             return ""
+        user_tokens, gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
+            username
+        )
         _targets, unavailable = _chat_tracker_state(
             settings,
-            await storage.get_user_tokens(username),
+            user_tokens,
             github_repo_available=github_repo_available,
             gitlab_repo_available=gitlab_repo_available,
             has_profile=await _account_has_profile(username),
             job_chat=job_chat,
+            gitlab_token_url=gitlab_token_url,
         )
         reason = unavailable.get(tracker, "")
         notice = credential_blocked_issue_notice(tracker, reason)
@@ -14690,6 +14801,7 @@ async def _create_issue_from_text(
     github_repo_url: str = "",
     gitlab_repo_url: str = "",
     gitlab_url: str = "",
+    gitlab_token_status: Literal["ok", "missing", "instance_mismatch"] | None = None,
     repo_resolver: Callable[[], str] | None = None,
     via: str = "rootcoz",
     subject: str = "bug report",
@@ -14754,6 +14866,8 @@ async def _create_issue_from_text(
             "jira_sa_token": jira_sa_token,
         },
         username=username,
+        gitlab_token_status=gitlab_token_status,
+        target_gitlab_url=gitlab_url,
     )
     if target == "jira":
         # Effective settings first: the user's credential pins the auth method,
@@ -15178,9 +15292,14 @@ async def _create_git_report_issue(
             tracker,
             body.test_name,
         )
-        user_tokens = await storage.get_user_tokens(username)
-        token_key = "github_token" if tracker == "github" else "gitlab_token"
-        caller_token = user_tokens.get(token_key, "") or ""
+        gl_status: Literal["ok", "missing", "instance_mismatch"] | None = None
+        if tracker == "github":
+            user_tokens = await storage.get_user_tokens(username)
+            caller_token = user_tokens.get("github_token", "") or ""
+        else:
+            gl_status, caller_token = await _resolve_user_gitlab_token(
+                username, settings.gitlab_url
+            )
         _debug_credential_source(tracker, bool(caller_token))
 
         loaded_result_data: dict[str, Any] = {}
@@ -15208,6 +15327,7 @@ async def _create_git_report_issue(
             settings=settings,
             github_token=caller_token if tracker == "github" else "",
             gitlab_token=caller_token if tracker == "gitlab" else "",
+            gitlab_token_status=gl_status,
             github_repo_url=(
                 body.github_repo_url.strip() if tracker == "github" else ""
             ),
@@ -15547,9 +15667,23 @@ async def _chat_issue_tracker_tokens(
     request's destination and refuses with a wording that names the run, the
     allow-list or ``TESTS_REPO_URL``, which a yes/no could not.
     """
-    user_tokens = await storage.get_user_tokens(username)
+    user_tokens, gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
+        username
+    )
+    gl_status: Literal["ok", "missing", "instance_mismatch"] | None = None
+    if tracker == "gitlab":
+        gl_status, gl_token = _resolve_gitlab_token_binding(
+            user_tokens.get("gitlab_token", ""),
+            gitlab_token_url,
+            settings.gitlab_url,
+        )
+        user_tokens = {**user_tokens, "gitlab_token": gl_token}
     return await _require_tracker_can_file(
-        tracker, settings, user_tokens, username=username
+        tracker,
+        settings,
+        user_tokens,
+        username=username,
+        gitlab_token_status=gl_status,
     )
 
 
@@ -22686,11 +22820,35 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
         # value (or clearing one that was never set) must not write a row. Read
         # the stored values first — afterwards every submitted value trivially
         # "matches".
-        stored = await storage.get_user_tokens(username)
+        stored, stored_gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
+            username
+        )
         changed = {
             field: value for field, value in kwargs.items() if value != stored[field]
         }
-        await storage.save_user_tokens(username, **kwargs)
+        save_kwargs: dict[str, str] = dict(kwargs)
+        if "gitlab_token" in kwargs:
+            submitted_gitlab_token = kwargs["gitlab_token"]
+            raw_gitlab_url = get_settings().gitlab_url
+            try:
+                current_gitlab_url = (
+                    normalize_gitlab_url(raw_gitlab_url) if raw_gitlab_url else ""
+                )
+            except ValueError:
+                current_gitlab_url = ""
+            if submitted_gitlab_token == "":
+                save_kwargs["gitlab_token_url"] = ""
+            elif submitted_gitlab_token != stored["gitlab_token"]:
+                save_kwargs["gitlab_token_url"] = current_gitlab_url
+            elif len(kwargs) == 1 and current_gitlab_url:
+                save_kwargs["gitlab_token_url"] = current_gitlab_url
+                if current_gitlab_url != stored_gitlab_token_url:
+                    changed["gitlab_token"] = submitted_gitlab_token
+            else:
+                # Multi-field form saves (ProfileForm submits all 5 fields) or
+                # temporarily unset GITLAB_URL must preserve existing binding.
+                save_kwargs["gitlab_token_url"] = stored_gitlab_token_url
+        await storage.save_user_tokens(username, **save_kwargs)
     except HTTPException as exc:
         # One row for the attempt, never one per submitted field, and never the
         # value that was rejected.
@@ -27114,6 +27272,16 @@ async def _rejected_jira_sa_token() -> dict[str, Any]:
     return _test_result(False, _JIRA_SA_TOKEN_UNRECOGNIZED)
 
 
+async def _rejected_gitlab_instance_mismatch() -> dict[str, Any]:
+    """A test result for a saved GitLab token bound to another instance."""
+    return _test_result(False, GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE)
+
+
+async def _gitlab_url_unconfigured() -> dict[str, Any]:
+    """A test result when GITLAB_URL is not configured on the server."""
+    return _test_result(False, "GitLab URL is not configured")
+
+
 async def _no_saved_credential(username: str, kind: str) -> dict[str, Any]:
     """A test result for a caller with no saved *kind* credential.
 
@@ -27144,7 +27312,7 @@ async def test_user_token_connection(
             status_code=400, detail=f"Unknown integration: {integration}"
         )
     username = auth_principal.get_principal(request).username
-    tokens = await storage.get_user_tokens(username)
+    tokens, stored_gitlab_url = await storage.get_user_tokens_with_gitlab_url(username)
     if key == "github":
         token = (tokens.get("github_token") or "").strip()
         probe = (
@@ -27153,11 +27321,19 @@ async def test_user_token_connection(
             else _no_saved_credential(username, "GitHub")
         )
     elif key == "gitlab":
-        token = (tokens.get("gitlab_token") or "").strip()
-        if not token:
+        settings = get_settings()
+        gl_status, token = _resolve_gitlab_token_binding(
+            tokens.get("gitlab_token", ""),
+            stored_gitlab_url,
+            settings.gitlab_url,
+        )
+        if gl_status == "missing":
             probe = _no_saved_credential(username, "GitLab")
+        elif not (settings.gitlab_url or "").strip():
+            probe = _gitlab_url_unconfigured()
+        elif gl_status == "instance_mismatch":
+            probe = _rejected_gitlab_instance_mismatch()
         else:
-            settings = get_settings()
             probe = _test_gitlab_connection(
                 settings.gitlab_url,
                 token,
@@ -28168,6 +28344,19 @@ def _gitlab_issue_refusal(
     exc: Exception, *, subject: str = "bug report", repo: str = ""
 ) -> HTTPException:
     """The refusal a failed GitLab issue creation answers with."""
+    if isinstance(exc, GitLabUnreadableResponseError):
+        logger.warning("GitLab returned an unreadable 2xx create response")
+        err = HTTPException(
+            status_code=502,
+            detail=(
+                "GitLab returned an unreadable response after accepting the "
+                f"request, so your {subject} may already be filed. Check the "
+                "project before retrying — filing it again could create a "
+                "duplicate."
+            ),
+        )
+        err.issue_may_exist = True
+        return err
     if isinstance(exc, httpx.HTTPStatusError):
         response = exc.response
         logger.warning(

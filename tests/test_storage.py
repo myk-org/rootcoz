@@ -2665,3 +2665,57 @@ class TestPushSubscriptions:
         await storage.delete_stale_push_subscriptions([ep1, ep2])
         subs = await storage.get_push_subscriptions_for_users(["alice", "bob", "carol"])
         assert [s["username"] for s in subs] == ["carol"]
+
+
+class TestUserTokensGitlabBinding:
+    """Single-query token read and unbound gitlab_token warning in storage."""
+
+    @pytest.mark.asyncio
+    async def test_get_user_tokens_with_gitlab_url_and_unbound_warning(
+        self, setup_test_db: Path, storage_logs: pytest.LogCaptureFixture
+    ) -> None:
+        await storage.create_user("gl-warn-user", role="reviewer", status="active")
+        secret = (
+            "glpat-unbound-secret-xyz"  # pragma: allowlist secret  # gitleaks:allow
+        )
+
+        # Saving non-empty gitlab_token without gitlab_token_url warns without leaking secret.
+        await storage.save_user_tokens(
+            "gl-warn-user",
+            github_token="ghp_test_tok",  # pragma: allowlist secret
+            gitlab_token=secret,
+        )
+        assert any(
+            r.levelno == logging.WARNING
+            and "without gitlab_token_url" in r.getMessage()
+            and secret not in r.getMessage()
+            for r in storage_logs.records
+        )
+
+        tokens, bound_url = await storage.get_user_tokens_with_gitlab_url(
+            "gl-warn-user"
+        )
+        assert tokens["github_token"] == "ghp_test_tok"
+        assert tokens["gitlab_token"] == secret
+        assert bound_url == ""
+
+        # Saving with a binding URL or clearing emits no warning.
+        storage_logs.clear()
+        await storage.save_user_tokens(
+            "gl-warn-user",
+            gitlab_token=secret,
+            gitlab_token_url="https://gitlab.example.com",
+        )
+        await storage.save_user_tokens("gl-warn-user", gitlab_token="")
+        assert not [
+            r
+            for r in storage_logs.records
+            if "without gitlab_token_url" in r.getMessage()
+        ]
+
+        # Unknown user returns empty tokens and empty URL.
+        missing_tokens, missing_url = await storage.get_user_tokens_with_gitlab_url(
+            "no-such-user"
+        )
+        assert all(v == "" for v in missing_tokens.values())
+        assert missing_url == ""

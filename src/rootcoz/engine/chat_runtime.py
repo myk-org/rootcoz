@@ -352,8 +352,33 @@ def _default_chat_tracker_state(
     gitlab_repo_available: bool = True,
     has_profile: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     return (), {}
+
+
+async def _load_chat_tracker_state(
+    host: ChatRuntimeHost,
+    settings: Settings,
+    username: str,
+    *,
+    github_repo_available: bool,
+    gitlab_repo_available: bool,
+    job_chat: bool = False,
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Load the user's tracker tokens + GitLab instance binding for chat tool gating."""
+    user_tokens, gitlab_token_url = await storage.get_user_tokens_with_gitlab_url(
+        username
+    )
+    return host.chat_tracker_state(
+        settings,
+        user_tokens,
+        github_repo_available=github_repo_available,
+        gitlab_repo_available=gitlab_repo_available,
+        has_profile=await host.account_has_profile(username),
+        job_chat=job_chat,
+        gitlab_token_url=gitlab_token_url,
+    )
 
 
 def _default_settings_github_repo_available(settings: Settings) -> bool:
@@ -716,12 +741,12 @@ class JobChatAdapter(ChatModeAdapter):
         gitlab_issue_repos = runtime.host.job_gitlab_issue_repo_slugs(
             decrypted_params, str(getattr(settings, "gitlab_url", "") or "")
         )[1]
-        tracker_targets, tracker_unavailable = runtime.host.chat_tracker_state(
+        tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+            runtime.host,
             settings,
-            await storage.get_user_tokens(username),
+            username,
             github_repo_available=bool(issue_repos),
             gitlab_repo_available=bool(gitlab_issue_repos),
-            has_profile=await runtime.host.account_has_profile(username),
             job_chat=True,
         )
         custom_tools: list[dict[str, Any]] = []
@@ -883,12 +908,12 @@ class AdminChatAdapter(ChatModeAdapter):
                 refusal_message="Admin access required",
             )
 
-        tracker_targets, tracker_unavailable = runtime.host.chat_tracker_state(
+        tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+            runtime.host,
             settings,
-            await storage.get_user_tokens(username),
+            username,
             github_repo_available=runtime.host.settings_github_repo_available(settings),
             gitlab_repo_available=runtime.host.settings_gitlab_repo_available(settings),
-            has_profile=await runtime.host.account_has_profile(username),
         )
         custom_tools = chat_engine.build_admin_custom_tools(
             server_url=server_url,
@@ -2495,12 +2520,12 @@ class ChatRuntime:
                 gitlab_issue_repos = self.host.job_gitlab_issue_repo_slugs(
                     decrypted_params, str(getattr(settings, "gitlab_url", "") or "")
                 )[1]
-                tracker_targets, tracker_unavailable = self.host.chat_tracker_state(
+                tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+                    self.host,
                     settings,
-                    await storage.get_user_tokens(username),
+                    username,
                     github_repo_available=bool(issue_repos),
                     gitlab_repo_available=bool(gitlab_issue_repos),
-                    has_profile=await self.host.account_has_profile(username),
                     job_chat=True,
                 )
                 auth_header = await self.host.create_ai_auth_header(
@@ -2838,16 +2863,16 @@ class ChatRuntime:
             if not await self.available_chat_session(ADMIN_CHAT_JOB_ID, username):
                 custom_tools: list[dict[str, Any]] = []
                 settings = self.host.get_settings()
-                tracker_targets, tracker_unavailable = self.host.chat_tracker_state(
+                tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+                    self.host,
                     settings,
-                    await storage.get_user_tokens(username),
+                    username,
                     github_repo_available=self.host.settings_github_repo_available(
                         settings
                     ),
                     gitlab_repo_available=self.host.settings_gitlab_repo_available(
                         settings
                     ),
-                    has_profile=await self.host.account_has_profile(username),
                 )
                 try:
                     auth_header = await self.host.create_ai_auth_header(

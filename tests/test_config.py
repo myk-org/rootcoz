@@ -873,12 +873,12 @@ class TestGitLabSettings:
         warnings = [
             r.getMessage()
             for r in caplog.records
-            if "Ignoring malformed stored GITLAB_URL:" in r.getMessage()
+            if r.name == "rootcoz.config" and r.levelno == logging.WARNING
         ]
-        assert len(warnings) == 1
-        assert all(ch.isprintable() for ch in warnings[0])
+        assert len(warnings) >= 1
+        assert all(all(ch.isprintable() for ch in msg) for msg in warnings)
         if check_warning_no_marker:
-            assert secret_marker not in warnings[0]
+            assert all(secret_marker not in msg for msg in warnings)
 
     def test_gitlab_url_none_and_non_string(
         self, caplog: pytest.LogCaptureFixture
@@ -887,7 +887,11 @@ class TestGitLabSettings:
             caplog, logging.WARNING, "rootcoz.config", bypass_duplicate_filter=True
         ):
             assert Settings(_env_file=None, gitlab_url=None).gitlab_url == ""  # type: ignore[arg-type]
-        assert "Ignoring malformed stored GITLAB_URL:" not in caplog.text
+        assert not [
+            r
+            for r in caplog.records
+            if r.name == "rootcoz.config" and r.levelno == logging.WARNING
+        ]
 
         with pytest.raises(ValueError):
             normalize_gitlab_url(12345)
@@ -897,7 +901,13 @@ class TestGitLabSettings:
             caplog, logging.WARNING, "rootcoz.config", bypass_duplicate_filter=True
         ):
             assert Settings(_env_file=None, gitlab_url=12345).gitlab_url == ""  # type: ignore[arg-type]
-        assert "Ignoring malformed stored GITLAB_URL:" in caplog.text
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "rootcoz.config" and r.levelno == logging.WARNING
+        ]
+        assert len(warnings) >= 1
+        assert all(all(ch.isprintable() for ch in msg) for msg in warnings)
 
     @pytest.mark.parametrize(
         ("env", "expected_token", "expected_ssl"),

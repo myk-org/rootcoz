@@ -4,8 +4,8 @@ Generates GitHub issue / Jira bug content using AI, searches for
 duplicates, and creates issues via the respective REST APIs.
 """
 
-import re
-from typing import Any
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -42,6 +42,8 @@ from rootcoz.models import (
 from rootcoz.url_utils import (
     has_whitespace_or_control,
     mask_stored_url,
+    normalize_default_port,
+    strip_trailing_dot_git,
     strip_url_credentials,
 )
 
@@ -586,36 +588,52 @@ Do not wrap in code blocks or JSON. Just the summary on the first line, then the
 def parse_github_repo_url(repo_url: str) -> tuple[str, str]:
     """Extract owner and repo from a GitHub repository URL.
 
-    Supports https://github.com/owner/repo, https://github.com/owner/repo.git
-    and the ``git://`` clone form ``_validate_repo_url`` also accepts. Embedded
-    URL credentials (userinfo, query string, fragment) are stripped before
-    parsing so every caller agrees on credentialed URLs. The host is matched
-    case-insensitively (``GitHub.com``); the path is not lowercased, since
-    owner and repo names are case-sensitive.
+    Supports https://github.com/owner/repo, https://github.com/owner/repo.git,
+    explicit scheme-default ports (https://github.com:443/owner/repo,
+    http://github.com:80/owner/repo), and the ``git://`` clone form
+    ``_validate_repo_url`` also accepts. Embedded URL credentials (userinfo,
+    query string, fragment) are stripped before parsing so every caller agrees
+    on credentialed URLs. The host is matched case-insensitively
+    (``GitHub.com``); the path is not lowercased, since owner and repo names
+    are case-sensitive.
 
     Returns (owner, repo) tuple.
 
     Raises ValueError if the URL cannot be parsed.
     """
-    cleaned = strip_url_credentials(str(repo_url).strip())
-    match = re.match(
-        r"(?:https?|git)://(?i:github\.com)/([^/?#]+)/([^/?#]+?)(?:\.git)?/?$",
-        cleaned,
-    )
-    if not match:
-        raise ValueError(
-            f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
-        )
-    owner, repo = match.group(1), match.group(2)
+    raw = str(repo_url).strip()
+
+    def _reject() -> NoReturn:
+        raise ValueError(f"Cannot parse GitHub repo URL: {mask_stored_url(raw)}")
+
+    if not raw or has_whitespace_or_control(raw):
+        _reject()
+    cleaned = strip_url_credentials(raw)
+    if has_whitespace_or_control(cleaned):
+        _reject()
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        _reject()
+    scheme = parsed.scheme.lower()
     if (
-        has_whitespace_or_control(owner)
-        or has_whitespace_or_control(repo)
-        or "@" in owner
-        or "@" in repo
+        scheme not in ("http", "https", "git")
+        or (parsed.hostname or "").lower() != "github.com"
+        or parsed.netloc.endswith(":")
+        or normalize_default_port(scheme, port) is not None
     ):
-        raise ValueError(
-            f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
-        )
+        _reject()
+    path = parsed.path.removesuffix("/")
+    if not path.startswith("/"):
+        _reject()
+    segments = path[1:].split("/")
+    if len(segments) != 2:
+        _reject()
+    owner, raw_repo = segments
+    repo = strip_trailing_dot_git(raw_repo)
+    if not owner or not repo or "@" in owner or "@" in repo:
+        _reject()
     return owner, repo
 
 

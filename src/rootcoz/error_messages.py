@@ -19,6 +19,13 @@ TRACKER_LABELS: dict[str, str] = {
     "jira": "Jira",
 }
 
+GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE = (
+    "Your saved GitLab token is bound to a different GitLab instance "
+    "(or was saved before GITLAB_URL was configured). Save a new GitLab "
+    "token for this instance in Profile Settings (or clear and save first "
+    "before re-entering it)."
+)
+
 
 def make_user_friendly_error(error: str | Exception) -> str:
     """Convert internal errors to user-friendly messages.
@@ -208,6 +215,8 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
         )
     if reason == "no_token_no_profile":
         return tracker_credential_message(kind, has_profile=False)
+    if reason == "gitlab_instance_mismatch":
+        return GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE
     if reason == "unusable_credential":
         return (
             f"Your saved {kind} credential was rejected. Re-save it in Profile "

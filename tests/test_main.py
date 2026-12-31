@@ -4510,7 +4510,11 @@ class TestCreateIssueEndpoints:
         caller_token = (
             "glpat-caller-only-token-123"  # pragma: allowlist secret  # gitleaks:allow
         )
-        headers = await _tracker_user("gl-filer", gitlab_token=caller_token)
+        headers = await _tracker_user(
+            "gl-filer",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
+        )
 
         captured: dict[str, Any] = {}
 
@@ -4625,7 +4629,9 @@ class TestCreateIssueEndpoints:
             "glpat-caller-redir-token-123"  # pragma: allowlist secret  # gitleaks:allow
         )
         headers = await _tracker_user(
-            f"gl-{side_effect_kind}", gitlab_token=caller_token
+            f"gl-{side_effect_kind}",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
         )
 
         fake_client = AsyncMock()
@@ -4706,7 +4712,11 @@ class TestCreateIssueEndpoints:
         server_token = (
             "$$GLTOKEN_deploy9999$$"  # pragma: allowlist secret  # gitleaks:allow
         )
-        headers = await _tracker_user("gl-same-as-deploy", gitlab_token=server_token)
+        headers = await _tracker_user(
+            "gl-same-as-deploy",
+            gitlab_token=server_token,
+            gitlab_token_url="https://gitlab.example.com",
+        )
 
         fake_client = AsyncMock()
         fake_client.__aenter__.return_value = fake_client
@@ -4777,7 +4787,11 @@ class TestCreateIssueEndpoints:
         caller_token = (
             "$$GLTOKEN_conn_timeout$$"  # pragma: allowlist secret  # gitleaks:allow
         )
-        headers = await _tracker_user("gl-conn-timeout", gitlab_token=caller_token)
+        headers = await _tracker_user(
+            "gl-conn-timeout",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
+        )
 
         fake_client = AsyncMock()
         fake_client.__aenter__.return_value = fake_client
@@ -4837,7 +4851,11 @@ class TestCreateIssueEndpoints:
         caller_token = (
             "$$GLTOKEN_gateway504$$"  # pragma: allowlist secret  # gitleaks:allow
         )
-        headers = await _tracker_user("gl-gateway-504", gitlab_token=caller_token)
+        headers = await _tracker_user(
+            "gl-gateway-504",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
+        )
 
         req = httpx.Request(
             "POST",
@@ -4894,6 +4912,404 @@ class TestCreateIssueEndpoints:
         assert dl.content == b"trace"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw_body",
+        [
+            pytest.param(b"\xff\xfe", id="invalid-utf8"),
+            pytest.param(b"{malformed-json", id="malformed-json"),
+            pytest.param(b"[]", id="non-object-json"),
+        ],
+    )
+    async def test_create_gitlab_issue_unreadable_2xx_returns_502_and_retains_attachments(
+        self, test_client, raw_body: bytes
+    ):
+        """Undecodable or malformed 201 create replies answer 502 and keep hosted attachments."""
+        import base64
+        import re
+        from uuid import uuid4
+
+        from rootcoz import issue_attachments
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        caller_token = (
+            "$$GLTOKEN_unreadable2xx$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user(
+            f"gl-unreadable-{uuid4().hex[:8]}",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
+        )
+
+        req = httpx.Request(
+            "POST",
+            "https://gitlab.example.com/api/v4/projects/group%2Fproject/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            201, content=raw_body, request=req
+        )
+
+        deleted_ids: list[str] = []
+        orig_delete = issue_attachments.delete_stored
+
+        async def _spy_delete(rows):
+            deleted_ids.extend(row["id"] for row in rows)
+            return await orig_delete(rows)
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch("rootcoz.issue_attachments.delete_stored", side_effect=_spy_delete),
+            _with_gitlab_issue_config(PUBLIC_BASE_URL="https://rootcoz.example.com"),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "attachments": [
+                        {
+                            "filename": "evidence.log",
+                            "data_b64": base64.b64encode(b"trace").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 502, response.text
+        assert "may already be filed" in response.json()["detail"]
+        assert deleted_ids == []
+        posted_desc = fake_client.post.call_args.kwargs["json"]["description"]
+        match = re.search(
+            r"https://rootcoz\.example\.com/api/issue-attachments/([0-9a-f-]+)",
+            posted_desc,
+        )
+        assert match is not None
+        assert await storage.get_issue_attachment(match.group(1)) is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            pytest.param(
+                "different_instance", id="saved-for-gitlab-a-used-on-gitlab-b"
+            ),
+            pytest.param("unbound_legacy", id="legacy-token-without-bound-url"),
+        ],
+    )
+    async def test_gitlab_token_instance_binding_refuses_mismatch_and_resave_rebinds(
+        self, test_client, mode: str
+    ):
+        """Saved GitLab tokens are bound to GITLAB_URL: mismatches and unbound tokens make zero HTTP calls."""
+        from uuid import uuid4
+
+        gitlab_a = "https://gitlab-a.example.com"
+        gitlab_b = "https://gitlab-b.example.com"
+        caller_token = (
+            "$$GLTOKEN_instance_bound$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        username = f"gl-bound-{mode}-{uuid4().hex[:8]}"
+        headers = await _tracker_user(username)
+
+        if mode == "different_instance":
+            with _with_gitlab_issue_config(
+                GITLAB_URL=gitlab_a,
+                TESTS_REPO_URL=f"{gitlab_a}/group/project",
+            ):
+                save_resp = test_client.put(
+                    "/api/user/tokens",
+                    json={"gitlab_token": caller_token},
+                    headers=headers,
+                )
+            assert save_resp.status_code == 200, save_resp.text
+            assert await storage.get_user_gitlab_token_with_url(username) == (
+                caller_token,
+                gitlab_a,
+            )
+        else:
+            await storage.save_user_tokens(
+                username, gitlab_token=caller_token, gitlab_token_url=""
+            )
+            assert await storage.get_user_gitlab_token_with_url(username) == (
+                caller_token,
+                "",
+            )
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient") as mock_gl_client,
+            patch(
+                "rootcoz.main.generate_github_issue_content",
+                new_callable=AsyncMock,
+                return_value={"title": "Draft", "body": "Body"},
+            ),
+            _with_gitlab_issue_config(
+                GITLAB_URL=gitlab_b,
+                TESTS_REPO_URL=f"{gitlab_b}/group/project",
+            ),
+        ):
+            test_resp = test_client.post(
+                "/api/user/tokens/test/gitlab", headers=headers
+            )
+            preview_resp = test_client.post(
+                f"/results/{job_id}/preview-gitlab-issue",
+                json={"test_name": "test_login_success"},
+                headers=headers,
+            )
+            create_resp = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                },
+                headers=headers,
+            )
+
+            mock_gl_client.assert_not_called()
+            assert test_resp.status_code == 200, test_resp.text
+            assert test_resp.json()["ok"] is False
+            assert "Profile Settings" in test_resp.json()["message"]
+
+            assert preview_resp.status_code == 200, preview_resp.text
+            assert preview_resp.json()["similar_issues"] == []
+
+            assert create_resp.status_code == 400, create_resp.text
+            assert "Profile Settings" in create_resp.json()["detail"]
+
+            # Re-saving the same token under gitlab_b re-binds it, audits the update, and succeeds.
+            resave_resp = test_client.put(
+                "/api/user/tokens",
+                json={"gitlab_token": caller_token},
+                headers=headers,
+            )
+            assert resave_resp.status_code == 200, resave_resp.text
+            assert await storage.get_user_gitlab_token_with_url(username) == (
+                caller_token,
+                gitlab_b,
+            )
+            events = (
+                await storage.list_audit_events(
+                    action="user.tracker_token_set", actor=username
+                )
+            )["events"]
+            expected_set_count = 2 if mode == "different_instance" else 1
+            assert (
+                sum(1 for e in events if e["details"].get("field") == "gitlab_token")
+                == expected_set_count
+            )
+
+            fake_ok = AsyncMock()
+            fake_ok.__aenter__.return_value = fake_ok
+            fake_ok.__aexit__.return_value = False
+            fake_ok.get.return_value = httpx.Response(
+                200,
+                json={"username": "gl-user-b"},
+                request=httpx.Request("GET", f"{gitlab_b}/api/v4/user"),
+            )
+            fake_ok.post.return_value = httpx.Response(
+                201,
+                json={
+                    "web_url": f"{gitlab_b}/group/project/-/issues/5",
+                    "iid": 5,
+                    "title": "Bug",
+                },
+                request=httpx.Request(
+                    "POST", f"{gitlab_b}/api/v4/projects/group%2Fproject/issues"
+                ),
+            )
+            mock_gl_client.return_value = fake_ok
+
+            ok_test = test_client.post("/api/user/tokens/test/gitlab", headers=headers)
+            ok_create = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                },
+                headers=headers,
+            )
+            assert ok_test.status_code == 200 and ok_test.json()["ok"] is True
+            assert ok_create.status_code == 201, ok_create.text
+            assert ok_create.json()["url"] == f"{gitlab_b}/group/project/-/issues/5"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "case",
+            "next_gitlab_url",
+            "extra_fields",
+            "expected_bound_url",
+            "expected_gl_audits",
+        ),
+        [
+            pytest.param(
+                "multi-field-instance-switch",
+                "https://gitlab-b.example.com",
+                {"github_token": "ghp_updated_token"},  # pragma: allowlist secret
+                "https://gitlab-a.example.com",
+                1,
+                id="multi-field-save-preserves-binding-on-instance-switch",
+            ),
+            pytest.param(
+                "multi-field-gitlab-url-unset",
+                "",
+                {"github_token": "ghp_updated_token"},  # pragma: allowlist secret
+                "https://gitlab-a.example.com",
+                1,
+                id="multi-field-save-preserves-binding-when-gitlab-url-unset",
+            ),
+            pytest.param(
+                "single-field-resave-rebinds",
+                "https://gitlab-b.example.com",
+                {},
+                "https://gitlab-b.example.com",
+                2,
+                id="single-field-resave-rebinds-and-audits",
+            ),
+        ],
+    )
+    async def test_save_user_tokens_gitlab_rebind_rules(
+        self,
+        test_client,
+        case: str,
+        next_gitlab_url: str,
+        extra_fields: dict[str, str],
+        expected_bound_url: str,
+        expected_gl_audits: int,
+    ):
+        """Multi-field saves never silently rebind or wipe untouched gitlab_token; single-field resave rebinds."""
+        from uuid import uuid4
+
+        gitlab_a = "https://gitlab-a.example.com"
+        caller_token = (
+            "$$GLTOKEN_rebind_guard$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        username = f"gl-rebind-{case}-{uuid4().hex[:8]}"
+        headers = await _tracker_user(username)
+
+        with _with_gitlab_issue_config(
+            GITLAB_URL=gitlab_a,
+            TESTS_REPO_URL=f"{gitlab_a}/group/project",
+        ):
+            init_resp = test_client.put(
+                "/api/user/tokens",
+                json={"gitlab_token": caller_token},
+                headers=headers,
+            )
+        assert init_resp.status_code == 200, init_resp.text
+
+        payload = {"gitlab_token": caller_token, **extra_fields}
+        with _with_gitlab_issue_config(
+            GITLAB_URL=next_gitlab_url,
+            TESTS_REPO_URL=(
+                f"{next_gitlab_url}/group/project" if next_gitlab_url else ""
+            ),
+        ):
+            save_resp = test_client.put(
+                "/api/user/tokens",
+                json=payload,
+                headers=headers,
+            )
+            assert save_resp.status_code == 200, save_resp.text
+
+            tokens, bound_url = await storage.get_user_tokens_with_gitlab_url(username)
+            assert tokens["gitlab_token"] == caller_token
+            assert bound_url == expected_bound_url
+            for field, val in extra_fields.items():
+                assert tokens[field] == val
+
+            events = (
+                await storage.list_audit_events(
+                    action="user.tracker_token_set", actor=username
+                )
+            )["events"]
+            assert (
+                sum(1 for e in events if e["details"].get("field") == "gitlab_token")
+                == expected_gl_audits
+            )
+
+            if case == "multi-field-instance-switch":
+                job_id = str(uuid4())
+                await storage.save_result(
+                    job_id,
+                    "http://jenkins",
+                    "completed",
+                    _single_failure_result("test_login_success"),
+                )
+                with patch("rootcoz.gitlab.httpx.AsyncClient") as mock_gl_client:
+                    probe_resp = test_client.post(
+                        "/api/user/tokens/test/gitlab", headers=headers
+                    )
+                    create_resp = test_client.post(
+                        f"/results/{job_id}/create-gitlab-issue",
+                        json={
+                            "test_name": "test_login_success",
+                            "title": "Bug",
+                            "body": "Details",
+                        },
+                        headers=headers,
+                    )
+                    mock_gl_client.assert_not_called()
+                    assert probe_resp.status_code == 200
+                    assert probe_resp.json()["ok"] is False
+                    assert create_resp.status_code == 400
+
+    @pytest.mark.parametrize(
+        ("stored_url", "target_url", "expected"),
+        [
+            ("https://GitLab.Example.com:443", "https://gitlab.example.com", True),
+            ("https://gitlab.example.com", "HTTPS://GITLAB.EXAMPLE.COM:443/", True),
+            ("http://gitlab.local:80", "http://gitlab.local", True),
+            ("http://GITLAB.LOCAL:80/sub/", "http://gitlab.local/sub", True),
+            (
+                "https://gitlab.example.com/subpath/",
+                "https://gitlab.example.com/subpath",
+                True,
+            ),
+            ("https://gitlab.example.com:8443", "https://gitlab.example.com", False),
+            ("http://gitlab.example.com:443", "http://gitlab.example.com", False),
+            ("https://gitlab.example.com:80", "https://gitlab.example.com", False),
+            ("http://gitlab.example.com", "https://gitlab.example.com", False),
+            ("https://gitlab-a.example.com", "https://gitlab-b.example.com", False),
+            (
+                "https://gitlab.example.com/sub",
+                "https://gitlab.example.com/other",
+                False,
+            ),
+            ("https://gitlab.example.com/sub", "https://gitlab.example.com/Sub", False),
+            ("", "https://gitlab.example.com", False),
+            ("https://gitlab.example.com", "", False),
+            ("not-a-url", "https://gitlab.example.com", False),
+            ("https://gitlab.example.com", "ftp://gitlab.example.com", False),
+        ],
+    )
+    def test_gitlab_token_matches_instance_canonical_comparison(
+        self, stored_url: str, target_url: str, expected: bool
+    ):
+        """Instance matching normalizes host casing and default ports while failing closed on differences."""
+        from rootcoz.main import _gitlab_token_matches_instance
+
+        assert _gitlab_token_matches_instance(stored_url, target_url) is expected
+
+    @pytest.mark.asyncio
     async def test_create_gitlab_issue_non_ascii_caller_token_refused_pre_send(
         self, test_client
     ):
@@ -4910,6 +5326,7 @@ class TestCreateIssueEndpoints:
         headers = await _tracker_user(
             "gl-non-ascii",
             gitlab_token="glpat-héllo-token",  # pragma: allowlist secret
+            gitlab_token_url="https://gitlab.example.com",
         )
         fake_client = AsyncMock()
         fake_client.__aenter__.return_value = fake_client
@@ -4966,7 +5383,11 @@ class TestCreateIssueEndpoints:
         caller_token = (
             "$$GLTOKEN_invalid_url$$"  # pragma: allowlist secret  # gitleaks:allow
         )
-        headers = await _tracker_user("gl-invalid-url", gitlab_token=caller_token)
+        headers = await _tracker_user(
+            "gl-invalid-url",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
+        )
 
         sentinel = "secret-internal-host-12345"
         fake_client = AsyncMock()
@@ -5110,7 +5531,9 @@ class TestCreateIssueEndpoints:
             "$$GLTOKEN_resolve123$$"  # pragma: allowlist secret  # gitleaks:allow
         )
         headers = await _tracker_user(
-            f"gl-resolve-{uuid4().hex[:8]}", gitlab_token=caller_token
+            f"gl-resolve-{uuid4().hex[:8]}",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
         )
 
         captured_urls: list[str] = []
@@ -5278,6 +5701,14 @@ class TestCreateIssueEndpoints:
                 "https://github.com/org/job-repo",
                 [],
                 "https://github.com/org/server-default",
+                "https://github.com:443/org/explicit-repo",
+                "https://github.com:443/org/explicit-repo",
+                id="explicit-github-default-port-443-works",
+            ),
+            pytest.param(
+                "https://github.com/org/job-repo",
+                [],
+                "https://github.com/org/server-default",
                 "https://gitlab.example.com/group/non-github",
                 "https://gitlab.example.com/group/non-github",
                 id="explicit-non-github-override-rejected",
@@ -5329,7 +5760,9 @@ class TestCreateIssueEndpoints:
                     (_ for _ in ()).throw(
                         ValueError(f"Cannot parse GitHub repo URL: {kw['repo_url']}")
                     )
-                    if not kw["repo_url"].startswith("https://github.com/")
+                    if not kw["repo_url"].startswith(
+                        ("https://github.com/", "https://github.com:443/")
+                    )
                     else {
                         "url": f"{kw['repo_url']}/issues/11",
                         "number": 11,
@@ -5375,7 +5808,7 @@ class TestCreateIssueEndpoints:
                 headers=headers,
             )
 
-            if expected.startswith("https://github.com/"):
+            if expected.startswith(("https://github.com/", "https://github.com:443/")):
                 assert preview_resp.status_code == 200, preview_resp.text
                 mock_dup_search.assert_awaited_once()
                 assert mock_dup_search.call_args.kwargs["repo_url"] == expected
@@ -5418,7 +5851,9 @@ class TestCreateIssueEndpoints:
             "$$GLTOKEN_not_allowed$$"  # pragma: allowlist secret  # gitleaks:allow
         )
         headers = await _tracker_user(
-            f"unlisted-reviewer-{uuid4().hex[:8]}", gitlab_token=caller_token
+            f"unlisted-reviewer-{uuid4().hex[:8]}",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
         )
 
         fake_client = AsyncMock()
@@ -5586,7 +6021,11 @@ class TestTrackerCredentialComesFromTheRow:
             row_tok = (
                 "glpat-row-caller-token"  # pragma: allowlist secret  # gitleaks:allow
             )
-            headers = await _tracker_user("row-gl", gitlab_token=row_tok)
+            headers = await _tracker_user(
+                "row-gl",
+                gitlab_token=row_tok,
+                gitlab_token_url="https://gitlab.example.com",
+            )
             with (
                 patch(
                     "rootcoz.main.create_gitlab_issue",
@@ -5664,6 +6103,7 @@ class TestTrackerCredentialComesFromTheRow:
                 "github": {"github_token": "ghp_row"},
                 "gitlab": {
                     "gitlab_token": "glpat-row-dup-token",  # pragma: allowlist secret  # gitleaks:allow
+                    "gitlab_token_url": "https://gitlab.example.com",
                 },
                 "jira": {"jira_token": "row-jira-pat"},
             }[tracker]
@@ -5699,7 +6139,9 @@ class TestTrackerCredentialComesFromTheRow:
         }[tracker]
         row_patch = (
             patch(
-                "rootcoz.main.storage.get_user_tokens",
+                "rootcoz.main.storage.get_user_gitlab_token_with_url"
+                if tracker == "gitlab"
+                else "rootcoz.main.storage.get_user_tokens",
                 side_effect=RuntimeError("db unavailable"),
             )
             if row_read_fails
@@ -6972,6 +7414,7 @@ class TestGitLabChatIssueSlugs:
         headers = await _tracker_user(
             f"gl-dotgit-{uuid4().hex[:8]}",
             gitlab_token="glpat-caller-dotgit",  # pragma: allowlist secret  # gitleaks:allow
+            gitlab_token_url="https://gitlab.example.com",
         )
         propose_body = {
             "target": "gitlab",
@@ -16967,6 +17410,7 @@ class TestUserTokenTestEndpoint:
             "other-user",
             github_token="ghp_other_users_token",
             gitlab_token="gitlab-other-users-token",  # pragma: allowlist secret
+            gitlab_token_url="https://gitlab.example.com",
         )
         gh_headers = await _tracker_user("own-gh", github_token=self._FAKE_GITHUB_TOKEN)
         probe = AsyncMock(return_value={"login": "octocat"})
@@ -16993,7 +17437,11 @@ class TestUserTokenTestEndpoint:
         assert bad_gh.status_code == 200 and bad_gh.json()["ok"] is False
         assert "GitHub connection failed" in bad_gh.json()["message"]
 
-        gl_headers = await _tracker_user("own-gl", gitlab_token=self._FAKE_GITLAB_TOKEN)
+        gl_headers = await _tracker_user(
+            "own-gl",
+            gitlab_token=self._FAKE_GITLAB_TOKEN,
+            gitlab_token_url="https://gitlab.example.com",
+        )
         gl_settings = Settings(
             _env_file=None,
             gitlab_url="https://gitlab.example.com",
@@ -17153,7 +17601,9 @@ class TestUserTokenTestEndpoint:
             "own-gh-leak", github_token=self._FAKE_GITHUB_TOKEN
         )
         gl_headers = await _tracker_user(
-            "own-gl-leak", gitlab_token=self._FAKE_GITLAB_TOKEN
+            "own-gl-leak",
+            gitlab_token=self._FAKE_GITLAB_TOKEN,
+            gitlab_token_url="https://gitlab.example.com",
         )
         jira_headers = await _tracker_user(
             "own-jira-leak",
