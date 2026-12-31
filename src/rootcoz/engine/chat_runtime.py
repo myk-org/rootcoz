@@ -4,7 +4,7 @@ This module owns all chat orchestration for both per-job chat and admin chat,
 parameterized by two mode adapters (``JobChatAdapter`` and ``AdminChatAdapter``)
 and an injectable ``ChatRuntimeHost`` port.
 
-Dependency invariant (``AGENTS.md``): this module lives under ``engine/`` and
+Dependency invariant (``dev-docs/architecture.md``): this module lives under ``engine/`` and
 MUST NEVER import ``rootcoz.sources``, ``rootcoz.exporters``, or ``rootcoz.main``.
 CI workspace population and HTTP/SSE framing are injected from the host layer.
 """

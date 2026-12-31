@@ -16,7 +16,7 @@ from rootcoz.main import AuthMiddleware, app
 from tests.conftest import make_app_client
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AGENTS = (REPO_ROOT / "AGENTS.md").read_text()
+AUTH_RULES = (REPO_ROOT / "dev-docs" / "auth.md").read_text()
 API_REFERENCE = (REPO_ROOT / "docs" / "api-reference.md").read_text()
 
 
@@ -77,7 +77,9 @@ def test_the_sso_surfaces_stay_public() -> None:
         "/api/auth/sso/device/poll",
         "/login/device",
     ):
-        assert doc_path in AGENTS, f"{doc_path} is public but not named in AGENTS.md"
+        assert doc_path in AUTH_RULES, (
+            f"{doc_path} is public but not named in dev-docs/auth.md"
+        )
 
 
 @pytest.fixture
@@ -156,4 +158,4 @@ def test_the_guide_docs_routes_stay_public_and_documented() -> None:
         "/guide/llms.txt",
         "/guide/llms-full.txt",
     ):
-        assert doc in AGENTS, f"{doc} must be named in AGENTS.md"
+        assert doc in AUTH_RULES, f"{doc} must be named in dev-docs/auth.md"
