@@ -60,7 +60,7 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
 
 4. **Click `Submit Analysis`.**
 
-   The button stays disabled until the mode's required fields are valid and an AI provider and model are available — with one exception. If a Tests Repo URL is filled and both AI fields are left empty, the form defers the AI choice to the repository's own `.rootcoz/settings.json` and enables the button. `Paste XML` and `Upload File` go straight to the report page; `Jenkins Job` and `Prow Job` open the status page first because they have to reach your CI server and wait for the build.
+   The button stays disabled until the mode's required fields are valid and an AI provider and model are available — with one exception. If a Tests Repo URL is filled and both AI fields are left empty, the form defers the AI choice to the repository's own `.rootcoz/settings.json` and enables the button. `Paste XML` and `Upload File` go straight to the report page; `Jenkins Job` and `Prow Job` open the status page first because RootCoz fetches the build data in the background. Only Jenkins can wait for a running build, when `Wait for build completion` is on. Prow never waits: RootCoz reads whatever artifacts are in GCS at that moment, so submit a Prow job after it has finished.
 
    See [Tracking Analysis Progress](track-analysis-progress.html) for what the status page shows.
 
@@ -70,7 +70,7 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
 
    | Stage | What happens |
    | --- | --- |
-   | Wait | With `Wait for build completion` on, the job sits in `waiting` and polls Jenkins until the build finishes |
+   | Wait | Jenkins only. With `Wait for build completion` on, the job sits in `waiting` and polls Jenkins until the build finishes |
    | Fetch | The source plugin collects failures, passed tests, and skipped tests from the CI job or the XML |
    | Queue | A job that will run AI waits here for a free analysis slot when `max_concurrent_analyses` jobs are already running. It stays `pending`, holds no clone slot, and starts as soon as a slot frees — oldest waiting job first. Ingest-only submissions (`Submit` without analysis) and jobs with no failures skip this stage entirely |
    | Preflight | RootCoz confirms the AI provider and model are actually reachable before starting expensive work |
@@ -140,7 +140,7 @@ This queues a JUnit XML analysis from the terminal and prints the job ID to poll
   The server could not reach CI. Check `Jenkins URL`, `Jenkins User`, and `Jenkins Password / Token`, or `Prow URL` and `GCS Bucket`, either in the form or in the server environment variables. For Jenkins authentication, permissions, and artifacts, see [Configure Jenkins and build artifacts](configure-jenkins.html).
 
 - **The Prow job fails to find artifacts.**  
-  Leave `GCS Prefix` empty so RootCoz resolves it, and confirm the `GCS Bucket` actually holds the build. Source-level problems such as denied GCS access are shown under `Source Warnings` on the status page rather than failing the run outright.
+  Leave `GCS Prefix` empty so RootCoz resolves it, and confirm the `GCS Bucket` actually holds the build. If the Prow job was still running when you submitted it, submit it again after it finishes. Source-level problems such as denied GCS access are shown under `Source Warnings` on the status page rather than failing the run outright.
 
 - **The report has no failures but the XML was not empty.**  
   RootCoz only analyzes `failure` and `error` test cases in JUnit XML. Verify you uploaded JUnit XML and not console output, and check the report header's passed and skipped counts.
