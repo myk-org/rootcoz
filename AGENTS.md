@@ -39,26 +39,23 @@ Keep this file under 28 KB: some agents stop reading at 32 KiB. It holds the rul
 
 ## Testing — MANDATORY
 
-**`tox` must pass before every commit. No exceptions.** Requires [Helm 3](https://helm.sh/docs/intro/install/) for the `chart` environment.
+**Before every commit, run the tests the change can affect, and they must pass.** CI runs all of `tox` on every PR, so do not repeat the full suite locally for a small change.
 
-Run all tests:
+| Changed | Run locally |
+|---|---|
+| Only text (`*.md`, `docs/nav.json`, comments) | Nothing, unless a test reads that file (`git grep -l '<file name>' tests`): then only those tests |
+| Only tests | The changed test files |
+| Backend code | The tests of the changed modules and their callers: `uv run --extra tests pytest <paths> -q` |
+| Frontend code | In `frontend/`: `npm run build` and the affected tests (`npx vitest run <paths>`) |
+| `chart/` | `uvx --with tox-uv tox -e chart` |
+| Shared or wide changes (`storage.py`, `config.py`, auth, dependencies, `tox.toml`, many modules) | The tox environments they affect |
 
-```bash
-uvx --with tox-uv tox
-```
+A failure the change did not cause does not block the commit: prove that it is unrelated and report it in the PR. **The PR merges only when CI is green.**
 
-This runs all three environments:
+The tox environments, run with `uvx --with tox-uv tox -e <name>`:
 - `backend` — Python tests via `uv run pytest tests/ -q`
 - `frontend` — Frontend build (`vite build`) + Vitest tests (`npm test`)
-- `chart` — Helm lint + template smoke tests (auto-installs Helm 3 if missing)
-
-Individual environments:
-
-```bash
-uvx --with tox-uv tox -e backend    # Python only
-uvx --with tox-uv tox -e frontend   # Frontend only
-uvx --with tox-uv tox -e chart      # Helm chart only
-```
+- `chart` — Helm lint + template smoke tests. Needs [Helm 3](https://helm.sh/docs/intro/install/); installs it if missing
 
 ### End-to-end means the real product (MANDATORY)
 
