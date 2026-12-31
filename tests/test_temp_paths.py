@@ -1125,12 +1125,20 @@ def test_clear_dir_fd_rewinds_previously_scanned_fd(
     monkeypatch: pytest.MonkeyPatch,
     lseek_errno: int | None,
 ) -> None:
-    """``clear_dir_fd`` rewinds a previously scanned ``dir_fd`` before rescanning."""
+    """``clear_dir_fd`` rewinds a scanned ``dir_fd``, and still clears if that fails.
+
+    Without a rewind, whether an already scanned fd lists a file added after the open
+    depends on the filesystem (tmpfs does, btrfs does not), so the failing case adds
+    its file before the open.
+    """
     from rootcoz.temp_paths import DIR_OPEN_FLAGS, clear_dir_fd
 
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     (work_dir / ".keep").write_bytes(b"marker")
+    archive = work_dir / "archive.db.gz"
+    if lseek_errno is not None:
+        archive.write_bytes(b"payload")
 
     dir_fd = os.open(work_dir, DIR_OPEN_FLAGS)
     events: list[tuple[object, ...]] = []
@@ -1150,7 +1158,8 @@ def test_clear_dir_fd_rewinds_previously_scanned_fd(
     try:
         with os.scandir(dir_fd) as it:
             list(it)
-        (work_dir / "archive.db.gz").write_bytes(b"payload")
+        if lseek_errno is None:
+            archive.write_bytes(b"payload")
 
         monkeypatch.setattr(os, "lseek", spy_lseek)
         monkeypatch.setattr(os, "scandir", spy_scandir)
@@ -1164,7 +1173,7 @@ def test_clear_dir_fd_rewinds_previously_scanned_fd(
     ]
     assert result.failed == 0
     assert result.entries == 1
-    assert not (work_dir / "archive.db.gz").exists()
+    assert not archive.exists()
     assert (work_dir / ".keep").exists()
 
 
