@@ -1031,7 +1031,7 @@ export interface ServerSetting {
   section?: string
   /** Display name for that section (the provider's own label). */
   section_label?: string
-  /** True when this section should render as a collapsible block (provider rows). */
+  /** Kept on API metadata for backward compatibility; the UI uses it only to mark SSO-provider sub-tabs (Auth & Security) for status badges. */
   section_collapsible?: boolean
 }
 

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { api, extractApiDetail, type TestIntegrationResult } from '@/lib/api'
 import { triggerBlobDownload } from '@/lib/download'
 import { formatBytes } from '@/lib/format'
@@ -36,9 +44,94 @@ import type {
   DbBackupStatus,
 } from '@/types'
 
+export interface BackupDownloadController {
+  downloadingFile: string | null
+  error: string | null
+  download: (entry: DbBackupEntry) => Promise<void>
+  clearError: () => void
+}
+
+type TokenScoped<T> = { token: number; value: T }
+
+const MAX_IN_PROGRESS_POLL_ERRORS = 5
+
+function readScoped<T>(entry: TokenScoped<T> | null, token: number): T | null {
+  return entry && entry.token === token ? entry.value : null
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- co-located page-scoped download hook paired with DbBackupPanel
+export function useBackupDownloadController(
+  resetKey?: string,
+  errorScope = 0,
+): BackupDownloadController {
+  const abortRef = useRef<AbortController | null>(null)
+  const downloadingRef = useRef<string | null>(null)
+  const latestScopeRef = useRef(errorScope)
+  useLayoutEffect(() => {
+    latestScopeRef.current = errorScope
+  }, [errorScope])
+  const [downloadingFile, setDownloadingFile] = useState<string | null>(null)
+  const [errorState, setErrorState] = useState<TokenScoped<string> | null>(null)
+  const error = readScoped(errorState, errorScope)
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+      downloadingRef.current = null
+      setDownloadingFile(null)
+      setErrorState(null)
+    }
+  }, [resetKey])
+
+  const download = useCallback(async (entry: DbBackupEntry) => {
+    if (downloadingRef.current) return
+    if (!abortRef.current || abortRef.current.signal.aborted) {
+      abortRef.current = new AbortController()
+    }
+    const { signal } = abortRef.current
+    const scope = latestScopeRef.current
+    downloadingRef.current = entry.filename
+    setDownloadingFile(entry.filename)
+    setErrorState(null)
+    try {
+      const { blob, filename } = await api.getBlob(
+        `/api/admin/db-backup/files/${encodeURIComponent(entry.filename)}`,
+        signal,
+      )
+      if (signal.aborted) return
+      triggerBlobDownload(blob, filename ?? entry.filename)
+    } catch (err) {
+      if (signal.aborted || scope !== latestScopeRef.current) {
+        return
+      }
+      setErrorState({
+        token: scope,
+        value: extractApiDetail(err) ?? `Failed to download ${entry.filename}`,
+      })
+    } finally {
+      if (!signal.aborted) {
+        downloadingRef.current = null
+        setDownloadingFile(null)
+      }
+    }
+  }, [])
+
+  const clearError = useCallback(() => {
+    setErrorState(null)
+  }, [])
+
+  return useMemo(
+    () => ({ downloadingFile, error, download, clearError }),
+    [downloadingFile, error, download, clearError],
+  )
+}
+
 interface DbBackupPanelProps {
   /** Bumped by the parent whenever any db_backup_* setting is saved or reset. */
   refreshToken?: number
+  /** Page-scoped download controller: keeps progress/errors across sub-tab switches, aborts when leaving Settings. */
+  downloadController?: BackupDownloadController
 }
 
 function formatUtcPreview(iso: string | null | undefined): string {
@@ -48,26 +141,72 @@ function formatUtcPreview(iso: string | null | undefined): string {
   return `${dt.toISOString().slice(0, 16).replace('T', ' ')} UTC`
 }
 
-export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
-  const [status, setStatus] = useState<DbBackupStatus | null>(null)
-  const [filesData, setFilesData] = useState<DbBackupFilesResponse | null>(null)
+function BackupErrorAlert({ children }: { children: ReactNode }) {
+  return (
+    <div
+      role="alert"
+      className="flex items-start gap-2 rounded-md border border-signal-red/30 bg-signal-red/10 px-3 py-2 text-xs text-signal-red"
+    >
+      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+      <span>{children}</span>
+    </div>
+  )
+}
+
+export function DbBackupPanel({ refreshToken = 0, downloadController }: DbBackupPanelProps) {
+  const [statusState, setStatusState] = useState<TokenScoped<DbBackupStatus> | null>(null)
+  const [filesState, setFilesState] = useState<TokenScoped<DbBackupFilesResponse> | null>(null)
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadErrorState, setLoadErrorState] = useState<TokenScoped<string> | null>(null)
+  const [filesErrorState, setFilesErrorState] = useState<TokenScoped<string> | null>(null)
+
+  const status = readScoped(statusState, refreshToken)
+  const loadError = readScoped(loadErrorState, refreshToken)
+  const filesData = readScoped(filesState, refreshToken)
+  const filesError = readScoped(filesErrorState, refreshToken)
 
   const [testing, setTesting] = useState(false)
-  const [testBanner, setTestBanner] = useState<TestIntegrationResult | null>(null)
+  const [testBannerState, setTestBannerState] = useState<TokenScoped<TestIntegrationResult> | null>(
+    null,
+  )
+  const testBanner = readScoped(testBannerState, refreshToken)
 
   const [running, setRunning] = useState(false)
-  const [runError, setRunError] = useState<string | null>(null)
-  const [runNotice, setRunNotice] = useState<string | null>(null)
+  const [inProgressPollState, setInProgressPollState] = useState<
+    TokenScoped<{ active: boolean; failedPolls: number }> | null
+  >(null)
+  const serverInProgress = Boolean(readScoped(inProgressPollState, refreshToken)?.active)
+  const backupInProgress = running || serverInProgress
+  const [runErrorState, setRunErrorState] = useState<TokenScoped<string> | null>(null)
+  const [runNoticeState, setRunNoticeState] = useState<TokenScoped<string> | null>(null)
+  const runError = readScoped(runErrorState, refreshToken)
+  const runNotice = readScoped(runNoticeState, refreshToken)
 
-  const [downloadingFile, setDownloadingFile] = useState<string | null>(null)
+  const localDownload = useBackupDownloadController(undefined, refreshToken)
+  const activeDownload = downloadController ?? localDownload
+  const downloadingFile = activeDownload.downloadingFile
+  const { clearError: clearDownloadError } = activeDownload
+
   const [deletingFile, setDeletingFile] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<DbBackupEntry | null>(null)
-  const [fileActionError, setFileActionError] = useState<string | null>(null)
+  const [fileActionErrorState, setFileActionErrorState] = useState<TokenScoped<string> | null>(null)
+  const fileActionError = readScoped(fileActionErrorState, refreshToken)
+  const activeFileActionError = fileActionError ?? activeDownload.error
+
+  const [prevRefreshToken, setPrevRefreshToken] = useState(refreshToken)
+  if (prevRefreshToken !== refreshToken) {
+    setPrevRefreshToken(refreshToken)
+    setLoading(false)
+    setConfirmDelete(null)
+  }
 
   const mountedRef = useRef(true)
   const refreshGenRef = useRef(0)
+  const prevEffectTokenRef = useRef(refreshToken)
+  const latestRefreshTokenRef = useRef(refreshToken)
+  useLayoutEffect(() => {
+    latestRefreshTokenRef.current = refreshToken
+  }, [refreshToken])
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -76,111 +215,197 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
   }, [])
 
   const refresh = useCallback(async (silent = false) => {
+    const token = latestRefreshTokenRef.current
     const gen = ++refreshGenRef.current
     if (!silent) setLoading(true)
-    setLoadError(null)
     try {
-      const [nextStatus, nextFiles] = await Promise.all([
+      const [statusResult, filesResult] = await Promise.allSettled([
         api.get<DbBackupStatus>('/api/admin/db-backup/status'),
         api.get<DbBackupFilesResponse>('/api/admin/db-backup/files'),
       ])
-      if (!mountedRef.current || gen !== refreshGenRef.current) return
-      setStatus(nextStatus)
-      setFilesData(nextFiles)
-    } catch (err) {
-      if (!mountedRef.current || gen !== refreshGenRef.current) return
-      setLoadError(extractApiDetail(err) ?? 'Failed to load backup status')
+      if (!mountedRef.current || gen !== refreshGenRef.current || token !== latestRefreshTokenRef.current)
+        return
+      if (statusResult.status === 'fulfilled') {
+        setLoadErrorState(null)
+        setStatusState({ token, value: statusResult.value })
+        setInProgressPollState({
+          token,
+          value: { active: statusResult.value.in_progress, failedPolls: 0 },
+        })
+      } else {
+        setStatusState(null)
+        setLoadErrorState({
+          token,
+          value: extractApiDetail(statusResult.reason) ?? 'Failed to load backup status',
+        })
+        setInProgressPollState((prev) =>
+          prev?.token === token &&
+          prev.value.active &&
+          prev.value.failedPolls + 1 < MAX_IN_PROGRESS_POLL_ERRORS
+            ? { token, value: { active: true, failedPolls: prev.value.failedPolls + 1 } }
+            : null,
+        )
+      }
+      if (filesResult.status === 'fulfilled') {
+        setFilesErrorState(null)
+        setFilesState({ token, value: filesResult.value })
+        setConfirmDelete((prev) =>
+          prev &&
+          filesResult.value.configured &&
+          filesResult.value.destination === prev.destination &&
+          filesResult.value.backups.some(
+            (entry) => entry.filename === prev.filename && entry.destination === prev.destination,
+          )
+            ? prev
+            : null,
+        )
+      } else {
+        setFilesState(null)
+        setConfirmDelete(null)
+        setFilesErrorState({
+          token,
+          value: extractApiDetail(filesResult.reason) ?? 'Failed to load stored backups',
+        })
+      }
     } finally {
-      if (mountedRef.current && gen === refreshGenRef.current && !silent) setLoading(false)
+      if (mountedRef.current && gen === refreshGenRef.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
+    if (prevEffectTokenRef.current !== refreshToken) {
+      prevEffectTokenRef.current = refreshToken
+      clearDownloadError()
+    }
     void refresh(refreshToken > 0)
-  }, [refresh, refreshToken])
+  }, [refresh, refreshToken, clearDownloadError])
+
+  useEffect(() => {
+    if (!serverInProgress) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const schedule = () => {
+      timer = setTimeout(() => {
+        void refresh(true).finally(() => {
+          if (!cancelled) schedule()
+        })
+      }, 2000)
+    }
+    schedule()
+    return () => {
+      cancelled = true
+      if (timer !== null) clearTimeout(timer)
+    }
+  }, [serverInProgress, refresh])
 
   async function handleTestDestination() {
-    if (testing) return
+    if (testing || backupInProgress) return
+    const token = latestRefreshTokenRef.current
     setTesting(true)
-    setTestBanner(null)
+    setTestBannerState(null)
     try {
       const res = await api.post<DbBackupProbeResult>('/api/admin/db-backup/test-destination')
       if (!mountedRef.current) return
-      setTestBanner({
-        ok: res.ok,
-        message: res.detail,
-      })
-      void refresh(true)
+      if (token === latestRefreshTokenRef.current) {
+        setTestBannerState({
+          token,
+          value: {
+            ok: res.ok,
+            message: res.detail,
+          },
+        })
+      }
+      await refresh(true)
     } catch (err) {
       if (!mountedRef.current) return
-      setTestBanner({
-        ok: false,
-        message: extractApiDetail(err) ?? 'Destination check failed',
-      })
+      if (token === latestRefreshTokenRef.current) {
+        setTestBannerState({
+          token,
+          value: {
+            ok: false,
+            message: extractApiDetail(err) ?? 'Destination check failed',
+          },
+        })
+      }
     } finally {
       if (mountedRef.current) setTesting(false)
     }
   }
 
   async function handleRunNow() {
-    if (running) return
+    if (backupInProgress) return
+    const token = latestRefreshTokenRef.current
     setRunning(true)
-    setRunError(null)
-    setRunNotice(null)
+    setRunErrorState(null)
+    setRunNoticeState(null)
     try {
       const res = await api.post<DbBackupRunResult>('/api/admin/db-backup/run')
       if (!mountedRef.current) return
-      const sizeText = res.size_bytes != null ? ` (${formatBytes(res.size_bytes)})` : ''
-      const prunedText = res.pruned_count > 0 ? `, pruned ${res.pruned_count} old` : ''
-      setRunNotice(`Backup stored: ${res.filename ?? 'archive'}${sizeText}${prunedText}`)
+      if (token === latestRefreshTokenRef.current) {
+        const sizeText = res.size_bytes != null ? ` (${formatBytes(res.size_bytes)})` : ''
+        const prunedText = res.pruned_count > 0 ? `, pruned ${res.pruned_count} old` : ''
+        setRunNoticeState({
+          token,
+          value: `Backup stored: ${res.filename ?? 'archive'}${sizeText}${prunedText}`,
+        })
+      }
       await refresh(true)
     } catch (err) {
       if (!mountedRef.current) return
-      setRunError(extractApiDetail(err) ?? 'Backup run failed')
+      if (token === latestRefreshTokenRef.current) {
+        setRunErrorState({
+          token,
+          value: extractApiDetail(err) ?? 'Backup run failed',
+        })
+      }
       await refresh(true)
     } finally {
       if (mountedRef.current) setRunning(false)
     }
   }
 
+  const filesActionable = filesData !== null && filesError === null
+  const canConfirmDelete =
+    filesActionable &&
+    confirmDelete !== null &&
+    filesData !== null &&
+    confirmDelete.destination === filesData.destination
+
   async function handleDownloadStored(entry: DbBackupEntry) {
-    if (downloadingFile) return
-    setDownloadingFile(entry.filename)
-    setFileActionError(null)
-    try {
-      const { blob, filename } = await api.getBlob(
-        `/api/admin/db-backup/files/${encodeURIComponent(entry.filename)}`,
-      )
-      if (!mountedRef.current) return
-      triggerBlobDownload(blob, filename ?? entry.filename)
-    } catch (err) {
-      if (!mountedRef.current) return
-      setFileActionError(extractApiDetail(err) ?? `Failed to download ${entry.filename}`)
-    } finally {
-      if (mountedRef.current) setDownloadingFile(null)
-    }
+    if (!filesActionable) return
+    setFileActionErrorState(null)
+    await activeDownload.download(entry)
   }
 
   async function handleConfirmDelete() {
-    if (!confirmDelete || deletingFile) return
+    if (!canConfirmDelete || !confirmDelete || deletingFile || downloadingFile) return
     const target = confirmDelete
+    const token = latestRefreshTokenRef.current
     setDeletingFile(target.filename)
-    setFileActionError(null)
+    clearDownloadError()
+    setFileActionErrorState(null)
     try {
       await api.delete(`/api/admin/db-backup/files/${encodeURIComponent(target.filename)}`)
       if (!mountedRef.current) return
-      setConfirmDelete(null)
+      if (token === latestRefreshTokenRef.current) {
+        setConfirmDelete(null)
+      }
       await refresh(true)
     } catch (err) {
       if (!mountedRef.current) return
-      setFileActionError(extractApiDetail(err) ?? `Failed to delete ${target.filename}`)
-      setConfirmDelete(null)
+      if (token === latestRefreshTokenRef.current) {
+        setFileActionErrorState({
+          token,
+          value: extractApiDetail(err) ?? `Failed to delete ${target.filename}`,
+        })
+        setConfirmDelete(null)
+      }
     } finally {
       if (mountedRef.current) setDeletingFile(null)
     }
   }
 
-  if (loading && !status) {
+  if (loading && !status && !filesData && !loadError && !filesError) {
     return (
       <div className="mt-4 space-y-2 rounded-lg border border-border-default bg-surface-elevated/40 p-4">
         <Skeleton className="h-5 w-48" />
@@ -190,13 +415,17 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
   }
 
   const isFailing = status?.last_status === 'failure'
-  const statusBadge = status?.in_progress
-    ? { label: 'Running', variant: 'default' as const }
-    : isFailing
-      ? { label: 'Failing', variant: 'destructive' as const }
-      : status?.enabled
-        ? { label: 'Active', variant: 'success' as const }
-        : { label: 'Disabled', variant: 'outline' as const }
+  const statusBadge = !status
+    ? loadError
+      ? { label: 'Unavailable', variant: 'destructive' as const }
+      : { label: 'Loading…', variant: 'outline' as const }
+    : status.in_progress
+      ? { label: 'Running', variant: 'default' as const }
+      : isFailing
+        ? { label: 'Failing', variant: 'destructive' as const }
+        : status.enabled
+          ? { label: 'Active', variant: 'success' as const }
+          : { label: 'Disabled', variant: 'outline' as const }
 
   const storedBackups = filesData?.backups ?? []
 
@@ -220,7 +449,13 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
             <span>
               Next scheduled backup:{' '}
               <strong className="font-medium text-text-primary">
-                {status?.enabled ? formatUtcPreview(status.next_run_at) : 'Schedule disabled'}
+                {!status
+                  ? loadError
+                    ? 'Unavailable'
+                    : 'Loading…'
+                  : status.enabled
+                    ? formatUtcPreview(status.next_run_at)
+                    : 'Schedule disabled'}
               </strong>
             </span>
           </p>
@@ -246,7 +481,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
             variant="outline"
             className="h-9"
             onClick={() => void handleTestDestination()}
-            disabled={testing || running}
+            disabled={testing || backupInProgress}
           >
             {testing ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -260,14 +495,14 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
             size="sm"
             className="h-9"
             onClick={() => void handleRunNow()}
-            disabled={running || testing}
+            disabled={backupInProgress || testing}
           >
-            {running ? (
+            {backupInProgress ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
             ) : (
               <Play className="mr-1.5 h-3.5 w-3.5" />
             )}
-            {running ? 'Running backup…' : 'Run backup now'}
+            {backupInProgress ? 'Running backup…' : 'Run backup now'}
           </Button>
           <Button
             type="button"
@@ -284,15 +519,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
       </div>
 
       {/* Inline banners */}
-      {loadError && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-md border border-signal-red/30 bg-signal-red/10 px-3 py-2 text-xs text-signal-red"
-        >
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{loadError}</span>
-        </div>
-      )}
+      {loadError && <BackupErrorAlert>{loadError}</BackupErrorAlert>}
 
       {status && !status.destination_configured && status.destination_config_error && (
         <div
@@ -305,30 +532,16 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
       )}
 
       {isFailing && status?.last_error && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-md border border-signal-red/30 bg-signal-red/10 px-3 py-2 text-xs text-signal-red"
-        >
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>
-            Last backup failed
-            {status.consecutive_failures > 1 ? ` (${status.consecutive_failures} consecutive)` : ''}:{' '}
-            {status.last_error}
-          </span>
-        </div>
+        <BackupErrorAlert>
+          Last backup failed
+          {status.consecutive_failures > 1 ? ` (${status.consecutive_failures} consecutive)` : ''}:{' '}
+          {status.last_error}
+        </BackupErrorAlert>
       )}
 
       {testBanner && <TestResultBanner result={testBanner} className="mx-0" />}
 
-      {runError && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-md border border-signal-red/30 bg-signal-red/10 px-3 py-2 text-xs text-signal-red"
-        >
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{runError}</span>
-        </div>
-      )}
+      {runError && <BackupErrorAlert>{runError}</BackupErrorAlert>}
 
       {runNotice && (
         <div
@@ -340,15 +553,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
         </div>
       )}
 
-      {fileActionError && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-md border border-signal-red/30 bg-signal-red/10 px-3 py-2 text-xs text-signal-red"
-        >
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{fileActionError}</span>
-        </div>
-      )}
+      {activeFileActionError && <BackupErrorAlert>{activeFileActionError}</BackupErrorAlert>}
 
       {/* Stored backups */}
       <div className="space-y-2 border-t border-border-default pt-3">
@@ -364,7 +569,11 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
           )}
         </div>
 
-        {!filesData?.configured ? (
+        {filesError && <BackupErrorAlert>{filesError}</BackupErrorAlert>}
+
+        {filesError ? null : !filesData ? (
+          <p className="text-xs text-text-tertiary">Loading stored backups…</p>
+        ) : !filesData.configured ? (
           <p className="text-xs text-text-tertiary">
             Configure a valid backup destination above to store and manage archives.
           </p>
@@ -392,7 +601,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
                     variant="outline"
                     className="h-8 px-2.5 text-xs"
                     onClick={() => void handleDownloadStored(entry)}
-                    disabled={downloadingFile !== null || deletingFile !== null}
+                    disabled={!filesActionable || downloadingFile !== null || deletingFile !== null}
                   >
                     {downloadingFile === entry.filename ? (
                       <Loader2 className="mr-1 h-3 w-3 animate-spin" />
@@ -407,7 +616,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
                     variant="ghost"
                     className="h-8 px-2 text-xs text-text-tertiary hover:text-signal-red"
                     onClick={() => setConfirmDelete(entry)}
-                    disabled={downloadingFile !== null || deletingFile !== null}
+                    disabled={!filesActionable || downloadingFile !== null || deletingFile !== null}
                     aria-label={`Delete ${entry.filename}`}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -442,7 +651,7 @@ export function DbBackupPanel({ refreshToken = 0 }: DbBackupPanelProps) {
                 e.preventDefault()
                 void handleConfirmDelete()
               }}
-              disabled={deletingFile !== null}
+              disabled={!canConfirmDelete || deletingFile !== null}
               className="bg-signal-red text-white hover:bg-signal-red/90"
             >
               {deletingFile ? 'Deleting…' : 'Delete'}
