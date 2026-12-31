@@ -1120,16 +1120,16 @@ def test_clear_dir_fd_default_unlimited_and_explicit_max_depth(
         pytest.param(errno.EINVAL, id="lseek-einval"),
     ],
 )
-def test_clear_dir_fd_rewinds_before_scanning(
+def test_clear_dir_fd_rewinds_previously_scanned_fd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     lseek_errno: int | None,
 ) -> None:
-    """``clear_dir_fd`` rewinds ``dir_fd`` before scanning, and still clears if that fails.
+    """``clear_dir_fd`` rewinds a scanned ``dir_fd``, and still clears if that fails.
 
     Without a rewind, whether an already scanned fd lists a file added after the open
     depends on the filesystem (tmpfs does, btrfs does not), so the failing case adds
-    its file before the open and does not scan first.
+    its file before the open.
     """
     from rootcoz.temp_paths import DIR_OPEN_FLAGS, clear_dir_fd
 
@@ -1156,9 +1156,9 @@ def test_clear_dir_fd_rewinds_before_scanning(
         return real_scandir(path)
 
     try:
+        with os.scandir(dir_fd) as it:
+            list(it)
         if lseek_errno is None:
-            with os.scandir(dir_fd) as it:
-                list(it)
             archive.write_bytes(b"payload")
 
         monkeypatch.setattr(os, "lseek", spy_lseek)
