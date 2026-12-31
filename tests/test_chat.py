@@ -3646,6 +3646,7 @@ def test_a_sidecar_body_wearing_the_marker_is_never_forwarded():
     )
     assert "sk-live-EXAMPLE-1234" not in result.text
     assert result.text.startswith(ai_client.SESSION_REFUSAL_MARKER)
+    assert "None" not in result.text and "None" not in mapped
 
     assert "sk-live-EXAMPLE-1234" not in ai_client.format_chat_ai_user_error(
         dressed, is_admin=True, ai_provider="openai", ai_model="undeclared"

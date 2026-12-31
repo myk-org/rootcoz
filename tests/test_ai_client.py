@@ -1931,9 +1931,7 @@ async def test_create_sidecar_session_raw_thinking_level_and_free_cap() -> None:
     overcap = _mock_session_post_client(
         {"session_id": "sess-overcap", "thinking_level": "low"}
     )
-    with pytest.raises(
-        ai_client.SessionCreationRefused, match="exceeds free_models_max_thinking_level"
-    ):
+    with pytest.raises(ai_client.SessionCreationRefused):
         await create(
             overcap,
             api_key=dummy_cred,
@@ -1941,6 +1939,47 @@ async def test_create_sidecar_session_raw_thinking_level_and_free_cap() -> None:
             max_thinking_level="off",
         )
     overcap.delete_session.assert_awaited_once_with("sess-overcap")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_key", [None, "stored-server-key"])
+async def test_over_cap_refusal_keeps_its_reason_up_to_the_user(
+    initialized_db,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    server_key: str | None,
+) -> None:
+    """The caller, the log and a stored report name the levels and the setting (#900)."""
+    monkeypatch.setattr(
+        ai_client,
+        "server_provider_key_with_generation",
+        AsyncMock(return_value=(server_key, None)),
+    )
+    monkeypatch.setattr(
+        ai_client, "free_model_thinking_ceiling", AsyncMock(return_value="off")
+    )
+    with capture_main_logs(caplog, logging.WARNING, logger="rootcoz.ai_client"):
+        result, _ = await _call_admin_with_sidecar(
+            monkeypatch,
+            lambda r: (
+                httpx.Response(201, json={"session_id": "s", "thinking_level": "low"})
+                if r.url.path == "/sessions"
+                else httpx.Response(200, json={"text": "must not be asked"})
+            ),
+            once=True,
+            tools=[],
+        )
+    assert result.success is False
+    for expected in (
+        "openai/model",
+        "'low'",
+        "'off'",
+        "free_models_max_thinking_level",
+    ):
+        assert expected in result.text and expected in caplog.text
+    # A report stored by another process is matched by its shape alone.
+    monkeypatch.setattr(ai_client, "_own_sentences", {})
+    assert ai_client.format_chat_ai_user_error(result.text) == result.text
 
 
 @pytest.mark.asyncio

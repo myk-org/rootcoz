@@ -942,7 +942,7 @@ SESSION_UNSUPPORTED_REASON = (
     " or pick a model that is declared or lists both limits."
 )
 
-# The two variable sentences ``_session_refusal`` builds, as templates. They are
+# The variable refusal sentences rootcoz builds, as templates. They are
 # the only source of the wording: the validator below turns each into a pattern,
 # so a sidecar body that merely starts with the marker can never pass as ours.
 _REFUSAL_TEMPLATES = (
@@ -956,6 +956,11 @@ _REFUSAL_TEMPLATES = (
         " (sidecar HTTP $status). Ask an administrator to check the server log for"
         " the sidecar's reason."
     ),
+    Template(
+        f"{SESSION_REFUSAL_MARKER}: $pair needs thinking level '$level' or higher,"
+        " but free models are limited to '$cap'. Pick another model, or ask an"
+        " administrator to raise free_models_max_thinking_level in Server Settings."
+    ),
 )
 # Fixed sentences rootcoz builds whole: the whitelisted sidecar literals and
 # the picker reason.
@@ -963,14 +968,17 @@ _OWN_REFUSAL_SENTENCES = (
     *(f"{SESSION_REFUSAL_MARKER}: {literal}" for literal in _SIDECAR_REFUSAL_LITERALS),
     SESSION_UNSUPPORTED_REASON,
 )
-# Each variable bounded to the shape ``_session_refusal`` can put there, so a
-# body cannot park free text in a variable slot and pass as our sentence.
-# ``$status`` renders ``None`` when the body carried no status.
+# Each variable bounded to the shape rootcoz can put there, so a body cannot
+# park free text in a variable slot and pass as our sentence.
+# ``$status`` renders ``error`` when the body carried no status; reports stored
+# before #900 hold ``None``.
 # shortcut: ``$pair`` is bounded to no-whitespace, upgrade only if a catalog
 # provider or model id ever contains a space.
 _REFUSAL_VARIABLES: dict[str, str] = {
     "pair": r"\S+/\S*",
-    "status": r"(?:None|\d{3})",
+    "status": r"(?:None|error|\d{3})",
+    "level": "|".join(THINKING_LEVELS),
+    "cap": "|".join(THINKING_LEVELS),
     # A provider or model id: no whitespace, no quote — the delimiters the
     # templates wrap them in. Free text cannot fit the slot.
     "provider": r"[^'\s]+",
@@ -982,7 +990,7 @@ def _refusal_pattern(template: Template) -> re.Pattern[str]:
     """Compile a refusal template, bounding every variable to its real shape."""
     parts = re.split(r"\$(\w+)", template.template)
     pattern = "".join(
-        _REFUSAL_VARIABLES[part] if index % 2 else re.escape(part)
+        f"(?:{_REFUSAL_VARIABLES[part]})" if index % 2 else re.escape(part)
         for index, part in enumerate(parts)
     )
     return re.compile(f"^{pattern}$")
@@ -1920,9 +1928,9 @@ def _session_refusal(status: int | None, body: str, provider: str, model: str) -
         sentence = _REFUSAL_TEMPLATES[0].substitute(pair=f"{provider}/{model}")
     else:
         sentence = _REFUSAL_TEMPLATES[1].substitute(
-            pair=f"{provider}/{model}", status=status
+            pair=f"{provider}/{model}", status=status or "error"
         )
-    # Registered at the one place a refusal sentence is built, so the matcher can
+    # Registered where the refusal sentence is built, so the matcher can
     # trust this process's own wording instead of a shape a body could copy.
     return _register_own_sentence(sentence)
 
@@ -2276,8 +2284,7 @@ async def _call_with_safe_error(
     try:
         result = await sidecar_call(*args, **kwargs)
         # Already our sentence (a refusal raised inside the call): re-deriving its
-        # cause here would drop the status a 401 sentence no longer carries and
-        # answer "sidecar HTTP None".
+        # cause here would drop what the sentence already names.
         if not result.success and _is_own_refusal_sentence(result.text or ""):
             return result
         # A session refusal keeps its sentence: checked before the source
@@ -2431,11 +2438,13 @@ async def _create_sidecar_session_raw(
                     await delete_ai_session(client, sid)
                 except httpx.HTTPError, OSError, RuntimeError, ValueError:
                     logger.warning("Unable to clean up over-cap AI session %s", sid)
-                raise SessionCreationRefused(
-                    f"{SESSION_REFUSAL_MARKER} model {provider}/{model} requires "
-                    f"minimum thinking_level '{applied}', which exceeds "
-                    f"free_models_max_thinking_level '{cap}'"
+                sentence = _register_own_sentence(
+                    _REFUSAL_TEMPLATES[2].substitute(
+                        pair=f"{provider}/{model}", level=applied, cap=cap
+                    )
                 )
+                logger.warning("%s", sentence)
+                raise SessionCreationRefused(sentence)
         _remember_session_thinking_level(sid, applied, backup_locked=backup_locked)
         return sid
 
