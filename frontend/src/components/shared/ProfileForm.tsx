@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, type FormEvent } from 'react'
-import { api, extractApiDetail, isExpectedTokenSyncError } from '@/lib/api'
+import { api, ApiError, extractApiDetail, isExpectedTokenSyncError } from '@/lib/api'
 import { persistTokensToServer } from '@/lib/tokens'
 import { setUsername, getUsername } from '@/lib/cookies'
 import { Card, CardContent } from '@/components/ui/card'
@@ -57,6 +57,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
    *  a stale browser-cached one is (#294). */
   const [baseline, setBaseline] = useState({ gh: '', gl: '', je: '', jt: '', jst: '' })
   const [gitlabUrl, setGitlabUrl] = useState('')
+  const [gitlabUrlLoaded, setGitlabUrlLoaded] = useState(false)
 
   const hydrateTokensFromServer = useCallback(async () => {
     try {
@@ -118,7 +119,10 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
     api
       .get<{ gitlab_url?: string }>('/api/default-server-settings')
       .then((settings) => {
-        if (!ignore) setGitlabUrl(settings?.gitlab_url ?? '')
+        if (!ignore) {
+          setGitlabUrl(settings?.gitlab_url ?? '')
+          setGitlabUrlLoaded(true)
+        }
       })
       .catch((err) => {
         // Best-effort: never disrupt token hydration or save.
@@ -178,7 +182,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       const je = jiraEmail.trim()
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
-      await persistTokensToServer(gh, gl, je, jt, jst)
+      await persistTokensToServer(gh, gl, je, jt, jst, gitlabUrlLoaded ? gitlabUrl : undefined)
     }
 
     // Validate only what this save introduces. A stored token the user never
@@ -224,6 +228,16 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       // Re-fetch tokens from server before navigating away (onSaved unmounts the component)
       await refreshTokensFromServer()
       await onSaved()
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setGitlabValidation({
+          valid: false,
+          username: '',
+          message: extractApiDetail(err) ?? 'GitLab URL changed on the server. Refresh the page and retry.',
+        })
+        return
+      }
+      throw err
     } finally {
       setSaving(false)
     }
@@ -257,7 +271,14 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
   }
 
   function validateGitlab(): Promise<boolean> {
-    return validateToken('gitlab', { token: gitlabToken.trim() }, setValidatingGitlab, setGitlabValidation)
+    return validateToken(
+      'gitlab',
+      gitlabUrlLoaded
+        ? { token: gitlabToken.trim(), expected_gitlab_url: gitlabUrl }
+        : { token: gitlabToken.trim() },
+      setValidatingGitlab,
+      setGitlabValidation,
+    )
   }
 
   function validateJira(): Promise<boolean> {

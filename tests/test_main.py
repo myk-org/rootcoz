@@ -5273,6 +5273,149 @@ class TestCreateIssueEndpoints:
                     assert probe_resp.json()["ok"] is False
                     assert create_resp.status_code == 400
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "server_gitlab_url",
+            "payload",
+            "expected_status",
+            "expected_token",
+            "expected_bound_url",
+        ),
+        [
+            pytest.param(
+                "https://gitlab-b.example.com",
+                {
+                    "gitlab_token": "gl-new-token-value",  # pragma: allowlist secret
+                    "expected_gitlab_url": "https://gitlab-a.example.com",
+                },
+                409,
+                "gl-initial-token-value",  # pragma: allowlist secret
+                "https://gitlab-a.example.com",
+                id="new-token-mismatched-expected-url-returns-409",
+            ),
+            pytest.param(
+                "https://gitlab-b.example.com",
+                {
+                    "gitlab_token": "gl-initial-token-value",  # pragma: allowlist secret
+                    "expected_gitlab_url": "https://gitlab-a.example.com",
+                },
+                409,
+                "gl-initial-token-value",  # pragma: allowlist secret
+                "https://gitlab-a.example.com",
+                id="single-field-rebind-mismatched-expected-url-returns-409",
+            ),
+            pytest.param(
+                "https://gitlab-b.example.com",
+                {
+                    "gitlab_token": "gl-new-token-value",  # pragma: allowlist secret
+                    "expected_gitlab_url": "https://GITLAB-B.EXAMPLE.COM:443/",
+                },
+                200,
+                "gl-new-token-value",  # pragma: allowlist secret
+                "https://gitlab-b.example.com",
+                id="new-token-canonical-match-succeeds-and-rebinds",
+            ),
+            pytest.param(
+                "",
+                {
+                    "gitlab_token": "gl-new-token-value",  # pragma: allowlist secret
+                    "expected_gitlab_url": "",
+                },
+                200,
+                "gl-new-token-value",  # pragma: allowlist secret
+                "",
+                id="new-token-both-expected-and-server-empty-succeeds",
+            ),
+            pytest.param(
+                "https://gitlab-b.example.com",
+                {
+                    "gitlab_token": "",
+                    "expected_gitlab_url": "https://gitlab-a.example.com",
+                },
+                200,
+                "",
+                "",
+                id="clearing-token-succeeds-despite-expected-url-mismatch",
+            ),
+            pytest.param(
+                "https://gitlab-b.example.com",
+                {
+                    "gitlab_token": "gl-initial-token-value",  # pragma: allowlist secret
+                    "github_token": "ghp_updated_gh_token",  # pragma: allowlist secret
+                    "expected_gitlab_url": "https://gitlab-a.example.com",
+                },
+                200,
+                "gl-initial-token-value",  # pragma: allowlist secret
+                "https://gitlab-a.example.com",
+                id="multi-field-unchanged-gitlab-token-succeeds-and-preserves-binding",
+            ),
+            pytest.param(
+                "https://gitlab-a.example.com",
+                {
+                    "gitlab_token": "gl-new-token-value",  # pragma: allowlist secret
+                    "expected_gitlab_url": 123,
+                },
+                400,
+                "gl-initial-token-value",  # pragma: allowlist secret
+                "https://gitlab-a.example.com",
+                id="non-string-expected-url-returns-400",
+            ),
+        ],
+    )
+    async def test_save_user_tokens_expected_gitlab_url_guard(
+        self,
+        test_client,
+        server_gitlab_url: str,
+        payload: dict[str, Any],
+        expected_status: int,
+        expected_token: str,
+        expected_bound_url: str,
+    ):
+        """PUT /api/user/tokens rejects mismatched expected_gitlab_url on bind/rebind without mutating storage."""
+        from uuid import uuid4
+
+        gitlab_a = "https://gitlab-a.example.com"
+        initial_token = "gl-initial-token-value"  # pragma: allowlist secret
+        username = f"gl-exp-{uuid4().hex[:8]}"
+        headers = await _tracker_user(username)
+
+        with _with_gitlab_issue_config(
+            GITLAB_URL=gitlab_a,
+            TESTS_REPO_URL=f"{gitlab_a}/group/project",
+        ):
+            init_resp = test_client.put(
+                "/api/user/tokens",
+                json={"gitlab_token": initial_token},
+                headers=headers,
+            )
+        assert init_resp.status_code == 200, init_resp.text
+
+        with _with_gitlab_issue_config(
+            GITLAB_URL=server_gitlab_url,
+            TESTS_REPO_URL=(
+                f"{server_gitlab_url}/group/project" if server_gitlab_url else ""
+            ),
+        ):
+            resp = test_client.put("/api/user/tokens", json=payload, headers=headers)
+
+        assert resp.status_code == expected_status, resp.text
+        tokens, bound_url = await storage.get_user_tokens_with_gitlab_url(username)
+        assert tokens["gitlab_token"] == expected_token
+        assert bound_url == expected_bound_url
+        if "github_token" in payload and expected_status == 200:
+            assert tokens["github_token"] == payload["github_token"]
+        if expected_status == 409:
+            refusals = (
+                await storage.list_audit_events(
+                    action="user.tracker_token_set", actor=username
+                )
+            )["events"]
+            assert any(
+                e["outcome"] == "failure" and e["details"].get("reason") == "conflict"
+                for e in refusals
+            )
+
     @pytest.mark.parametrize(
         ("stored_url", "target_url", "expected"),
         [
@@ -13712,6 +13855,104 @@ class TestValidateToken:
                 "PRIVATE-TOKEN": submitted_token
             }
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "case",
+            "server_gitlab_url",
+            "expected_gitlab_url",
+            "expect_http",
+            "expected_valid",
+        ),
+        [
+            pytest.param(
+                "mismatched-host",
+                "https://gitlab-b.example.com",
+                "https://gitlab-a.example.com",
+                False,
+                False,
+                id="mismatched-host-refuses-without-http",
+            ),
+            pytest.param(
+                "server-cleared",
+                "",
+                "https://gitlab-a.example.com",
+                False,
+                False,
+                id="server-url-cleared-refuses-without-http",
+            ),
+            pytest.param(
+                "server-added-after-load",
+                "https://gitlab-b.example.com",
+                "",
+                False,
+                False,
+                id="server-url-set-after-empty-load-refuses-without-http",
+            ),
+            pytest.param(
+                "canonical-match",
+                "https://gitlab.example.com",
+                "https://GITLAB.EXAMPLE.COM:443/",
+                True,
+                True,
+                id="canonical-match-probes-server-url",
+            ),
+        ],
+    )
+    async def test_gitlab_token_validation_expected_gitlab_url(
+        self,
+        test_client,
+        case: str,
+        server_gitlab_url: str,
+        expected_gitlab_url: str,
+        expect_http: bool,
+        expected_valid: bool,
+    ):
+        """POST /api/validate-token refuses mismatched expected_gitlab_url with zero HTTP calls."""
+        from rootcoz.main import app, get_settings
+
+        scoped = _build_wait_settings(
+            gitlab_url=server_gitlab_url,
+            gitlab_ssl_verify=False,
+        )
+        app.dependency_overrides[get_settings] = lambda: scoped
+        http_resp = (
+            httpx.Response(
+                200,
+                json={"username": "gl-alice"},
+                request=httpx.Request("GET", f"{server_gitlab_url}/api/v4/user"),
+            )
+            if expect_http
+            else None
+        )
+        patcher, mock_cls = TestIntegrationConnectionEndpoints._mock_async_client(
+            http_resp, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        try:
+            with patcher:
+                resp = test_client.post(
+                    "/api/validate-token",
+                    json={
+                        "token_type": "gitlab",
+                        "token": "gl-validate-token-123",  # pragma: allowlist secret
+                        "expected_gitlab_url": expected_gitlab_url,
+                    },
+                    headers=_ADMIN_AUTH_HEADERS,
+                )
+        finally:
+            app.dependency_overrides.pop(get_settings, None)
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["valid"] is expected_valid
+        inst = mock_cls.return_value.__aenter__.return_value
+        if expect_http:
+            assert data["username"] == "gl-alice"
+            assert inst.get.call_args.args[0] == f"{server_gitlab_url}/api/v4/user"
+        else:
+            mock_cls.assert_not_called()
+            inst.get.assert_not_called()
+
 
 class TestJiraPickerEndpoints:
     """Tests for POST /api/jira-projects and POST /api/jira-security-levels."""
@@ -16041,6 +16282,145 @@ class TestIntegrationConnectionEndpoints:
             )
 
         assert results == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("items", "expected"),
+        [
+            pytest.param(
+                [
+                    {
+                        "iid": 11,
+                        "title": "Object state",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/11",
+                        "state": {"name": "opened"},
+                    },
+                    {
+                        "iid": 12,
+                        "title": "List state",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/12",
+                        "state": ["closed"],
+                    },
+                    {
+                        "iid": 13,
+                        "title": "Int state",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/13",
+                        "state": 1,
+                    },
+                ],
+                [
+                    {
+                        "number": 11,
+                        "title": "Object state",
+                        "url": "https://gitlab.example.com/g/p/-/issues/11",
+                        "status": "",
+                    },
+                    {
+                        "number": 12,
+                        "title": "List state",
+                        "url": "https://gitlab.example.com/g/p/-/issues/12",
+                        "status": "",
+                    },
+                    {
+                        "number": 13,
+                        "title": "Int state",
+                        "url": "https://gitlab.example.com/g/p/-/issues/13",
+                        "status": "",
+                    },
+                ],
+                id="non-string-state-coerced-to-empty-string",
+            ),
+            pytest.param(
+                [
+                    {
+                        "iid": True,
+                        "title": "Bool iid",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                        "state": "opened",
+                    },
+                    {
+                        "iid": 0,
+                        "title": "Zero iid",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/2",
+                        "state": "opened",
+                    },
+                    {
+                        "iid": "3",
+                        "title": "Str iid",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/3",
+                        "state": "opened",
+                    },
+                    {
+                        "iid": 4,
+                        "title": {"nested": "title"},
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/4",
+                        "state": "opened",
+                    },
+                    {
+                        "iid": 5,
+                        "title": "Bad scheme url",
+                        "web_url": "javascript:alert(1)",
+                        "state": "opened",
+                    },
+                ],
+                [],
+                id="malformed-iid-title-and-web-url-dropped",
+            ),
+            pytest.param(
+                [
+                    {
+                        "iid": 6,
+                        "title": "Empty url",
+                        "web_url": "   ",
+                        "state": "opened",
+                    },
+                    {
+                        "iid": 7,
+                        "title": "Non-str url",
+                        "web_url": ["https://gitlab.example.com/g/p/-/issues/7"],
+                        "state": "opened",
+                    },
+                    {
+                        "iid": 8,
+                        "title": "Valid entry",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/8",
+                        "state": "opened",
+                    },
+                ],
+                [
+                    {
+                        "number": 8,
+                        "title": "Valid entry",
+                        "url": "https://gitlab.example.com/g/p/-/issues/8",
+                        "status": "opened",
+                    },
+                ],
+                id="empty-or-non-str-web-url-dropped-while-valid-kept",
+            ),
+        ],
+    )
+    async def test_search_gitlab_duplicates_validates_item_fields(
+        self, items: list[dict[str, Any]], expected: list[dict[str, Any]]
+    ) -> None:
+        from rootcoz.gitlab import search_gitlab_duplicates
+
+        req = httpx.Request(
+            "GET",
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(200, json=items, request=req)
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            results = await search_gitlab_duplicates(
+                "failure title",
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+            )
+
+        assert results == expected
 
     @pytest.mark.asyncio
     async def test_create_gitlab_issue_strips_token_whitespace(self) -> None:

@@ -13475,6 +13475,26 @@ def _gitlab_token_matches_instance(stored_url: str, target_gitlab_url: str) -> b
     return _canonical(normalized_stored) == _canonical(normalized_target)
 
 
+def _normalize_gitlab_url_or_empty(raw_gitlab_url: str) -> str:
+    """Return normalized GitLab base URL, or ``""`` when empty or malformed."""
+    if not raw_gitlab_url:
+        return ""
+    try:
+        return normalize_gitlab_url(raw_gitlab_url)
+    except ValueError:
+        return ""
+
+
+def _expected_gitlab_url_matches_current(
+    expected_gitlab_url: str, current_gitlab_url: str
+) -> bool:
+    """Return True iff *expected_gitlab_url* agrees with normalized *current_gitlab_url*."""
+    expected = expected_gitlab_url.strip()
+    if not expected and not current_gitlab_url:
+        return True
+    return _gitlab_token_matches_instance(expected, current_gitlab_url)
+
+
 def _resolve_gitlab_token_binding(
     raw_token: str, stored_url: str, target_gitlab_url: str
 ) -> tuple[Literal["ok", "missing", "instance_mismatch"], str]:
@@ -19267,6 +19287,10 @@ class ValidateTokenRequest(BaseModel):
     token_type: Literal["github", "gitlab", "jira"] = Field(description="Token type")
     token: str = Field(description="Token value to validate")
     email: str = Field(default="", description="Email for Jira Cloud auth")
+    expected_gitlab_url: str | None = Field(
+        default=None,
+        description="Expected GitLab base URL displayed to the caller",
+    )
 
 
 @app.post("/api/validate-token", operation_id="validateToken")
@@ -19318,6 +19342,15 @@ async def validate_token(
             return invalid_token_result("Could not reach GitHub API")
 
     elif body.token_type == "gitlab":
+        if body.expected_gitlab_url is not None:
+            current_gitlab_url = _normalize_gitlab_url_or_empty(settings.gitlab_url)
+            if not _expected_gitlab_url_matches_current(
+                body.expected_gitlab_url, current_gitlab_url
+            ):
+                return invalid_token_result(
+                    "The server's GitLab URL changed while this page was open. "
+                    "Refresh the page and retry."
+                )
         return await probe_gitlab_token(
             settings.gitlab_url,
             token,
@@ -22807,6 +22840,19 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
                     ),
                 )
 
+        expected_gitlab_url: str | None = None
+        if "expected_gitlab_url" in body:
+            raw_expected = body["expected_gitlab_url"]
+            if raw_expected is None:
+                expected_gitlab_url = None
+            elif isinstance(raw_expected, str):
+                expected_gitlab_url = raw_expected.strip()
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="expected_gitlab_url must be a string or null",
+                )
+
         if not kwargs:
             return JSONResponse(content={"ok": True, "saved": False})
         action = (
@@ -22829,13 +22875,27 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
         save_kwargs: dict[str, str] = dict(kwargs)
         if "gitlab_token" in kwargs:
             submitted_gitlab_token = kwargs["gitlab_token"]
-            raw_gitlab_url = get_settings().gitlab_url
-            try:
-                current_gitlab_url = (
-                    normalize_gitlab_url(raw_gitlab_url) if raw_gitlab_url else ""
+            current_gitlab_url = _normalize_gitlab_url_or_empty(
+                get_settings().gitlab_url
+            )
+            is_binding_gitlab_token = submitted_gitlab_token != "" and (
+                submitted_gitlab_token != stored["gitlab_token"]
+                or (len(kwargs) == 1 and bool(current_gitlab_url))
+            )
+            if (
+                is_binding_gitlab_token
+                and expected_gitlab_url is not None
+                and not _expected_gitlab_url_matches_current(
+                    expected_gitlab_url, current_gitlab_url
                 )
-            except ValueError:
-                current_gitlab_url = ""
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The server's GitLab URL changed while this page was open. "
+                        "Refresh the page before saving your GitLab token."
+                    ),
+                )
             if submitted_gitlab_token == "":
                 save_kwargs["gitlab_token_url"] = ""
             elif submitted_gitlab_token != stored["gitlab_token"]:

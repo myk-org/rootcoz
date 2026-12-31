@@ -3609,6 +3609,71 @@ class TestGitLabChatIssues:
         assert mock_create.call_args.kwargs["gitlab_token"] == "glpat-caller-123"
 
     @pytest.mark.parametrize(
+        "pat_suffix",
+        [
+            pytest.param("a1b2c3d4e5f6g7h8i9j0", id="classic-glpat"),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0.01.170abcd12",
+                id="routable-glpat",
+            ),
+        ],
+    )
+    async def test_propose_and_create_gitlab_chat_issue_scrubs_standalone_pat(
+        self, test_client, temp_db_path: Path, pat_suffix: str
+    ):
+        job_id = await self._save_run(temp_db_path, "job-gl-scrub")
+        leaked_pat = "glpat-" + pat_suffix
+        headers = await self._user(f"gl-scrub-{len(leaked_pat)}", role="reviewer")
+        body_with_pat = f"Pipeline failed after using {leaked_pat}. Please investigate."
+        expected_scrubbed = (
+            "Pipeline failed after using [REDACTED_GITLAB_TOKEN]. Please investigate."
+        )
+        propose_body: dict[str, Any] = {
+            "target": "gitlab",
+            "title": "GitLab failure",
+            "body": body_with_pat,
+            "repo": "team/sub/tests",
+            "job_id": job_id,
+        }
+        with (
+            self._gitlab_env(
+                TESTS_REPO_URL="https://gitlab.example.com/server/default"
+            ),
+            patch(
+                "rootcoz.main.create_gitlab_issue",
+                new_callable=AsyncMock,
+                return_value={
+                    "url": "https://gitlab.example.com/team/sub/tests/-/issues/99",
+                    "number": 99,
+                    "title": "GitLab failure",
+                },
+            ) as mock_create,
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=propose_body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            assert leaked_pat not in draft["preview"]
+            assert expected_scrubbed in draft["preview"]
+
+            created = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **propose_body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+
+        assert created.status_code == 201, created.text
+        mock_create.assert_awaited_once()
+        outbound_body = mock_create.call_args.kwargs["body"]
+        assert leaked_pat not in outbound_body
+        assert expected_scrubbed in outbound_body
+
+    @pytest.mark.parametrize(
         "new_gitlab_url",
         [
             pytest.param("https://gitlab-b.example.com:8443/sub", id="different-host"),

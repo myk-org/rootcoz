@@ -7,7 +7,8 @@ describe('isGitHubRepoUrl', () => {
     ['http with .git suffix', 'http://github.com/kubevirt/cdi.git', true],
     ['git scheme mixed case and trailing slash', 'git://GitHub.com/KubeVirt/CDI.GIT/', true],
     ['embedded credentials stripped', 'https://user:pass@github.com/kubevirt/cdi.git', true], // pragma: allowlist secret
-    ['nested path segments', 'https://github.com/org/team/repo', true],
+    ['nested path segments rejected', 'https://github.com/org/team/repo', false],
+    ['deeper tree path rejected', 'https://github.com/org/repo/tree/main', false],
     ['custom port rejected', 'https://github.com:8443/kubevirt/cdi', false],
     ['host mismatch gitlab.com', 'https://gitlab.com/kubevirt/cdi', false],
     ['host suffix spoof rejected', 'https://evil-github.com/kubevirt/cdi', false],
@@ -37,10 +38,12 @@ describe('isNonGitHubRepoUrl', () => {
   it.each([
     ['gitlab.com', 'https://gitlab.com/group/project', true],
     ['self-hosted GitLab', 'https://gitlab.example.com/group/project', true],
+    ['self-hosted GitLab nested group', 'https://gitlab.example.com/g/sub/proj', true],
     ['self-hosted GitLab with base subpath', 'https://git.example.com/gitlab/group/project', true],
     ['self-hosted GitLab with custom port and subgroup', 'https://gitlab.example.com:8443/group/subgroup/project', true],
     ['github.com', 'https://github.com/org/repo', false],
     ['github.com with .git suffix', 'https://github.com/org/repo.git', false],
+    ['github.com deeper tree path', 'https://github.com/org/repo/tree/main', false],
     ['empty string', '', false],
     ['single path segment', 'https://gitlab.example.com/group', false],
     ['ssh scheme', 'ssh://gitlab.example.com/group/project', false],

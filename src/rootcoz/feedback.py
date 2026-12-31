@@ -184,6 +184,13 @@ _SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"\b(?:ghp_|gho_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]+\b"),
         "[REDACTED_GITHUB_TOKEN]",
     ),
+    # GitLab personal / project / group access tokens (glpat-)
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_])glpat-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])"
+        ),
+        "[REDACTED_GITLAB_TOKEN]",
+    ),
     # Run too long for the bounded userinfo patterns below to inspect: if it
     # holds `@` or `:`, redact it whole (see `_LONG_CREDENTIAL_RUN`). Ahead of
     # them so a crafted run is also never re-scanned by them.

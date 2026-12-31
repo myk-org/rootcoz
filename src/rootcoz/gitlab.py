@@ -177,6 +177,29 @@ def _gitlab_http_client(*, verify: bool, timeout: float) -> httpx.AsyncClient:
     )
 
 
+def _parse_gitlab_issue_fields(item: Any) -> tuple[str, int, str]:
+    """Validate and extract ``(web_url, iid, title)`` from a GitLab issue JSON object."""
+    if not isinstance(item, dict):
+        raise TypeError("Expected JSON object in GitLab issue response")
+    issue_url = item["web_url"]
+    if not isinstance(issue_url, str):
+        raise TypeError("Expected string web_url in GitLab issue response")
+    validated_url = validate_http_url(issue_url, field_name="GitLab issue web_url")
+    if not validated_url:
+        raise ValueError("Empty GitLab issue web_url")
+    issue_number = item["iid"]
+    if (
+        not isinstance(issue_number, int)
+        or isinstance(issue_number, bool)
+        or issue_number <= 0
+    ):
+        raise TypeError("Expected positive integer iid in GitLab issue response")
+    issue_title = item["title"]
+    if not isinstance(issue_title, str):
+        raise TypeError("Expected string title in GitLab issue response")
+    return validated_url, issue_number, issue_title
+
+
 async def search_gitlab_duplicates(
     title: str,
     repo_url: str,
@@ -249,14 +272,17 @@ async def search_gitlab_duplicates(
 
     results: list[dict[str, Any]] = []
     for item in data[:5]:
-        if not isinstance(item, dict):
+        try:
+            validated_url, iid, item_title = _parse_gitlab_issue_fields(item)
+        except ValueError, KeyError, TypeError:
             continue
+        raw_state = item.get("state")
         results.append(
             {
-                "number": item.get("iid", 0),
-                "title": item.get("title", ""),
-                "url": item.get("web_url", ""),
-                "status": item.get("state", ""),
+                "number": iid,
+                "title": item_title,
+                "url": validated_url,
+                "status": raw_state if isinstance(raw_state, str) else "",
             }
         )
     return results
@@ -346,25 +372,9 @@ async def create_gitlab_issue(
         )
     resp.raise_for_status()
     try:
-        data = resp.json()
-        if not isinstance(data, dict):
-            raise TypeError("Expected JSON object in GitLab issue response")
-        issue_url = data["web_url"]
-        if not isinstance(issue_url, str):
-            raise TypeError("Expected string web_url in GitLab issue response")
-        validated_url = validate_http_url(issue_url, field_name="GitLab issue web_url")
-        if not validated_url:
-            raise ValueError("Empty GitLab issue web_url")
-        issue_number = data["iid"]
-        if (
-            not isinstance(issue_number, int)
-            or isinstance(issue_number, bool)
-            or issue_number <= 0
-        ):
-            raise TypeError("Expected positive integer iid in GitLab issue response")
-        issue_title = data["title"]
-        if not isinstance(issue_title, str):
-            raise TypeError("Expected string title in GitLab issue response")
+        validated_url, issue_number, issue_title = _parse_gitlab_issue_fields(
+            resp.json()
+        )
     except (ValueError, KeyError, TypeError) as exc:
         logger.warning(
             "GitLab returned an unreadable response after accepting issue in %s: %s",

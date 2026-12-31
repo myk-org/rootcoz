@@ -44,7 +44,8 @@ describe('ProfileForm tracker tokens', () => {
     apiMock.post.mockImplementation(async (path: string) =>
       path === '/api/validate-token' ? { valid: true, username: 'jdoe', message: 'ok' } : {},
     )
-    apiMock.put.mockClear()
+    apiMock.put.mockReset()
+    apiMock.put.mockImplementation(async () => ({}))
     apiMock.testUserTokens.mockReset()
     apiMock.testUserTokens.mockImplementation(async () => ({ ok: true, message: 'ok' }))
     role.value = 'viewer'
@@ -100,6 +101,7 @@ describe('ProfileForm tracker tokens', () => {
       jira_email: '',
       jira_token: '',
       jira_sa_token: '',
+      expected_gitlab_url: '',
     })
   })
 
@@ -124,6 +126,7 @@ describe('ProfileForm tracker tokens', () => {
       expect(apiMock.post).toHaveBeenCalledWith('/api/validate-token', {
         token_type: 'gitlab',
         token: 'glpat_bad',
+        expected_gitlab_url: '',
       }),
     )
     expect(apiMock.put).not.toHaveBeenCalled()
@@ -139,10 +142,11 @@ describe('ProfileForm tracker tokens', () => {
     expect(apiMock.post).toHaveBeenLastCalledWith('/api/validate-token', {
       token_type: 'gitlab',
       token: 'glpat_valid',
+      expected_gitlab_url: '',
     })
     expect(apiMock.put).toHaveBeenLastCalledWith(
       '/api/user/tokens',
-      expect.objectContaining({ gitlab_token: 'glpat_valid' }),
+      expect.objectContaining({ gitlab_token: 'glpat_valid', expected_gitlab_url: '' }),
     )
 
     // Clearing the hydrated GitLab token skips validation and sends gitlab_token: ''
@@ -154,8 +158,71 @@ describe('ProfileForm tracker tokens', () => {
     expect(apiMock.post).not.toHaveBeenCalledWith('/api/validate-token', expect.anything())
     expect(apiMock.put).toHaveBeenLastCalledWith(
       '/api/user/tokens',
-      expect.objectContaining({ gitlab_token: '' }),
+      expect.objectContaining({ gitlab_token: '', expected_gitlab_url: '' }),
     )
+  })
+
+  it('forwards expected_gitlab_url from /api/default-server-settings on validate and save', async () => {
+    role.value = 'reviewer'
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path === '/api/user/tokens') {
+        return { github_token: '', gitlab_token: '', jira_email: '', jira_token: '', jira_sa_token: '' }
+      }
+      if (path === '/api/default-server-settings') {
+        return { gitlab_url: 'https://gitlab.example.com' }
+      }
+      return {}
+    })
+    const onSaved = renderForm()
+    const gitlabHelp = screen.getByText('api', { selector: 'code' }).closest('p')!
+    await within(gitlabHelp).findByRole('link', { name: 'Generate token →' })
+    const gitlab = await screen.findByLabelText(/GitLab Token/i)
+
+    await userEvent.type(gitlab, 'glpat_instance')
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
+
+    expect(apiMock.post).toHaveBeenCalledWith('/api/validate-token', {
+      token_type: 'gitlab',
+      token: 'glpat_instance',
+      expected_gitlab_url: 'https://gitlab.example.com',
+    })
+    expect(apiMock.put).toHaveBeenCalledWith(
+      '/api/user/tokens',
+      expect.objectContaining({
+        gitlab_token: 'glpat_instance',
+        expected_gitlab_url: 'https://gitlab.example.com',
+      }),
+    )
+  })
+
+  it('surfaces a 409 GitLab URL conflict on save without calling onSaved', async () => {
+    role.value = 'reviewer'
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path === '/api/user/tokens') {
+        return { github_token: '', gitlab_token: '', jira_email: '', jira_token: '', jira_sa_token: '' }
+      }
+      if (path === '/api/default-server-settings') {
+        return { gitlab_url: 'https://gitlab.example.com' }
+      }
+      return {}
+    })
+    apiMock.put.mockRejectedValueOnce(
+      new ApiError(409, 'Conflict', { detail: 'GitLab URL changed on the server to https://gitlab-new.example.com.' }),
+    )
+
+    const onSaved = renderForm()
+    const gitlabHelp = screen.getByText('api', { selector: 'code' }).closest('p')!
+    await within(gitlabHelp).findByRole('link', { name: 'Generate token →' })
+    const gitlab = await screen.findByLabelText(/GitLab Token/i)
+
+    await userEvent.type(gitlab, 'glpat_conflict')
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+
+    expect(
+      await screen.findByText('GitLab URL changed on the server to https://gitlab-new.example.com.'),
+    ).toBeInTheDocument()
+    expect(onSaved).not.toHaveBeenCalled()
   })
 
   it('hydrates and persists the Jira service account token', async () => {

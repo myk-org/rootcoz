@@ -226,6 +226,43 @@ class TestScrubSensitiveData:
             )
 
     @pytest.mark.parametrize(
+        ("suffix", "template", "expected"),
+        [
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0",
+                "Saw {secret} in failure log.",
+                "Saw [REDACTED_GITLAB_TOKEN] in failure log.",
+                id="classic-standalone-glpat",
+            ),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0.01.170abcd12",
+                "Leaked {secret}. Next step: rotate.",
+                "Leaked [REDACTED_GITLAB_TOKEN]. Next step: rotate.",
+                id="routable-standalone-glpat",
+            ),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j-",
+                "token {secret} failed",
+                "token [REDACTED_GITLAB_TOKEN] failed",
+                id="classic-glpat-trailing-hyphen",
+            ),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0.01.1234567-",
+                "token {secret}.",
+                "token [REDACTED_GITLAB_TOKEN].",
+                id="routable-glpat-trailing-hyphen",
+            ),
+        ],
+    )
+    def test_redacts_standalone_gitlab_pats(
+        self, suffix: str, template: str, expected: str
+    ) -> None:
+        candidate = "glpat-" + suffix
+        result = scrub_sensitive_data(template.format(secret=candidate))
+        assert candidate not in result
+        assert result == expected
+
+    @pytest.mark.parametrize(
         ("text", "expected", "forbidden"),
         [
             (

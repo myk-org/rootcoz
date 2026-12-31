@@ -49,11 +49,11 @@ function parseGitRepoUrl(url: string): URL | null {
   }
 }
 
-function hasValidRepoSegments(relPath: string): boolean {
+function hasValidRepoSegments(relPath: string, maxSegments?: number): boolean {
   if (!relPath.startsWith('/')) return false
   const stripped = relPath.slice(1).replace(/\/+$/, '').replace(/\.git$/i, '')
   const segments = stripped.split('/')
-  if (segments.length < 2) return false
+  if (segments.length < 2 || (maxSegments !== undefined && segments.length > maxSegments)) return false
   return segments.every(
     (seg) =>
       seg.length > 0 &&
@@ -69,14 +69,14 @@ function isGitHubHost(parsed: URL): boolean {
   return parsed.hostname.toLowerCase() === 'github.com' && parsed.port === ''
 }
 
-function parseValidRepoUrl(url: string): URL | null {
+function parseValidRepoUrl(url: string, maxSegments?: number): URL | null {
   const parsed = parseGitRepoUrl(url)
-  return parsed && hasValidRepoSegments(parsed.pathname) ? parsed : null
+  return parsed && hasValidRepoSegments(parsed.pathname, maxSegments) ? parsed : null
 }
 
-/** Return true when `url` points to a repository hosted on github.com. */
+/** Return true when `url` points to a repository hosted on github.com (`owner/repo`). */
 export function isGitHubRepoUrl(url: string): boolean {
-  const parsed = parseValidRepoUrl(url)
+  const parsed = parseValidRepoUrl(url, 2)
   return !!parsed && isGitHubHost(parsed)
 }
 

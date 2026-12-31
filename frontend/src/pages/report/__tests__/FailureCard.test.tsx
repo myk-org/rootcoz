@@ -555,6 +555,18 @@ describe('FailureCard issue buttons and GitLab routing', () => {
       defaultRepoMatched: false,
     },
     {
+      label: 'deeper GitHub tests_repo_url stays on GitHub Issue without becoming a repo override (defaultRepoMatched=false)',
+      buttonLabel: 'GitHub Issue',
+      target: 'github',
+      testsRepoUrl: 'https://github.com/org/repo/tree/main',
+      additionalRepos: [
+        { name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' },
+        { name: 'gl-app', url: 'https://gitlab.example.com/group/product-repo', ref: 'main' },
+      ],
+      expectedUrls: ['https://github.com/org/app-repo'],
+      defaultRepoMatched: false,
+    },
+    {
       label: 'different-host GitLab tests_repo_url with compatible GitLab additional_repos passes compatible repos with defaultRepoMatched=false',
       buttonLabel: 'GitLab Issue',
       target: 'gitlab',
