@@ -616,7 +616,7 @@ export function GreenwavePushForm({
         </div>
 
         {(result || error) && (
-          <div className="max-h-28 overflow-y-auto">
+          <div className="max-h-[30vh] overflow-y-auto">
             <GreenwavePushResultView result={result} error={error} />
           </div>
         )}

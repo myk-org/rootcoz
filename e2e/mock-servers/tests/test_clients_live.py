@@ -1265,7 +1265,28 @@ async def test_greenwave_waiverdb_and_oidc(ns: str) -> None:
             headers={"Authorization": f"Bearer {ns}-denied"},
             json=waiver_body,
         )
-        assert denied.status_code == 401
+        assert denied.status_code == 401 and set(denied.json()) == {"message"}
+
+        # A refused waiver explains itself in WaiverDB's own error shape
+        refusal = "user is not authorized to submit a waiver for this testcase"
+        for route, method in (
+            ("/greenwave/waivers-create", "POST"),
+            ("/greenwave/waivers-list", "GET"),
+        ):
+            await _fail(
+                client,
+                ns,
+                route,
+                body={"status": 403, "detail": refusal, "remaining": 1},
+            )
+            refused = await client.request(
+                method,
+                f"{gw}/api/v1.0/waivers/",
+                headers={"Authorization": f"Bearer {ns}"},
+                json=waiver_body if method == "POST" else None,
+            )
+            assert refused.status_code == 403
+            assert refused.json() == {"message": refusal}
 
         # Forced 502 fault
         await _fail(client, ns, "/greenwave/waivers-create", mode="502")

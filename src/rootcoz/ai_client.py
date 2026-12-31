@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import re
@@ -47,7 +46,12 @@ from pi_sidecar_client import list_models as _list_models_raw
 
 from rootcoz import ai_catalog, get_child_logger
 from rootcoz.url_utils import redact_urls_in_text
-from rootcoz.utils import _ANSI_SEQUENCE_RE, single_line_diagnostic
+from rootcoz.utils import (
+    _ANSI_SEQUENCE_RE,
+    MIN_SAFE_REDACT_KEY,
+    redact_key_echo,
+    single_line_diagnostic,
+)
 
 logger = get_child_logger(__name__)
 
@@ -60,9 +64,6 @@ _NORMAL_STOP_REASONS = frozenset({"stop", "end_turn"})
 # is scrubbed or logged so one remote-controlled string cannot forge log lines.
 _LINE_BREAK_RE = re.compile(r"\r\n|[\r\x85\u2028\u2029]")
 
-# Below this length a key cannot be safely replaced inside model output, so a
-# fragment could leak it: such a turn never streams (see `_redact_key_echo`).
-_MIN_SAFE_REDACT_KEY = 8
 # Marks "the caller did not supply a generation" in `create_session_safely`,
 # where a real `None` (no stored key) must never trigger a re-read.
 _GENERATION_UNREAD: Any = object()
@@ -2136,33 +2137,10 @@ def _is_lost_session_error(lower_detail: str) -> bool:
     )
 
 
-def _redact_key_echo(text: str | None, key: str | None) -> str | None:
-    """Remove predictable renderings of a key from successful AI output."""
-    if text is None or not key:
-        return text
-    # Legacy short keys are not safe for global replacement; never expose their output.
-    if len(key) < _MIN_SAFE_REDACT_KEY:
-        return "[REDACTED]"
-    encoded = key.encode()
-    variants = {
-        key,
-        quote(key, safe=""),
-        quote(key, safe="").lower(),
-        json.dumps(key, ensure_ascii=True)[1:-1],
-        base64.b64encode(encoded).decode(),
-        base64.urlsafe_b64encode(encoded).decode(),
-    }
-    variants |= {v.rstrip("=") for v in variants if v.endswith("=")}
-    variants |= {v.replace("/", "\\/") for v in variants if "/" in v}
-    for value in sorted(variants, key=len, reverse=True):
-        text = text.replace(value, "[REDACTED]")
-    return text
-
-
 def _redact_key_echoes(text: str | None, keys: Sequence[str]) -> str | None:
-    """Apply :func:`_redact_key_echo` for every candidate key."""
+    """Apply :func:`redact_key_echo` for every candidate key."""
     for key in keys:
-        text = _redact_key_echo(text, key)
+        text = redact_key_echo(text, key)
     return text
 
 
@@ -2322,7 +2300,7 @@ async def _call_with_safe_error(
         if result.success:
             if effective_source == "user":
                 # Never echo an untrusted user-key provider error body.
-                text = _redact_key_echo(result.text, redact_key)
+                text = redact_key_echo(result.text, redact_key)
                 error = (
                     "Transient AI provider error during completed turn"
                     if result.error
@@ -2826,7 +2804,9 @@ async def _stream_prompt_safely(
     caller's chat lock, but the *previous* turn's terminal can still be on the wire
     when this turn opens the feed, so an earlier frame is dropped.
     """
-    if redact_key and len(redact_key) < _MIN_SAFE_REDACT_KEY:
+    # Below this length a key cannot be safely replaced inside model output, so a
+    # fragment could leak it: such a turn never streams (see `redact_key_echo`).
+    if redact_key and len(redact_key) < MIN_SAFE_REDACT_KEY:
         # Every fragment would be "[REDACTED]": do not stream this turn at all.
         return await _prompt_safely(
             client,
@@ -2929,7 +2909,7 @@ async def _stream_prompt_safely(
                 if frame.get("turnId") != turn_id:
                     continue  # a previous turn's frame
                 if event_type == "text_delta":
-                    on_delta(_redact_key_echo(frame.get("delta"), redact_key) or "")
+                    on_delta(redact_key_echo(frame.get("delta"), redact_key) or "")
                 elif event_type in _STREAM_TERMINAL_EVENTS:
                     if not prompt_task.done():
                         # Pre-verdict terminal: hold it for our prompt and drop it when

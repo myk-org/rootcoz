@@ -291,6 +291,9 @@ For raw endpoints, see [API Endpoint Reference](api-reference.html) for details.
 - A Greenwave push returns `422` (missing required waiver fields or prerequisites).  
   The job has no stored `waiver` metadata (send a `waiver` object with `POST /analyze` / `POST /submit` — CLI `--waiver-subject-type`, `--waiver-subject-identifier`, `--waiver-product-version`, repeatable `--waiver-testcase` — or the New Analysis `Greenwave / Waiver` section), the selected `testcase` values are blank or outside the job's `waiver.testcases`, more than 50 testcases were requested, or the server prerequisites are missing (`ENABLE_GREENWAVE=true` plus the selected auth method's complete fields). The `422` detail names which input was wrong; the push is refused before anything is written.
 
+- A Greenwave push fails with `WaiverDB returned HTTP ...`.  
+  WaiverDB refused the request. The text after the status is WaiverDB's own reason, for example `WaiverDB returned HTTP 403: user ... is not authorized to submit a waiver ...`. Fix what it names, such as a missing permission, a wrong testcase or an invalid field, and push again. When only the status is shown, the response had no reason that RootCoz can read, for example because a proxy answered instead of WaiverDB; ask the WaiverDB administrator with the time of the push. The same message appears when the waiver status cannot be loaded.
+
 - A Greenwave push returns `502`.  
   WaiverDB transport and HTTP errors are reported inside the push response's `errors` list (`success: false`) rather than as `502`. An HTTP `502` on a Greenwave push indicates a Red Hat SSO audience-exchange failure (`GREENWAVE_SSO_AUDIENCE`) or an unexpected exporter failure — check the configured SSO audience value and server logs.
 

@@ -53,6 +53,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from fastapi.routing import APIRoute
 from joserfc import jwt as jose_jwt
 from joserfc.jwk import RSAKey
 
@@ -1865,7 +1866,30 @@ GW_ABOUT: dict[str, Any] = _fixture_json("greenwave", "about.json")
 GW_CONFIG: dict[str, Any] = _fixture_json("greenwave", "config.json")
 GW_WAIVERS: list[dict[str, Any]] = _fixture_json("greenwave", "waivers.json")
 
-greenwave = APIRouter(tags=["mount:greenwave"])
+
+class WaiverDBRoute(APIRoute):
+    """Answer API errors as WaiverDB does: ``{"message": "<text>"}``, not FastAPI's ``detail``."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def waiverdb_handler(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except HTTPException as exc:
+                if "/api/v1.0/" not in request.url.path:
+                    raise
+                body = exc.detail
+                return JSONResponse(
+                    body if isinstance(body, dict) else {"message": body},
+                    status_code=exc.status_code,
+                    headers=exc.headers,
+                )
+
+        return waiverdb_handler
+
+
+greenwave = APIRouter(tags=["mount:greenwave"], route_class=WaiverDBRoute)
 
 
 @greenwave.get("/api/v1.0/about")
