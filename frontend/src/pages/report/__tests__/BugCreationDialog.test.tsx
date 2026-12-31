@@ -393,7 +393,7 @@ describe('BugCreationDialog submit retry', () => {
 
     await user.click(screen.getByRole('button', { name: /create github issue/i }))
     if (expectStatus) {
-      await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(expectStatus))
+      expect(await screen.findByText(expectStatus, { exact: false })).toHaveAttribute('role', 'status')
     } else {
       const alert = await screen.findByRole('alert')
       expect(alert).toHaveTextContent(expectAlert!)
