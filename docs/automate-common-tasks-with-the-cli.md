@@ -303,7 +303,7 @@ The same shape works for a cron-driven report: swap step 2 for `reports totals` 
 - `Error: 401` partway through a long script.  
   The key expired or was rotated. Re-run `rootcoz auth whoami` to confirm, then issue a new one with `rootcoz auth rotate-key`.
 - The poll loop never exits.  
-  A `--wait` submission stays in `waiting` until the CI build finishes. Add an iteration cap, and check `rootcoz status JOB_ID` manually to see which state it is stuck in.
+  A Jenkins submission with `--wait` stays in `waiting` until the build finishes. Add an iteration cap, and check `rootcoz status JOB_ID` manually to see which state it is stuck in.
 - `results tests` returns fewer entries than the dashboard failure count.  
   The dashboard counts analysis failures, while `results tests` pages the CI test entries. Raise `--limit` to 200 and keep incrementing `--offset` until `has_more` is `false`.
 - `push` reports items under `defaulted`.  

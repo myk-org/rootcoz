@@ -70,6 +70,11 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `JENKINS_TIMEOUT` | `30` | integer > 0 | no | no | yes |
    | `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `500` | integer 1–2048 | no | no | yes |
    | `GET_JOB_ARTIFACTS` | `true` | boolean | no | no | yes |
+   | `WAIT_FOR_COMPLETION` | `true` | boolean | no | no | yes |
+   | `POLL_INTERVAL_MINUTES` | `2` | integer > 0 | no | no | yes |
+   | `MAX_WAIT_MINUTES` | `0` | integer ≥ 0 | no | no | yes |
+
+   `WAIT_FOR_COMPLETION`, `POLL_INTERVAL_MINUTES`, and `MAX_WAIT_MINUTES` apply to Jenkins only: they control whether, how often, and for how long RootCoz polls a running Jenkins build before analyzing it. `MAX_WAIT_MINUTES=0` means wait indefinitely. Other sources, including Prow, never wait for a build to finish.
 
    An empty `JENKINS_URL` means Jenkins is not configured, and each request can still carry its own credentials. For the service account, API token, least-privilege permissions, and build artifact handling, see [Configure Jenkins and build artifacts](configure-jenkins.html).
 
@@ -311,9 +316,6 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `MAX_WORKSPACE_GRAPH_MB` | `1024` | integer 16–1048576 | no | no | yes |
    | `GRAFT_BUILD_TIMEOUT_SECONDS` | `120` | integer 30–1800 | no | no | yes |
    | `MAX_CONCURRENT_GRAFT_BUILDS` | `4` | integer 1–16 | no | no | yes |
-    | `WAIT_FOR_COMPLETION` | `true` | boolean | no | no | yes |
-    | `POLL_INTERVAL_MINUTES` | `2` | integer > 0 | no | no | yes |
-    | `MAX_WAIT_MINUTES` | `0` | integer ≥ 0 | no | no | yes |
     | `METADATA_RULES_FILE` | empty | string | no | **yes** | yes (restart) |
     | `TAG_FACETS` | `[]` | JSON array | no | no | yes |
     | `LOG_LEVEL` | empty (`INFO`) | string | no | **yes** | yes (restart) |
@@ -335,7 +337,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    **Chat sessions have a second, independent reason a graph can be skipped: a time limit.** Indexing a chat workspace is bounded (about three minutes), and repositories the clock did not reach get the same backoff marker — so raising `MAX_WORKSPACE_GRAPH_MB` cannot prevent it. The chat still starts: the model keeps `read`, `ls`, `find` and `grep` and simply has no code-graph tools for those repositories. This applies to chat only; an analysis workspace is indexed with no deadline.
 
-    `ADDITIONAL_REPOS` uses `name:url,name:url`, with an optional `:ref` and `@token` suffix per entry; names must be unique. `MAX_WAIT_MINUTES=0` means wait indefinitely. `PUBLIC_BASE_URL` is the only origin RootCoz builds absolute links from; request `Host` and `X-Forwarded-*` headers are never trusted, which blocks host-header injection in result and tracker links. `PUBLIC_BASE_URL` must use `http://` or `https://` with a hostname and no userinfo, query string, or fragment, and any configured deployment path prefix is preserved. Setting `PUBLIC_BASE_URL` is required whenever attaching files to any GitHub, Jira, direct-chat, or feedback issue because RootCoz publishes absolute `/api/issue-attachments/{attachment_id}` links in the issue body, including pre-published fallback links on Jira. Without `PUBLIC_BASE_URL`, file-bearing creates fail with `400` before any tracker write and `GET /api/capabilities` reports `reason: "public_base_url_required"`, while text-only issue creation remains available. Hosted attachment links require RootCoz authentication with no anonymous exception or signed bearer URL: run-scoped attachments allow `viewer` and above while the job exists and expire when the job is deleted or pruned by retention, whereas run-less feedback and unbound chat attachments allow only the active immutable uploader account or an `admin` and expire when that account is deleted. Native copies uploaded to Jira follow Jira's own permissions and retention.
+    `ADDITIONAL_REPOS` uses `name:url,name:url`, with an optional `:ref` and `@token` suffix per entry; names must be unique. `PUBLIC_BASE_URL` is the only origin RootCoz builds absolute links from; request `Host` and `X-Forwarded-*` headers are never trusted, which blocks host-header injection in result and tracker links. `PUBLIC_BASE_URL` must use `http://` or `https://` with a hostname and no userinfo, query string, or fragment, and any configured deployment path prefix is preserved. Setting `PUBLIC_BASE_URL` is required whenever attaching files to any GitHub, Jira, direct-chat, or feedback issue because RootCoz publishes absolute `/api/issue-attachments/{attachment_id}` links in the issue body, including pre-published fallback links on Jira. Without `PUBLIC_BASE_URL`, file-bearing creates fail with `400` before any tracker write and `GET /api/capabilities` reports `reason: "public_base_url_required"`, while text-only issue creation remains available. Hosted attachment links require RootCoz authentication with no anonymous exception or signed bearer URL: run-scoped attachments allow `viewer` and above while the job exists and expire when the job is deleted or pruned by retention, whereas run-less feedback and unbound chat attachments allow only the active immutable uploader account or an `admin` and expire when that account is deleted. Native copies uploaded to Jira follow Jira's own permissions and retention.
 
     `MAX_CONCURRENT_REPO_CLONES` is the clone width for **both** paths — analysis and chat clone through the same fan-out and compete for the same process-wide slots. It is the only clone limit: `max_concurrent_ai_calls` describes LLM call width and has no bearing on cloning, so raising the clone ceiling raises the observed concurrency (and lowering it lowers it) with no other setting to cap it. Extra clone slots are consumed by the prompt's resource section, `copy_rootcoz_pi_resources` and graph indexing before the first AI call, not wasted.
 
