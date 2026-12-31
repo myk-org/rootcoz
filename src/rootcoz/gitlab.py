@@ -130,7 +130,8 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
     try:
         base_parsed = urlsplit(base_url)
         repo_parsed = urlsplit(cleaned)
-        base_port = normalize_default_port(base_parsed.scheme.lower(), base_parsed.port)
+        base_scheme = base_parsed.scheme.lower()
+        base_port = normalize_default_port(base_scheme, base_parsed.port)
         repo_scheme = repo_parsed.scheme.lower()
         repo_port = normalize_default_port(repo_scheme, repo_parsed.port)
     except ValueError as exc:
@@ -138,6 +139,7 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
 
     if (
         repo_scheme not in ("https", "http", "git")
+        or (repo_scheme in ("http", "https") and repo_scheme != base_scheme)
         or not repo_parsed.hostname
         or not base_parsed.hostname
         or repo_parsed.username is not None
@@ -181,7 +183,7 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
         normalized_segments.append(seg)
 
     last_seg = strip_trailing_dot_git(normalized_segments[-1])
-    if not last_seg or last_seg in (".", "..") or ".." in last_seg:
+    if not last_seg or last_seg == "." or ".." in last_seg:
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
     normalized_segments[-1] = last_seg
 

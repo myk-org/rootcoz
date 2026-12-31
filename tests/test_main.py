@@ -15785,6 +15785,62 @@ class TestAdminSettingsExportImport:
                 "must be >= 1",
                 "peer_analysis_max_rounds",
             ),
+            (
+                {
+                    "version": 1,
+                    "settings": {"gitlab_url": "https://gitlab.example.com"},
+                    "metadata": "not-an-object",
+                },
+                "metadata must be an object",
+                None,
+            ),
+            (
+                {
+                    "version": 1,
+                    "dry_run": True,
+                    "settings": {"gitlab_url": "https://gitlab.example.com"},
+                    "metadata": "not-an-object",
+                },
+                "metadata must be an object",
+                None,
+            ),
+            (
+                {
+                    "version": 1,
+                    "settings": {"gitlab_url": "https://gitlab.example.com"},
+                    "metadata": {"gitlab_token_url": "ftp://bad"},
+                },
+                "metadata.gitlab_token_url",
+                None,
+            ),
+            (
+                {
+                    "version": 1,
+                    "dry_run": True,
+                    "settings": {"gitlab_url": "https://gitlab.example.com"},
+                    "metadata": {"gitlab_token_url": "ftp://bad"},
+                },
+                "metadata.gitlab_token_url",
+                None,
+            ),
+            (
+                {
+                    "version": 1,
+                    "settings": {"gitlab_url": "https://gitlab.example.com"},
+                    "metadata": {"gitlab_token_url": 123},
+                },
+                "metadata.gitlab_token_url",
+                None,
+            ),
+            (
+                {
+                    "version": 1,
+                    "settings": {"gitlab_url": "https://gitlab.example.com"},
+                    "metadata": {"gitlab_token_url": ""},
+                },
+                "metadata.gitlab_token_url",
+                None,
+            ),
         ],
     )
     def test_import_rejections_are_atomic(
@@ -16009,9 +16065,19 @@ class TestIntegrationConnectionEndpoints:
                 ("http://gitlab.example.com", "group/project"),
             ),
             (
+                "http://gitlab.example.com:80/group/project",
+                "http://gitlab.example.com",
+                ("http://gitlab.example.com", "group/project"),
+            ),
+            (
                 "git://gitlab.example.com/group/project.git",
                 "https://gitlab.example.com",
                 ("https://gitlab.example.com", "group/project"),
+            ),
+            (
+                "git://gitlab.example.com/group/project.git",
+                "http://gitlab.example.com",
+                ("http://gitlab.example.com", "group/project"),
             ),
             (
                 "https://GITLAB.EXAMPLE.COM/group/sub/deep/project/",
@@ -16123,6 +16189,26 @@ class TestIntegrationConnectionEndpoints:
             (
                 "ftp://gitlab.example.com/group/project",
                 "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "http://gitlab.example.com/group/project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/group/project",
+                "http://gitlab.example.com",
+                "",
+            ),
+            (
+                "http://gitlab.example.com:80/group/project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com:443/group/project",
+                "http://gitlab.example.com",
                 "",
             ),
             (
@@ -18072,6 +18158,230 @@ class TestIntegrationConnectionEndpoints:
             else:
                 mock_cls.assert_not_called()
                 inst.get.assert_not_called()
+
+    @pytest.mark.parametrize(
+        (
+            "url_after_save",
+            "dest_seed",
+            "import_metadata_mode",
+            "expected_token_applied",
+            "expected_bound_url",
+            "expected_ok",
+        ),
+        [
+            pytest.param(
+                "https://gitlab-b.example.com",
+                None,
+                "keep",
+                True,
+                "https://gitlab-a.example.com",
+                False,
+                id="url-changed-after-save-export-import-refuses-zero-outbound",
+            ),
+            pytest.param(
+                None,
+                None,
+                "keep",
+                True,
+                "https://gitlab-a.example.com",
+                True,
+                id="valid-pair-export-import-preserves-binding",
+            ),
+            pytest.param(
+                None,
+                None,
+                "strip",
+                True,
+                None,
+                False,
+                id="import-token-without-metadata-leaves-unbound",
+            ),
+            pytest.param(
+                None,
+                "stale_other_token",
+                "strip",
+                True,
+                None,
+                False,
+                id="import-token-without-metadata-clears-stale-dest-binding",
+            ),
+            pytest.param(
+                None,
+                "same_token_url_a",
+                "url_b",
+                True,
+                "https://gitlab-b.example.com",
+                False,
+                id="same-token-different-metadata-rebinds",
+            ),
+            pytest.param(
+                None,
+                "same_token_url_b",
+                "keep",
+                True,
+                "https://gitlab-a.example.com",
+                True,
+                id="same-token-rebind-to-matching-url-restores-test",
+            ),
+            pytest.param(
+                None,
+                "same_token_url_a",
+                "strip",
+                True,
+                None,
+                False,
+                id="same-token-stripped-metadata-clears-binding",
+            ),
+            pytest.param(
+                None,
+                "same_token_url_a",
+                "keep",
+                False,
+                "https://gitlab-a.example.com",
+                True,
+                id="same-token-matching-metadata-stays-unchanged",
+            ),
+        ],
+    )
+    def test_gitlab_settings_export_import_preserves_instance_binding(
+        self,
+        test_client,
+        monkeypatch: pytest.MonkeyPatch,
+        url_after_save: str | None,
+        dest_seed: str | None,
+        import_metadata_mode: str,
+        expected_token_applied: bool,
+        expected_bound_url: str | None,
+        expected_ok: bool,
+    ) -> None:
+        from rootcoz.config import clear_settings_cache
+
+        for var in ("GITLAB_URL", "GITLAB_TOKEN"):
+            monkeypatch.delenv(var, raising=False)
+        clear_settings_cache()
+
+        url_a = "https://gitlab-a.example.com"
+        url_b = "https://gitlab-b.example.com"
+        tok = "$$GLTOKEN_export_a$$"  # pragma: allowlist secret  # gitleaks:allow
+        assert (
+            test_client.put(
+                "/api/admin/settings",
+                json={"settings": {"gitlab_url": url_a, "gitlab_token": tok}},
+            ).status_code
+            == 200
+        )
+        if url_after_save is not None:
+            assert (
+                test_client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"gitlab_url": url_after_save}},
+                ).status_code
+                == 200
+            )
+
+        exported_non_sens = test_client.get("/api/admin/settings/export")
+        assert exported_non_sens.status_code == 200
+        assert "metadata" not in exported_non_sens.json()
+
+        exported = test_client.get(
+            "/api/admin/settings/export", params={"include_sensitive": "true"}
+        )
+        assert exported.status_code == 200
+        doc = exported.json()
+        assert doc["metadata"] == {"gitlab_token_url": url_a}
+
+        # Reset DB to simulate a fresh deployment or pre-populated destination
+        for key in ("gitlab_token", "gitlab_url"):
+            assert test_client.delete(f"/api/admin/settings/{key}").status_code == 200
+        if dest_seed == "stale_other_token":
+            assert (
+                test_client.put(
+                    "/api/admin/settings",
+                    json={
+                        "settings": {
+                            "gitlab_url": url_a,
+                            "gitlab_token": "$$GLTOKEN_stale_dest$$",  # pragma: allowlist secret  # gitleaks:allow
+                        }
+                    },
+                ).status_code
+                == 200
+            )
+        elif dest_seed == "same_token_url_a":
+            assert (
+                test_client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"gitlab_url": url_a, "gitlab_token": tok}},
+                ).status_code
+                == 200
+            )
+        elif dest_seed == "same_token_url_b":
+            assert (
+                test_client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"gitlab_url": url_b, "gitlab_token": tok}},
+                ).status_code
+                == 200
+            )
+            assert (
+                test_client.put(
+                    "/api/admin/settings",
+                    json={"settings": {"gitlab_url": url_a}},
+                ).status_code
+                == 200
+            )
+
+        import_body = dict(doc)
+        if import_metadata_mode == "strip":
+            import_body.pop("metadata", None)
+        elif import_metadata_mode == "url_b":
+            import_body["metadata"] = {"gitlab_token_url": url_b}
+
+        for dry_run in (True, False):
+            imp = test_client.post(
+                "/api/admin/settings/import",
+                json={**import_body, "dry_run": dry_run},
+            )
+            assert imp.status_code == 200, imp.text
+            imp_data = imp.json()
+            if expected_token_applied:
+                assert imp_data["applied"]["gitlab_token"] == {
+                    "from": "***",
+                    "to": "***",
+                }
+                assert "gitlab_token" not in imp_data["unchanged"]
+            else:
+                assert "gitlab_token" not in imp_data["applied"]
+                assert "gitlab_token" in imp_data["unchanged"]
+
+        reexported = test_client.get(
+            "/api/admin/settings/export", params={"include_sensitive": "true"}
+        )
+        assert reexported.status_code == 200
+        if expected_bound_url is None:
+            assert "metadata" not in reexported.json()
+        else:
+            assert reexported.json()["metadata"] == {
+                "gitlab_token_url": expected_bound_url
+            }
+
+        ok_resp = self._http_response(
+            200, {"username": "gl-bot"}, f"{url_a}/api/v4/user"
+        )
+        patcher, mock_cls = self._mock_async_client(
+            ok_resp, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        with patcher:
+            resp = test_client.post("/api/admin/settings/test/gitlab")
+
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is expected_ok
+        inst = mock_cls.return_value.__aenter__.return_value
+        if expected_ok:
+            assert inst.get.call_args.args[0] == f"{url_a}/api/v4/user"
+            assert inst.get.call_args.kwargs["headers"] == {"PRIVATE-TOKEN": tok}
+        else:
+            mock_cls.assert_not_called()
+            inst.get.assert_not_called()
 
     def test_error_redaction_and_overall_route_deadline(
         self, test_client, caplog

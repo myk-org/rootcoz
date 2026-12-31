@@ -23,15 +23,21 @@ const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i
 const SUPPORTED_GIT_SCHEMES = new Set(['http:', 'https:', 'git:'])
 // Match dot segments (including percent-encoded %2e) before WHATWG URL collapses them.
 const RAW_DOT_SEGMENT_RE = /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i
+const PERCENT_HEX_RE = /%([0-9A-Fa-f]{2})/g
+const RFC3986_UNRESERVED_RE = /^[A-Za-z0-9._~-]$/
 
-function hasUnsafeRawPath(rawUrl: string): boolean {
+function extractRawUrlPath(rawUrl: string): string {
   const headEnd = rawUrl.search(/[?#]/)
   const head = headEnd === -1 ? rawUrl : rawUrl.slice(0, headEnd)
   const schemeEnd = head.indexOf('://')
-  if (schemeEnd === -1) return true
+  if (schemeEnd === -1) return ''
   const pathOffset = head.slice(schemeEnd + 3).search(/[/\\]/)
-  if (pathOffset === -1) return false
-  const rawPath = head.slice(schemeEnd + 3 + pathOffset)
+  return pathOffset === -1 ? '' : head.slice(schemeEnd + 3 + pathOffset)
+}
+
+function hasUnsafeRawPath(rawUrl: string): boolean {
+  if (!/^[^/?#]+:\/\//.test(rawUrl)) return true
+  const rawPath = extractRawUrlPath(rawUrl)
   return rawPath.includes('\\') || RAW_DOT_SEGMENT_RE.test(rawPath)
 }
 
@@ -49,20 +55,26 @@ function parseGitRepoUrl(url: string): URL | null {
   }
 }
 
+function isSafeRepoSegment(seg: string, forbidPercent = false): boolean {
+  return (
+    seg.length > 0 &&
+    seg !== '.' &&
+    seg !== '..' &&
+    !seg.includes('..') &&
+    (!forbidPercent || !seg.includes('%')) &&
+    !seg.includes('/') &&
+    !seg.includes('\\') &&
+    !seg.includes('@') &&
+    !hasWhitespaceOrControl(seg)
+  )
+}
+
 function hasValidRepoSegments(relPath: string, maxSegments?: number): boolean {
   if (!relPath.startsWith('/')) return false
   const stripped = relPath.slice(1).replace(/\/+$/, '').replace(/\.git$/i, '')
   const segments = stripped.split('/')
   if (segments.length < 2 || (maxSegments !== undefined && segments.length > maxSegments)) return false
-  return segments.every(
-    (seg) =>
-      seg.length > 0 &&
-      seg !== '.' &&
-      seg !== '..' &&
-      !seg.includes('..') &&
-      !seg.includes('@') &&
-      !hasWhitespaceOrControl(seg),
-  )
+  return segments.every((seg) => isSafeRepoSegment(seg))
 }
 
 function isGitHubHost(parsed: URL): boolean {
@@ -91,15 +103,33 @@ export function isNonGitHubRepoUrl(url: string): boolean {
   return !!parsed && !isGitHubHost(parsed)
 }
 
+function decodeUnreservedPercent(segment: string): string {
+  return segment.replace(PERCENT_HEX_RE, (match, hex: string) => {
+    const ch = String.fromCharCode(parseInt(hex, 16))
+    return RFC3986_UNRESERVED_RE.test(ch) ? ch : match
+  })
+}
+
+function hasValidGitLabRepoSegments(relPath: string): boolean {
+  if (!relPath.startsWith('/')) return false
+  const rawSegments = relPath.slice(1).replace(/\/+$/, '').split('/')
+  if (rawSegments.length < 2) return false
+  const normalizedSegments = rawSegments.map(decodeUnreservedPercent)
+  if (!normalizedSegments.every((seg) => isSafeRepoSegment(seg, true))) return false
+  const lastSeg = normalizedSegments[normalizedSegments.length - 1].replace(/\.git$/i, '')
+  return isSafeRepoSegment(lastSeg, true)
+}
+
 /**
  * Return true when `url` points to a repository on the configured GitLab instance
- * (matching host, port, and optional base subpath prefix — parity with backend
- * `parse_gitlab_repo_url`), or on `gitlab.com` when `gitlabUrl` is empty.
+ * (matching HTTP(S) scheme, host, port, and optional base subpath prefix — parity
+ * with backend `parse_gitlab_repo_url`), or on `gitlab.com` when `gitlabUrl` is empty.
  */
 export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
   const parsed = parseGitRepoUrl(url)
   if (!parsed) return false
 
+  const rawPath = extractRawUrlPath(url.trim())
   const rawBase = (gitlabUrl ?? '').trim()
   let relPath: string
   if (rawBase) {
@@ -121,24 +151,26 @@ export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
       return false
     }
     if (
+      ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.protocol !== base.protocol) ||
       parsed.hostname.toLowerCase() !== base.hostname.toLowerCase() ||
       parsed.port !== base.port
     ) {
       return false
     }
-    const basePath = base.pathname.replace(/\/+$/, '')
-    if (basePath) {
-      if (!parsed.pathname.startsWith(`${basePath}/`)) return false
-      relPath = parsed.pathname.slice(basePath.length)
+    const rawBasePath = extractRawUrlPath(rawBase).replace(/\/+$/, '')
+    if (rawBasePath) {
+      if (!rawPath.startsWith(`${rawBasePath}/`)) return false
+      relPath = rawPath.slice(rawBasePath.length)
     } else {
-      relPath = parsed.pathname
+      relPath = rawPath
     }
   } else {
     if (parsed.hostname.toLowerCase() !== 'gitlab.com' || parsed.port !== '') return false
-    relPath = parsed.pathname
+    relPath = rawPath
   }
 
-  return hasValidRepoSegments(relPath)
+  return hasValidGitLabRepoSegments(relPath)
 }
 
 /** Normalize a repository URL for identity comparison while preserving case of repo path. */

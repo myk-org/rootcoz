@@ -159,6 +159,7 @@ from rootcoz.config import (
     jira_availability,
     jira_unavailable_reason,
     normalize_gitlab_url,
+    normalize_gitlab_url_or_empty,
     normalize_greenwave_auth_mode,
     normalize_jira_auth_mode,
     parse_peer_configs,
@@ -13475,16 +13476,6 @@ def _gitlab_token_matches_instance(stored_url: str, target_gitlab_url: str) -> b
     return _canonical(normalized_stored) == _canonical(normalized_target)
 
 
-def _normalize_gitlab_url_or_empty(raw_gitlab_url: str) -> str:
-    """Return normalized GitLab base URL, or ``""`` when empty or malformed."""
-    if not raw_gitlab_url:
-        return ""
-    try:
-        return normalize_gitlab_url(raw_gitlab_url)
-    except ValueError:
-        return ""
-
-
 def _expected_gitlab_url_matches_current(
     expected_gitlab_url: str, current_gitlab_url: str
 ) -> bool:
@@ -19343,7 +19334,7 @@ async def validate_token(
 
     elif body.token_type == "gitlab":
         if body.expected_gitlab_url is not None:
-            current_gitlab_url = _normalize_gitlab_url_or_empty(settings.gitlab_url)
+            current_gitlab_url = normalize_gitlab_url_or_empty(settings.gitlab_url)
             if not _expected_gitlab_url_matches_current(
                 body.expected_gitlab_url, current_gitlab_url
             ):
@@ -22875,7 +22866,7 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
         save_kwargs: dict[str, str] = dict(kwargs)
         if "gitlab_token" in kwargs:
             submitted_gitlab_token = kwargs["gitlab_token"]
-            current_gitlab_url = _normalize_gitlab_url_or_empty(
+            current_gitlab_url = normalize_gitlab_url_or_empty(
                 get_settings().gitlab_url
             )
             is_binding_gitlab_token = submitted_gitlab_token != "" and (

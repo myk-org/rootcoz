@@ -912,6 +912,44 @@ def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
             )
             assert deploy_after == deploy_before
 
+            # Export with secrets while gitlab_url is changed, reset, and re-import:
+            # original gitlab_token_url binding must survive and still refuse with 0 probes.
+            exp_resp = client.get(
+                f"{ctx.base_url}/api/admin/settings/export",
+                headers=ctx.admin_headers,
+                params={"include_sensitive": "true"},
+            )
+            assert exp_resp.status_code == 200, exp_resp.text
+            export_doc = exp_resp.json()
+            assert export_doc.get("metadata") == {
+                "gitlab_token_url": gitlab_base_url
+            }, export_doc
+
+            ctx.reset_settings(client, ["gitlab_token", "gitlab_url"])
+            imp_resp = client.post(
+                f"{ctx.base_url}/api/admin/settings/import",
+                headers=ctx.admin_headers,
+                json=export_doc,
+            )
+            assert imp_resp.status_code == 200, imp_resp.text
+
+            test_imported_mismatch = client.post(
+                f"{ctx.base_url}/api/admin/settings/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert test_imported_mismatch.status_code == 200, (
+                test_imported_mismatch.text
+            )
+            assert test_imported_mismatch.json()["ok"] is False, (
+                test_imported_mismatch.json()
+            )
+            deploy_after_import = len(
+                _mock_request(
+                    ctx.container, "GET", "/__meta/requests", {"ns": ctx.run_id}
+                )["requests"]
+            )
+            assert deploy_after_import == deploy_before
+
             ctx.update_settings(client, {"gitlab_url": gitlab_base_url})
             test_restored = client.post(
                 f"{ctx.base_url}/api/admin/settings/test/gitlab",

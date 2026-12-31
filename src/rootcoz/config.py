@@ -773,6 +773,14 @@ def normalize_gitlab_url(value: object) -> str:
     return cleaned
 
 
+def normalize_gitlab_url_or_empty(value: object) -> str:
+    """Return normalized GitLab base URL, or ``""`` when empty or malformed."""
+    try:
+        return normalize_gitlab_url(value)
+    except ValueError:
+        return ""
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 

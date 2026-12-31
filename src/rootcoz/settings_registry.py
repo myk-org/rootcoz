@@ -77,6 +77,7 @@ from rootcoz.config import (
     normalize_domain_list,
     normalize_feedback_repo_url,
     normalize_gitlab_url,
+    normalize_gitlab_url_or_empty,
     normalize_greenwave_auth_mode,
     parse_additional_repos,
     parse_peer_configs,
@@ -2970,8 +2971,12 @@ async def save_settings_to_db(
                     else get_settings().gitlab_url
                 )
             )
-            db_values["gitlab_token_url"] = effective_gitlab_url
-            normalized_updates["gitlab_token_url"] = effective_gitlab_url
+            bound_gitlab_url = normalize_gitlab_url_or_empty(effective_gitlab_url)
+            if bound_gitlab_url:
+                db_values["gitlab_token_url"] = bound_gitlab_url
+                normalized_updates["gitlab_token_url"] = bound_gitlab_url
+            else:
+                clear_gitlab_token_url = True
         else:
             clear_gitlab_token_url = True
 
@@ -3181,6 +3186,7 @@ async def persist_setting(
             {key: value_to_save},
             username,
             hooks=hooks,
+            # Intentionally preserve the env pair's original gitlab_url binding.
             gitlab_token_url_override=(
                 Settings().gitlab_url if key == "gitlab_token" else None
             ),
@@ -3407,9 +3413,10 @@ def diff_import_updates(
 
 async def export_settings(*, include_sensitive: bool = False) -> ExportSettingsResult:
     """Export DB-stored server settings as a versioned JSON document."""
+    stored_rows = await storage.get_server_settings()
     settings: dict[str, str] = {}
     sensitive_included = False
-    for key, row in sorted((await storage.get_server_settings()).items()):
+    for key, row in sorted(stored_rows.items()):
         if (
             key not in FIELD_TO_CATEGORY
             or key in SERVER_ONLY_SETTINGS
@@ -3445,6 +3452,12 @@ async def export_settings(*, include_sensitive: bool = False) -> ExportSettingsR
         "exported_at": datetime.now(UTC).isoformat(),
         "settings": settings,
     }
+    if include_sensitive and settings.get("gitlab_token", "").strip():
+        bound_url = normalize_gitlab_url_or_empty(
+            (stored_rows.get("gitlab_token_url") or {}).get("value", "")
+        )
+        if bound_url:
+            content["metadata"] = {"gitlab_token_url": bound_url}
     if sensitive_included:
         content["warning"] = SETTINGS_EXPORT_SECRETS_WARNING
     return ExportSettingsResult(content=content, key_count=len(settings))
@@ -3469,6 +3482,27 @@ async def import_settings(
     raw_settings = body.get("settings")
     if not isinstance(raw_settings, dict) or not raw_settings:
         raise HTTPException(status_code=422, detail="No settings in export document")
+    raw_metadata = body.get("metadata")
+    if raw_metadata is not None and not isinstance(raw_metadata, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid settings: metadata must be an object",
+        )
+    meta_gitlab_token_url = (
+        raw_metadata.get("gitlab_token_url") if isinstance(raw_metadata, dict) else None
+    )
+    gitlab_token_url_override: str | None = None
+    if meta_gitlab_token_url is not None:
+        normalized_meta_url = normalize_gitlab_url_or_empty(meta_gitlab_token_url)
+        if not normalized_meta_url:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Invalid settings: metadata.gitlab_token_url must be a valid "
+                    "http(s) URL"
+                ),
+            )
+        gitlab_token_url_override = normalized_meta_url
     updates = {
         str(k): normalize_setting_override(str(k), "" if v is None else str(v))
         for k, v in raw_settings.items()
@@ -3495,9 +3529,16 @@ async def import_settings(
 
         if pair_error := _support_chat_pair_validation_error(updates):
             raise HTTPException(status_code=400, detail=pair_error)
-        applied, unchanged, restart_required = diff_import_updates(
-            updates, await storage.get_server_settings()
-        )
+        db_settings = await storage.get_server_settings()
+        applied, unchanged, restart_required = diff_import_updates(updates, db_settings)
+        if (updates.get("gitlab_token") or "").strip() and "gitlab_token" in unchanged:
+            desired_binding = gitlab_token_url_override or ""
+            stored_binding = normalize_gitlab_url_or_empty(
+                (db_settings.get("gitlab_token_url") or {}).get("value", "")
+            )
+            if desired_binding != stored_binding:
+                unchanged.remove("gitlab_token")
+                applied["gitlab_token"] = {"from": "***", "to": "***"}
         content: dict[str, Any] = {
             "applied": applied,
             "unchanged": unchanged,
@@ -3518,6 +3559,12 @@ async def import_settings(
         applied_updates = {
             key: value for key, value in updates.items() if key in applied
         }
+        if (
+            "gitlab_token" in applied_updates
+            and applied_updates["gitlab_token"].strip()
+            and gitlab_token_url_override is None
+        ):
+            gitlab_token_url_override = ""
         # Read the previous Greenwave auth mode BEFORE the save:
         # save_settings_to_db refreshes the settings cache synchronously, so
         # afterwards get_settings() already returns the NEW mode and the audit row
@@ -3525,7 +3572,12 @@ async def import_settings(
         audit_details = _greenwave_auth_mode_audit_detail(applied_updates)
         warnings, facet_changes = await _run_with_tag_facets_lock(
             "tag_facets" in applied,
-            lambda: save_settings_to_db(applied_updates, username, hooks=hooks),
+            lambda: save_settings_to_db(
+                applied_updates,
+                username,
+                hooks=hooks,
+                gitlab_token_url_override=gitlab_token_url_override,
+            ),
             on_tag_facet_changes=on_tag_facet_changes,
         )
 

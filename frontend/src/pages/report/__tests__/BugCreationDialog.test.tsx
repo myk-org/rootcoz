@@ -4,14 +4,16 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { useEffect, useState, type ReactNode } from 'react'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { ReportProvider } from '../ReportContext'
 import { useReportDispatch, useReportState } from '../reportState'
 import { BugCreationDialog, type BugTarget } from '../BugCreationDialog'
+import { FailureCard } from '../FailureCard'
 import { resetProviderCatalogCache } from '@/lib/providerCatalog'
 import { readLastAiPair, writeLastAiPair } from '@/lib/lastAiPair'
 import { ApiError } from '@/lib/api'
 import { SERVER_ACCESS_HELP } from '@/components/shared/CredentialSourceLabel'
-import type { Capabilities, IssueAttachmentSummary } from '@/types'
+import type { AnalysisResult, Capabilities, GroupedFailure, IssueAttachmentSummary } from '@/types'
 
 HTMLElement.prototype.hasPointerCapture = () => false
 HTMLElement.prototype.setPointerCapture = () => {}
@@ -1372,6 +1374,120 @@ describe('BugCreationDialog repository picker', () => {
 
     rerender(renderDialog(true, 'github'))
     expect(screen.getByRole('combobox', { name: 'Repository' })).not.toHaveTextContent('gh-app')
+  })
+
+  it.each([
+    {
+      label: 'encoded slash in tests_repo_url falls back to Default (server / job) and omits gitlab_repo_url',
+      testsRepoUrl: 'https://gitlab.example/demo-group/sub%2Frepo',
+      expectedSubmittedUrl: undefined,
+    },
+    {
+      label: 'valid unreserved percent-escape in tests_repo_url is matched and submitted as gitlab_repo_url',
+      testsRepoUrl: 'https://gitlab.example/demo-group/demo%2Drepo',
+      expectedSubmittedUrl: 'https://gitlab.example/demo-group/demo%2Drepo',
+    },
+  ])('$label', async ({ testsRepoUrl, expectedSubmittedUrl }) => {
+    const user = userEvent.setup()
+    sessionStorage.clear()
+    get.mockImplementation(withAccountRow((path) => {
+      if (path.startsWith('/api/ai-models')) return catalog
+      if (path.endsWith('/issue-prompt')) return { issue_prompt: 'Describe the bug' }
+      if (path.endsWith('/comments')) return { comments: [], reviews: {} }
+      return {}
+    }))
+
+    function SeedGitLabJob({ children }: { children: ReactNode }) {
+      const dispatch = useReportDispatch()
+      useEffect(() => {
+        dispatch({ type: 'SET_GITLAB_ISSUES_ENABLED', payload: true })
+        dispatch({ type: 'SET_GITLAB_URL', payload: 'https://gitlab.example' })
+        const result: AnalysisResult = {
+          job_id: 'job-1',
+          job_name: 'main-job',
+          build_number: 1,
+          jenkins_url: null,
+          status: 'completed',
+          summary: '',
+          ai_provider: 'openai',
+          ai_model: 'gpt-4',
+          failures: [],
+          child_job_analyses: [],
+          request_params: {
+            ai_provider: 'openai',
+            ai_model: 'gpt-4',
+            tests_repo_url: testsRepoUrl,
+            additional_repos: [
+              { name: 'app-repo', url: 'https://gitlab.example/demo-group/app-repo', ref: 'main' },
+            ],
+          },
+        }
+        dispatch({
+          type: 'SET_RESULT',
+          payload: { result, createdAt: '', completedAt: '', analysisStartedAt: '' },
+        })
+      }, [dispatch])
+      return <>{children}</>
+    }
+
+    const group: GroupedFailure = {
+      id: 'group-id-0',
+      signature: 'shared',
+      tests: [{
+        id: 'id-test-0',
+        test_name: 'test-0',
+        error: 'boom',
+        error_signature: 'shared',
+        analysis: { classification: 'CODE ISSUE', pattern: '', affected_tests: [], details: '', artifacts_evidence: '' },
+      }],
+      count: 1,
+    }
+
+    render(
+      <MemoryRouter>
+        <TooltipProvider delayDuration={0}>
+          <ReportProvider>
+            <SeedGitLabJob>
+              <FailureCard group={group} jobId="job-1" index={0} />
+            </SeedGitLabJob>
+          </ReportProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /test-0/i }))
+    await user.click(screen.getByRole('button', { name: 'GitLab Issue' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled())
+
+    const promptPicker = screen.getByRole('combobox', { name: 'Repository' })
+    if (expectedSubmittedUrl) {
+      expect(promptPicker).not.toHaveTextContent('Default (server / job)')
+    } else {
+      expect(promptPicker).toHaveTextContent('Default (server / job)')
+    }
+
+    await user.click(screen.getByRole('button', { name: /continue/i }))
+    await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+
+    const previewBody = post.mock.calls.find(([path]) => path === previewPathFor('gitlab'))?.[1] as Record<string, unknown>
+    expect(previewBody).toBeDefined()
+    if (expectedSubmittedUrl) {
+      expect(previewBody).toEqual(expect.objectContaining({ gitlab_repo_url: expectedSubmittedUrl }))
+    } else {
+      expect(previewBody).not.toHaveProperty('gitlab_repo_url')
+      expect(screen.getByRole('combobox', { name: 'Repository' })).toHaveTextContent('Default (server / job)')
+    }
+
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('gitlab') }))
+    await waitFor(() => expect(screen.getByText(createdSuccessTextFor('gitlab'))).toBeInTheDocument())
+
+    const createBody = post.mock.calls.find(([path]) => path === createPathFor('gitlab'))?.[1] as Record<string, unknown>
+    expect(createBody).toBeDefined()
+    if (expectedSubmittedUrl) {
+      expect(createBody).toEqual(expect.objectContaining({ gitlab_repo_url: expectedSubmittedUrl }))
+    } else {
+      expect(createBody).not.toHaveProperty('gitlab_repo_url')
+    }
   })
 })
 
