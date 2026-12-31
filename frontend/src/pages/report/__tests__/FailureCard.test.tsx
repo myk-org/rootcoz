@@ -392,6 +392,17 @@ describe('FailureCard issue buttons and GitLab routing', () => {
       expectGitLab: false,
     },
     {
+      label: 'GitHub repo with non-default port keeps GitHub Issue and omits GitLab Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://github.com:8443/org/repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
       label: 'empty tests_repo_url with GitLab additional_repos shows only GitHub Issue',
       opts: {
         githubIssuesEnabled: true,

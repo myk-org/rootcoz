@@ -21,6 +21,8 @@ export interface RepoOption {
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i
 const SUPPORTED_GIT_SCHEMES = new Set(['http:', 'https:', 'git:'])
+// Match backend url_utils.GITHUB_REPO_URL_SLUG_RE (rejects %, '.', '..', overlong slugs; allows leading-hyphen repo).
+const GITHUB_REPO_URL_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,38}\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/
 // Match dot segments (including percent-encoded %2e) before WHATWG URL collapses them.
 const RAW_DOT_SEGMENT_RE = /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i
 const PERCENT_HEX_RE = /%([0-9A-Fa-f]{2})/g
@@ -69,27 +71,37 @@ function isSafeRepoSegment(seg: string, forbidPercent = false): boolean {
   )
 }
 
-function hasValidRepoSegments(relPath: string, maxSegments?: number): boolean {
+function hasValidRepoSegments(relPath: string): boolean {
   if (!relPath.startsWith('/')) return false
   const stripped = relPath.slice(1).replace(/\/+$/, '').replace(/\.git$/i, '')
   const segments = stripped.split('/')
-  if (segments.length < 2 || (maxSegments !== undefined && segments.length > maxSegments)) return false
+  if (segments.length < 2) return false
   return segments.every((seg) => isSafeRepoSegment(seg))
 }
 
-function isGitHubHost(parsed: URL): boolean {
-  return parsed.hostname.toLowerCase() === 'github.com' && parsed.port === ''
+function isGitHubHostname(parsed: URL): boolean {
+  return parsed.hostname.toLowerCase() === 'github.com'
 }
 
-function parseValidRepoUrl(url: string, maxSegments?: number): URL | null {
+function isGitHubHost(parsed: URL): boolean {
+  return isGitHubHostname(parsed) && parsed.port === ''
+}
+
+function parseValidRepoUrl(url: string): URL | null {
   const parsed = parseGitRepoUrl(url)
-  return parsed && hasValidRepoSegments(parsed.pathname, maxSegments) ? parsed : null
+  return parsed && hasValidRepoSegments(parsed.pathname) ? parsed : null
 }
 
 /** Return true when `url` points to a repository hosted on github.com (`owner/repo`). */
 export function isGitHubRepoUrl(url: string): boolean {
-  const parsed = parseValidRepoUrl(url, 2)
-  return !!parsed && isGitHubHost(parsed)
+  const parsed = parseGitRepoUrl(url)
+  if (!parsed || !isGitHubHost(parsed) || !parsed.pathname.startsWith('/')) return false
+  const segments = parsed.pathname.slice(1).replace(/\/+$/, '').split('/')
+  if (segments.length !== 2) return false
+  const [owner, rawRepo] = segments
+  if (!owner || !rawRepo) return false
+  const repo = rawRepo.replace(/\.git$/i, '')
+  return GITHUB_REPO_URL_SLUG_RE.test(`${owner}/${repo}`)
 }
 
 /**
@@ -100,7 +112,33 @@ export function isGitHubRepoUrl(url: string): boolean {
  */
 export function isNonGitHubRepoUrl(url: string): boolean {
   const parsed = parseValidRepoUrl(url)
-  return !!parsed && !isGitHubHost(parsed)
+  return !!parsed && !isGitHubHostname(parsed)
+}
+
+/**
+ * Return true when `issueUrl` is an HTTP(S) URL targeting the same host, port
+ * (when `repoUrl` is HTTP(S) or carries an explicit port), repository path
+ * prefix, and compatible scheme as `repoUrl` (`https:` for `github.com` repos;
+ * exact scheme for other HTTP(S) repos; `http:` or `https:` for non-GitHub
+ * `git://` repos).
+ */
+export function issueUrlMatchesRepoUrl(issueUrl: string, repoUrl: string): boolean {
+  const issue = parseGitRepoUrl(issueUrl)
+  const repo = parseGitRepoUrl(repoUrl)
+  if (!issue || !repo || (issue.protocol !== 'http:' && issue.protocol !== 'https:')) return false
+  if (issue.hostname.toLowerCase() !== repo.hostname.toLowerCase()) return false
+  if (isGitHubHostname(repo)) {
+    if (issue.protocol !== 'https:') return false
+  } else if (repo.protocol !== 'git:' && issue.protocol !== repo.protocol) {
+    return false
+  }
+  const requiresPortMatch = repo.protocol !== 'git:' || repo.port !== ''
+  if (requiresPortMatch && issue.port !== repo.port) return false
+  const normalizedRepoPath = decodeUnreservedPercent(
+    repo.pathname.replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, ''),
+  ).toLowerCase()
+  if (!normalizedRepoPath) return false
+  return decodeUnreservedPercent(issue.pathname).toLowerCase().startsWith(`${normalizedRepoPath}/`)
 }
 
 function decodeUnreservedPercent(segment: string): string {

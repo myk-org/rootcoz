@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildRepoOptions, formatRepoRef, isGitHubRepoUrl, isGitLabRepoUrl, isNonGitHubRepoUrl, normalizeRepoUrl } from '../repoOptions'
+import { buildRepoOptions, formatRepoRef, isGitHubRepoUrl, isGitLabRepoUrl, isNonGitHubRepoUrl, issueUrlMatchesRepoUrl, normalizeRepoUrl } from '../repoOptions'
 
 describe('isGitHubRepoUrl', () => {
   it.each([
@@ -7,9 +7,12 @@ describe('isGitHubRepoUrl', () => {
     ['http with .git suffix', 'http://github.com/kubevirt/cdi.git', true],
     ['git scheme mixed case and trailing slash', 'git://GitHub.com/KubeVirt/CDI.GIT/', true],
     ['embedded credentials stripped', 'https://user:pass@github.com/kubevirt/cdi.git', true], // pragma: allowlist secret
+    ['leading-hyphen repo accepted', 'https://github.com/org/-repo', true],
+    ['percent-escaped repo rejected', 'https://github.com/team/my%2Drepo', false],
+    ['dot-only repo with .git suffix rejected', 'https://github.com/org/..git', false],
     ['nested path segments rejected', 'https://github.com/org/team/repo', false],
     ['deeper tree path rejected', 'https://github.com/org/repo/tree/main', false],
-    ['custom port rejected', 'https://github.com:8443/kubevirt/cdi', false],
+    ['custom port rejected', 'https://github.com:8443/org/repo', false],
     ['host mismatch gitlab.com', 'https://gitlab.com/kubevirt/cdi', false],
     ['host suffix spoof rejected', 'https://evil-github.com/kubevirt/cdi', false],
     ['missing repo segment', 'https://github.com/kubevirt', false],
@@ -43,6 +46,7 @@ describe('isNonGitHubRepoUrl', () => {
     ['self-hosted GitLab with custom port and subgroup', 'https://gitlab.example.com:8443/group/subgroup/project', true],
     ['github.com', 'https://github.com/org/repo', false],
     ['github.com with .git suffix', 'https://github.com/org/repo.git', false],
+    ['github.com with non-default port', 'https://github.com:8443/org/repo', false],
     ['github.com deeper tree path', 'https://github.com/org/repo/tree/main', false],
     ['empty string', '', false],
     ['single path segment', 'https://gitlab.example.com/group', false],
@@ -50,6 +54,28 @@ describe('isNonGitHubRepoUrl', () => {
     ['traversal segment', 'https://gitlab.example.com/group/../other/project', false],
   ])('%s (%j) -> %s', (_label, url, expected) => {
     expect(isNonGitHubRepoUrl(url)).toBe(expected)
+  })
+})
+
+describe('issueUrlMatchesRepoUrl', () => {
+  it.each([
+    ['GitHub issue matches repo with .git and mixed case', 'https://github.com/Org/Repo/issues/42', 'https://GitHub.com/org/repo.git/', true],
+    ['GitLab issue matches nested group repo with custom port', 'https://gitlab.example.com:8443/group/sub/proj/-/issues/7', 'https://gitlab.example.com:8443/group/sub/proj.git', true],
+    ['git:// repo matches HTTPS issue URL', 'https://github.com/org/repo/issues/1', 'git://github.com/org/repo.git', true],
+    ['HTTP GitHub issue rejected against git:// GitHub repo', 'http://github.com/org/repo/issues/1', 'git://github.com/org/repo.git', false],
+    ['HTTPS GitHub issue accepted against HTTP GitHub repo', 'https://github.com/org/repo/issues/1', 'http://github.com/org/repo.git', true],
+    ['HTTP GitHub issue rejected against HTTPS GitHub repo', 'http://github.com/org/repo/issues/1', 'https://github.com/org/repo', false],
+    ['HTTP GitLab issue rejected against HTTPS GitLab repo', 'http://gitlab.example.com/group/proj/-/issues/7', 'https://gitlab.example.com/group/proj', false],
+    ['HTTPS GitLab issue rejected against HTTP GitLab repo', 'https://gitlab.example.com/group/proj/-/issues/7', 'http://gitlab.example.com/group/proj', false],
+    ['git:// repo with explicit custom port rejected against port-less HTTPS issue', 'https://gitlab.example.com/group/proj/-/issues/7', 'git://gitlab.example.com:8443/group/proj', false],
+    ['different repo rejected', 'https://gitlab.example.com/group/other/-/issues/7', 'https://gitlab.example.com/group/proj', false],
+    ['repo path prefix collision rejected', 'https://github.com/org/repo-2/issues/1', 'https://github.com/org/repo', false],
+    ['different host rejected', 'https://gitlab-other.example.com/group/proj/-/issues/7', 'https://gitlab.example.com/group/proj', false],
+    ['different port rejected for HTTP(S) repo', 'https://gitlab.example.com/group/proj/-/issues/7', 'https://gitlab.example.com:8443/group/proj', false],
+    ['non-HTTP(S) issue URL rejected', 'git://github.com/org/repo/issues/1', 'https://github.com/org/repo', false],
+    ['path traversal in issue URL rejected', 'https://github.com/org/repo/../other/issues/1', 'https://github.com/org/repo', false],
+  ])('%s -> %s', (_label, issueUrl, repoUrl, expected) => {
+    expect(issueUrlMatchesRepoUrl(issueUrl, repoUrl)).toBe(expected)
   })
 })
 

@@ -1405,18 +1405,117 @@ describe('BugCreationDialog repository picker', () => {
     expect(screen.getByRole('combobox', { name: 'Repository' })).not.toHaveTextContent('gh-app')
   })
 
+  function mockTrackedInAppearance(target: 'github' | 'gitlab', issueUrl: string) {
+    let reads = 0
+    get.mockImplementation(withAccountRow((path) => {
+      if (path.startsWith('/api/ai-models')) return catalog
+      if (path.endsWith('/issue-prompt')) return { issue_prompt: 'Describe the bug' }
+      if (path.endsWith('/tracked-in')) {
+        reads += 1
+        return reads === 1
+          ? { tracked_in: {} }
+          : { tracked_in: { 'test-a': [{ id: 19, tracked_in_url: issueUrl, tracked_in_type: target, tracked_in_by: 'alice' }] } }
+      }
+      return {}
+    }))
+    return () => reads
+  }
+
+  it.each([
+    { status: 400, statusText: 'Bad Request', detail: 'Invalid GitLab project.' },
+    { status: 403, statusText: 'Forbidden', detail: 'GitLab token lacks api scope.' },
+  ])('never adopts a concurrent tracked-in link on definitive GitLab HTTP $status refusal', async ({
+    status,
+    statusText,
+    detail,
+  }) => {
+    const user = userEvent.setup()
+    const repoUrl = 'https://gitlab.example.com/group/tests-repo'
+    mockCreateFlow('gitlab', new ApiError(status, statusText, { detail }))
+    const trackedReads = mockTrackedInAppearance('gitlab', `${repoUrl}/-/issues/12`)
+
+    await openGitPreviewWithRepos(user, 'gitlab', [{ name: 'tests-repo', url: repoUrl, ref: 'main' }])
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('gitlab') }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(detail)
+    expect(screen.queryByText(createdSuccessTextFor('gitlab'))).not.toBeInTheDocument()
+    expect(screen.queryByText(/may already have been filed/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /retry/i })).toBeEnabled()
+    expect(trackedReads()).toBe(1)
+  })
+
   it.each([
     {
-      label: 'encoded slash in tests_repo_url falls back to Default (server / job) and omits gitlab_repo_url',
+      label: 'does not adopt a newly-inserted tracked-in link from a different project on ambiguous GitLab 502',
+      newIssueUrl: 'https://gitlab.example.com/group/other-repo/-/issues/19',
+      expectAdopted: false,
+    },
+    {
+      label: 'adopts a newly-inserted tracked-in link from the same project on ambiguous GitLab 502',
+      newIssueUrl: 'https://gitlab.example.com/group/tests-repo/-/issues/20',
+      expectAdopted: true,
+    },
+  ])('$label', async ({ newIssueUrl, expectAdopted }) => {
+    const user = userEvent.setup()
+    const repoUrl = 'https://gitlab.example.com/group/tests-repo'
+    mockCreateFlow('gitlab', new ApiError(502, 'Bad Gateway', { detail: 'GitLab did not answer.' }))
+    mockTrackedInAppearance('gitlab', newIssueUrl)
+
+    await openGitPreviewWithRepos(user, 'gitlab', [
+      { name: 'tests-repo', url: repoUrl, ref: 'main' },
+      { name: 'other-repo', url: 'https://gitlab.example.com/group/other-repo', ref: 'main' },
+    ])
+    await user.click(screen.getByRole('button', { name: createButtonNameFor('gitlab') }))
+
+    if (expectAdopted) {
+      expect(await screen.findByText(createdSuccessTextFor('gitlab'))).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: /open gitlab issue/i })).toHaveAttribute('href', newIssueUrl)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    } else {
+      expect(await screen.findByRole('alert')).toHaveTextContent('GitLab did not answer.')
+      expect(screen.getByText(/may already have been filed/i)).toHaveAttribute('role', 'status')
+      expect(screen.queryByText(createdSuccessTextFor('gitlab'))).not.toBeInTheDocument()
+    }
+  })
+
+  it.each([
+    {
+      label: 'encoded slash in GitLab tests_repo_url falls back to Default (server / job) and omits gitlab_repo_url',
+      target: 'gitlab' as const,
+      buttonLabel: 'GitLab Issue',
+      payloadKey: 'gitlab_repo_url',
       testsRepoUrl: 'https://gitlab.example/demo-group/sub%2Frepo',
+      additionalRepo: { name: 'app-repo', url: 'https://gitlab.example/demo-group/app-repo', ref: 'main' },
       expectedSubmittedUrl: undefined,
     },
     {
-      label: 'valid unreserved percent-escape in tests_repo_url is matched and submitted as gitlab_repo_url',
+      label: 'valid unreserved percent-escape in GitLab tests_repo_url is matched and submitted as gitlab_repo_url',
+      target: 'gitlab' as const,
+      buttonLabel: 'GitLab Issue',
+      payloadKey: 'gitlab_repo_url',
       testsRepoUrl: 'https://gitlab.example/demo-group/demo%2Drepo',
+      additionalRepo: { name: 'app-repo', url: 'https://gitlab.example/demo-group/app-repo', ref: 'main' },
       expectedSubmittedUrl: 'https://gitlab.example/demo-group/demo%2Drepo',
     },
-  ])('$label', async ({ testsRepoUrl, expectedSubmittedUrl }) => {
+    {
+      label: 'percent-escaped GitHub tests_repo_url falls back to Default (server / job) and omits github_repo_url',
+      target: 'github' as const,
+      buttonLabel: 'GitHub Issue',
+      payloadKey: 'github_repo_url',
+      testsRepoUrl: 'https://github.com/team/my%2Drepo',
+      additionalRepo: { name: 'app-repo', url: 'https://github.com/team/app-repo', ref: 'main' },
+      expectedSubmittedUrl: undefined,
+    },
+    {
+      label: 'non-default-port GitHub tests_repo_url falls back to Default (server / job) and omits github_repo_url',
+      target: 'github' as const,
+      buttonLabel: 'GitHub Issue',
+      payloadKey: 'github_repo_url',
+      testsRepoUrl: 'https://github.com:8443/org/repo',
+      additionalRepo: { name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' },
+      expectedSubmittedUrl: undefined,
+    },
+  ])('$label', async ({ target, buttonLabel, payloadKey, testsRepoUrl, additionalRepo, expectedSubmittedUrl }) => {
     const user = userEvent.setup()
     sessionStorage.clear()
     get.mockImplementation(withAccountRow((path) => {
@@ -1426,9 +1525,10 @@ describe('BugCreationDialog repository picker', () => {
       return {}
     }))
 
-    function SeedGitLabJob({ children }: { children: ReactNode }) {
+    function SeedJob({ children }: { children: ReactNode }) {
       const dispatch = useReportDispatch()
       useEffect(() => {
+        dispatch({ type: 'SET_GITHUB_ISSUES_ENABLED', payload: true })
         dispatch({ type: 'SET_GITLAB_ISSUES_ENABLED', payload: true })
         dispatch({ type: 'SET_GITLAB_URL', payload: 'https://gitlab.example' })
         const result: AnalysisResult = {
@@ -1446,9 +1546,7 @@ describe('BugCreationDialog repository picker', () => {
             ai_provider: 'openai',
             ai_model: 'gpt-4',
             tests_repo_url: testsRepoUrl,
-            additional_repos: [
-              { name: 'app-repo', url: 'https://gitlab.example/demo-group/app-repo', ref: 'main' },
-            ],
+            additional_repos: [additionalRepo],
           },
         }
         dispatch({
@@ -1476,16 +1574,16 @@ describe('BugCreationDialog repository picker', () => {
       <MemoryRouter>
         <TooltipProvider delayDuration={0}>
           <ReportProvider>
-            <SeedGitLabJob>
+            <SeedJob>
               <FailureCard group={group} jobId="job-1" index={0} />
-            </SeedGitLabJob>
+            </SeedJob>
           </ReportProvider>
         </TooltipProvider>
       </MemoryRouter>,
     )
 
     fireEvent.click(screen.getByRole('button', { name: /test-0/i }))
-    await user.click(screen.getByRole('button', { name: 'GitLab Issue' }))
+    await user.click(screen.getByRole('button', { name: buttonLabel }))
     await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled())
 
     const promptPicker = screen.getByRole('combobox', { name: 'Repository' })
@@ -1498,24 +1596,24 @@ describe('BugCreationDialog repository picker', () => {
     await user.click(screen.getByRole('button', { name: /continue/i }))
     await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
 
-    const previewBody = post.mock.calls.find(([path]) => path === previewPathFor('gitlab'))?.[1] as Record<string, unknown>
+    const previewBody = post.mock.calls.find(([path]) => path === previewPathFor(target))?.[1] as Record<string, unknown>
     expect(previewBody).toBeDefined()
     if (expectedSubmittedUrl) {
-      expect(previewBody).toEqual(expect.objectContaining({ gitlab_repo_url: expectedSubmittedUrl }))
+      expect(previewBody).toEqual(expect.objectContaining({ [payloadKey]: expectedSubmittedUrl }))
     } else {
-      expect(previewBody).not.toHaveProperty('gitlab_repo_url')
+      expect(previewBody).not.toHaveProperty(payloadKey)
       expect(screen.getByRole('combobox', { name: 'Repository' })).toHaveTextContent('Default (server / job)')
     }
 
-    await user.click(screen.getByRole('button', { name: createButtonNameFor('gitlab') }))
-    await waitFor(() => expect(screen.getByText(createdSuccessTextFor('gitlab'))).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: createButtonNameFor(target) }))
+    await waitFor(() => expect(screen.getByText(createdSuccessTextFor(target))).toBeInTheDocument())
 
-    const createBody = post.mock.calls.find(([path]) => path === createPathFor('gitlab'))?.[1] as Record<string, unknown>
+    const createBody = post.mock.calls.find(([path]) => path === createPathFor(target))?.[1] as Record<string, unknown>
     expect(createBody).toBeDefined()
     if (expectedSubmittedUrl) {
-      expect(createBody).toEqual(expect.objectContaining({ gitlab_repo_url: expectedSubmittedUrl }))
+      expect(createBody).toEqual(expect.objectContaining({ [payloadKey]: expectedSubmittedUrl }))
     } else {
-      expect(createBody).not.toHaveProperty('gitlab_repo_url')
+      expect(createBody).not.toHaveProperty(payloadKey)
     }
   })
 })

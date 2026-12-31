@@ -399,6 +399,8 @@ class SettingSpec:
     multiline: bool = False
     value_traps: dict[str, str] | None = None
     pre_validate_model: bool = False
+    strict_normalizer: Callable[[Any], Any] | None = None
+    override_normalizer: Callable[[str], str] | None = None
     sidecar_bridge: bool = False
     log_file_hook: bool = False
     jira_verified_invalidating: bool = False
@@ -409,6 +411,11 @@ class SettingSpec:
             raise ValueError(
                 f"SettingSpec({self.key!r}) cannot set both "
                 "sensitive=True and multiline=True"
+            )
+        if self.strict_normalizer is not None and not self.pre_validate_model:
+            raise ValueError(
+                f"SettingSpec({self.key!r}) with strict_normalizer "
+                "must set pre_validate_model=True"
             )
 
     @property
@@ -689,6 +696,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 section_label="Prow",
                 section_collapsible=True,
                 pre_validate_model=True,
+                strict_normalizer=normalize_prow_url,
             ),
             SettingSpec(
                 "gcs_bucket",
@@ -869,6 +877,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     SettingSpec(
                         "feedback_repo_url",
                         label_override="Feedback repository URL",
+                        override_normalizer=normalize_feedback_repo_url,
                     ),
                 ),
             ),
@@ -881,6 +890,8 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                         "gitlab_url",
                         optional_string_default=True,
                         pre_validate_model=True,
+                        strict_normalizer=normalize_gitlab_url,
+                        override_normalizer=normalize_gitlab_url_or_empty,
                     ),
                     SettingSpec("gitlab_token", sensitive=True),
                     SettingSpec("gitlab_ssl_verify"),
@@ -2459,10 +2470,9 @@ def empty_override_error(key: str) -> str | None:
 
 def normalize_setting_override(key: str, value: str) -> str:
     """Normalize persisted setting overrides before saving or reading back."""
-    if key == "feedback_repo_url":
-        return normalize_feedback_repo_url(value)
-    if key == "gitlab_url":
-        return normalize_gitlab_url_or_empty(value)
+    spec = REGISTRY.get(key)
+    if spec is not None and spec.override_normalizer is not None:
+        return spec.override_normalizer(value)
     if key == "greenwave_default_waiver_comment":
         return sanitize_gating_free_text(value) or ""
     if (
@@ -2587,10 +2597,9 @@ async def validate_settings_updates(
         if value is None or value == "":
             continue
         try:
-            if key == "prow_url":
-                settings_updates[key] = normalize_prow_url(value)
-            elif key == "gitlab_url":
-                settings_updates[key] = normalize_gitlab_url(value)
+            spec = REGISTRY.get(key)
+            if spec is not None and spec.strict_normalizer is not None:
+                settings_updates[key] = spec.strict_normalizer(value)
             else:
                 validated = validate_effective_setting({key: value})
                 settings_updates[key] = getattr(validated, key)
@@ -2650,9 +2659,8 @@ async def validate_settings_updates(
                 errors.append(enum_error)
             else:
                 settings_updates[key] = canonical
-        if key in (
-            "prow_url",
-            "gitlab_url",
+        spec = REGISTRY.get(key)
+        if (spec is not None and spec.strict_normalizer is not None) or key in (
             "gcs_bucket",
             "default_user_role",
             # greenwave_url is NOT skipped: its STRUCTURAL problems

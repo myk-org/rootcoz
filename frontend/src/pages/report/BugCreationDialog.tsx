@@ -1,7 +1,7 @@
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { api, extractApiDetail } from '@/lib/api'
 import { isSafeHref } from '@/lib/autoLink'
-import { buildRepoOptions, type RepoEntry } from '@/lib/repoOptions'
+import { buildRepoOptions, issueUrlMatchesRepoUrl, type RepoEntry } from '@/lib/repoOptions'
 import { createIssueFailureMessage, createOutcomeUnknown } from '@/lib/issueCreateError'
 import { IssueCreateError } from '@/components/shared/IssueCreateError'
 import { useSubmitGuard } from '@/lib/useSubmitGuard'
@@ -349,12 +349,12 @@ export function BugCreationDialog({
         })
         markCreated(res.url, res.attachments ?? null)
       } catch (err) {
+        const outcomeUnknown = createOutcomeUnknown(err)
         // A lost response or an intermediary error is not proof that nothing was
         // filed: the server writes the tracked-in link in the same request. Adopt
         // a link that appeared meanwhile instead of resubmitting into a duplicate.
-        // Without a snapshot we cannot tell a new link from an old one, so the
-        // retry stays available.
-        const filedUrl = linksBefore ? await newTrackerLinkUrl(linksBefore) : null
+        // Never adopt on a definitive refusal (!outcomeUnknown) or without a snapshot.
+        const filedUrl = outcomeUnknown && linksBefore ? await newTrackerLinkUrl(linksBefore) : null
         if (filedUrl) {
           markCreated(filedUrl, null)
           return
@@ -362,7 +362,7 @@ export function BugCreationDialog({
         setCreateError(createIssueFailureMessage(err))
         // What the server said decides: its own "was not filed" refusal is not
         // an unknown outcome, so the dialog must not contradict it.
-        setCreateMaybeFiled(createOutcomeUnknown(err))
+        setCreateMaybeFiled(outcomeUnknown)
         setPhase('preview')
       }
     })
@@ -396,7 +396,11 @@ export function BugCreationDialog({
   /** The link a create added while it was reporting a failure, if there is one. */
   async function newTrackerLinkUrl(before: Set<number>): Promise<string | null> {
     try {
-      return (await failureLinks()).find((link) => !before.has(link.id))?.tracked_in_url ?? null
+      const targetRepoUrl = isGitTarget ? selectedRepoOption?.url : undefined
+      return (await failureLinks()).find((link) =>
+        !before.has(link.id) &&
+        (!targetRepoUrl || issueUrlMatchesRepoUrl(link.tracked_in_url, targetRepoUrl)),
+      )?.tracked_in_url ?? null
     } catch {
       // Cannot tell — the retry stays available rather than claiming success.
       return null

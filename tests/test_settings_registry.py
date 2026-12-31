@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,7 +25,11 @@ from rootcoz.config import (
     clear_db_settings_cache,
     clear_settings_cache,
     get_settings,
+    normalize_feedback_repo_url,
+    normalize_gitlab_url,
+    normalize_gitlab_url_or_empty,
 )
+from rootcoz.prow_validation import normalize_prow_url
 
 
 @pytest.fixture
@@ -969,12 +974,25 @@ def test_admin_settings_multiline_greenwave_waiver_comment_roundtrip(
         clear_settings_cache()
 
 
-def test_setting_spec_rejects_sensitive_and_multiline() -> None:
-    """SettingSpec cannot combine sensitive=True with multiline=True."""
-    with pytest.raises(
-        ValueError, match="cannot set both sensitive=True and multiline=True"
-    ):
-        settings_registry.SettingSpec("test_secret", sensitive=True, multiline=True)
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (
+            {"sensitive": True, "multiline": True},
+            "cannot set both sensitive=True and multiline=True",
+        ),
+        (
+            {"strict_normalizer": normalize_gitlab_url},
+            "with strict_normalizer must set pre_validate_model=True",
+        ),
+    ],
+)
+def test_setting_spec_rejects_invalid_flag_combinations(
+    kwargs: dict[str, object], match: str
+) -> None:
+    """SettingSpec rejects contradictory flag combinations at construction time."""
+    with pytest.raises(ValueError, match=match):
+        settings_registry.SettingSpec("test_spec", **kwargs)
 
 
 @pytest.mark.asyncio
@@ -1114,3 +1132,119 @@ async def test_list_admin_settings_normalizes_gitlab_url_db_and_env_without_secr
     assert valid_env_gl["has_env_var"] is True
     assert valid_env_gl["env_var_value"] == "https://gitlab.env.example.com/sub"
     assert "envpass" not in json.dumps(valid_env_items)
+
+
+@pytest.mark.parametrize(
+    (
+        "key",
+        "expected_strict",
+        "expected_override",
+        "raw",
+        "expected_normalized",
+        "invalid_override_raw",
+        "invalid_override_expected",
+    ),
+    [
+        (
+            "prow_url",
+            normalize_prow_url,
+            None,
+            "  https://prow.example.com  ",
+            "https://prow.example.com",
+            None,
+            None,
+        ),
+        (
+            "gitlab_url",
+            normalize_gitlab_url,
+            normalize_gitlab_url_or_empty,
+            "https://gitlab.example.com/sub/",
+            "https://gitlab.example.com/sub",
+            "https://gitlab.example.com/?token=bad",
+            "",
+        ),
+        (
+            "feedback_repo_url",
+            None,
+            normalize_feedback_repo_url,
+            "  https://github.com/acme/feedback  ",
+            "https://github.com/acme/feedback",
+            "   ",
+            "https://github.com/myk-org/rootcoz",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_setting_spec_normalizer_descriptors_and_dispatch(
+    registry_db,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    expected_strict,
+    expected_override,
+    raw: str,
+    expected_normalized: str,
+    invalid_override_raw: str | None,
+    invalid_override_expected: str | None,
+) -> None:
+    """Normalizer-bearing SettingSpecs declare their callables and dispatch via them."""
+    spec = settings_registry.REGISTRY[key]
+    assert spec.strict_normalizer is expected_strict
+    assert spec.override_normalizer is expected_override
+
+    hooks, _ = _recording_hooks()
+    if expected_strict is not None:
+        assert key in settings_registry.PRE_VALIDATE_MODEL_KEYS
+        updates: dict[str, object] = {key: raw}
+        assert (
+            await settings_registry.validate_settings_updates(updates, hooks=hooks)
+            == []
+        )
+        assert updates[key] == expected_normalized
+
+    if expected_override is not None:
+        assert (
+            settings_registry.normalize_setting_override(key, raw)
+            == expected_normalized
+        )
+        if invalid_override_raw is not None:
+            assert (
+                settings_registry.normalize_setting_override(key, invalid_override_raw)
+                == invalid_override_expected
+            )
+
+    strict_calls: list[object] = []
+    override_calls: list[str] = []
+
+    def _spy_strict(value: object) -> str:
+        strict_calls.append(value)
+        return "https://strict-dispatched.example.com"
+
+    def _spy_override(value: str) -> str:
+        override_calls.append(value)
+        return "https://override-dispatched.example.com"
+
+    patch_fields: dict[str, object] = {"override_normalizer": _spy_override}
+    if expected_strict is not None:
+        patch_fields["strict_normalizer"] = _spy_strict
+    patched_registry = {
+        **settings_registry.REGISTRY,
+        key: replace(spec, **patch_fields),
+    }
+    monkeypatch.setattr(settings_registry, "REGISTRY", patched_registry)
+
+    if expected_strict is not None:
+        dispatched_updates: dict[str, object] = {key: raw}
+        assert (
+            await settings_registry.validate_settings_updates(
+                dispatched_updates, hooks=hooks
+            )
+            == []
+        )
+        assert strict_calls == [raw]
+        assert dispatched_updates[key] == "https://strict-dispatched.example.com"
+
+    assert (
+        settings_registry.normalize_setting_override(key, raw)
+        == "https://override-dispatched.example.com"
+    )
+    assert override_calls == [raw]
