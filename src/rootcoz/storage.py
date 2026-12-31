@@ -46,6 +46,7 @@ from rootcoz.config import SQLITE_INT_MAX, get_settings
 from rootcoz.encryption import (
     decrypt_value,
     decrypt_value_or_none,
+    decrypt_value_with_status,
     encrypt_value,
     get_hmac_secret,
     strip_sensitive_from_response,
@@ -12963,17 +12964,7 @@ async def get_user_tokens_with_gitlab_state(
                 "",
                 False,
             )
-        raw_gitlab_enc = row[1] or ""
-        gitlab_token_unreadable = False
-        if raw_gitlab_enc:
-            decrypted_gl = decrypt_value_or_none(raw_gitlab_enc)
-            if decrypted_gl is None:
-                gitlab_token = ""
-                gitlab_token_unreadable = True
-            else:
-                gitlab_token = decrypted_gl
-        else:
-            gitlab_token = ""
+        gitlab_token, gitlab_token_unreadable = decrypt_value_with_status(row[1] or "")
         return (
             {
                 "github_token": decrypt_value(row[0] or ""),

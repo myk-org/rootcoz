@@ -22904,62 +22904,69 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
         # value (or clearing one that was never set) must not write a row. Read
         # the stored values first — afterwards every submitted value trivially
         # "matches".
-        (
-            stored,
-            stored_gitlab_token_url,
-            gitlab_token_unreadable,
-        ) = await storage.get_user_tokens_with_gitlab_state(username)
-        changed = {
-            field: value for field, value in kwargs.items() if value != stored[field]
-        }
-        save_kwargs: dict[str, str] = dict(kwargs)
-        if "gitlab_token" in kwargs:
-            submitted_gitlab_token = kwargs["gitlab_token"]
-            if gitlab_token_unreadable and submitted_gitlab_token == "":
-                if len(kwargs) > 1:
-                    # Multi-field form save (e.g. ProfileForm saving unrelated
-                    # tokens after a key rotation): GET returned "" for the
-                    # unreadable token, so do not silently wipe the ciphertext.
-                    save_kwargs.pop("gitlab_token", None)
-                else:
-                    # Explicit single-field clear {"gitlab_token": ""} clears it.
-                    changed["gitlab_token"] = ""
-                    save_kwargs["gitlab_token_url"] = ""
-            else:
-                current_gitlab_url = normalize_gitlab_url_or_empty(
-                    get_settings().gitlab_url
+        async with contextlib.AsyncExitStack() as stack:
+            if "gitlab_token" in kwargs:
+                await stack.enter_async_context(
+                    settings_registry.settings_mutation_lock()
                 )
-                is_binding_gitlab_token = submitted_gitlab_token != "" and (
-                    submitted_gitlab_token != stored["gitlab_token"]
-                    or (len(kwargs) == 1 and bool(current_gitlab_url))
-                )
-                if (
-                    is_binding_gitlab_token
-                    and expected_gitlab_url is not None
-                    and not _expected_gitlab_url_matches_current(
-                        expected_gitlab_url, current_gitlab_url
-                    )
-                ):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            "The server's GitLab URL changed while this page was open. "
-                            "Refresh the page before saving your GitLab token."
-                        ),
-                    )
-                if submitted_gitlab_token == "":
-                    save_kwargs["gitlab_token_url"] = ""
-                elif submitted_gitlab_token != stored["gitlab_token"]:
-                    save_kwargs["gitlab_token_url"] = current_gitlab_url
-                elif len(kwargs) == 1 and current_gitlab_url:
-                    save_kwargs["gitlab_token_url"] = current_gitlab_url
-                    if current_gitlab_url != stored_gitlab_token_url:
-                        changed["gitlab_token"] = submitted_gitlab_token
+            (
+                stored,
+                stored_gitlab_token_url,
+                gitlab_token_unreadable,
+            ) = await storage.get_user_tokens_with_gitlab_state(username)
+            changed = {
+                field: value
+                for field, value in kwargs.items()
+                if value != stored[field]
+            }
+            save_kwargs: dict[str, str] = dict(kwargs)
+            if "gitlab_token" in kwargs:
+                submitted_gitlab_token = kwargs["gitlab_token"]
+                if gitlab_token_unreadable and submitted_gitlab_token == "":
+                    if len(kwargs) > 1:
+                        # Multi-field form save (e.g. ProfileForm saving unrelated
+                        # tokens after a key rotation): GET returned "" for the
+                        # unreadable token, so do not silently wipe the ciphertext.
+                        save_kwargs.pop("gitlab_token", None)
+                    else:
+                        # Explicit single-field clear {"gitlab_token": ""} clears it.
+                        changed["gitlab_token"] = ""
+                        save_kwargs["gitlab_token_url"] = ""
                 else:
-                    # Multi-field form saves (ProfileForm submits all 5 fields) or
-                    # temporarily unset GITLAB_URL must preserve existing binding.
-                    save_kwargs["gitlab_token_url"] = stored_gitlab_token_url
-        await storage.save_user_tokens(username, **save_kwargs)
+                    current_gitlab_url = normalize_gitlab_url_or_empty(
+                        get_settings().gitlab_url
+                    )
+                    is_binding_gitlab_token = submitted_gitlab_token != "" and (
+                        submitted_gitlab_token != stored["gitlab_token"]
+                        or (len(kwargs) == 1 and bool(current_gitlab_url))
+                    )
+                    if (
+                        is_binding_gitlab_token
+                        and expected_gitlab_url is not None
+                        and not _expected_gitlab_url_matches_current(
+                            expected_gitlab_url, current_gitlab_url
+                        )
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "The server's GitLab URL changed while this page was open. "
+                                "Refresh the page before saving your GitLab token."
+                            ),
+                        )
+                    if submitted_gitlab_token == "":
+                        save_kwargs["gitlab_token_url"] = ""
+                    elif submitted_gitlab_token != stored["gitlab_token"]:
+                        save_kwargs["gitlab_token_url"] = current_gitlab_url
+                    elif len(kwargs) == 1 and current_gitlab_url:
+                        save_kwargs["gitlab_token_url"] = current_gitlab_url
+                        if current_gitlab_url != stored_gitlab_token_url:
+                            changed["gitlab_token"] = submitted_gitlab_token
+                    else:
+                        # Multi-field form saves (ProfileForm submits all 5 fields) or
+                        # temporarily unset GITLAB_URL must preserve existing binding.
+                        save_kwargs["gitlab_token_url"] = stored_gitlab_token_url
+            await storage.save_user_tokens(username, **save_kwargs)
     except HTTPException as exc:
         # One row for the attempt, never one per submitted field, and never the
         # value that was rejected.
@@ -27284,6 +27291,15 @@ async def _test_github_settings_connection(settings: Settings) -> dict[str, Any]
 
 async def _test_gitlab_settings_connection(settings: Settings) -> dict[str, Any]:
     """Admin entry for GitLab: the server's own configured URL, token, and SSL verify."""
+    if settings.gitlab_token_unreadable:
+        return {
+            "ok": False,
+            "message": (
+                "Server GitLab token could not be read (for example after an "
+                "encryption key rotation). Save a new GitLab token in Server Settings."
+            ),
+            "details": None,
+        }
     token = settings.gitlab_token.get_secret_value() if settings.gitlab_token else ""
     if (
         token.strip()
@@ -28359,6 +28375,46 @@ def _upstream_status(exc: BaseException) -> int | None:
     return cause.response.status_code
 
 
+def _git_tracker_http_status_refusal(
+    provider: str,
+    status_code: int,
+    *,
+    detail_403: str,
+    detail_404: str,
+    detail_5xx: str,
+    rate_limited: bool = False,
+    detail_4xx: str | None = None,
+    server_error_may_exist: bool = False,
+) -> HTTPException:
+    """Map an upstream HTTP error status from GitHub/GitLab to a client refusal."""
+    if rate_limited or status_code == 429:
+        # A new token cannot fix a spent quota, so never point at the token.
+        return HTTPException(
+            status_code=429,
+            detail=f"{provider} API rate limit reached. Try again later.",
+        )
+    if status_code == 401:
+        return HTTPException(
+            status_code=403,
+            detail=(
+                f"{provider} token is invalid or expired. "
+                "Generate a new token in Profile Settings."
+            ),
+        )
+    if status_code == 403:
+        return HTTPException(status_code=403, detail=detail_403)
+    if status_code == 404:
+        return HTTPException(status_code=403, detail=detail_404)
+    if 400 <= status_code < 500 and detail_4xx is not None:
+        return HTTPException(status_code=400, detail=detail_4xx)
+    if status_code >= 500:
+        err = HTTPException(status_code=502, detail=detail_5xx)
+        if server_error_may_exist:
+            err.issue_may_exist = True
+        return err
+    return HTTPException(status_code=502, detail=f"{provider} API error: {status_code}")
+
+
 def _github_issue_refusal(
     exc: Exception, *, subject: str = "feedback", repo: str = ""
 ) -> HTTPException:
@@ -28392,39 +28448,18 @@ def _github_issue_refusal(
             "GitHub refused the issue creation: %s",
             format_github_response_diagnostic(response),
         )
-        if is_github_rate_limited(response):
-            # A new token cannot fix a spent quota, so never point at the token.
-            return HTTPException(
-                status_code=429,
-                detail="GitHub API rate limit reached. Try again later.",
+        # GitHub answers 404 instead of 403 for a repository the token
+        # cannot see, so this is a credential problem, not an outage. The
+        # feedback form only offers repositories the user's own token
+        # already sees, but a report's issue goes to the deployment's
+        # TESTS_REPO_URL, so a mistyped or deleted repository lands here
+        # too — that one is not the user's token to fix.
+        if subject == "feedback":
+            detail_404 = (
+                f"GitHub token cannot access the {subject} repository. "
+                "Regenerate it in Profile Settings with access to that repository."
             )
-        if response.status_code == 401:
-            return HTTPException(
-                status_code=403,
-                detail="GitHub token is invalid or expired. "
-                "Generate a new token in Profile Settings.",
-            )
-        if response.status_code == 403:
-            # Reaching here means no rate-limit signal, so it is a real scope
-            # failure and the token is the thing to fix.
-            return HTTPException(
-                status_code=403,
-                detail="GitHub token is missing the 'repo' scope. "
-                "Regenerate it in Profile Settings with repo access.",
-            )
-        if response.status_code == 404:
-            # GitHub answers 404 instead of 403 for a repository the token
-            # cannot see, so this is a credential problem, not an outage. The
-            # feedback form only offers repositories the user's own token
-            # already sees, but a report's issue goes to the deployment's
-            # TESTS_REPO_URL, so a mistyped or deleted repository lands here
-            # too — that one is not the user's token to fix.
-            if subject == "feedback":
-                return HTTPException(
-                    status_code=403,
-                    detail=f"GitHub token cannot access the {subject} repository. "
-                    "Regenerate it in Profile Settings with access to that repository.",
-                )
+        else:
             # The repository that actually failed: chat files into a run's repo
             # or one the caller named, and only an unnamed deployment default is
             # TESTS_REPO_URL.
@@ -28433,20 +28468,24 @@ def _github_issue_refusal(
                 if repo
                 else "GitHub cannot see the repository in TESTS_REPO_URL"
             )
-            return HTTPException(
-                status_code=403,
-                detail=f"{unseen}, so your {subject} was not filed. Check that "
+            detail_404 = (
+                f"{unseen}, so your {subject} was not filed. Check that "
                 "the repository exists and that your token can access it in "
-                "Profile Settings.",
+                "Profile Settings."
             )
-        if response.status_code >= 500:
-            return HTTPException(
-                status_code=502,
-                detail=f"GitHub is unavailable right now, so your {subject} was "
-                "not filed. Try again in a few minutes.",
-            )
-        return HTTPException(
-            status_code=502, detail=f"GitHub API error: {response.status_code}"
+        return _git_tracker_http_status_refusal(
+            "GitHub",
+            response.status_code,
+            rate_limited=is_github_rate_limited(response),
+            detail_403=(
+                "GitHub token is missing the 'repo' scope. "
+                "Regenerate it in Profile Settings with repo access."
+            ),
+            detail_404=detail_404,
+            detail_5xx=(
+                f"GitHub is unavailable right now, so your {subject} was "
+                "not filed. Try again in a few minutes."
+            ),
         )
     if isinstance(exc, httpx.TimeoutException):
         # A timeout is not a failed send: GitHub may have filed the issue and
@@ -28512,60 +28551,35 @@ def _gitlab_issue_refusal(
                     "check GitLab URL in Server Settings."
                 ),
             )
-        if response.status_code == 429:
-            return HTTPException(
-                status_code=429,
-                detail="GitLab API rate limit reached. Try again later.",
-            )
-        if response.status_code == 401:
-            return HTTPException(
-                status_code=403,
-                detail="GitLab token is invalid or expired. "
-                "Generate a new token in Profile Settings.",
-            )
-        if response.status_code == 403:
-            return HTTPException(
-                status_code=403,
-                detail="GitLab token lacks permission to create issues in this "
-                "project. Update your token in Profile Settings with 'api' scope.",
-            )
-        if response.status_code == 404:
-            unseen = (
-                f"GitLab cannot see the project {repo}"
-                if repo
-                else "GitLab cannot see the target project"
-            )
-            return HTTPException(
-                status_code=403,
-                detail=(
-                    f"{unseen}, so your {subject} was not filed. Check that the "
-                    "project exists and that your token can access it in Profile "
-                    "Settings."
-                ),
-            )
-        if 400 <= response.status_code < 500:
-            return HTTPException(
-                status_code=400,
-                detail=(
-                    f"GitLab rejected the {subject} (HTTP {response.status_code}), "
-                    f"so your {subject} was not filed. Check the title, description, "
-                    "or project settings and try again."
-                ),
-            )
-        if response.status_code >= 500:
-            err = HTTPException(
-                status_code=502,
-                detail=(
-                    f"GitLab returned a server error (HTTP {response.status_code}): "
-                    f"the request may have been accepted and your {subject} may "
-                    "already be filed. Check the project before retrying — filing "
-                    "it again could create a duplicate."
-                ),
-            )
-            err.issue_may_exist = True
-            return err
-        return HTTPException(
-            status_code=502, detail=f"GitLab API error: {response.status_code}"
+        unseen = (
+            f"GitLab cannot see the project {repo}"
+            if repo
+            else "GitLab cannot see the target project"
+        )
+        return _git_tracker_http_status_refusal(
+            "GitLab",
+            response.status_code,
+            detail_403=(
+                "GitLab token lacks permission to create issues in this "
+                "project. Update your token in Profile Settings with 'api' scope."
+            ),
+            detail_404=(
+                f"{unseen}, so your {subject} was not filed. Check that the "
+                "project exists and that your token can access it in Profile "
+                "Settings."
+            ),
+            detail_4xx=(
+                f"GitLab rejected the {subject} (HTTP {response.status_code}), "
+                f"so your {subject} was not filed. Check the title, description, "
+                "or project settings and try again."
+            ),
+            detail_5xx=(
+                f"GitLab returned a server error (HTTP {response.status_code}): "
+                f"the request may have been accepted and your {subject} may "
+                "already be filed. Check the project before retrying — filing "
+                "it again could create a duplicate."
+            ),
+            server_error_may_exist=True,
         )
     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         if is_ssl_error(exc):

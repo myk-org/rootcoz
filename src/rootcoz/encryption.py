@@ -386,6 +386,24 @@ def decrypt_value_or_none(value: str) -> str | None:
         return None
 
 
+def decrypt_value_with_status(value: str) -> tuple[str, bool]:
+    """Decrypt *value*, returning ``(plaintext, is_unreadable)``.
+
+    Empty strings return ``("", False)``. Non-empty values that fail decryption
+    return ``("", True)`` instead of exposing raw ciphertext.
+    """
+    if not value:
+        return "", False
+    try:
+        decrypted = decrypt_value_or_none(value)
+    except (RuntimeError, OSError, TypeError, UnicodeError, ValueError) as exc:
+        logger.warning("Failed to decrypt value (%s)", type(exc).__name__)
+        return "", True
+    if decrypted is None:
+        return "", True
+    return decrypted, False
+
+
 def decrypt_sealed_or_none(value: str) -> str | None:
     """Decrypt a value that MUST have been encrypted by rootcoz.
 

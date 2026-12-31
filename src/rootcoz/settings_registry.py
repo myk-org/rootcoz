@@ -92,6 +92,7 @@ from rootcoz.encryption import (
     SENSITIVE_KEYS,
     decrypt_value,
     decrypt_value_or_none,
+    decrypt_value_with_status,
     encrypt_value,
     strip_sensitive_from_response,
 )
@@ -1966,6 +1967,7 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
 
     dotenv = settings_dotenv_values()
 
+    unreadable_keys: set[str] = set()
     for item in metadata:
         key = item["key"]
         if key in db_overrides:
@@ -1973,12 +1975,19 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
             item["source"] = "db"
             db_value = override["value"]
             if item["sensitive"] and db_value:
-                try:
-                    db_value = decrypt_value(db_value)
-                except (RuntimeError, TypeError, ValueError, UnicodeError) as exc:
-                    logger.debug(
-                        "Failed to decrypt settings value for %s: %s", key, exc
-                    )
+                # shortcut: only gitlab_token tracks unreadable state here; generalize across all SENSITIVE_SETTINGS in a follow-up
+                if key == "gitlab_token":
+                    db_value, is_unreadable = decrypt_value_with_status(db_value)
+                    if is_unreadable:
+                        unreadable_keys.add(key)
+                        item["is_set"] = True
+                else:
+                    try:
+                        db_value = decrypt_value(db_value)
+                    except (RuntimeError, TypeError, ValueError, UnicodeError) as exc:
+                        logger.debug(
+                            "Failed to decrypt settings value for %s: %s", key, exc
+                        )
             item["value"] = normalize_setting_override(key, db_value)
             item["updated_by"] = override.get("updated_by", "")
             item["updated_at"] = override.get("updated_at", "")
@@ -1998,7 +2007,7 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
     for item in metadata:
         if (
             item["sensitive"]
-            and item["value"]
+            and (item["value"] or item["key"] in unreadable_keys)
             and not reveal_all
             and item["key"] != reveal_key
         ):

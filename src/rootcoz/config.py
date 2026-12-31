@@ -1469,6 +1469,7 @@ class Settings(BaseSettings):
         description="Verify TLS certificates for GitLab API connections; off for self-signed certs.",
     )
     _gitlab_token_url: str = PrivateAttr(default="")
+    _gitlab_token_unreadable: bool = PrivateAttr(default=False)
 
     def model_post_init(self, context: Any, /) -> None:
         self._gitlab_token_url = (
@@ -1481,6 +1482,11 @@ class Settings(BaseSettings):
     def gitlab_token_bound_url(self) -> str:
         """GitLab base URL that the active ``gitlab_token`` was configured for."""
         return self._gitlab_token_url
+
+    @property
+    def gitlab_token_unreadable(self) -> bool:
+        """True when the DB-backed ``gitlab_token`` could not be decrypted."""
+        return self._gitlab_token_unreadable
 
     @field_validator("gitlab_url", mode="before")
     @classmethod
@@ -3083,6 +3089,7 @@ def greenwave_method_missing_fields(settings: Settings) -> list[str]:
 # In-memory cache for DB settings overrides.
 # Populated at startup by load_db_settings() and updated by admin settings endpoints.
 _db_settings_cache: dict[str, str] = {}
+_unreadable_db_settings: set[str] = set()
 
 # Memoised Settings. A plain lru_cache cannot express this: its insert is
 # automatic, so a build that began before a clear would store its pre-clear
@@ -3121,25 +3128,40 @@ async def load_db_settings() -> None:
     try:
         # Late import to avoid circular dependency
         from rootcoz import storage
-        from rootcoz.encryption import decrypt_value
+        from rootcoz.encryption import decrypt_value, decrypt_value_with_status
 
         db_settings = await storage.get_server_settings()
         if not db_settings:
+            _unreadable_db_settings.clear()
             return
 
         _db_settings_cache.clear()
+        _unreadable_db_settings.clear()
         for key, entry in db_settings.items():
             value = entry["value"]
-            # Decrypt if encrypted (sensitive values are stored encrypted)
-            try:
-                value = decrypt_value(value)
-            except (RuntimeError, OSError, UnicodeDecodeError, ValueError) as exc:
-                # Not encrypted or decryption failed — use as-is
-                logger.debug(
-                    "Failed to decrypt setting %s; using raw value: %s",
-                    key,
-                    exc,
-                )
+            # shortcut: only gitlab_token tracks unreadable state here; generalize across all SENSITIVE_SETTINGS in a follow-up
+            if key == "gitlab_token" and value:
+                decrypted, is_unreadable = decrypt_value_with_status(value)
+                if is_unreadable:
+                    _unreadable_db_settings.add("gitlab_token")
+                    _db_settings_cache["gitlab_token"] = ""
+                    logger.debug(
+                        "Setting %s could not be decrypted; suppressing fallback",
+                        key,
+                    )
+                    continue
+                value = decrypted
+            else:
+                # Decrypt if encrypted (sensitive values are stored encrypted)
+                try:
+                    value = decrypt_value(value)
+                except (RuntimeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                    # Not encrypted or decryption failed — use as-is
+                    logger.debug(
+                        "Failed to decrypt setting %s; using raw value: %s",
+                        key,
+                        exc,
+                    )
             _db_settings_cache[key] = value
 
         if _db_settings_cache:
@@ -3170,6 +3192,8 @@ def get_db_setting(key: str) -> str:
 def update_db_settings_cache(updates: dict[str, str]) -> None:
     """Update in-memory cache when admin changes settings via the API."""
     _db_settings_cache.update(updates)
+    for key in updates:
+        _unreadable_db_settings.discard(key)
     clear_settings_cache()
 
 
@@ -3177,12 +3201,14 @@ def remove_from_db_settings_cache(keys: list[str]) -> None:
     """Remove keys from cache when admin deletes settings via the API."""
     for key in keys:
         _db_settings_cache.pop(key, None)
+        _unreadable_db_settings.discard(key)
     clear_settings_cache()
 
 
 def clear_db_settings_cache() -> None:
     """Clear the entire DB settings cache. Used by tests for isolation."""
     _db_settings_cache.clear()
+    _unreadable_db_settings.clear()
     clear_settings_cache()
 
 
@@ -3200,7 +3226,10 @@ def _build_settings() -> Settings:
             exc_info=True,
         )
         return base
-    if "gitlab_token" in _db_settings_cache:
+    if "gitlab_token" in _unreadable_db_settings:
+        merged._gitlab_token_unreadable = True
+        merged._gitlab_token_url = ""
+    elif "gitlab_token" in _db_settings_cache:
         merged._gitlab_token_url = (
             _db_settings_cache.get("gitlab_token_url", "")
             if (merged.gitlab_token and merged.gitlab_token.get_secret_value().strip())

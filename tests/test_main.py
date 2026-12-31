@@ -5569,6 +5569,77 @@ class TestCreateIssueEndpoints:
                 for e in refusals
             )
 
+    @pytest.mark.asyncio
+    async def test_save_user_tokens_gitlab_binding_serialized_with_settings_mutation_lock(
+        self, test_client
+    ):
+        """PUT /api/user/tokens serializes GitLab URL binding against settings_mutation_lock."""
+        from uuid import uuid4
+
+        from rootcoz import main as rootcoz_main
+        from rootcoz import settings_registry
+
+        gitlab_a = "https://gitlab-a.example.com"
+        gitlab_b = "https://gitlab-b.example.com"
+        initial_token = "gl-initial-token-value"  # pragma: allowlist secret
+        new_pat = "new-pat"  # pragma: allowlist secret
+        username = f"gl-lock-{uuid4().hex[:8]}"
+        headers = await _tracker_user(username)
+
+        await settings_registry.update_settings({"gitlab_url": gitlab_a}, "admin")
+        init_resp = test_client.put(
+            "/api/user/tokens",
+            json={"gitlab_token": initial_token},
+            headers=headers,
+        )
+        assert init_resp.status_code == 200, init_resp.text
+
+        lock_acquired = asyncio.Event()
+        release_lock = asyncio.Event()
+
+        async def _hold_and_update_gitlab_url() -> None:
+            async with settings_registry.settings_mutation_lock():
+                lock_acquired.set()
+                await release_lock.wait()
+                await settings_registry.update_settings(
+                    {"gitlab_url": gitlab_b}, "admin"
+                )
+
+        transport = httpx.ASGITransport(app=rootcoz_main.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            holder = asyncio.create_task(_hold_and_update_gitlab_url())
+            put_task: asyncio.Task[httpx.Response] | None = None
+            try:
+                await asyncio.wait_for(lock_acquired.wait(), timeout=5)
+                put_task = asyncio.create_task(
+                    client.put(
+                        "/api/user/tokens",
+                        json={
+                            "gitlab_token": new_pat,
+                            "expected_gitlab_url": gitlab_a,
+                        },
+                        headers=headers,
+                    )
+                )
+                done, _ = await asyncio.wait({put_task}, timeout=0.1)
+                assert done == set()
+                release_lock.set()
+                await holder
+                resp = await put_task
+            finally:
+                release_lock.set()
+                if not holder.done():
+                    holder.cancel()
+                if put_task is not None and not put_task.done():
+                    put_task.cancel()
+
+        assert resp.status_code == 409, resp.text
+        tokens, bound_url, _ = await storage.get_user_tokens_with_gitlab_state(username)
+        assert tokens["gitlab_token"] == initial_token
+        assert bound_url == gitlab_a
+
     @pytest.mark.parametrize(
         ("stored_url", "target_url", "expected"),
         [
@@ -18611,6 +18682,116 @@ class TestIntegrationConnectionEndpoints:
         assert resp.json()["ok"] is False
         mock_cls.assert_not_called()
         mock_cls.return_value.__aenter__.return_value.get.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_gitlab_settings_connection_unreadable_db_token(
+        self, test_client, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unreadable DB gitlab_token never falls back to env, leaks ciphertext, or wipes the DB row."""
+        from cryptography.fernet import Fernet
+
+        from rootcoz.config import (
+            clear_settings_cache,
+            get_settings,
+            load_db_settings,
+        )
+        from rootcoz.encryption import _ENCRYPTED_PREFIX
+
+        url_a = "https://gitlab-a.example.com"
+        env_tok = (
+            "$$GLTOKEN_env_fallback$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        replacement_tok = "$$GLTOKEN_fresh_replacement$$"  # pragma: allowlist secret  # gitleaks:allow
+        monkeypatch.setenv("GITLAB_URL", url_a)
+        monkeypatch.setenv("GITLAB_TOKEN", env_tok)
+
+        unreadable_cipher = (
+            _ENCRYPTED_PREFIX
+            + Fernet(Fernet.generate_key())
+            .encrypt(b"glpat-old-key-server-secret")  # pragma: allowlist secret
+            .decode()
+        )
+        await storage.set_server_settings_batch(
+            {
+                "gitlab_url": url_a,
+                "gitlab_token": unreadable_cipher,
+                "gitlab_token_url": url_a,
+            },
+            updated_by="admin",
+        )
+        clear_settings_cache()
+        await load_db_settings()
+
+        loaded = get_settings()
+        assert loaded.gitlab_token_unreadable is True
+        assert loaded.gitlab_token_bound_url == ""
+        assert (
+            loaded.gitlab_token.get_secret_value() if loaded.gitlab_token else ""
+        ) == ""
+        cap_resp = test_client.get("/api/capabilities")
+        assert cap_resp.status_code == 200
+        assert cap_resp.json()["server_gitlab_token"] is False
+
+        ok_resp = self._http_response(
+            200, {"username": "gl-bot"}, f"{url_a}/api/v4/user"
+        )
+        patcher, mock_cls = self._mock_async_client(
+            ok_resp, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        with patcher:
+            resp = test_client.post("/api/admin/settings/test/gitlab")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert data["details"] is None
+        assert "could not be read" in data["message"].lower()
+        mock_cls.assert_not_called()
+        mock_cls.return_value.__aenter__.return_value.get.assert_not_called()
+
+        stored_rows = await storage.get_server_settings()
+        assert stored_rows["gitlab_token"]["value"] == unreadable_cipher
+
+        unrevealed_resp = test_client.get("/api/admin/settings")
+        assert unrevealed_resp.status_code == 200
+        unrevealed_gitlab = next(
+            item for item in unrevealed_resp.json() if item["key"] == "gitlab_token"
+        )
+        assert unrevealed_gitlab["value"] == "••••••••"
+        assert unrevealed_gitlab["is_set"] is True
+
+        revealed_resp = test_client.get(
+            "/api/admin/settings", params={"reveal_key": "gitlab_token"}
+        )
+        assert revealed_resp.status_code == 200
+        revealed_gitlab = next(
+            item for item in revealed_resp.json() if item["key"] == "gitlab_token"
+        )
+        assert revealed_gitlab["value"] == ""
+        assert not revealed_gitlab["value"].startswith(_ENCRYPTED_PREFIX)
+        assert unreadable_cipher not in revealed_gitlab["value"]
+        assert revealed_gitlab["is_set"] is True
+
+        save_resp = test_client.put(
+            "/api/admin/settings",
+            json={"settings": {"gitlab_token": replacement_tok}},
+        )
+        assert save_resp.status_code == 200, save_resp.text
+        assert get_settings().gitlab_token_unreadable is False
+
+        patcher2, mock_cls2 = self._mock_async_client(
+            ok_resp, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        with patcher2:
+            after_resp = test_client.post("/api/admin/settings/test/gitlab")
+
+        assert after_resp.status_code == 200
+        assert after_resp.json()["ok"] is True
+        inst2 = mock_cls2.return_value.__aenter__.return_value
+        assert inst2.get.call_args.args[0] == f"{url_a}/api/v4/user"
+        assert inst2.get.call_args.kwargs["headers"] == {
+            "PRIVATE-TOKEN": replacement_tok
+        }
 
     def test_error_redaction_and_overall_route_deadline(
         self, test_client, caplog
