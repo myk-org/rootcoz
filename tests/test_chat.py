@@ -3574,8 +3574,6 @@ def test_own_sentences_and_recovery_messages_roundtrip_intact():
         "AI session unavailable",
         "Chat credential unavailable; Start a new chat",
         "Server provider access requires an administrator grant",
-        "Server credentials for provider 'openai' are deactivated by the administrator (active_server_providers)",
-        "Model 'gpt-5' is excluded from server credentials for provider 'openai' by the administrator's model selection",
     )
     for msg in recovery:
         assert (
@@ -3646,6 +3644,7 @@ def test_a_sidecar_body_wearing_the_marker_is_never_forwarded():
     )
     assert "sk-live-EXAMPLE-1234" not in result.text
     assert result.text.startswith(ai_client.SESSION_REFUSAL_MARKER)
+    assert "None" not in result.text and "None" not in mapped
 
     assert "sk-live-EXAMPLE-1234" not in ai_client.format_chat_ai_user_error(
         dressed, is_admin=True, ai_provider="openai", ai_model="undeclared"
@@ -3678,6 +3677,9 @@ def test_a_body_wearing_a_rootcoz_prefix_is_replaced():
             " upstream payload' are deactivated by the administrator"
             " (active_server_providers)"
         ),
+        # A secret without spaces fits the slot, so the wording proves nothing.
+        deactivated.replace("openai", "sk-live-EXAMPLE-1234"),
+        deselected.replace("gpt-5", "sk-live-EXAMPLE-1234"),
     )
     for body in bodies:
         assert not ai_client._is_rootcoz_actionable_error(body), body
@@ -3686,6 +3688,31 @@ def test_a_body_wearing_a_rootcoz_prefix_is_replaced():
         )
         assert "sk-live-EXAMPLE-1234" not in mapped, body
         assert mapped == "AI call failed. Please try again.", body
+
+
+@pytest.mark.parametrize("template", range(3))
+def test_a_refusal_copied_by_a_body_is_never_forwarded(template):
+    """A secret without spaces fits a pair slot, so the wording proves nothing."""
+    from rootcoz import ai_client
+
+    body = ai_client._REFUSAL_TEMPLATES[template].substitute(
+        pair="openai/sk-live-EXAMPLE-1234", status="400", level="low", cap="off"
+    )
+
+    async def _failing_call(**_kwargs):
+        return AIResult(success=False, text=body, error=body)
+
+    result = asyncio.run(
+        ai_client._call_with_safe_error(
+            _failing_call, ai_provider="openai", ai_model="model"
+        )
+    )
+    mapped = ai_client.format_chat_ai_user_error(
+        body, is_admin=True, ai_provider="openai", ai_model="model"
+    )
+    for shown in (result.text, result.error, mapped):
+        assert "sk-live-EXAMPLE-1234" not in shown
+        assert shown.startswith(ai_client.SESSION_REFUSAL_MARKER)
 
 
 def test_a_body_copying_our_wording_is_never_ours():
