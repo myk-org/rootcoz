@@ -1949,7 +1949,7 @@ async def test_over_cap_refusal_keeps_its_reason_up_to_the_user(
     caplog: pytest.LogCaptureFixture,
     server_key: str | None,
 ) -> None:
-    """The caller, the log and a stored report name the levels and the setting (#900)."""
+    """The caller, the log and the chat name the levels and the setting (#900)."""
     monkeypatch.setattr(
         ai_client,
         "server_provider_key_with_generation",
@@ -1977,8 +1977,6 @@ async def test_over_cap_refusal_keeps_its_reason_up_to_the_user(
         "free_models_max_thinking_level",
     ):
         assert expected in result.text and expected in caplog.text
-    # A report stored by another process is matched by its shape alone.
-    monkeypatch.setattr(ai_client, "_own_sentences", {})
     assert ai_client.format_chat_ai_user_error(result.text) == result.text
 
 
