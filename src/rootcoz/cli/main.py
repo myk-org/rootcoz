@@ -4237,8 +4237,16 @@ def _finish_push(data: dict[str, Any]) -> None:
         typer.echo(f"Errors: {len(errors)}")
         for err in errors:
             typer.echo(f"  - {err}")
-    # Datadog reports a failed metrics request apart from the per-event errors.
-    if errors or data.get("series_error"):
+    # Datadog reports a failed metrics request apart from the per-event errors, and
+    # repeats it as the message only when nothing else is there to say.
+    series_error = data.get("series_error")
+    if (
+        series_error
+        and series_error != data.get("message")
+        and not _state.get("json", False)
+    ):
+        typer.echo(f"Metrics: {series_error}")
+    if errors or series_error:
         raise typer.Exit(1)
 
 

@@ -5965,6 +5965,11 @@ class TestPushCommand:
             pytest.param({"pushed": 0, "errors": ["boom"]}, 1, id="all-failed"),
             pytest.param({"pushed": 1, "errors": ["boom"]}, 1, id="partly-failed"),
             pytest.param({"pushed": 1, "series_error": "boom"}, 1, id="metrics-failed"),
+            pytest.param(
+                {"pushed": 1, "errors": ["event"], "series_error": "boom"},
+                1,
+                id="events-and-metrics-failed",
+            ),
         ],
     )
     def test_push_exit_code_tells_whether_the_push_failed(
@@ -5976,6 +5981,8 @@ class TestPushCommand:
         assert result.exit_code == exit_code
         if json_flag:
             assert json.loads(result.output) == response
+        elif exit_code:
+            assert result.output.count("boom") == 1
 
     def test_push_reportportal_preserves_empty_child_job_name_flag(self, mock_client):
         mock_client.push_reportportal.return_value = {
