@@ -211,6 +211,8 @@ rootcoz --json push-reportportal "$JOB_ID"
 
 The response includes `pushed`, `errors`, `defaulted`, `unmatched`, and `launch_id`. `defaulted` names items pushed as `TO INVESTIGATE` because they had no classification to map, `none` when the analysis carried none at all; `unmatched` is always empty since #397 and kept only for clients that still read it.
 
+Both commands exit with `1` when the push reports an error, even if some items were pushed, so a script can rely on the exit code. In a pipe such as `| jq .`, set `set -o pipefail` or the shell returns the exit code of `jq`.
+
 ### 8. Script report output
 
 Reports need `admin` or `can_view_reports`. All three subcommands take the same filters.
