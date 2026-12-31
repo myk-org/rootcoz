@@ -2794,7 +2794,7 @@ class TestCoreResources:
             "push-rp job-123 --child-job-name my-child --child-build-number 42"
         )
         assert (
-            rp.exit_code == 0
+            rp.exit_code == 1
             and "test_unmatched" in rp.output
             and "Errors: 1" in rp.output
         )
@@ -2813,7 +2813,7 @@ class TestCoreResources:
             "push job-123 --plugin reportportal --child-job-name my-child --child-build-number 42"
         )
         assert (
-            gp.exit_code == 0
+            gp.exit_code == 1
             and "Pushed as TO INVESTIGATE: test_a (classification: none)" in gp.output
         )
         mock_client.push_to_exporter.assert_called_once_with(
@@ -5948,6 +5948,41 @@ class TestPushCommand:
         client_doc = " ".join((RootCozClient.push_to_exporter.__doc__ or "").split())
         assert "GREENWAVE_DEFAULT_WAIVER_COMMENT" in client_doc
         assert "repeatable" in client_doc
+
+    @pytest.mark.parametrize("json_flag", [[], ["--json"]])
+    @pytest.mark.parametrize(
+        ("command", "method"),
+        [
+            (["push", "job-1", "-p", "datadog"], "push_to_exporter"),
+            (["push-reportportal", "job-1"], "push_reportportal"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("response", "exit_code"),
+        [
+            pytest.param({"success": True, "pushed": 2}, 0, id="all-pushed"),
+            pytest.param({"success": False, "pushed": 0}, 0, id="nothing-to-push"),
+            pytest.param({"pushed": 0, "errors": ["boom"]}, 1, id="all-failed"),
+            pytest.param({"pushed": 1, "errors": ["boom"]}, 1, id="partly-failed"),
+            pytest.param({"pushed": 1, "series_error": "boom"}, 1, id="metrics-failed"),
+            pytest.param(
+                {"pushed": 1, "errors": ["event"], "series_error": "boom"},
+                1,
+                id="events-and-metrics-failed",
+            ),
+        ],
+    )
+    def test_push_exit_code_tells_whether_the_push_failed(
+        self, mock_client, response, exit_code, command, method, json_flag
+    ):
+        response = {"errors": [], "message": "done", **response}
+        getattr(mock_client, method).return_value = response
+        result = runner.invoke(app, [*command, *json_flag])
+        assert result.exit_code == exit_code
+        if json_flag:
+            assert json.loads(result.output) == response
+        elif exit_code:
+            assert result.output.count("boom") == 1
 
     def test_push_reportportal_preserves_empty_child_job_name_flag(self, mock_client):
         mock_client.push_reportportal.return_value = {
