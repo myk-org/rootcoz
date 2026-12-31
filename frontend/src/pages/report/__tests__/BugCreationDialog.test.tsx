@@ -429,7 +429,7 @@ describe('BugCreationDialog submit retry', () => {
 
     await user.click(screen.getByRole('button', { name: /create github issue/i }))
     if (expectStatus) {
-      expect(await screen.findByRole('status')).toHaveTextContent(expectStatus)
+      expect(await screen.findByText(expectStatus, { exact: false })).toHaveAttribute('role', 'status')
     } else {
       const alert = await screen.findByRole('alert')
       expect(alert).toHaveTextContent(expectAlert!)
@@ -972,9 +972,9 @@ describe('BugCreationDialog issue attachments', () => {
 
     await user.click(screen.getByRole('button', { name: /create github issue/i }))
 
-    await screen.findByRole('alert')
-    const warning = screen.getByRole('status')
-    expect(warning).toHaveTextContent(/may already have been filed.*never resubmit blindly/i)
+    // The loading spinner is a status too, so wait for the text and not only for the role.
+    const warning = await screen.findByText(/may already have been filed.*never resubmit blindly/i)
+    expect(warning).toHaveAttribute('role', 'status')
     expect(warning).toHaveTextContent(/Selected files remain listed below for inspection/i)
     expect(screen.getByText('evidence.log')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /retry/i })).toBeDisabled()
@@ -1308,9 +1308,9 @@ describe('BugCreationDialog repository picker', () => {
 
     await user.click(screen.getByRole('button', { name: createButtonNameFor('github') }))
 
-    await screen.findByRole('alert')
-    const warning = screen.getByRole('status')
-    expect(warning).toHaveTextContent(/may already have been filed.*never resubmit blindly/i)
+    // The loading spinner is a status too, so wait for the text and not only for the role.
+    const warning = await screen.findByText(/may already have been filed.*never resubmit blindly/i)
+    expect(warning).toHaveAttribute('role', 'status')
     const lockedRepoPicker = screen.getByRole('combobox', { name: 'Repository' })
     expect(lockedRepoPicker).toHaveAttribute('id', 'bug-repo')
     expect(lockedRepoPicker).toBeDisabled()

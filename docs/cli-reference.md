@@ -112,7 +112,7 @@ Config keys are grouped as `[default] server = "NAME"`, `[servers.NAME]` entries
 | `--peers` | Peer models as `"provider:model[:thinking=level],..."` (e.g. `"claude:claude-sonnet-4-6:thinking=high,gemini:gemini-2.5-pro"`). |
 | `--peer-analysis-max-rounds` | Debate rounds, 1-10. Server default is 3. |
 | `--additional-repos` | Extra context repos as `"name:url,name:url"`. |
-| `--wait` / `--no-wait`, `--poll-interval`, `--max-wait` | Wait for a still-running Jenkins build. |
+| `--wait` / `--no-wait`, `--poll-interval`, `--max-wait` | Wait for a still-running Jenkins build. Jenkins only; other sources never wait. |
 | `--max-concurrent` | Cap concurrent AI calls. `0` keeps the config or server default. |
 | `--failures`, `--passed-tests`, `--skipped-tests` | JSON arrays of raw test entries. Accepted only with `--source raw`; any other source rejects them with a validation error. `--source raw` requires at least one of the three. |
 | `--tag` | Categorization tag. Repeatable. User-provided tags are also sanitized and forwarded to Datadog events (`KEY=VALUE` becomes `key:value`; reserved taxonomy keys such as `job_name`, `build_number`, `team`, `tier`, `version`, `tfa.*`, and `rootcoz.*` are skipped). Use `--team`, `--tier`, and `--version` for structured metadata dimensions exported on both events and `rootcoz.jobs.by_metadata`. |

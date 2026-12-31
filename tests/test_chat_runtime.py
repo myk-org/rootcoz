@@ -44,7 +44,7 @@ from tests.conftest import principal_state
 
 
 def test_engine_chat_runtime_has_no_forbidden_imports() -> None:
-    """AGENTS.md: engine/ must NEVER import sources/, exporters/, or main.py."""
+    """dev-docs/architecture.md: engine/ must NEVER import sources/, exporters/, or main.py."""
     engine_dir = Path(chat_runtime.__file__).resolve().parent
     forbidden_prefixes = ("rootcoz.sources", "rootcoz.exporters", "rootcoz.main")
 
