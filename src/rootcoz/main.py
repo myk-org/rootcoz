@@ -27234,6 +27234,23 @@ async def _test_github_settings_connection(settings: Settings) -> dict[str, Any]
 async def _test_gitlab_settings_connection(settings: Settings) -> dict[str, Any]:
     """Admin entry for GitLab: the server's own configured URL, token, and SSL verify."""
     token = settings.gitlab_token.get_secret_value() if settings.gitlab_token else ""
+    if (
+        token.strip()
+        and settings.gitlab_url
+        and not _gitlab_token_matches_instance(
+            settings.gitlab_token_bound_url, settings.gitlab_url
+        )
+    ):
+        message = (
+            "Server GitLab token was configured for a different GitLab URL. "
+            "Save a GitLab token for the current GitLab URL before testing."
+            if settings.gitlab_token_bound_url
+            else (
+                "Server GitLab token is not bound to the current GitLab URL. "
+                "Save a GitLab token for the current GitLab URL before testing."
+            )
+        )
+        return {"ok": False, "message": message}
     return await _test_gitlab_connection(
         settings.gitlab_url, token, verify_ssl=settings.gitlab_ssl_verify
     )

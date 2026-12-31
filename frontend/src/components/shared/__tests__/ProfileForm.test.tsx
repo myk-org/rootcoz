@@ -108,12 +108,18 @@ describe('ProfileForm tracker tokens', () => {
   it('hydrates, validates, saves, and clears gitlab_token via /api/validate-token and /api/user/tokens', async () => {
     role.value = 'reviewer'
     let storedGitlab = 'glpat_stored'
-    apiMock.get.mockImplementation(async (path: string) =>
-      path === '/api/user/tokens'
-        ? { github_token: '', gitlab_token: storedGitlab, jira_email: '', jira_token: '', jira_sa_token: '' }
-        : {},
-    )
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path === '/api/user/tokens') {
+        return { github_token: '', gitlab_token: storedGitlab, jira_email: '', jira_token: '', jira_sa_token: '' }
+      }
+      if (path === '/api/default-server-settings') {
+        return { gitlab_url: 'https://gitlab.example.com' }
+      }
+      return {}
+    })
     const onSaved = renderForm()
+    const gitlabHelp = screen.getByText('api', { selector: 'code' }).closest('p')!
+    await within(gitlabHelp).findByRole('link', { name: 'Generate token →' })
     const gitlab = await screen.findByLabelText(/GitLab Token/i)
     await waitFor(() => expect(gitlab).toHaveValue('glpat_stored'))
 
@@ -126,7 +132,7 @@ describe('ProfileForm tracker tokens', () => {
       expect(apiMock.post).toHaveBeenCalledWith('/api/validate-token', {
         token_type: 'gitlab',
         token: 'glpat_bad',
-        expected_gitlab_url: '',
+        expected_gitlab_url: 'https://gitlab.example.com',
       }),
     )
     expect(apiMock.put).not.toHaveBeenCalled()
@@ -142,11 +148,11 @@ describe('ProfileForm tracker tokens', () => {
     expect(apiMock.post).toHaveBeenLastCalledWith('/api/validate-token', {
       token_type: 'gitlab',
       token: 'glpat_valid',
-      expected_gitlab_url: '',
+      expected_gitlab_url: 'https://gitlab.example.com',
     })
     expect(apiMock.put).toHaveBeenLastCalledWith(
       '/api/user/tokens',
-      expect.objectContaining({ gitlab_token: 'glpat_valid', expected_gitlab_url: '' }),
+      expect.objectContaining({ gitlab_token: 'glpat_valid', expected_gitlab_url: 'https://gitlab.example.com' }),
     )
 
     // Clearing the hydrated GitLab token skips validation and sends gitlab_token: ''
@@ -158,7 +164,7 @@ describe('ProfileForm tracker tokens', () => {
     expect(apiMock.post).not.toHaveBeenCalledWith('/api/validate-token', expect.anything())
     expect(apiMock.put).toHaveBeenLastCalledWith(
       '/api/user/tokens',
-      expect.objectContaining({ gitlab_token: '', expected_gitlab_url: '' }),
+      expect.objectContaining({ gitlab_token: '', expected_gitlab_url: 'https://gitlab.example.com' }),
     )
   })
 
@@ -224,6 +230,123 @@ describe('ProfileForm tracker tokens', () => {
     ).toBeInTheDocument()
     expect(onSaved).not.toHaveBeenCalled()
   })
+
+  it.each([
+    {
+      label: 'pending',
+      settingsCall: () => new Promise<Record<string, unknown>>(() => {}),
+      expectedMessage: /confirm the server GitLab URL/i,
+    },
+    {
+      label: 'failed',
+      settingsCall: () => Promise.reject(new Error('defaults unavailable')),
+      expectedMessage: /confirm the server GitLab URL/i,
+    },
+    {
+      label: 'unconfigured',
+      settingsCall: () => Promise.resolve({ gitlab_url: '' }),
+      expectedMessage: /not configured/i,
+    },
+  ])(
+    'blocks submitting a new gitlab_token when /api/default-server-settings is $label',
+    async ({ label, settingsCall, expectedMessage }) => {
+      role.value = 'reviewer'
+      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
+      apiMock.get.mockImplementation((path: string) => {
+        if (path === '/api/user/tokens') {
+          return Promise.resolve({ github_token: '', gitlab_token: '', jira_email: '', jira_token: '', jira_sa_token: '' })
+        }
+        if (path === '/api/default-server-settings') {
+          return settingsCall()
+        }
+        return Promise.resolve({})
+      })
+
+      try {
+        const onSaved = renderForm()
+        const gitlab = await screen.findByLabelText(/GitLab Token/i)
+        await waitFor(() => expect(screen.getByRole('button', { name: /^save$/i })).toBeEnabled())
+        if (label === 'failed') {
+          await waitFor(() => expect(debugSpy).toHaveBeenCalled())
+        } else if (label === 'unconfigured') {
+          await waitFor(() => expect(apiMock.get).toHaveBeenCalledWith('/api/default-server-settings'))
+        }
+
+        await userEvent.type(gitlab, 'glpat_unpinned')
+        await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+
+        expect(await screen.findByText(expectedMessage)).toBeInTheDocument()
+        expect(apiMock.post).not.toHaveBeenCalledWith('/api/validate-token', expect.anything())
+        expect(apiMock.put).not.toHaveBeenCalledWith('/api/user/tokens', expect.anything())
+        expect(onSaved).not.toHaveBeenCalled()
+      } finally {
+        debugSpy.mockRestore()
+      }
+    },
+  )
+
+  it.each([
+    {
+      label: 'pending',
+      settingsCall: () => new Promise<Record<string, unknown>>(() => {}),
+    },
+    {
+      label: 'failed',
+      settingsCall: () => Promise.reject(new Error('defaults unavailable')),
+    },
+  ])(
+    'allows saving an unrelated token and clearing an existing gitlab_token when /api/default-server-settings is $label',
+    async ({ label, settingsCall }) => {
+      role.value = 'reviewer'
+      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
+      let stored = { github_token: '', gitlab_token: 'glpat_existing', jira_email: '', jira_token: '', jira_sa_token: '' }
+      apiMock.get.mockImplementation((path: string) => {
+        if (path === '/api/user/tokens') return Promise.resolve({ ...stored })
+        if (path === '/api/default-server-settings') return settingsCall()
+        return Promise.resolve({})
+      })
+
+      try {
+        const onSaved = renderForm()
+        const github = await screen.findByLabelText(/GitHub Token/i)
+        const gitlab = screen.getByLabelText(/GitLab Token/i)
+        await waitFor(() => expect(gitlab).toHaveValue('glpat_existing'))
+        if (label === 'failed') {
+          await waitFor(() => expect(debugSpy).toHaveBeenCalled())
+        }
+
+        // Saving an unrelated field (github_token) succeeds while gitlab_token is unchanged
+        stored = { ...stored, github_token: 'ghp_updated' }
+        await userEvent.type(github, 'ghp_updated')
+        await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+        await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
+        expect(apiMock.put).toHaveBeenLastCalledWith('/api/user/tokens', {
+          github_token: 'ghp_updated',
+          gitlab_token: 'glpat_existing',
+          jira_email: '',
+          jira_token: '',
+          jira_sa_token: '',
+        })
+
+        // Clearing the existing gitlab_token succeeds without validation
+        apiMock.post.mockClear()
+        stored = { ...stored, gitlab_token: '' }
+        await userEvent.clear(gitlab)
+        await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+        await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(2))
+        expect(apiMock.post).not.toHaveBeenCalledWith('/api/validate-token', expect.anything())
+        expect(apiMock.put).toHaveBeenLastCalledWith('/api/user/tokens', {
+          github_token: 'ghp_updated',
+          gitlab_token: '',
+          jira_email: '',
+          jira_token: '',
+          jira_sa_token: '',
+        })
+      } finally {
+        debugSpy.mockRestore()
+      }
+    },
+  )
 
   it('hydrates and persists the Jira service account token', async () => {
     role.value = 'reviewer'

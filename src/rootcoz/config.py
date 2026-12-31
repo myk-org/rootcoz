@@ -10,7 +10,14 @@ import time
 from typing import Any, NamedTuple
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
-from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -1453,6 +1460,19 @@ class Settings(BaseSettings):
         default=True,
         description="Verify TLS certificates for GitLab API connections; off for self-signed certs.",
     )
+    _gitlab_token_url: str = PrivateAttr(default="")
+
+    def model_post_init(self, context: Any, /) -> None:
+        self._gitlab_token_url = (
+            self.gitlab_url
+            if (self.gitlab_token and self.gitlab_token.get_secret_value().strip())
+            else ""
+        )
+
+    @property
+    def gitlab_token_bound_url(self) -> str:
+        """GitLab base URL that the active ``gitlab_token`` was configured for."""
+        return self._gitlab_token_url
 
     @field_validator("gitlab_url", mode="before")
     @classmethod
@@ -3165,13 +3185,22 @@ def _build_settings() -> Settings:
     merged_data = base.model_dump()
     merged_data.update(_db_settings_cache)
     try:
-        return Settings(**merged_data)
+        merged = Settings(**merged_data)
     except Exception:
         logger.warning(
             "Failed to validate merged settings with DB overrides",
             exc_info=True,
         )
         return base
+    if "gitlab_token" in _db_settings_cache:
+        merged._gitlab_token_url = (
+            _db_settings_cache.get("gitlab_token_url", "")
+            if (merged.gitlab_token and merged.gitlab_token.get_secret_value().strip())
+            else ""
+        )
+    else:
+        merged._gitlab_token_url = base._gitlab_token_url
+    return merged
 
 
 # Test seam, not a setting: hold a build between build and publish so a

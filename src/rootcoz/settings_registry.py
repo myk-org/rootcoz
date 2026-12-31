@@ -2922,11 +2922,20 @@ class ImportSettingsResult:
     audit_details: dict[str, Any]
 
 
+async def _clear_internal_setting(key: str, *, deleted_by: str) -> None:
+    try:
+        await storage.delete_server_setting(key, deleted_by=deleted_by)
+        remove_from_db_settings_cache([key])
+    except Exception:
+        logger.warning("Failed to clear %s", key, exc_info=True)
+
+
 async def save_settings_to_db(
     settings_updates: dict[str, Any],
     username: str,
     *,
     hooks: SettingsRuntimeHooks | None = None,
+    gitlab_token_url_override: str | None = None,
 ) -> list[str]:
     """Persist validated settings updates atomically and run post-write hooks."""
     active_hooks = hooks or default_runtime_hooks()
@@ -2949,16 +2958,30 @@ async def save_settings_to_db(
         else:
             db_values[key] = str_value
 
+    clear_gitlab_token_url = False
+    if "gitlab_token" in normalized_updates:
+        if normalized_updates["gitlab_token"].strip():
+            effective_gitlab_url = (
+                gitlab_token_url_override
+                if gitlab_token_url_override is not None
+                else (
+                    normalized_updates["gitlab_url"]
+                    if "gitlab_url" in normalized_updates
+                    else get_settings().gitlab_url
+                )
+            )
+            db_values["gitlab_token_url"] = effective_gitlab_url
+            normalized_updates["gitlab_token_url"] = effective_gitlab_url
+        else:
+            clear_gitlab_token_url = True
+
     await storage.set_server_settings_batch(db_values, updated_by=username)
 
+    if clear_gitlab_token_url:
+        await _clear_internal_setting("gitlab_token_url", deleted_by=username)
+
     if settings_updates.keys() & JIRA_VERIFIED_INVALIDATING_KEYS:
-        try:
-            await storage.delete_server_setting(
-                "jira_verified_method", deleted_by=username
-            )
-            remove_from_db_settings_cache(["jira_verified_method"])
-        except Exception:
-            logger.warning("Failed to clear jira_verified_method", exc_info=True)
+        await _clear_internal_setting("jira_verified_method", deleted_by=username)
 
     update_db_settings_cache(normalized_updates)
 
@@ -3154,7 +3177,14 @@ async def persist_setting(
                 status_code=400, detail=f"Invalid env value for '{key}': {detail}"
             )
         value_to_save = str(updates[key] or "")
-        await save_settings_to_db({key: value_to_save}, username, hooks=hooks)
+        await save_settings_to_db(
+            {key: value_to_save},
+            username,
+            hooks=hooks,
+            gitlab_token_url_override=(
+                Settings().gitlab_url if key == "gitlab_token" else None
+            ),
+        )
 
     async with settings_mutation_lock():
         _, facet_changes = await _run_with_tag_facets_lock(
@@ -3242,6 +3272,8 @@ async def reset_setting(
                 status_code=404, detail=f"Setting '{key}' has no DB override"
             )
         remove_from_db_settings_cache(deleted_keys)
+        if key == "gitlab_token":
+            await _clear_internal_setting("gitlab_token_url", deleted_by=username)
         if key in LOG_FILE_SETTINGS:
             active_hooks.apply_log_file()
         content: dict[str, Any] = {"reset": key}

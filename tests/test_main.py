@@ -16048,6 +16048,16 @@ class TestIntegrationConnectionEndpoints:
                 "https://gitlab.example.com",
                 ("https://gitlab.example.com", "group/proj"),
             ),
+            (
+                "https://gitlab.example.com/team/my%2Dproject",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "team/my-project"),
+            ),
+            (
+                "https://gitlab.example.com/team/my%2Dproject%2Egit",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "team/my-project"),
+            ),
         ],
     )
     def test_parse_gitlab_repo_url_valid(
@@ -16125,6 +16135,41 @@ class TestIntegrationConnectionEndpoints:
                 "https://gitlab.example.com",
                 "",
             ),
+            (
+                "https://gitlab.example.com/team%2Fproj",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/team/sub%2Fproj",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/team/%2e%2e/proj",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/team/my%252Dproject",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/team/my%20project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/team/my%40project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/team/my%5Cproject",
+                "https://gitlab.example.com",
+                "",
+            ),
         ],
     )
     def test_parse_gitlab_repo_url_invalid_without_echoing_secret(
@@ -16136,6 +16181,64 @@ class TestIntegrationConnectionEndpoints:
             parse_gitlab_repo_url(repo_url, gitlab_url)
         if secret_sentinel:
             assert secret_sentinel not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "repo_url",
+        [
+            "https://gitlab.example.com/team/my%2Dproject",
+            "https://gitlab.example.com/team/my%2Dproject%2Egit",
+        ],
+    )
+    async def test_gitlab_issues_url_normalizes_percent_encoded_unreserved_chars(
+        self, repo_url: str
+    ) -> None:
+        from rootcoz.gitlab import (
+            create_gitlab_issue,
+            parse_gitlab_repo_url,
+            search_gitlab_duplicates,
+        )
+
+        gitlab_url = "https://gitlab.example.com"
+        expected_issues_url = (
+            "https://gitlab.example.com/api/v4/projects/team%2Fmy-project/issues"
+        )
+        assert parse_gitlab_repo_url(repo_url, gitlab_url) == (
+            gitlab_url,
+            "team/my-project",
+        )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(
+            200,
+            json=[],
+            request=httpx.Request("GET", expected_issues_url),
+        )
+        fake_client.post.return_value = httpx.Response(
+            201,
+            json={
+                "iid": 7,
+                "title": "Bug",
+                "web_url": "https://gitlab.example.com/team/my-project/-/issues/7",
+            },
+            request=httpx.Request("POST", expected_issues_url),
+        )
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            await search_gitlab_duplicates("Bug", repo_url, gitlab_url)
+            created = await create_gitlab_issue(
+                title="Bug",
+                body="Details",
+                repo_url=repo_url,
+                gitlab_url=gitlab_url,
+                gitlab_token="$$GLTOKEN_norm_test$$",  # pragma: allowlist secret  # gitleaks:allow
+            )
+
+        assert fake_client.get.call_args.args[0] == expected_issues_url
+        assert fake_client.post.call_args.args[0] == expected_issues_url
+        assert created["number"] == 7
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -17812,6 +17915,163 @@ class TestIntegrationConnectionEndpoints:
             }
             if expected_ok:
                 assert data["details"] == {"username": "gl-bot"}
+
+    @pytest.mark.parametrize(
+        ("env", "steps"),
+        [
+            pytest.param(
+                {},
+                [
+                    (
+                        "put",
+                        {
+                            "gitlab_url": "https://gitlab-a.example.com",
+                            "gitlab_token": "$$GLTOKEN_db_a$$",  # pragma: allowlist secret  # gitleaks:allow
+                        },
+                        True,
+                        "https://gitlab-a.example.com/api/v4/user",
+                        "$$GLTOKEN_db_a$$",  # pragma: allowlist secret  # gitleaks:allow
+                    ),
+                    (
+                        "put",
+                        {"gitlab_url": "https://gitlab-b.example.com"},
+                        False,
+                        None,
+                        None,
+                    ),
+                ],
+                id="db-save-together-then-url-only-change-refuses",
+            ),
+            pytest.param(
+                {
+                    "GITLAB_URL": "https://gitlab-a.example.com",
+                    "GITLAB_TOKEN": "$$GLTOKEN_env_a$$",  # pragma: allowlist secret  # gitleaks:allow
+                },
+                [
+                    (
+                        "put",
+                        {"gitlab_url": "https://gitlab-b.example.com"},
+                        False,
+                        None,
+                        None,
+                    ),
+                    (
+                        "delete",
+                        "gitlab_url",
+                        True,
+                        "https://gitlab-a.example.com/api/v4/user",
+                        "$$GLTOKEN_env_a$$",  # pragma: allowlist secret  # gitleaks:allow
+                    ),
+                ],
+                id="env-pair-db-url-override-refuses-then-reset-probes-env",
+            ),
+            pytest.param(
+                {
+                    "GITLAB_URL": "https://gitlab-a.example.com",
+                    "GITLAB_TOKEN": "$$GLTOKEN_env_a$$",  # pragma: allowlist secret  # gitleaks:allow
+                },
+                [
+                    (
+                        "put",
+                        {"gitlab_url": "https://gitlab-b.example.com"},
+                        False,
+                        None,
+                        None,
+                    ),
+                    (
+                        "persist",
+                        "gitlab_token",
+                        False,
+                        None,
+                        None,
+                    ),
+                    (
+                        "delete",
+                        "gitlab_url",
+                        True,
+                        "https://gitlab-a.example.com/api/v4/user",
+                        "$$GLTOKEN_env_a$$",  # pragma: allowlist secret  # gitleaks:allow
+                    ),
+                ],
+                id="env-pair-db-url-override-persist-preserves-env-binding",
+            ),
+            pytest.param(
+                {
+                    "GITLAB_TOKEN": "$$GLTOKEN_env_only$$",  # pragma: allowlist secret  # gitleaks:allow
+                },
+                [
+                    (
+                        "put",
+                        {"gitlab_url": "https://gitlab-b.example.com"},
+                        False,
+                        None,
+                        None,
+                    ),
+                    (
+                        "put",
+                        {
+                            "gitlab_token": "$$GLTOKEN_db_b$$",  # pragma: allowlist secret  # gitleaks:allow
+                        },
+                        True,
+                        "https://gitlab-b.example.com/api/v4/user",
+                        "$$GLTOKEN_db_b$$",  # pragma: allowlist secret  # gitleaks:allow
+                    ),
+                ],
+                id="env-token-without-url-refuses-until-db-token-saved",
+            ),
+        ],
+    )
+    def test_gitlab_settings_connection_instance_binding(
+        self,
+        test_client,
+        monkeypatch: pytest.MonkeyPatch,
+        env: dict[str, str],
+        steps: list[tuple[str, Any, bool, str | None, str | None]],
+    ) -> None:
+        from rootcoz.config import clear_settings_cache
+
+        for var in ("GITLAB_URL", "GITLAB_TOKEN"):
+            monkeypatch.delenv(var, raising=False)
+        for var, val in env.items():
+            monkeypatch.setenv(var, val)
+        clear_settings_cache()
+
+        for action, payload, expected_ok, expected_url, expected_token in steps:
+            if action == "put":
+                r = test_client.put("/api/admin/settings", json={"settings": payload})
+                assert r.status_code == 200, r.text
+                assert "gitlab_token_url" not in r.json().get("updated", [])
+            elif action == "delete":
+                r = test_client.delete(f"/api/admin/settings/{payload}")
+                assert r.status_code == 200, r.text
+                assert "gitlab_token_url" not in r.json().get("reset_keys", [])
+            elif action == "persist":
+                r = test_client.post(f"/api/admin/settings/{payload}/persist")
+                assert r.status_code == 200, r.text
+
+            ok_resp = self._http_response(
+                200,
+                {"username": "gl-bot"},
+                expected_url or "https://gitlab-a.example.com/api/v4/user",
+            )
+            patcher, mock_cls = self._mock_async_client(
+                ok_resp, target="rootcoz.gitlab.httpx.AsyncClient"
+            )
+            with patcher:
+                resp = test_client.post("/api/admin/settings/test/gitlab")
+
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["ok"] is expected_ok
+            inst = mock_cls.return_value.__aenter__.return_value
+            if expected_ok:
+                assert inst.get.call_args.args[0] == expected_url
+                assert inst.get.call_args.kwargs["headers"] == {
+                    "PRIVATE-TOKEN": expected_token
+                }
+            else:
+                mock_cls.assert_not_called()
+                inst.get.assert_not_called()
 
     def test_error_redaction_and_overall_route_deadline(
         self, test_client, caplog

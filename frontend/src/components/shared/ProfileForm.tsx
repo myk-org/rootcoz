@@ -185,13 +185,29 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
       await persistTokensToServer(gh, gl, je, jt, jst, gitlabUrlLoaded ? gitlabUrl : undefined)
     }
 
+    // Block introducing a new GitLab token until the server's configured GitLab
+    // URL is known and non-empty, so neither validation nor save can target an
+    // unpinned or unseen instance.
+    const introducingGitlabToken = !!gitlabToken.trim() && gitlabToken.trim() !== baseline.gl
+    if (!isViewer && introducingGitlabToken && (!gitlabUrlLoaded || !gitlabUrl.trim())) {
+      setGitlabValidation({
+        valid: false,
+        username: '',
+        message: !gitlabUrlLoaded
+          ? 'Could not confirm the server GitLab URL yet. Refresh the page and retry.'
+          : 'GitLab URL is not configured on this server.',
+      })
+      setSaving(false)
+      return
+    }
+
     // Validate only what this save introduces. A stored token the user never
     // touched is not re-checked, so an already-invalid credential cannot block
     // clearing a different field (#294).
     const needsGithubValidation =
       !!githubToken.trim() && githubToken.trim() !== baseline.gh && (!githubValidation || !githubValidation.valid)
     const needsGitlabValidation =
-      !!gitlabToken.trim() && gitlabToken.trim() !== baseline.gl && (!gitlabValidation || !gitlabValidation.valid)
+      introducingGitlabToken && (!gitlabValidation || !gitlabValidation.valid)
     // Jira authenticates with email + token, so a new pair is worth checking.
     // Clearing the email is not: with no email the backend falls back to bearer
     // auth, so validating that would test a different credential than the one
@@ -273,9 +289,7 @@ export function ProfileForm({ onSaved, readOnlyUsername }: ProfileFormProps) {
   function validateGitlab(): Promise<boolean> {
     return validateToken(
       'gitlab',
-      gitlabUrlLoaded
-        ? { token: gitlabToken.trim(), expected_gitlab_url: gitlabUrl }
-        : { token: gitlabToken.trim() },
+      { token: gitlabToken.trim(), expected_gitlab_url: gitlabUrl },
       setValidatingGitlab,
       setGitlabValidation,
     )

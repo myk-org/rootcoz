@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import ssl
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -27,6 +28,21 @@ from rootcoz.url_utils import (
 )
 
 logger = get_child_logger(__name__)
+
+_PERCENT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+_RFC3986_UNRESERVED = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-"
+)
+
+
+def _decode_unreserved_percent(segment: str) -> str:
+    """Decode only percent-encoded RFC 3986 unreserved characters in *segment*."""
+
+    def _replace(match: re.Match[str]) -> str:
+        ch = chr(int(match.group(1), 16))
+        return ch if ch in _RFC3986_UNRESERVED else match.group(0)
+
+    return _PERCENT_HEX_RE.sub(_replace, segment)
 
 
 class GitLabDeploymentCredentialRefused(ValueError):
@@ -144,23 +160,32 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
     if not rel_path.startswith("/"):
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
 
-    rel_path = strip_trailing_dot_git(rel_path[1:].rstrip("/"))
-
-    segments = rel_path.split("/")
-    if len(segments) < 2:
+    raw_segments = rel_path[1:].rstrip("/").split("/")
+    if len(raw_segments) < 2:
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
 
-    for seg in segments:
+    normalized_segments: list[str] = []
+    for raw_seg in raw_segments:
+        seg = _decode_unreserved_percent(raw_seg)
         if (
             not seg
             or seg in (".", "..")
             or ".." in seg
+            or "%" in seg
+            or "/" in seg
+            or "\\" in seg
             or "@" in seg
             or has_whitespace_or_control(seg)
         ):
             raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
+        normalized_segments.append(seg)
 
-    return base_url, "/".join(segments)
+    last_seg = strip_trailing_dot_git(normalized_segments[-1])
+    if not last_seg or last_seg in (".", "..") or ".." in last_seg:
+        raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
+    normalized_segments[-1] = last_seg
+
+    return base_url, "/".join(normalized_segments)
 
 
 def _gitlab_project_issues_url(base_url: str, project_path: str) -> str:

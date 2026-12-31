@@ -22,8 +22,8 @@ function buildGitlabTokenUrl(gitlabUrl?: string): string | null {
 interface TrackerTokensFieldsProps {
   githubToken: string
   onGithubTokenChange: (v: string) => void
-  gitlabToken: string
-  onGitlabTokenChange: (v: string) => void
+  gitlabToken?: string
+  onGitlabTokenChange?: (v: string) => void
   jiraEmail: string
   onJiraEmailChange: (v: string) => void
   jiraToken: string
@@ -191,32 +191,36 @@ export function TrackerTokensFields({
       {testControls('github', 'GitHub')}
 
       {/* GitLab Token field */}
-      <TokenField
-        id={`${prefix}gitlab-token`}
-        label="GitLab Token"
-        value={gitlabToken}
-        onChange={(v) => { onGitlabTokenChange(v); dropResult('gitlab') }}
-        show={showGitlabToken}
-        onToggleShow={() => setShowGitlabToken(!showGitlabToken)}
-        validation={gitlabValidation}
-        newPasswordAutoComplete={newPasswordAutoComplete}
-        placeholder="glpat-..."
-        helpContent={
-          <>
-            Personal Access Token with{' '}<code className="text-text-secondary">api</code> scope.
-            {gitlabTokenUrl && (
+      {onGitlabTokenChange !== undefined && (
+        <>
+          <TokenField
+            id={`${prefix}gitlab-token`}
+            label="GitLab Token"
+            value={gitlabToken ?? ''}
+            onChange={(v) => { onGitlabTokenChange(v); dropResult('gitlab') }}
+            show={showGitlabToken}
+            onToggleShow={() => setShowGitlabToken(!showGitlabToken)}
+            validation={gitlabValidation}
+            newPasswordAutoComplete={newPasswordAutoComplete}
+            placeholder="glpat-..."
+            helpContent={
               <>
-                {' '}
-                <a href={gitlabTokenUrl} target="_blank" rel="noopener noreferrer" className="text-text-link hover:underline">
-                  Generate token →
-                </a>
+                Personal Access Token with{' '}<code className="text-text-secondary">api</code> scope.
+                {gitlabTokenUrl && (
+                  <>
+                    {' '}
+                    <a href={gitlabTokenUrl} target="_blank" rel="noopener noreferrer" className="text-text-link hover:underline">
+                      Generate token →
+                    </a>
+                  </>
+                )}
               </>
-            )}
-          </>
-        }
-      />
+            }
+          />
 
-      {testControls('gitlab', 'GitLab')}
+          {testControls('gitlab', 'GitLab')}
+        </>
+      )}
 
       {/* Jira Email field */}
       <TokenField
