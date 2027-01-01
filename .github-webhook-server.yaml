@@ -1,16 +1,20 @@
 # Settings of github-webhook-server for this repository.
 # Reference: https://github.com/myk-org/github-webhook-server/blob/main/docs/configuration-reference.md
 
-# Do not run a check when a pull request changes only files that the check never reads.
-# tox: "[!a]" keeps it for docs/api-reference.md and dev-docs/auth.md, which tests read. Markdown
-# under src/ and skills/ is part of the product. e2e/ has its own runner (e2e/run.sh).
-# build-container: docs/ is missing on purpose, because the image build renders it.
+# A check is reported as skipped, which counts for merging, when a pull request changes only files
+# that match its patterns. List only files that the check does not read.
+# tox reads docs/api-reference.md and dev-docs/auth.md. "[!a]" leaves them out, so the other pages
+# that start with "a" are listed by name. Markdown under src/ and skills/ is part of the product.
+# build-container renders docs/, so docs/ is not in its list.
 skip-checks-if-only-changed:
   tox:
     - "*.md"
     - "docs/[!a]*.md"
+    - "docs/automate-common-tasks-with-the-cli.md"
     - "docs/nav.json"
     - "dev-docs/[!a]*.md"
+    - "dev-docs/ai-and-sidecar.md"
+    - "dev-docs/architecture.md"
     - "e2e/**"
     - ".github/**"
     - "OWNERS"
