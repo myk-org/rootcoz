@@ -144,22 +144,6 @@ SSO_GENERIC_SETTINGS: tuple[str, ...] = (
     "sso_device_poll_interval_seconds",
 )
 
-# Optional string fields coerced from None -> "" in /api/default-server-settings
-# while preserving None for booleans and non-string fields.
-_DEFAULT_SETTINGS_OPTIONAL_STRINGS: frozenset[str] = frozenset(
-    {
-        "tests_repo_url",
-        "jira_cloud_url",
-        "jira_server_url",
-        "jira_project_key",
-        "jenkins_url",
-        "prow_url",
-        "gcs_bucket",
-        "reportportal_url",
-        "reportportal_project",
-    }
-)
-
 # Serializes validate+write+diff operations on ``tag_facets`` so concurrent
 # admin saves cannot observe a stale vanished-tag baseline and reintroduce
 # removed dead-tag options.
@@ -217,6 +201,7 @@ _LABEL_ACRONYMS: frozenset[str] = frozenset(
 # Brand casing for acronym words that are not written all-caps.
 _LABEL_PROPER_CASE: dict[str, str] = {
     "GITHUB": "GitHub",
+    "GITLAB": "GitLab",
     "REPORTPORTAL": "ReportPortal",
     "ROOTCOZ": "RootCoz",
     "DATADOG": "Datadog",
@@ -404,6 +389,7 @@ class SettingSpec:
     server_only: bool = False
     derived: bool = False
     defaults_hidden: bool = False
+    optional_string_default: bool = False
     restart_required: bool = False
     empty_override_forbidden: bool = False
     db_only: bool = False
@@ -546,12 +532,19 @@ def _mode_visible(key: str, modes: list[str]) -> dict[str, Any]:
     return {"key": key, "in": modes}
 
 
-def _exporter_section(
-    section_id: str, label: str, specs: tuple[SettingSpec, ...]
+def _section(
+    section_id: str,
+    label: str,
+    specs: tuple[SettingSpec, ...],
 ) -> tuple[SettingSpec, ...]:
-    """Stamp one exporter's specs into its own sub-tab section (#183)."""
+    """Stamp a group of specs into a named sub-tab section."""
     return tuple(
-        replace(spec, section=section_id, section_label=label, section_collapsible=True)
+        replace(
+            spec,
+            section=section_id,
+            section_label=label,
+            section_collapsible=True,
+        )
         for spec in specs
     )
 
@@ -637,6 +630,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             # Jenkins sub-tab section (rendered as a horizontal sub-tab in Server Settings)
             SettingSpec(
                 "jenkins_url",
+                optional_string_default=True,
                 section="jenkins",
                 section_label="Jenkins",
                 section_collapsible=True,
@@ -701,6 +695,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "prow_url",
                 label_override="Prow Deck URL",
+                optional_string_default=True,
                 section="prow",
                 section_label="Prow",
                 section_collapsible=True,
@@ -709,6 +704,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "gcs_bucket",
                 label_override="GCS bucket",
+                optional_string_default=True,
                 section="prow",
                 section_label="Prow",
                 section_collapsible=True,
@@ -735,49 +731,77 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         ),
     ),
     (
-        "Analysis",
+        "AI & Workflows",
         (
-            SettingSpec("ai_provider", label_override="AI provider"),
-            SettingSpec("ai_model", label_override="AI model"),
-            SettingSpec(
-                "ai_thinking_level",
-                label_override="AI thinking level",
-                options=THINKING_LEVELS,
-                pre_validate_model=True,
+            *_section(
+                "analysis",
+                "Analysis",
+                (
+                    SettingSpec("ai_provider", label_override="AI provider"),
+                    SettingSpec("ai_model", label_override="AI model"),
+                    SettingSpec(
+                        "ai_thinking_level",
+                        label_override="AI thinking level",
+                        options=THINKING_LEVELS,
+                        pre_validate_model=True,
+                    ),
+                    SettingSpec("ai_call_timeout", label_override="AI call timeout"),
+                    SettingSpec(
+                        "max_concurrent_ai_calls",
+                        label_override="Max concurrent AI calls",
+                    ),
+                    SettingSpec("peer_ai_configs"),
+                    SettingSpec("peer_analysis_max_rounds"),
+                    SettingSpec(
+                        "enable_free_models",
+                        label_override="Enable free AI models",
+                    ),
+                    SettingSpec(
+                        "free_models_max_thinking_level",
+                        label_override="Free models max thinking level",
+                        options=THINKING_LEVELS,
+                        pre_validate_model=True,
+                    ),
+                    SettingSpec("record_transcripts"),
+                    SettingSpec("enable_auto_review", defaults_hidden=True),
+                    SettingSpec(
+                        "max_concurrent_analyses",
+                        label_override="Max concurrent analyses",
+                    ),
+                    SettingSpec("tag_facets", label_override="Tag facets"),
+                    # The only setting BOTH sources read (jenkins_source, prow_source).
+                    SettingSpec("get_job_artifacts"),
+                ),
             ),
-            SettingSpec("ai_call_timeout", label_override="AI call timeout"),
-            SettingSpec(
-                "max_concurrent_ai_calls",
-                label_override="Max concurrent AI calls",
+            *_section(
+                "server_providers",
+                "Server providers",
+                (
+                    SettingSpec(
+                        "ambient_auth_providers",
+                        defaults_hidden=True,
+                        options_source="providers",
+                        multiple=True,
+                    ),
+                    SettingSpec("active_server_providers"),
+                ),
             ),
-            SettingSpec("peer_ai_configs"),
-            SettingSpec("peer_analysis_max_rounds"),
-            SettingSpec(
-                "enable_free_models",
-                label_override="Enable free AI models",
+            *_section(
+                "llm_assisted_fix",
+                "LLM-Assisted Fix",
+                (
+                    SettingSpec(
+                        "enable_llm_assisted_fix",
+                        label_override="Enable LLM-Assisted Fix",
+                        defaults_hidden=True,
+                    ),
+                    SettingSpec(
+                        "fix_target_include_analysis_repos",
+                        label_override="Include analysis repos as fix target repos",
+                    ),
+                    SettingSpec("fix_target_repos"),
+                ),
             ),
-            SettingSpec(
-                "free_models_max_thinking_level",
-                label_override="Free models max thinking level",
-                options=THINKING_LEVELS,
-                pre_validate_model=True,
-            ),
-            SettingSpec(
-                "ambient_auth_providers",
-                defaults_hidden=True,
-                options_source="providers",
-                multiple=True,
-            ),
-            SettingSpec("active_server_providers"),
-            SettingSpec("record_transcripts"),
-            SettingSpec("enable_auto_review", defaults_hidden=True),
-            SettingSpec(
-                "max_concurrent_analyses",
-                label_override="Max concurrent analyses",
-            ),
-            SettingSpec("tag_facets", label_override="Tag facets"),
-            # The only setting BOTH sources read (jenkins_source, prow_source).
-            SettingSpec("get_job_artifacts"),
         ),
     ),
     (
@@ -792,7 +816,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 jira_verified_invalidating=True,
             ),
             SettingSpec("enable_jira_issues"),
-            SettingSpec("jira_project_key"),
+            SettingSpec("jira_project_key", optional_string_default=True),
             SettingSpec("jira_site_url"),
             SettingSpec("jira_max_results"),
             # basic (Jira Cloud email + API token)
@@ -810,6 +834,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             ),
             SettingSpec(
                 "jira_cloud_url",
+                optional_string_default=True,
                 visible_when=_mode_visible("jira_auth_mode", ["basic"]),
                 jira_verified_invalidating=True,
             ),
@@ -828,6 +853,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             ),
             SettingSpec(
                 "jira_server_url",
+                optional_string_default=True,
                 visible_when=_mode_visible("jira_auth_mode", ["pat"]),
                 jira_verified_invalidating=True,
             ),
@@ -871,20 +897,40 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         ),
     ),
     (
-        "GitHub issues",
+        "Git providers",
         (
-            SettingSpec("enable_github_issues", defaults_hidden=True),
-            SettingSpec("github_token", sensitive=True),
-            SettingSpec(
-                "feedback_repo_url",
-                label_override="Feedback repository URL",
+            *_section(
+                "git_github",
+                "GitHub",
+                (
+                    SettingSpec("enable_github_issues", defaults_hidden=True),
+                    SettingSpec("github_token", sensitive=True),
+                    SettingSpec(
+                        "feedback_repo_url",
+                        label_override="Feedback repository URL",
+                    ),
+                ),
+            ),
+            *_section(
+                "git_gitlab",
+                "GitLab",
+                (
+                    SettingSpec("enable_gitlab_issues", defaults_hidden=True),
+                    SettingSpec(
+                        "gitlab_url",
+                        optional_string_default=True,
+                        pre_validate_model=True,
+                    ),
+                    SettingSpec("gitlab_token", sensitive=True),
+                    SettingSpec("gitlab_ssl_verify"),
+                ),
             ),
         ),
     ),
     (
         "Results exporters",
         (
-            *_exporter_section(
+            *_section(
                 "datadog",
                 "Datadog",
                 (
@@ -904,7 +950,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     SettingSpec("dd_allow_unreviewed_push", defaults_hidden=True),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "greenwave",
                 "Greenwave",
                 (
@@ -984,14 +1030,14 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     ),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "reportportal",
                 "Report Portal",
                 (
                     SettingSpec("enable_reportportal", defaults_hidden=True),
-                    SettingSpec("reportportal_url"),
+                    SettingSpec("reportportal_url", optional_string_default=True),
                     SettingSpec("reportportal_api_token", sensitive=True),
-                    SettingSpec("reportportal_project"),
+                    SettingSpec("reportportal_project", optional_string_default=True),
                     SettingSpec("reportportal_verify_ssl"),
                     SettingSpec("rp_push_classifications", defaults_hidden=True),
                     SettingSpec("rp_push_rootcoz_url", defaults_hidden=True),
@@ -1251,9 +1297,10 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "tests_repo_url",
                 label_override="Tests repository URL",
+                optional_string_default=True,
             ),
             SettingSpec("tests_repo_token", sensitive=True),
-            SettingSpec("additional_repos"),
+            SettingSpec("analysis_repos"),
             SettingSpec("max_concurrent_repo_clones"),
             SettingSpec("analysis_clone_depth"),
             SettingSpec("chat_clone_depth"),
@@ -1429,6 +1476,11 @@ GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
         }
     )
 )
+_REPO_LIST_SETTING_KEYS: tuple[str, ...] = ("analysis_repos", "fix_target_repos")
+_REPO_LIST_TRANSFORM_KEYS: frozenset[str] = frozenset(
+    (*_REPO_LIST_SETTING_KEYS, "additional_repos")
+)
+
 SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
     SENSITIVE_SETTINGS
     | SERVER_ONLY_SETTINGS
@@ -1436,7 +1488,7 @@ SUPPORT_CHAT_BLOCKED_SETTINGS: frozenset[str] = (
     | frozenset(SETTINGS_CATEGORIES.get("Auth & Security", ()))
     | SUPPORT_CHAT_GOVERNANCE_SETTINGS
     | GREENWAVE_SUPPORT_CHAT_BLOCKED_SETTINGS
-    | frozenset({"additional_repos"})
+    | frozenset(_REPO_LIST_SETTING_KEYS)
 )
 
 
@@ -1447,6 +1499,11 @@ def is_support_chat_setting_blocked(key: str) -> bool:
 
 DEFAULTS_HIDDEN_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.defaults_hidden
+)
+# Optional string fields coerced from None -> "" in /api/default-server-settings
+# while preserving None for booleans and non-string fields.
+_DEFAULT_SETTINGS_OPTIONAL_STRINGS: frozenset[str] = frozenset(
+    spec.key for spec in SETTINGS_SPECS if spec.optional_string_default
 )
 RESTART_REQUIRED_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.restart_required
@@ -1995,6 +2052,24 @@ async def get_masked_settings_history(
     return history
 
 
+def _parse_default_repo_list(raw: str, env_label: str) -> list[dict[str, Any]]:
+    """Parse a server repo-list setting for ``/api/default-server-settings`` without secrets."""
+    if not raw:
+        return []
+    try:
+        parsed = parse_additional_repos(raw)
+    except ValueError:
+        logger.warning("Failed to parse %s for default-server-settings", env_label)
+        return []
+    return [
+        {
+            **{k: v for k, v in repo.items() if k != "token"},
+            "url": strip_url_userinfo(repo["url"]),
+        }
+        for repo in parsed
+    ]
+
+
 def get_default_server_settings_payload(
     settings: Settings,
     resolve_ai_fn: Callable[..., tuple[str, str]],
@@ -2024,23 +2099,12 @@ def get_default_server_settings_payload(
     else:
         result["peer_ai_configs"] = []
 
-    if settings.additional_repos:
-        try:
-            parsed = parse_additional_repos(settings.additional_repos)
-            result["additional_repos"] = [
-                {
-                    **{k: v for k, v in repo.items() if k != "token"},
-                    "url": strip_url_userinfo(repo["url"]),
-                }
-                for repo in parsed
-            ]
-        except ValueError:
-            logger.warning(
-                "Failed to parse ADDITIONAL_REPOS for default-server-settings"
-            )
-            result["additional_repos"] = []
-    else:
-        result["additional_repos"] = []
+    for repo_key in _REPO_LIST_SETTING_KEYS:
+        result[repo_key] = _parse_default_repo_list(
+            getattr(settings, repo_key, ""), repo_key.upper()
+        )
+    # Backward-compatible mirror for existing UI/CLI consumers.
+    result["additional_repos"] = list(result["analysis_repos"])
 
     tests_url, tests_ref = safe_parse_repo_ref(settings.tests_repo_url or "")
     result["tests_repo_url"] = strip_url_userinfo(tests_url)
@@ -2573,12 +2637,12 @@ async def validate_settings_updates(
             pre_validated_failed.add(key)
             errors.append(str(exc))
 
-    if settings_updates.get("additional_repos") and (
-        dupes := duplicate_additional_repo_names(
-            str(settings_updates["additional_repos"])
-        )
-    ):
-        errors.append(f"Duplicate additional repo names: {', '.join(dupes)}")
+    for repo_key in _REPO_LIST_SETTING_KEYS:
+        if settings_updates.get(repo_key) and (
+            dupes := duplicate_additional_repo_names(str(settings_updates[repo_key]))
+        ):
+            label = "fix target" if repo_key == "fix_target_repos" else "additional"
+            errors.append(f"Duplicate {label} repo names: {', '.join(dupes)}")
 
     if settings_updates.get("peer_ai_configs"):
         try:
@@ -3302,7 +3366,7 @@ def _transform_additional_repos(
 
 def sanitize_export_value(key: str, value: str) -> str | None:
     """Strip credentials from a non-sensitive value on default exports."""
-    if key == "additional_repos":
+    if key in _REPO_LIST_TRANSFORM_KEYS:
         return _transform_additional_repos(value, _strip_url_credentials, "")
     return redact_urls_in_text(value)
 
@@ -3311,7 +3375,7 @@ def mask_diff_value(key: str, value: str | None) -> str | None:
     """Mask credential substrings (URL userinfo, repo tokens) in diff display."""
     if value is None:
         return None
-    if key == "additional_repos":
+    if key in _REPO_LIST_TRANSFORM_KEYS:
         masked = _transform_additional_repos(value, mask_url_credentials_in_text, "***")
         return "***" if masked is None else masked
     return mask_url_credentials_in_text(value)

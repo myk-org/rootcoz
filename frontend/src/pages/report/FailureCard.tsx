@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { useClipboard } from '@/lib/useClipboard'
 import type { GroupedFailure, PreviousAnalysis } from '@/types'
 import { buildFileUrl, buildRepoUrls, isSafeHref, matchRepo, type RepoUrl } from '@/lib/autoLink'
+import { isGitHubRepoUrl, isGitLabRepoUrl, prependPreferredRepo } from '@/lib/repoOptions'
 import { isCommentInScope } from '@/lib/grouping'
 import { expandKey } from '@/lib/childJobHash'
 import { api, extractApiDetail } from '@/lib/api'
@@ -25,7 +26,7 @@ import { ReviewToggle } from './ReviewToggle'
 import { CommentsSection } from './CommentsSection'
 import { ClassificationSelect } from './ClassificationSelect'
 import { PatternSelect } from './PatternSelect'
-import { BugCreationDialog } from './BugCreationDialog'
+import { BugCreationDialog, type BugTarget } from './BugCreationDialog'
 import { IssueMatchList } from './IssueMatchList'
 import { TrackInDialog, TrackerIcon } from './TrackedInBadge'
 import { ReAnalyzeDialog } from './ReAnalyzeDialog'
@@ -34,7 +35,7 @@ import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { UuidCopyButton } from '@/components/shared/UuidCopyButton'
 import { formatProviderModelLabel } from '@/lib/providerCatalog'
 import { useAuth } from '@/lib/auth'
-import { ChevronDown, ChevronRight, Bug, MessageSquare, CheckCircle2, Copy, Check, RotateCw, Link2, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, Bug, GitPullRequest, MessageSquare, CheckCircle2, Copy, Check, RotateCw, Link2, X } from 'lucide-react'
 
 function PreviousAnalysisEntry({ prev, index, repoUrls, originalIds, providerLabels }: {
   prev: PreviousAnalysis
@@ -194,10 +195,42 @@ interface FailureCardProps {
   activeHash?: string
 }
 
+function buildLlmAssistedFixPrompt({
+  testName,
+  failureSummary,
+  classification,
+  childJobName,
+  childBuildNumber,
+}: {
+  testName: string
+  failureSummary?: string
+  classification?: string
+  childJobName?: string
+  childBuildNumber?: number
+}): string {
+  const lines = [`Prepare an LLM-assisted fix for this failing test: ${testName}`]
+  if (childJobName) {
+    lines.push(`Child job: ${childJobName}${childBuildNumber ? ` #${childBuildNumber}` : ''}`)
+  }
+  if (classification) {
+    lines.push(`Classification: ${classification}`)
+  }
+  if (failureSummary) {
+    lines.push(`Failure summary: ${failureSummary}`)
+  }
+  lines.push(
+    '',
+    'Inspect the failure details, root cause, classification, PR workflow prompt (`base-pr-prompt.md` and any repo `.rootcoz/ROOTCOZ_PR_PROMPT.md`), and all workspace repos.',
+    'Important rule: PRs/MRs may ONLY be opened against repositories in `fix_target_repos` (enforced by the server). If the fix belongs in a repo outside `fix_target_repos`, explain why and propose an issue/Jira or adding that repo to `fix_target_repos` instead of trying to open a PR/MR there.',
+    'Before preparing any PR or MR, propose what to open and where (fix, quarantine, prerequisite issue, and target repo/forge) and wait for confirmation.',
+  )
+  return lines.join('\n')
+}
+
 export function FailureCard({ group, jobId, childJobName, childBuildNumber, index, activeHash }: FailureCardProps) {
   const scopedChildJobName = childJobName ?? ''
   const scopedChildBuildNumber = childBuildNumber ?? 0
-  const { githubIssuesEnabled, jiraIssuesEnabled, serverJiraProjectKey, comments, reviews, result, classifications, trackedIn, selection } = useReportState()
+  const { githubIssuesEnabled, gitlabIssuesEnabled, llmAssistedFixEnabled, gitlabUrl, jiraIssuesEnabled, serverJiraProjectKey, comments, reviews, result, classifications, trackedIn, selection } = useReportState()
   const { originalProviderIds, catalogProviderIds, providerLabels } = useReportProviderLabels(group.tests)
   const dispatch = useReportDispatch()
   const { role, isOperator, isAdmin, username } = useAuth()
@@ -218,7 +251,8 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
       expandedByHashRef.current = false
     }
   }, [activeHash, group.id, expanded, setExpanded])
-  const [bugTarget, setBugTarget] = useState<'github' | 'jira' | null>(null)
+  const [bugTarget, setBugTarget] = useState<BugTarget | null>(null)
+  const applyFixSeqRef = useRef(0)
   const [trackInOpen, setTrackInOpen] = useState(false)
   const [trackedLinkError, setTrackedLinkError] = useState<string | null>(null)
   const [reviewingAll, setReviewingAll] = useState(false)
@@ -246,6 +280,32 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
     () => buildRepoUrls(result?.request_params),
     [result?.request_params],
   )
+  const issueCandidateRepos = useMemo(
+    () => prependPreferredRepo(result?.request_params?.issue_repo_url, repoUrls),
+    [result?.request_params?.issue_repo_url, repoUrls],
+  )
+  const githubRepos = useMemo(
+    () => issueCandidateRepos.filter((r) => isGitHubRepoUrl(r.url)),
+    [issueCandidateRepos],
+  )
+  const gitlabRepos = useMemo(
+    () => issueCandidateRepos.filter((r) => isGitLabRepoUrl(r.url, gitlabUrl)),
+    [issueCandidateRepos, gitlabUrl],
+  )
+  const showGitLabButton = gitlabRepos.length > 0
+  const showGitHubButton = githubRepos.length > 0 || gitlabRepos.length === 0
+  const showLlmAssistedFixButton = !isViewer && llmAssistedFixEnabled
+  const gitlabDisabledTooltip = !gitlabIssuesEnabled
+    ? (!gitlabUrl ? 'GitLab URL is not configured on this server' : 'GitLab issues are disabled on this server')
+    : undefined
+  const dialogRepos =
+    bugTarget === 'gitlab'
+      ? gitlabRepos
+      : bugTarget === 'github' && gitlabRepos.length > 0 && githubRepos.length > 0
+        ? githubRepos
+        : issueCandidateRepos.length > 0
+          ? issueCandidateRepos
+          : undefined
 
   const scopedReviewKey = (testName: string) =>
     reviewKey(testName, scopedChildJobName, scopedChildBuildNumber)
@@ -678,19 +738,56 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
                   Re-analyze
                 </Button>
               )}
-              <IssueButton
-                disabled={!githubIssuesEnabled}
-                tooltip={!githubIssuesEnabled ? 'GitHub issues are disabled on this server' : undefined}
-                label="GitHub Issue"
-                onClick={() => setBugTarget('github')}
-              />
+              {showGitHubButton && (
+                <IssueButton
+                  disabled={!githubIssuesEnabled}
+                  tooltip={!githubIssuesEnabled ? 'GitHub issues are disabled on this server' : undefined}
+                  label="GitHub Issue"
+                  onClick={() => setBugTarget('github')}
+                />
+              )}
+              {showGitLabButton && (
+                <IssueButton
+                  disabled={!gitlabIssuesEnabled}
+                  tooltip={gitlabDisabledTooltip}
+                  label="GitLab Issue"
+                  onClick={() => setBugTarget('gitlab')}
+                />
+              )}
               <IssueButton
                 disabled={!jiraIssuesEnabled}
                 tooltip={!jiraIssuesEnabled ? 'Jira issues are disabled on this server' : undefined}
                 label="Jira Ticket"
                 onClick={() => setBugTarget('jira')}
               />
-              {(githubIssuesEnabled || jiraIssuesEnabled) && (
+              {showLlmAssistedFixButton && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    dispatch({
+                      type: 'OPEN_CHAT_DRAWER',
+                      payload: {
+                        seed: {
+                          key: `llm-assisted-fix:${jobId}:${group.id}:${scopedChildJobName}:${scopedChildBuildNumber}:${++applyFixSeqRef.current}`,
+                          message: buildLlmAssistedFixPrompt({
+                            testName: rep.test_name,
+                            failureSummary: rep.error?.trim() || undefined,
+                            classification: classification || undefined,
+                            childJobName: scopedChildJobName || undefined,
+                            childBuildNumber: scopedChildBuildNumber || undefined,
+                          }),
+                          prMode: true,
+                        },
+                      },
+                    })
+                  }
+                >
+                  <GitPullRequest className="h-3.5 w-3.5 mr-1" />
+                  LLM-Assisted Fix
+                </Button>
+              )}
+              {(githubIssuesEnabled || gitlabIssuesEnabled || jiraIssuesEnabled) && (
                 <label className="flex items-center gap-1.5 text-xs text-text-secondary cursor-pointer">
                   <input
                     type="checkbox"
@@ -810,7 +907,7 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
           childJobName={scopedChildJobName}
           childBuildNumber={scopedChildBuildNumber}
           defaultProjectKey={serverJiraProjectKey}
-          availableRepos={repoUrls.length > 0 ? repoUrls : undefined}
+          availableRepos={dialogRepos}
           onIssueCreated={(url) => {
             // Refetch tracked-in to get real data from server
             getTrackedIn(jobId)

@@ -345,7 +345,7 @@ def attachments_section(
     ]
     for row in rows:
         url = f"{base_url.rstrip('/')}/api/issue-attachments/{_uuid(row['id'])}"
-        if tracker == "github":
+        if tracker in {"github", "gitlab"}:
             name = re.sub(r"([\\`*_{}\[\]()#+.!|>~-])", r"\\\1", row["display_name"])
             lines.append(f"- [{name}]({url})")
         else:

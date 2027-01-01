@@ -200,6 +200,9 @@ async def test_stale_removed_db_setting_rows_do_not_crash_startup_or_settings_ap
         ("poll_interval_minutes", "Poll interval (minutes)"),
         ("jenkins_artifacts_max_size_mb", "Jenkins artifacts max size (MB)"),
         ("enable_github_issues", "Enable GitHub issues"),
+        ("enable_gitlab_issues", "Enable GitLab issues"),
+        ("enable_llm_assisted_fix", "Enable LLM assisted fix"),
+        ("gitlab_url", "GitLab URL"),
         ("ai_model", "AI model"),
         ("mcp_sso_rbac_url_id", "MCP SSO RBAC URL ID"),
     ],
@@ -224,7 +227,12 @@ def test_settings_labels_descriptions_and_restart_metadata(client):
     assert set(by_key) == set(Settings.model_fields)
     assert by_key["jira_auth_mode"]["env_var"] == ""
     assert by_key["admin_key"]["env_var"] == "ADMIN_KEY"
-    for secret_key in ("smtp_password", "slack_webhook_url", "jira_atst_token"):
+    for secret_key in (
+        "smtp_password",
+        "slack_webhook_url",
+        "jira_atst_token",
+        "gitlab_token",
+    ):
         assert by_key[secret_key]["sensitive"] is True, secret_key
     for key in (
         *settings_registry.SIDECAR_BRIDGE_SETTINGS,
@@ -259,15 +267,33 @@ def test_sso_sections_and_conditional_visibility(client):
         assert by_key[generic]["section_label"] == "SSO", generic
         assert "section_collapsible" not in by_key[generic], generic
 
-    # Collapsible CI Sources sub-sections (#749, #769) — never treated as SSO providers.
+    # Collapsible CI Sources and AI & Workflows sub-sections — never treated as SSO providers.
     for key, sec, label in (
         ("jenkins_url", "jenkins", "Jenkins"),
         ("prow_url", "prow", "Prow"),
+        ("ai_model", "analysis", "Analysis"),
+        ("ambient_auth_providers", "server_providers", "Server providers"),
+        ("active_server_providers", "server_providers", "Server providers"),
+        ("enable_llm_assisted_fix", "llm_assisted_fix", "LLM-Assisted Fix"),
     ):
         assert by_key[key]["section"] == sec, key
         assert by_key[key]["section_label"] == label, key
         assert by_key[key]["section_collapsible"] is True, key
         assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    ai_workflow_sections: list[tuple[str | None, str | None]] = []
+    for entry in settings_registry.get_settings_metadata():
+        if entry.get("category") != "AI & Workflows":
+            continue
+        assert entry.get("section_collapsible") is True, entry["key"]
+        pair = (entry.get("section"), entry.get("section_label"))
+        if not ai_workflow_sections or ai_workflow_sections[-1] != pair:
+            ai_workflow_sections.append(pair)
+    assert ai_workflow_sections == [
+        ("analysis", "Analysis"),
+        ("server_providers", "Server providers"),
+        ("llm_assisted_fix", "LLM-Assisted Fix"),
+    ]
 
     # Non-collapsible Support Chat sub-section (#752) conditional on feature flag.
     support_chat_conditional = {
@@ -288,7 +314,7 @@ def test_sso_sections_and_conditional_visibility(client):
             "in": ["true"],
         }, key
 
-    for key in ("admin_key", "ai_model", "public_base_url", "metadata_rules_file"):
+    for key in ("admin_key", "public_base_url", "metadata_rules_file"):
         assert "section" not in by_key[key] and "visible_when" not in by_key[key], key
 
     for key, rule in settings_registry.SETTING_VISIBLE_WHEN.items():
@@ -1259,7 +1285,7 @@ def test_queue_is_an_advertised_sparse_field(client):
 def test_feedback_repo_url_blank_coercion_and_userinfo_strip(client, monkeypatch):
     row = _settings_by_key(client)["feedback_repo_url"]
     assert (row["category"], row["default"], row["env_var"]) == (
-        "GitHub issues",
+        "Git providers",
         "https://github.com/myk-org/rootcoz",
         "FEEDBACK_REPO_URL",
     )
@@ -1295,7 +1321,7 @@ def test_feedback_repo_url_blank_coercion_and_userinfo_strip(client, monkeypatch
 def test_results_exporters_tab_holds_three_ordered_sub_tabs():
     """One "Results exporters" tab, three exporter sections (#183).
 
-    The tab sits right after "GitHub issues" (the other push target) and its
+    The tab sits right after "Git providers" (the other push target) and its
     sections are alphabetical so the page order is predictable: Datadog,
     Greenwave, Report Portal. Every exporter row is sub-tab content, never an
     SSO provider section.
@@ -1307,7 +1333,7 @@ def test_results_exporters_tab_holds_three_ordered_sub_tabs():
     ]
     category_order = list(settings_registry.CATEGORY_ORDER)
     assert category_order.index("Results exporters") == (
-        category_order.index("GitHub issues") + 1
+        category_order.index("Git providers") + 1
     )
     assert category_order.index("Auth & Security") == (
         category_order.index("Results exporters") + 1

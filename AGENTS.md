@@ -229,6 +229,7 @@ These hold everywhere. Details are in the `dev-docs/` files.
 - **AI provider and model** resolve in this order: request, the repo's `.rootcoz/settings.json`, Settings DB, environment.
 - **Integrations are optional.** Jira errors never crash the analysis. A new exporter implements `Exporter` in `exporters/base.py`.
 - **Greenwave** submits waivers only, with metadata from the job and never from server defaults. Unreviewed failures always block a push.
+- **LLM-Assisted Fix (PRs/MRs)**: `POST /api/chat-pr/propose` and `POST /api/chat-pr` enforce `resolve_effective_fix_target_repos()` for all callers including admins (`403`, audited `denied`), and write using the caller's own GitHub/GitLab token.
 - **SSE** carries real-time updates; the available streams are in `dev-docs/architecture.md`.
 
 ### Credentials: Reads May Use the Deployment, Writes Never Do (MANDATORY — every integration)
@@ -315,7 +316,7 @@ Sensitive data (passwords, API tokens, credentials) must be:
 2. **Stripped from responses** — use `strip_sensitive_from_response()` before returning to API consumers
 3. **Never logged or pasted** — do not log passwords, tokens, or credentials at any log level, and never paste a live cookie, bearer token or API key into a PR body, a doc, a transcript or captured e2e evidence
 
-Sensitive fields: `jenkins_password`, `jenkins_user`, `jira_api_token`, `jira_pat`, `jira_oauth_client_secret`, `jira_atst_token`, `jira_email`, `jira_sa_token`, `github_token`, `tests_repo_token`, `reportportal_api_token`, `datadog_api_key`, `datadog_app_key`, `greenwave_api_token`, `greenwave_oidc_client_secret`, `greenwave_basic_password`, `smtp_password`, `slack_webhook_url`, `vapid_private_key`
+Sensitive fields: `jenkins_password`, `jenkins_user`, `jira_api_token`, `jira_pat`, `jira_oauth_client_secret`, `jira_atst_token`, `jira_email`, `jira_sa_token`, `github_token`, `gitlab_token`, `tests_repo_token`, `reportportal_api_token`, `datadog_api_key`, `datadog_app_key`, `greenwave_api_token`, `greenwave_oidc_client_secret`, `greenwave_basic_password`, `smtp_password`, `slack_webhook_url`, `vapid_private_key`
 
 Encryption uses Fernet (AES-128-CBC + HMAC-SHA256). Set `ROOTCOZ_ENCRYPTION_KEY` env var for production; falls back to an auto-generated file-based key under `$XDG_DATA_HOME/rootcoz/.encryption_key` (default: `~/.local/share/rootcoz/.encryption_key`) for development.
 

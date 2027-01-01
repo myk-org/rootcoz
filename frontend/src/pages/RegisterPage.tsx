@@ -49,6 +49,7 @@ export function RegisterPage() {
   const [apiKey, setApiKey] = useState('')
   const [showApiKey, setShowApiKey] = useState(false)
   const [githubToken, setGithubTokenValue] = useState('')
+  const [gitlabToken, setGitlabTokenValue] = useState('')
   const [jiraEmail, setJiraEmailValue] = useState('')
   const [jiraToken, setJiraTokenValue] = useState('')
   const [jiraSaToken, setJiraSaTokenValue] = useState('')
@@ -311,6 +312,8 @@ export function RegisterPage() {
                   onUsernameChange={setUsername}
                   githubToken={githubToken}
                   onGithubTokenChange={setGithubTokenValue}
+                  gitlabToken={gitlabToken}
+                  onGitlabTokenChange={setGitlabTokenValue}
                   jiraEmail={jiraEmail}
                   onJiraEmailChange={setJiraEmailValue}
                   jiraToken={jiraToken}

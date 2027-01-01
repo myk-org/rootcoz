@@ -663,7 +663,7 @@ export function StatusPage() {
                           {step.repos && step.repos.length > 0 && (
                             <ul id="clone-repos" hidden={!clonesExpanded} className="mt-1 space-y-1 border-l border-border-muted pl-3">
                               {step.repos.map(repo => {
-                                const config = params?.additional_repos?.find(item => item.name === repo.name)
+                                const config = [...(params?.analysis_repos ?? params?.additional_repos ?? []), ...(params?.fix_target_repos ?? [])].find(item => item.name === repo.name)
                                   ?? (safeTestsRepoDisplay && new URL(safeTestsRepoDisplay).pathname.split('/').pop()?.replace(/\.git$/, '') === repo.name
                                     ? { url: params?.tests_repo_url, ref: params?.tests_repo_ref } : undefined)
                                   ?? (repo.name === 'tests' ? { url: params?.tests_repo_url, ref: params?.tests_repo_ref } : undefined)

@@ -125,7 +125,7 @@ def test_support_chat_settings_defaults_hidden_and_normalized(
 def test_support_chat_blocked_settings_completeness() -> None:
     blocked = settings_registry.SUPPORT_CHAT_BLOCKED_SETTINGS
     # Every sensitive, server-only, derived, Auth & Security, Greenwave auth/TLS/path,
-    # governance, and additional_repos key
+    # governance, and analysis_repos/fix_target_repos key
     assert settings_registry.SENSITIVE_SETTINGS <= blocked
     assert settings_registry.SERVER_ONLY_SETTINGS <= blocked
     assert settings_registry.DERIVED_SETTINGS <= blocked
@@ -137,13 +137,15 @@ def test_support_chat_blocked_settings_completeness() -> None:
         "support_chat_provider",
         "support_chat_model",
         "support_chat_thinking_level",
-        "additional_repos",
+        "analysis_repos",
+        "fix_target_repos",
     } <= blocked
     for key in (
         "admin_key",
         "github_token",
         "session_ttl_hours",
-        "additional_repos",
+        "analysis_repos",
+        "fix_target_repos",
         "enable_support_chat",
     ):
         assert settings_registry.is_support_chat_setting_blocked(key) is True
@@ -597,7 +599,7 @@ def test_list_server_settings_scrubs_secrets_and_url_userinfo(
             "settings": {
                 "github_token": secret_tok,
                 "tests_repo_url": "https://user:pass123@github.com/org/tests.git",  # pragma: allowlist secret
-                "additional_repos": f"extra:https://u:p@github.com/org/extra.git:main@{repo_tok}",  # pragma: allowlist secret
+                "analysis_repos": f"extra:https://u:p@github.com/org/extra.git:main@{repo_tok}",  # pragma: allowlist secret
             }
         },
     )
@@ -634,10 +636,10 @@ def test_list_server_settings_scrubs_secrets_and_url_userinfo(
     assert by_key["github_token"]["sensitive"] is True
     assert by_key["github_token"]["is_set"] is True
     assert "value" not in by_key["github_token"]
-    # Non-sensitive URL & additional_repos scrubbed
+    # Non-sensitive URL & analysis_repos scrubbed
     assert "pass123" not in by_key["tests_repo_url"]["value"]
-    assert repo_tok not in by_key["additional_repos"]["value"]
-    assert by_key["additional_repos"]["blocked_from_proposals"] is True
+    assert repo_tok not in by_key["analysis_repos"]["value"]
+    assert by_key["analysis_repos"]["blocked_from_proposals"] is True
 
     # Free-text search filter on /api/internal/support-chat/settings (#1)
     search_resp = client.get(
@@ -695,7 +697,8 @@ def test_proposals_write_gate_and_blocked_settings(client: TestClient) -> None:
         "session_ttl_hours",
         "enable_support_chat",
         "support_chat_allow_writes",
-        "additional_repos",
+        "analysis_repos",
+        "fix_target_repos",
     ):
         resp = client.post(
             "/api/internal/support-chat/proposals/set",

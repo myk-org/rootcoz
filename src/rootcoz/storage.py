@@ -2713,6 +2713,7 @@ async def init_db() -> None:
         # Migration: add encrypted token columns to users table
         for col in (
             "github_token_enc",
+            "gitlab_token_enc",
             "jira_email_enc",
             "jira_token_enc",
             "jira_sa_token_enc",
@@ -3630,6 +3631,7 @@ async def init_db() -> None:
 
     await _migrate_jira_oauth_secret_rename()
     await _migrate_jira_url_per_method_split()
+    await _migrate_additional_repos_rename()
     await _migrate_remove_legacy_agent_settings()
 
     # Run signature recomputation migration BEFORE backfill so that:
@@ -3691,6 +3693,31 @@ async def _migrate_jira_oauth_secret_rename() -> None:
         await db.commit()
 
 
+async def _copy_server_setting(
+    db: aiosqlite.Connection, old_key: str, new_keys: tuple[str, ...]
+) -> None:
+    """Copy a deprecated ``server_settings`` row to *new_keys* (canonical wins)."""
+    cursor = await db.execute(
+        "SELECT value, updated_by FROM server_settings WHERE key = ?",
+        (old_key,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return
+    for new_key in new_keys:
+        await db.execute(
+            "INSERT OR IGNORE INTO server_settings "
+            "(key, value, updated_by, updated_at) "
+            "VALUES (?, ?, ?, datetime('now'))",
+            (new_key, row["value"], row["updated_by"]),
+        )
+    logger.info(
+        "Migration: copied %s server setting to %s",
+        old_key,
+        ", ".join(new_keys),
+    )
+
+
 async def _migrate_jira_url_per_method_split() -> None:
     """One-time migration: split the shared Jira URL/SSL settings per method.
 
@@ -3706,34 +3733,13 @@ async def _migrate_jira_url_per_method_split() -> None:
     """
     migration_key = "jira_url_per_method_split_v1"
 
-    async def _copy(
-        db: aiosqlite.Connection, old_key: str, new_keys: tuple[str, ...]
-    ) -> None:
-        cursor = await db.execute(
-            "SELECT value, updated_by FROM server_settings WHERE key = ?",
-            (old_key,),
-        )
-        row = await cursor.fetchone()
-        if row is None:
-            return
-        for new_key in new_keys:
-            await db.execute(
-                "INSERT OR IGNORE INTO server_settings "
-                "(key, value, updated_by, updated_at) "
-                "VALUES (?, ?, ?, datetime('now'))",
-                (new_key, row["value"], row["updated_by"]),
-            )
-        logger.info(
-            "Migration: copied %s server setting to %s",
-            old_key,
-            ", ".join(new_keys),
-        )
-
     async with _connect_db() as db:
         if await _migration_applied(db, migration_key):
             return
-        await _copy(db, "jira_url", ("jira_cloud_url", "jira_server_url"))
-        await _copy(
+        await _copy_server_setting(
+            db, "jira_url", ("jira_cloud_url", "jira_server_url")
+        )
+        await _copy_server_setting(
             db,
             "jira_ssl_verify",
             (
@@ -3742,6 +3748,23 @@ async def _migrate_jira_url_per_method_split() -> None:
                 "jira_server_ssl_verify",
             ),
         )
+        await _mark_migration_applied(db, migration_key)
+        await db.commit()
+
+
+async def _migrate_additional_repos_rename() -> None:
+    """One-time migration: copy legacy ``additional_repos`` to ``analysis_repos``.
+
+    Canonical ``analysis_repos`` always wins once set (INSERT OR IGNORE); the
+    old ``additional_repos`` row is deliberately kept. Tracked via
+    ``_migrations_applied`` so it runs exactly once.
+    """
+    migration_key = "additional_repos_rename_v1"
+
+    async with _connect_db() as db:
+        if await _migration_applied(db, migration_key):
+            return
+        await _copy_server_setting(db, "additional_repos", ("analysis_repos",))
         await _mark_migration_applied(db, migration_key)
         await db.commit()
 
@@ -12874,6 +12897,7 @@ async def save_user_tokens(
     username: str,
     *,
     github_token: str | None = None,
+    gitlab_token: str | None = None,
     jira_email: str | None = None,
     jira_token: str | None = None,
     jira_sa_token: str | None = None,
@@ -12887,6 +12911,9 @@ async def save_user_tokens(
     if github_token is not None:
         updates.append("github_token_enc = ?")
         params.append(encrypt_value(github_token))
+    if gitlab_token is not None:
+        updates.append("gitlab_token_enc = ?")
+        params.append(encrypt_value(gitlab_token))
     if jira_email is not None:
         updates.append("jira_email_enc = ?")
         params.append(encrypt_value(jira_email))
@@ -12912,27 +12939,29 @@ async def save_user_tokens(
 async def get_user_tokens(username: str) -> dict[str, str]:
     """Get decrypted user tokens.
 
-    Returns dict with github_token, jira_email, jira_token, jira_sa_token.
+    Returns dict with github_token, gitlab_token, jira_email, jira_token, jira_sa_token.
     """
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT github_token_enc, jira_email_enc, jira_token_enc, "
-            "jira_sa_token_enc FROM users WHERE username = ?",
+            "SELECT github_token_enc, gitlab_token_enc, jira_email_enc, "
+            "jira_token_enc, jira_sa_token_enc FROM users WHERE username = ?",
             (username,),
         )
         row = await cursor.fetchone()
         if not row:
             return {
                 "github_token": "",
+                "gitlab_token": "",
                 "jira_email": "",
                 "jira_token": "",
                 "jira_sa_token": "",
             }
         return {
             "github_token": decrypt_value(row[0] or ""),
-            "jira_email": decrypt_value(row[1] or ""),
-            "jira_token": decrypt_value(row[2] or ""),
-            "jira_sa_token": decrypt_value(row[3] or ""),
+            "gitlab_token": decrypt_value(row[1] or ""),
+            "jira_email": decrypt_value(row[2] or ""),
+            "jira_token": decrypt_value(row[3] or ""),
+            "jira_sa_token": decrypt_value(row[4] or ""),
         }
 
 
@@ -16504,6 +16533,7 @@ async def complete_chat_message_if_generation(
 # Single source of truth mapping comment tracker labels to report total keys.
 _ISSUE_TOTAL_KEY: dict[str, str] = {
     "GitHub Issue": "github_total",
+    "GitLab Issue": "gitlab_total",
     "Jira Bug": "jira_total",
 }
 
@@ -17772,12 +17802,12 @@ async def get_report_issues_created(
     limit: int = 0,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Find GitHub/Jira issues created from comments.
+    """Find GitHub/GitLab/Jira issues created from comments.
 
-    Matches comments containing 'GitHub Issue' or 'Jira Bug' patterns
-    and parses the markdown link for URL and title.
+    Matches comments containing 'GitHub Issue', 'GitLab Issue', or 'Jira Bug'
+    patterns and parses the markdown link for URL and title.
     Only http/https URLs are included (prevents javascript: XSS).
-    Returns separate github_total and jira_total counts.
+    Returns separate github_total, gitlab_total, and jira_total counts.
     """
     effective = _resolve_report_filters(
         filters,
@@ -18243,7 +18273,7 @@ async def reserve_issue_attachments(
         or (job_id and (not _is_job_uuid(job_id) or str(uuid.UUID(job_id)) != job_id))
     ):
         raise ValueError("Attachments require an active account and valid run")
-    if tracker not in {"github", "jira"}:
+    if tracker not in {"github", "gitlab", "jira"}:
         raise ValueError("Invalid attachment tracker")
     submission_id = str(uuid.uuid4())
     rows: list[dict[str, Any]] = [

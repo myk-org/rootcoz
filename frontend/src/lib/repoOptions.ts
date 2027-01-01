@@ -1,10 +1,7 @@
-import { repoNameFromUrl } from '@/lib/utils'
+import { hasWhitespaceOrControl, repoNameFromUrl } from '@/lib/utils'
+import type { RepoEntry } from '@/types'
 
-export interface RepoEntry {
-  name?: string
-  url: string
-  ref?: string
-}
+export type { RepoEntry }
 
 export interface RepoOption {
   /** Stable unique identifier built from normalized URL + ref (never display name). */
@@ -20,6 +17,108 @@ export interface RepoOption {
 }
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i
+const SUPPORTED_GIT_SCHEMES = new Set(['http:', 'https:', 'git:'])
+// Match dot segments (including percent-encoded %2e) before WHATWG URL collapses them.
+const RAW_DOT_SEGMENT_RE = /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i
+
+function hasUnsafeRawPath(rawUrl: string): boolean {
+  const headEnd = rawUrl.search(/[?#]/)
+  const head = headEnd === -1 ? rawUrl : rawUrl.slice(0, headEnd)
+  const schemeEnd = head.indexOf('://')
+  if (schemeEnd === -1) return true
+  const pathOffset = head.slice(schemeEnd + 3).search(/[/\\]/)
+  if (pathOffset === -1) return false
+  const rawPath = head.slice(schemeEnd + 3 + pathOffset)
+  return rawPath.includes('\\') || RAW_DOT_SEGMENT_RE.test(rawPath)
+}
+
+function parseGitRepoUrl(url: string): URL | null {
+  const trimmed = url.trim()
+  if (!trimmed || hasWhitespaceOrControl(trimmed) || hasUnsafeRawPath(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (!SUPPORTED_GIT_SCHEMES.has(parsed.protocol) || !parsed.hostname) return null
+    parsed.username = ''
+    parsed.password = ''
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function hasValidRepoSegments(relPath: string): boolean {
+  if (!relPath.startsWith('/')) return false
+  const stripped = relPath.slice(1).replace(/\/+$/, '').replace(/\.git$/i, '')
+  const segments = stripped.split('/')
+  if (segments.length < 2) return false
+  return segments.every(
+    (seg) =>
+      seg.length > 0 &&
+      seg !== '.' &&
+      seg !== '..' &&
+      !seg.includes('..') &&
+      !seg.includes('@') &&
+      !hasWhitespaceOrControl(seg),
+  )
+}
+
+/** Return true when `url` points to a repository hosted on github.com. */
+export function isGitHubRepoUrl(url: string): boolean {
+  const parsed = parseGitRepoUrl(url)
+  if (!parsed) return false
+  if (parsed.hostname.toLowerCase() !== 'github.com' || parsed.port !== '') return false
+  return hasValidRepoSegments(parsed.pathname)
+}
+
+/**
+ * Return true when `url` points to a repository on the configured GitLab instance
+ * (matching host, port, and optional base subpath prefix — parity with backend
+ * `parse_gitlab_repo_url`), or on `gitlab.com` when `gitlabUrl` is empty.
+ */
+export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
+  const parsed = parseGitRepoUrl(url)
+  if (!parsed) return false
+
+  const rawBase = (gitlabUrl ?? '').trim()
+  let relPath: string
+  if (rawBase) {
+    if (hasWhitespaceOrControl(rawBase) || hasUnsafeRawPath(rawBase)) return false
+    let base: URL
+    try {
+      base = new URL(rawBase)
+    } catch {
+      return false
+    }
+    if (
+      (base.protocol !== 'http:' && base.protocol !== 'https:') ||
+      !base.hostname ||
+      base.username ||
+      base.password ||
+      base.search ||
+      base.hash
+    ) {
+      return false
+    }
+    if (
+      parsed.hostname.toLowerCase() !== base.hostname.toLowerCase() ||
+      parsed.port !== base.port
+    ) {
+      return false
+    }
+    const basePath = base.pathname.replace(/\/+$/, '')
+    if (basePath) {
+      if (!parsed.pathname.startsWith(`${basePath}/`)) return false
+      relPath = parsed.pathname.slice(basePath.length)
+    } else {
+      relPath = parsed.pathname
+    }
+  } else {
+    if (parsed.hostname.toLowerCase() !== 'gitlab.com' || parsed.port !== '') return false
+    relPath = parsed.pathname
+  }
+
+  return hasValidRepoSegments(relPath)
+}
 
 /** Normalize a repository URL for identity comparison while preserving case of repo path. */
 export function normalizeRepoUrl(url: string): string {
@@ -159,4 +258,47 @@ export function buildRepoOptions(repos?: RepoEntry[]): RepoOption[] {
     ref: entry.ref,
     label,
   }))
+}
+
+/**
+ * Place a preferred repository URL (e.g. `issue_repo_url`) at the
+ * front of `repos`. If an equivalent URL is already present, moves the existing
+ * entry (preserving its name/ref) to index 0; otherwise prepends a new entry.
+ */
+export function prependPreferredRepo<T extends RepoEntry>(
+  preferredUrl: string | undefined,
+  repos: readonly T[],
+): RepoEntry[] {
+  const trimmed = (preferredUrl ?? '').trim()
+  if (!trimmed) return [...repos]
+  const targetNorm = normalizeRepoUrl(trimmed)
+  const existingIdx = repos.findIndex((r) => normalizeRepoUrl(r.url) === targetNorm)
+  if (existingIdx === 0) return [...repos]
+  if (existingIdx > 0) {
+    return [repos[existingIdx], ...repos.slice(0, existingIdx), ...repos.slice(existingIdx + 1)]
+  }
+  return [{ name: repoNameFromUrl(trimmed), url: trimmed, ref: '' }, ...repos]
+}
+
+export type EditableRepoRow = { id: string; name: string; url: string; ref: string }
+
+/** Hydrate stored/default repo entries into editable rows with stable client IDs. */
+export function toReposWithId(repos?: readonly RepoEntry[]): EditableRepoRow[] {
+  return (repos ?? []).map((r) => ({
+    id: crypto.randomUUID(),
+    name: r.name ?? '',
+    url: r.url,
+    ref: r.ref ?? '',
+  }))
+}
+
+/** Serialize editable repo rows to the API payload, dropping incomplete rows. */
+export function serializeRepoListPayload(repos: readonly EditableRepoRow[]): Array<{ name: string; url: string; ref?: string }> {
+  return repos
+    .filter((r) => r.name.trim() && r.url.trim())
+    .map((r) => ({
+      name: r.name.trim(),
+      url: r.url.trim(),
+      ...(r.ref.trim() && { ref: r.ref.trim() }),
+    }))
 }

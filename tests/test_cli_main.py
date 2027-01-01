@@ -35,7 +35,13 @@ _FAKE_JIRA_CLI_TOKEN = "jira-tok"
 _FAKE_GITHUB_TEST_TOKEN = "ghp_test"
 
 #: Tracker-credential keys no CLI call may send (server reads Profile Settings).
-_CREDENTIAL_KWARGS = ("github_token", "jira_token", "jira_email", "jira_sa_token")
+_CREDENTIAL_KWARGS = (
+    "github_token",
+    "gitlab_token",
+    "jira_token",
+    "jira_email",
+    "jira_sa_token",
+)
 
 
 def _invoke(args: str | list[str], **kwargs: Any):
@@ -955,9 +961,14 @@ _CHILD_SCOPE_COMMANDS: list[tuple[str, str]] = [
     ("classify t --type FLAKY --job-id job-1", "classify_test"),
     ("comments add job-1 --test t --message m", "add_comment"),
     ("preview-issue job-1 --test t --type github", "preview_github_issue"),
+    ("preview-issue job-1 --test t --type gitlab", "preview_gitlab_issue"),
     (
         "create-issue job-1 --test t --type github --title T --body B",
         "create_github_issue",
+    ),
+    (
+        "create-issue job-1 --test t --type gitlab --title T --body B",
+        "create_gitlab_issue",
     ),
     (
         "override-classification job-1 --test t --classification 'CODE ISSUE'",
@@ -1725,17 +1736,23 @@ class TestAnalyzeCommands:
             "wait_for_completion",
             "max_concurrent_ai_calls",
             "peer_ai_configs",
+            "analysis_repos",
             "additional_repos",
+            "fix_target_repos",
+            "fix_target_include_analysis_repos",
             "tests_repo_url",
         ):
             assert absent not in kw
 
         # SECURITY INVARIANT: Jira credentials are Server Settings only, never CLI flags.
+        # Removed superseded --pr-repo-url and --pr-repo must also fail at option parsing.
         for removed in (
             "--jira-email",
             "--jira-api-token",
             "--jira-pat",
             "--jira-sa-token",
+            "--pr-repo-url",
+            "--pr-repo",
         ):
             r = _invoke(f"{_ANALYZE_BASE} {removed} x")
             assert r.exit_code != 0 and "No such option" in r.output
@@ -2152,41 +2169,81 @@ class TestAnalyzeCommands:
             assert _invoke(bad_cmd).exit_code == 1, bad_cmd
         mock_client.analyze.assert_not_called()
 
-    def test_analyze_additional_repos_and_malformed_url_never_echoes_secret(
-        self, mock_client
+    @pytest.mark.parametrize(
+        "flag",
+        ["--analysis-repo", "--additional-repo", "--additional-repos"],
+    )
+    def test_analyze_analysis_repos_aliases_config_and_secret_safety(
+        self, mock_client, flag: str
     ):
         mock_client.analyze.return_value = self._ANALYZE_RESPONSE
         res = _invoke(
-            f"{_ANALYZE_BASE} --additional-repos infra:https://github.com/org/infra,product:https://github.com/org/product"
+            f"{_ANALYZE_BASE} {flag} infra:https://github.com/org/infra,product:https://github.com/org/product"
         )
-        assert res.exit_code == 0
-        assert mock_client.analyze.call_args.kwargs["additional_repos"] == [
+        assert res.exit_code == 0, res.output
+        assert mock_client.analyze.call_args.kwargs["analysis_repos"] == [
             {"name": "infra", "url": "https://github.com/org/infra", "ref": ""},
             {"name": "product", "url": "https://github.com/org/product", "ref": ""},
         ]
+        assert "additional_repos" not in mock_client.analyze.call_args.kwargs
 
         r_cfg, c_cfg = _invoke_analyze_with_cfg(
             _ANALYZE_BASE,
             ServerConfig(
                 url="http://localhost:8000",
-                additional_repos="infra:https://github.com/org/infra",
+                analysis_repos=[
+                    {"name": "infra", "url": "https://github.com/org/infra", "ref": ""}
+                ],
+                fix_target_repos=[
+                    {
+                        "name": "app",
+                        "url": "https://gitlab.example.com/team/app",
+                        "ref": "main",
+                    }
+                ],
+                fix_target_include_analysis_repos=True,
             ),
         )
+        assert r_cfg.exit_code == 0
+        assert c_cfg.analyze.call_args.kwargs["analysis_repos"] == [
+            {"name": "infra", "url": "https://github.com/org/infra", "ref": ""}
+        ]
+        assert c_cfg.analyze.call_args.kwargs["fix_target_repos"] == [
+            {
+                "name": "app",
+                "url": "https://gitlab.example.com/team/app",
+                "ref": "main",
+            }
+        ]
         assert (
-            r_cfg.exit_code == 0
-            and c_cfg.analyze.call_args.kwargs["additional_repos"][0]["name"] == "infra"
+            c_cfg.analyze.call_args.kwargs["fix_target_include_analysis_repos"] is True
         )
 
+        # CLI --no-fix-target-include-analysis-repos overrides config.toml True
+        r_override, c_override = _invoke_analyze_with_cfg(
+            f"{_ANALYZE_BASE} --no-fix-target-include-analysis-repos",
+            ServerConfig(
+                url="http://localhost:8000",
+                fix_target_include_analysis_repos=True,
+            ),
+        )
+        assert r_override.exit_code == 0
         assert (
-            _invoke(f"{_ANALYZE_BASE} --additional-repos invalid-no-colon").exit_code
+            c_override.analyze.call_args.kwargs["fix_target_include_analysis_repos"]
+            is False
+        )
+
+        assert _invoke(f"{_ANALYZE_BASE} {flag} invalid-no-colon").exit_code == 1
+        assert (
+            _invoke(
+                f"{_ANALYZE_BASE} {flag} dup:https://github.com/org/a {flag} dup:https://github.com/org/b"
+            ).exit_code
             == 1
         )
 
         # SECURITY INVARIANT: malformed URL reports position & name, NEVER echoes URL/token.
         mock_client.analyze.reset_mock()
-        mal = _invoke(
-            f"{_ANALYZE_BASE} --additional-repos extra:https://secret-tok@[bad/repo"
-        )
+        mal = _invoke(f"{_ANALYZE_BASE} {flag} extra:https://secret-tok@[bad/repo")
         assert mal.exit_code == 1
         assert "Invalid additional repo URL at position 1 for 'extra'" in mal.output
         assert "[bad" not in mal.output and "secret-tok" not in mal.output
@@ -2697,12 +2754,21 @@ class TestCoreResources:
         mock_client.validate_token.assert_called_once_with(
             token_type="jira", token=_FAKE_JIRA_CLI_TOKEN, email="user@example.com"
         )
+        mock_client.validate_token.reset_mock()
+        gl_ok = _invoke("validate-token GITLAB --token gitlab-cli-tok")
+        assert gl_ok.exit_code == 0 and "Valid" in gl_ok.output
+        mock_client.validate_token.assert_called_once_with(
+            token_type="gitlab", token="gitlab-cli-tok", email=""
+        )
+        bad_type = _invoke("validate-token bitbucket --token tok")
+        assert bad_type.exit_code == 1 and "gitlab" in bad_type.output
         mock_client.validate_token.return_value = {
             "valid": False,
             "username": "",
             "message": "HTTP 401",
         }
         assert _invoke("validate-token github --token bad").exit_code == 1
+        assert _invoke("validate-token gitlab --token bad").exit_code == 1
 
         mock_client.jira_projects.return_value = [{"key": "PROJ", "name": "P"}]
         assert "PROJ" in _invoke("jira-projects").output
@@ -2854,6 +2920,12 @@ class TestIssuesAndAttachments:
                 {"github_repo_url": "https://github.com/org/repo"},
             ),
             (
+                "gitlab",
+                "preview_gitlab_issue",
+                "--gitlab-repo-url https://gitlab.example.com/group/repo",
+                {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+            ),
+            (
                 "jira",
                 "preview_jira_bug",
                 "--jira-project-key PROJ --jira-security-level Internal",
@@ -2910,6 +2982,20 @@ class TestIssuesAndAttachments:
                     "comment_id": 42,
                 },
                 "github.com",
+            ),
+            (
+                "gitlab",
+                "create_gitlab_issue",
+                "--gitlab-repo-url https://gitlab.example.com/group/repo",
+                {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+                {
+                    "url": "https://gitlab.example.com/group/repo/-/issues/12",
+                    "number": 12,
+                    "key": "",
+                    "title": "Bug",
+                    "comment_id": 44,
+                },
+                "gitlab.example.com",
             ),
             (
                 "jira",
@@ -3010,11 +3096,40 @@ class TestIssuesAndAttachments:
         )
 
         mock_client.create_chat_issue.reset_mock()
-        bad = _invoke(
-            "create-chat-issue --target invalid --title X --body Y --confirmation-id d --confirmation-code C"
-        )
-        assert bad.exit_code == 1 and "--target" in bad.output
+        for bad_target in ("invalid", "bitbucket"):
+            bad = _invoke(
+                f"create-chat-issue --target {bad_target} --title X --body Y --confirmation-id d --confirmation-code C"
+            )
+            assert bad.exit_code == 1 and "--target" in bad.output
+            bad_prop = _invoke(
+                f"propose-chat-issue --target {bad_target} --title X --body Y"
+            )
+            assert bad_prop.exit_code == 1 and "--target" in bad_prop.output
         mock_client.create_chat_issue.assert_not_called()
+        mock_client.propose_chat_issue.assert_not_called()
+
+        mock_client.propose_chat_issue.return_value = {
+            "confirmation_id": "gl-draft-1",
+            "confirmation_code": "GL1234",
+            "title": "GL Bug",
+            "body": "Details",
+        }
+        gl_prop = _invoke(
+            "propose-chat-issue --target gitlab --title 'GL Bug' --body Details --repo org/app"
+        )
+        assert gl_prop.exit_code == 0 and "--target gitlab" in gl_prop.output
+        mock_client.create_chat_issue.return_value = {
+            "url": "https://gitlab.example.com/org/app/-/issues/4",
+            "number": 4,
+            "title": "GL Bug",
+        }
+        gl_create = _invoke(
+            "create-chat-issue --target gitlab --title 'GL Bug' --body Details "
+            "--confirmation-id gl-draft-1 --confirmation-code GL1234 --repo org/app"
+        )
+        assert gl_create.exit_code == 0 and "#4" in gl_create.output
+        mock_client.create_chat_issue.reset_mock()
+        mock_client.propose_chat_issue.reset_mock()
 
         mock_client.propose_chat_issue.return_value = {
             "confirmation_id": "draft-1",
@@ -3044,6 +3159,11 @@ class TestIssuesAndAttachments:
             "number": 10,
             "title": "Bug",
         }
+        mock_client.create_gitlab_issue.return_value = {
+            "url": "https://gitlab.example.com/g/r/-/issues/10",
+            "number": 10,
+            "title": "Bug",
+        }
         mock_client.create_jira_bug.return_value = {
             "url": "https://jira.example.com/browse/PROJ-10",
             "key": "PROJ-10",
@@ -3059,6 +3179,10 @@ class TestIssuesAndAttachments:
             (
                 "create-issue job-1 --test t --type github --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
                 "create_github_issue",
+            ),
+            (
+                "create-issue job-1 --test t --type gitlab --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
+                "create_gitlab_issue",
             ),
             (
                 "create-issue job-1 --test t --type jira --title Bug --body B --attach /tmp/a.log --attach /tmp/b.png",
@@ -4656,8 +4780,18 @@ class TestAdminCommands:
         t_ok = _invoke("admin settings test JENKINS")
         assert t_ok.exit_code == 0 and "authenticated_user: u" in t_ok.output
         mock_client.test_integration.assert_called_once_with("jenkins")
+        mock_client.test_integration.reset_mock()
+        mock_client.test_integration.return_value = {
+            "ok": True,
+            "message": "GitLab ok",
+            "details": {"username": "gl-bot"},
+        }
+        t_gl = _invoke("admin settings test GITLAB")
+        assert t_gl.exit_code == 0 and "username: gl-bot" in t_gl.output
+        mock_client.test_integration.assert_called_once_with("gitlab")
         mock_client.test_integration.return_value = {"ok": False, "message": "refused"}
         assert _invoke("admin settings test jenkins").exit_code == 1
+        assert _invoke("admin settings test gitlab").exit_code == 1
 
         mock_client.test_user_token.return_value = {
             "ok": True,
@@ -4666,8 +4800,18 @@ class TestAdminCommands:
         }
         assert "login: octocat" in _invoke("user tokens test GITHUB").output
         mock_client.test_user_token.assert_called_once_with("github")
+        mock_client.test_user_token.reset_mock()
+        mock_client.test_user_token.return_value = {
+            "ok": True,
+            "message": "ok",
+            "details": {"username": "gl-user"},
+        }
+        u_gl = _invoke("user tokens test GITLAB")
+        assert u_gl.exit_code == 0 and "username: gl-user" in u_gl.output
+        mock_client.test_user_token.assert_called_once_with("gitlab")
         mock_client.test_user_token.return_value = {"ok": False, "message": "HTTP 401"}
         assert _invoke("user tokens test github").exit_code == 1
+        assert _invoke("user tokens test gitlab").exit_code == 1
 
     def test_admin_settings_export_security_symlink_and_atomic_write(
         self, mock_client, tmp_path, monkeypatch
@@ -6554,3 +6698,304 @@ class TestAdminScheduledDbBackupSubcommands:
         res = runner.invoke(app, args)
         assert res.exit_code == 0, res.output
         assert expected_output in res.output
+
+
+class TestChatPrAndPromptCli:
+    """CLI commands for get-pr-prompt, propose-chat-pr, create-chat-pr, and analyze/submit PR options."""
+
+    @pytest.mark.parametrize(
+        ("prompt_val", "extra", "expected"),
+        [
+            ("Use small commits", "", "Use small commits"),
+            ("", "", "No PR prompt found."),
+            ("Use small commits", "--json", '"prompt": "Use small commits"'),
+        ],
+    )
+    def test_get_pr_prompt(
+        self, mock_client, prompt_val: str, extra: str, expected: str
+    ) -> None:
+        mock_client.get_pr_prompt.return_value = {"prompt": prompt_val}
+        res = _invoke(f"get-pr-prompt job-55 {extra}".strip())
+        assert res.exit_code == 0, res.output
+        assert expected in res.output
+        mock_client.get_pr_prompt.assert_called_once_with(job_id="job-55")
+
+    @pytest.mark.parametrize(
+        ("status", "code", "extra", "expected", "absent"),
+        [
+            ("pending", "PR9999", "", ["Status: pending", "PR9999", "+++ b/a.py"], []),
+            (
+                "consumed",
+                "",
+                "",
+                ["Status: consumed", "draft-pr-1", "Fix bug"],
+                ["Confirmation code:"],
+            ),
+            (
+                "pending",
+                "PR9999",
+                "--json",
+                ['"confirmation_id": "draft-pr-1"', '"status": "pending"'],
+                [],
+            ),
+        ],
+    )
+    def test_get_chat_pr_draft(
+        self,
+        mock_client,
+        status: str,
+        code: str,
+        extra: str,
+        expected: list[str],
+        absent: list[str],
+    ) -> None:
+        mock_client.get_chat_pr_draft.return_value = {
+            "confirmation_id": "draft-pr-1",
+            "confirmation_code": code,
+            "status": status,
+            "target": "github",
+            "target_repo": "org/app",
+            "head_repo": "alice/app",
+            "base_branch": "main",
+            "head_branch": "fix/pr-1",
+            "title": "Fix bug",
+            "unified_diff": "+++ b/a.py\n+x = 1\n",
+        }
+        res = _invoke(f"get-chat-pr-draft draft-pr-1 {extra}".strip())
+        assert res.exit_code == 0, res.output
+        for fragment in expected:
+            assert fragment in res.output
+        for fragment in absent:
+            assert fragment not in res.output
+        mock_client.get_chat_pr_draft.assert_called_once_with("draft-pr-1")
+
+    def test_propose_and_create_chat_pr(self, mock_client, tmp_path) -> None:
+        changes = [{"path": "a.py", "action": "create", "content": "x = 1\n"}]
+        changes_file = tmp_path / "changes.json"
+        changes_file.write_text(json.dumps(changes), encoding="utf-8")
+
+        mock_client.propose_chat_pr.return_value = {
+            "target": "github",
+            "target_repo": "org/app",
+            "head_repo": "alice/app",
+            "base_branch": "main",
+            "head_branch": "fix/pr-1",
+            "confirmation_id": "draft-pr-1",
+            "confirmation_code": "PR9999",
+            "title": "Fix bug",
+            "body": "Body text",
+            "unified_diff": "+++ b/a.py\n+x = 1\n",
+        }
+        res = runner.invoke(
+            app,
+            [
+                "propose-chat-pr",
+                "--target",
+                "github",
+                "--head-branch",
+                "fix/pr-1",
+                "--title",
+                "Fix bug",
+                "--body",
+                "Body text",
+                "--repo",
+                "org/app",
+                "--base-branch",
+                "main",
+                "--commit-message",
+                "fix: bug",
+                "--no-draft",
+                "--use-fork",
+                "--fork-repo",
+                "https://github.com/alice/app",
+                "--changes-file",
+                str(changes_file),
+                "--job-id",
+                "job-55",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert "PR9999" in res.output and "create-chat-pr" in res.output
+        mock_client.propose_chat_pr.assert_called_once_with(
+            target="github",
+            head_branch="fix/pr-1",
+            title="Fix bug",
+            body="Body text",
+            changes=changes,
+            repo="org/app",
+            base_branch="main",
+            commit_message="fix: bug",
+            draft=False,
+            use_fork=True,
+            fork_repo="https://github.com/alice/app",
+            job_id="job-55",
+        )
+
+        # Inline --changes-json + --json output
+        res_json = runner.invoke(
+            app,
+            [
+                "propose-chat-pr",
+                "--target",
+                "gitlab",
+                "--head-branch",
+                "fix/gl-1",
+                "--title",
+                "GL Fix",
+                "--body",
+                "Body",
+                "--changes-json",
+                json.dumps(changes),
+                "--json",
+            ],
+        )
+        assert res_json.exit_code == 0, res_json.output
+        assert '"confirmation_id": "draft-pr-1"' in res_json.output
+
+        # Error cases: missing both, passing both, invalid JSON
+        for bad_args in (
+            [
+                "propose-chat-pr",
+                "--target",
+                "github",
+                "--head-branch",
+                "b",
+                "--title",
+                "T",
+                "--body",
+                "B",
+            ],
+            [
+                "propose-chat-pr",
+                "--target",
+                "github",
+                "--head-branch",
+                "b",
+                "--title",
+                "T",
+                "--body",
+                "B",
+                "--changes-file",
+                str(changes_file),
+                "--changes-json",
+                json.dumps(changes),
+            ],
+            [
+                "propose-chat-pr",
+                "--target",
+                "github",
+                "--head-branch",
+                "b",
+                "--title",
+                "T",
+                "--body",
+                "B",
+                "--changes-json",
+                "{bad",
+            ],
+        ):
+            assert runner.invoke(app, bad_args).exit_code == 1
+
+        # create-chat-pr for github (#) and gitlab (!)
+        for target, prefix, num, url in (
+            ("github", "#", 101, "https://github.com/org/app/pull/101"),
+            (
+                "gitlab",
+                "!",
+                12,
+                "https://gitlab.example.com/org/app/-/merge_requests/12",
+            ),
+        ):
+            mock_client.create_chat_pr.return_value = {"number": num, "url": url}
+            created = runner.invoke(
+                app,
+                [
+                    "create-chat-pr",
+                    "--target",
+                    target,
+                    "--head-branch",
+                    "fix/pr-1",
+                    "--title",
+                    "Fix bug",
+                    "--body",
+                    "Body text",
+                    "--confirmation-id",
+                    "draft-pr-1",
+                    "--confirmation-code",
+                    "PR9999",
+                    "--repo",
+                    "org/app",
+                    "--job-id",
+                    "job-55",
+                ],
+            )
+            assert created.exit_code == 0, created.output
+            assert f"Created: {prefix}{num}" in created.output
+            assert url in created.output
+
+    @pytest.mark.parametrize("cmd", ["analyze", "submit"])
+    def test_analyze_and_submit_forward_pr_prompt_and_repo_fields(
+        self, mock_client, cmd: str
+    ) -> None:
+        method = getattr(mock_client, cmd)
+        method.return_value = {"job_id": "job-88", "status": "queued"}
+        res = runner.invoke(
+            app,
+            [
+                cmd,
+                "--job-name",
+                "demo-job",
+                "--build-number",
+                "42",
+                "--pr-prompt",
+                "Keep PR focused",
+                "--issue-repo-url",
+                "https://gitlab.example.com/org/issues",
+                "--analysis-repo",
+                "infra:https://github.com/org/infra:main",
+                "--additional-repo",
+                "docs:https://github.com/org/docs",
+                "--fix-target-repo",
+                "product:https://gitlab.example.com/org/product:release",
+                "--fix-target-repo",
+                "quarantine:https://github.com/org/quarantine",
+                "--fix-target-include-analysis-repos",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        kwargs = method.call_args.kwargs
+        assert kwargs["pr_prompt"] == "Keep PR focused"
+        assert kwargs["issue_repo_url"] == "https://gitlab.example.com/org/issues"
+        assert kwargs["analysis_repos"] == [
+            {"name": "infra", "url": "https://github.com/org/infra", "ref": "main"},
+            {"name": "docs", "url": "https://github.com/org/docs", "ref": ""},
+        ]
+        assert kwargs["fix_target_repos"] == [
+            {
+                "name": "product",
+                "url": "https://gitlab.example.com/org/product",
+                "ref": "release",
+            },
+            {
+                "name": "quarantine",
+                "url": "https://github.com/org/quarantine",
+                "ref": "",
+            },
+        ]
+        assert kwargs["fix_target_include_analysis_repos"] is True
+        assert "pr_repo_url" not in kwargs
+        assert "pr_repos" not in kwargs
+
+        # Negative boolean flag explicitly forwards False on both analyze and submit
+        res_no = _invoke(
+            [
+                cmd,
+                "--job-name",
+                "demo-job",
+                "--build-number",
+                "42",
+                "--no-fix-target-include-analysis-repos",
+            ]
+        )
+        assert res_no.exit_code == 0, res_no.output
+        assert method.call_args.kwargs["fix_target_include_analysis_repos"] is False

@@ -21,7 +21,13 @@ from tests.conftest import CLI_TEST_BASE_URL as BASE_URL
 from tests.conftest import make_test_client as _make_client
 
 #: Tracker-credential keys no CLI request body may carry (server reads account token).
-_CREDENTIAL_KEYS = {"github_token", "jira_token", "jira_email", "jira_sa_token"}
+_CREDENTIAL_KEYS = {
+    "github_token",
+    "gitlab_token",
+    "jira_token",
+    "jira_email",
+    "jira_sa_token",
+}
 _SAME = object()
 _OK: dict[str, Any] = {"ok": True}
 _TEST_KEY = "not-a-real-key"  # pragma: allowlist secret
@@ -485,6 +491,7 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         body={"version": 1, "settings": {"a": "b"}, "dry_run": True},
     ),
     _c("test_integration", "POST", "/api/admin/settings/test/jenkins", ("jenkins",)),
+    _c("test_integration", "POST", "/api/admin/settings/test/gitlab", ("gitlab",)),
     _c(
         "admin_set_tag_facets",
         "PUT",
@@ -794,6 +801,36 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         },
     ),
     _c(
+        "preview_gitlab_issue",
+        "POST",
+        "/results/j1/preview-gitlab-issue",
+        ("j1", "t1"),
+        body={"test_name": "t1"},
+    ),
+    _c(
+        "preview_gitlab_issue",
+        "POST",
+        "/results/j1/preview-gitlab-issue",
+        ("j1", "t1"),
+        {
+            "child_job_name": "c",
+            "child_build_number": 5,
+            "ai_provider": "claude",
+            "ai_model": "opus",
+            "gitlab_repo_url": "https://gitlab.example.com/group/repo",
+            "issue_prompt": "v",
+        },
+        body={
+            "test_name": "t1",
+            "ai_provider": "claude",
+            "ai_model": "opus",
+            "gitlab_repo_url": "https://gitlab.example.com/group/repo",
+            "issue_prompt": "v",
+            "child_job_name": "c",
+            "child_build_number": 5,
+        },
+    ),
+    _c(
         "preview_jira_bug",
         "POST",
         "/results/j1/preview-jira-bug",
@@ -812,6 +849,20 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         "/results/j1/create-github-issue",
         ("j1", "t1", "Bug", "Body"),
         body={"test_name": "t1", "title": "Bug", "body": "Body"},
+        status=201,
+    ),
+    _c(
+        "create_gitlab_issue",
+        "POST",
+        "/results/j1/create-gitlab-issue",
+        ("j1", "t1", "Bug", "Body"),
+        {"gitlab_repo_url": "https://gitlab.example.com/group/repo"},
+        body={
+            "test_name": "t1",
+            "title": "Bug",
+            "body": "Body",
+            "gitlab_repo_url": "https://gitlab.example.com/group/repo",
+        },
         status=201,
     ),
     _c(
@@ -880,6 +931,7 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
     # -- User tokens, validation, Jira metadata, exporters --
     _c("get_user_tokens", "GET", "/api/user/tokens"),
     _c("test_user_token", "POST", "/api/user/tokens/test/github", ("github",)),
+    _c("test_user_token", "POST", "/api/user/tokens/test/gitlab", ("gitlab",)),
     _c("test_user_token", "POST", "/api/user/tokens/test/jira", ("jira",)),
     _c(
         "validate_token",
@@ -887,6 +939,13 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         "/api/validate-token",
         ("github", "tok"),
         body={"token_type": "github", "token": "tok"},
+    ),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
+        ("gitlab", "tok"),
+        body={"token_type": "gitlab", "token": "tok"},
     ),
     _c(
         "validate_token",
@@ -1445,6 +1504,25 @@ _OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
         {"jira_sa_token": "ATST-tok"},
         body={"jira_sa_token": "ATST-tok"},
     ),
+    # save_user_tokens gitlab_token sentinel: None omits, "" clears, non-empty sets
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": None},
+        body={},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": ""},
+        body={"gitlab_token": ""},
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
+        body={"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
+    ),
     # Reports filter forwarding & omission (tags/exclude_tags CSV, test_name_mode, test_result)
     _opt(
         "report_totals",
@@ -1658,7 +1736,7 @@ _JENKINS_EXTRAS: dict[str, Any] = {
     "team": "storage-platform",
     "tier": "2",
     "version": "5.1",
-    "additional_repos": [{"name": "infra", "url": "https://github.com/o/i"}],
+    "analysis_repos": [{"name": "infra", "url": "https://github.com/o/i"}],
     "wait_for_completion": False,
     "poll_interval_minutes": 5,
     "max_wait_minutes": 30,
@@ -1895,6 +1973,7 @@ class TestTrackerSecurityInvariants:
         bodies: list[dict[str, Any]] = []
         created_suffixes = (
             "/create-github-issue",
+            "/create-gitlab-issue",
             "/create-jira-bug",
             "/api/chat-issue/propose",
             "/api/chat-issue",
@@ -1915,6 +1994,12 @@ class TestTrackerSecurityInvariants:
         client.create_github_issue(
             "j1", "t1", "Bug", "D", github_repo_url="https://github.com/o/r"
         )
+        client.preview_gitlab_issue(
+            "j1", "t1", gitlab_repo_url="https://gitlab.example.com/g/r"
+        )
+        client.create_gitlab_issue(
+            "j1", "t1", "Bug", "D", gitlab_repo_url="https://gitlab.example.com/g/r"
+        )
         client.preview_jira_bug(
             "j1", "t1", jira_project_key="P", jira_security_level="R"
         )
@@ -1927,15 +2012,17 @@ class TestTrackerSecurityInvariants:
         client.create_chat_issue("jira", "T", "B", "d1", "CODE12", jira_project_key="P")
         client.feedback_create("T", "B")
 
-        assert len(bodies) == 9
+        assert len(bodies) == 11
         for body in bodies:
             assert _CREDENTIAL_KEYS.isdisjoint(body), body
         assert bodies[0]["github_repo_url"] == "https://github.com/o/r"
         assert bodies[1]["github_repo_url"] == "https://github.com/o/r"
-        assert bodies[2]["jira_project_key"] == "P"
-        assert bodies[3]["jira_security_level"] == "R"
-        assert bodies[4]["query"] == "PRO"
-        assert bodies[5]["project_key"] == "PROJ"
+        assert bodies[2]["gitlab_repo_url"] == "https://gitlab.example.com/g/r"
+        assert bodies[3]["gitlab_repo_url"] == "https://gitlab.example.com/g/r"
+        assert bodies[4]["jira_project_key"] == "P"
+        assert bodies[5]["jira_security_level"] == "R"
+        assert bodies[6]["query"] == "PRO"
+        assert bodies[7]["project_key"] == "PROJ"
 
     def test_feedback_create_direct_and_signed_preview_body_shape(self) -> None:
         seen: list[dict[str, Any]] = []
@@ -2144,6 +2231,12 @@ _ATTACHMENT_METHODS = [
         "create_github_issue",
         ("job-1", "test_case", "Title", "Body"),
         "/results/job-1/create-github-issue",
+        True,
+    ),
+    (
+        "create_gitlab_issue",
+        ("job-1", "test_case", "Title", "Body"),
+        "/results/job-1/create-gitlab-issue",
         True,
     ),
     (
@@ -3354,3 +3447,211 @@ class TestAdminScheduledDbBackupClient:
                 "/api/admin/db-backup/files/rootcoz-results-20260417T020000Z.db.gz",
             ),
         ]
+
+
+class TestChatPrAndGitLabClient:
+    """CLI client methods for PR prompt, chat-pr propose/create, GitLab chat-issue, and repo overrides."""
+
+    def test_get_pr_prompt_and_chat_pr_endpoints(self) -> None:
+        calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode()) if request.content else None
+            calls.append((request.method, request.url.path, body))
+            if request.url.path == "/results/job-42/pr-prompt":
+                return httpx.Response(200, json={"prompt": "PR guidelines"})
+            if request.url.path == "/api/chat-pr/propose":
+                return httpx.Response(
+                    201,
+                    json={
+                        "confirmation_id": "pr-draft-1",
+                        "confirmation_code": "XYZ789",
+                        "unified_diff": "--- a/a.py\n+++ b/a.py\n",
+                    },
+                )
+            if request.url.path == "/api/chat-pr/drafts/pr-draft-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "confirmation_id": "pr-draft-1",
+                        "confirmation_code": "XYZ789",
+                        "status": "pending",
+                        "target": "github",
+                        "unified_diff": "--- a/a.py\n+++ b/a.py\n",
+                    },
+                )
+            if request.url.path == "/api/chat-pr":
+                return httpx.Response(
+                    201,
+                    json={
+                        "url": "https://github.com/org/repo/pull/77",
+                        "number": 77,
+                        "title": "Fix timeout",
+                    },
+                )
+            if request.url.path == "/api/chat-issue/propose":
+                return httpx.Response(
+                    201,
+                    json={"confirmation_id": "iss-1", "confirmation_code": "ABC123"},
+                )
+            if request.url.path == "/api/chat-issue":
+                return httpx.Response(
+                    201,
+                    json={
+                        "url": "https://gitlab.example.com/org/repo/-/issues/5",
+                        "number": 5,
+                    },
+                )
+            return httpx.Response(404)
+
+        client = _make_client(handler)
+        assert client.get_pr_prompt("job-42") == {"prompt": "PR guidelines"}
+
+        changes = [
+            {
+                "path": "a.py",
+                "action": "modify",
+                "hunks": [{"old_text": "x = 1", "new_text": "x = 2"}],
+            }
+        ]
+        proposed = client.propose_chat_pr(
+            target="github",
+            head_branch="fix/timeout",
+            title="Fix timeout",
+            body="Details",
+            changes=changes,
+            repo="org/repo",
+            base_branch="main",
+            commit_message="fix: timeout",
+            draft=False,
+            use_fork=True,
+            fork_repo="https://github.com/alice/repo",
+            job_id="job-42",
+        )
+        assert proposed["confirmation_id"] == "pr-draft-1"
+
+        fetched = client.get_chat_pr_draft("pr-draft-1")
+        assert fetched["status"] == "pending"
+        assert fetched["confirmation_id"] == "pr-draft-1"
+
+        created = client.create_chat_pr(
+            target="github",
+            head_branch="fix/timeout",
+            title="Fix timeout",
+            body="Details",
+            confirmation_id="pr-draft-1",
+            confirmation_code="XYZ789",
+            repo="org/repo",
+            base_branch="main",
+            commit_message="fix: timeout",
+            draft=False,
+            use_fork=True,
+            fork_repo="https://github.com/alice/repo",
+            job_id="job-42",
+        )
+        assert created["number"] == 77
+
+        client.propose_chat_issue(
+            target="gitlab",
+            title="GL Bug",
+            body="Body",
+            repo="org/repo",
+            job_id="job-42",
+        )
+        client.create_chat_issue(
+            target="gitlab",
+            title="GL Bug",
+            body="Body",
+            confirmation_id="iss-1",
+            confirmation_code="ABC123",
+            repo="org/repo",
+            job_id="job-42",
+        )
+
+        assert calls[0] == ("GET", "/results/job-42/pr-prompt", None)
+        assert calls[1][1] == "/api/chat-pr/propose"
+        assert calls[1][2] == {
+            "target": "github",
+            "head_branch": "fix/timeout",
+            "title": "Fix timeout",
+            "body": "Details",
+            "changes": changes,
+            "repo": "org/repo",
+            "base_branch": "main",
+            "commit_message": "fix: timeout",
+            "draft": False,
+            "use_fork": True,
+            "fork_repo_url": "https://github.com/alice/repo",
+            "job_id": "job-42",
+        }
+        assert calls[2] == ("GET", "/api/chat-pr/drafts/pr-draft-1", None)
+        assert calls[3][1] == "/api/chat-pr"
+        assert calls[3][2]["confirmation_id"] == "pr-draft-1"
+        assert calls[3][2]["fork_repo_url"] == "https://github.com/alice/repo"
+        assert calls[4][2]["target"] == "gitlab"
+        assert calls[5][2]["target"] == "gitlab"
+
+    def test_analyze_and_submit_forward_pr_prompt_and_repo_fields(self) -> None:
+        sent: list[tuple[str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append((request.url.path, json.loads(request.content.decode())))
+            return httpx.Response(202, json={"job_id": "job-9", "status": "queued"})
+
+        client = _make_client(handler)
+        opts: dict[str, Any] = {
+            "issue_prompt": "Custom issue prompt",
+            "pr_prompt": "Custom PR prompt",
+            "issue_repo_url": "https://gitlab.example.com/org/issues",
+            "analysis_repos": [
+                {"name": "infra", "url": "https://github.com/org/infra"}
+            ],
+            "fix_target_repos": [
+                {"name": "product", "url": "https://gitlab.example.com/org/product"}
+            ],
+            "fix_target_include_analysis_repos": True,
+        }
+        client.analyze("my-job", 1, **opts)
+        client.submit("my-job", 2, **opts)
+        client.analyze_file("<testsuite/>", **opts)
+        client.submit_file("<testsuite/>", **opts)
+        # Legacy additional_repos kwarg normalizes to wire field analysis_repos,
+        # and explicit False for fix_target_include_analysis_repos is forwarded.
+        client.analyze(
+            "my-job",
+            3,
+            additional_repos=[
+                {"name": "legacy", "url": "https://github.com/org/legacy"}
+            ],
+            fix_target_include_analysis_repos=False,
+        )
+        # Canonical analysis_repos wins when both kwargs are passed
+        client.analyze(
+            "my-job",
+            4,
+            analysis_repos=[{"name": "canon", "url": "https://github.com/org/canon"}],
+            additional_repos=[
+                {"name": "legacy", "url": "https://github.com/org/legacy"}
+            ],
+        )
+        client.analyze("my-job", 5)
+
+        for idx, expected_path in enumerate(
+            ("/analyze", "/submit", "/analyze", "/submit")
+        ):
+            assert sent[idx][0] == expected_path
+            for k, v in opts.items():
+                assert sent[idx][1][k] == v
+            assert "pr_repo_url" not in sent[idx][1]
+            assert "pr_repos" not in sent[idx][1]
+        assert sent[4][1]["analysis_repos"] == [
+            {"name": "legacy", "url": "https://github.com/org/legacy"}
+        ]
+        assert sent[4][1]["fix_target_include_analysis_repos"] is False
+        assert "additional_repos" not in sent[4][1]
+        assert sent[5][1]["analysis_repos"] == [
+            {"name": "canon", "url": "https://github.com/org/canon"}
+        ]
+        assert "additional_repos" not in sent[5][1]
+        for k in opts:
+            assert k not in sent[6][1]

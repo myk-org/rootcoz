@@ -1329,11 +1329,18 @@ def test_tracker_token_changes_audit_field_only(app_client) -> None:
     """Set/delete audit one row per actual change, never echoing token values."""
     session = _registered_user_session(app_client, "carol")
     token = "jira-token-0123456789abcdef"  # pragma: allowlist secret
+    gl_token = (
+        "glpat-token-0123456789abcdef"  # pragma: allowlist secret  # gitleaks:allow
+    )
 
     assert (
         app_client.put(
             "/api/user/tokens",
-            json={"jira_token": token, "github_token": "gh-token-0123456789"},
+            json={
+                "jira_token": token,
+                "github_token": "gh-token-0123456789",
+                "gitlab_token": gl_token,
+            },
             **session,
         ).status_code
         == 200
@@ -1345,6 +1352,7 @@ def test_tracker_token_changes_audit_field_only(app_client) -> None:
             json={
                 "jira_token": token,
                 "github_token": "gh-token-0123456789",
+                "gitlab_token": gl_token,
                 "jira_sa_token": "",
             },
             **session,
@@ -1353,27 +1361,35 @@ def test_tracker_token_changes_audit_field_only(app_client) -> None:
     )
     assert (
         app_client.put(
-            "/api/user/tokens", json={"jira_token": ""}, **session
+            "/api/user/tokens", json={"jira_token": "", "gitlab_token": ""}, **session
         ).status_code
         == 200
     )
     # Clearing an already empty field records nothing.
     assert (
         app_client.put(
-            "/api/user/tokens", json={"jira_token": ""}, **session
+            "/api/user/tokens", json={"jira_token": "", "gitlab_token": ""}, **session
         ).status_code
         == 200
     )
 
     sets = _events(action="user.tracker_token_set")
     deletes = _events(action="user.tracker_token_delete")
-    assert {e["details"]["field"] for e in sets} == {"github_token", "jira_token"}
-    assert len(sets) == 2
+    assert {e["details"]["field"] for e in sets} == {
+        "github_token",
+        "gitlab_token",
+        "jira_token",
+    }
+    assert len(sets) == 3
     assert all((e["target_type"], e["target_id"]) == ("user", "carol") for e in sets)
-    assert len(deletes) == 1
-    assert deletes[0]["details"] == {"field": "jira_token"}
+    assert {e["details"]["field"] for e in deletes} == {"gitlab_token", "jira_token"}
+    assert len(deletes) == 2
     stored = json.dumps(sets + deletes)
-    assert token not in stored and "gh-token-0123456789" not in stored
+    assert (
+        token not in stored
+        and gl_token not in stored
+        and "gh-token-0123456789" not in stored
+    )
 
 
 def test_tracker_token_failures_are_audited(app_client) -> None:

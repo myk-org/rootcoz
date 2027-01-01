@@ -11,10 +11,12 @@ import pytest
 
 from rootcoz.url_utils import (
     _parse_valid_url,
+    canonical_repo_url_key,
     is_public_ip,
     is_safe_navigation_url,
     mask_stored_url,
     mask_url_value,
+    normalize_default_port,
     sanitize_clone_url,
     sanitize_http_href,
     strip_nonprintable,
@@ -410,3 +412,54 @@ class TestValidatePublicHttpsUrl:
         assert "Push endpoint" in message
         assert "s3cr3t" not in message
         assert "127.0.0.1" not in message
+
+
+class TestNormalizeDefaultPort:
+    @pytest.mark.parametrize(
+        ("scheme", "port", "expected"),
+        [
+            ("http", 80, None),
+            ("https", 443, None),
+            ("HTTPS", 443, None),
+            ("https", None, None),
+            ("http", None, None),
+            ("http", 443, 443),
+            ("https", 80, 80),
+            ("git", 443, 443),
+            ("https", 8443, 8443),
+        ],
+    )
+    def test_normalize_default_port(
+        self, scheme: str, port: int | None, expected: int | None
+    ) -> None:
+        assert normalize_default_port(scheme, port) == expected
+
+
+class TestCanonicalRepoUrlKey:
+    @pytest.mark.parametrize(
+        ("url_a", "url_b"),
+        [
+            ("https://github.com:443/org/repo.git", "https://github.com/org/repo"),
+            (
+                "https://user:tok@GitHub.com:443/org/repo.git/",  # pragma: allowlist secret
+                "https://github.com/org/repo",
+            ),
+            ("http://gitlab.local:80/team/app.git", "http://gitlab.local/team/app"),
+            (
+                "http://gitlab.local:8080/team/app.git",
+                "http://gitlab.local:8080/team/app",
+            ),
+            ("https://[::1]:443/org/repo.git", "https://[::1]/org/repo"),
+        ],
+    )
+    def test_canonical_repo_url_key_matches(self, url_a: str, url_b: str) -> None:
+        assert canonical_repo_url_key(url_a) == canonical_repo_url_key(url_b)
+
+    def test_canonical_repo_url_key_preserves_non_default_port(self) -> None:
+        assert (
+            canonical_repo_url_key("https://gitlab.local:8443/team/app.git")
+            == "https://gitlab.local:8443/team/app"
+        )
+        assert canonical_repo_url_key("https://gitlab.local:8443/team/app") != (
+            canonical_repo_url_key("https://gitlab.local/team/app")
+        )

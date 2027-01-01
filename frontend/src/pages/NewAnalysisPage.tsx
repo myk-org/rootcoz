@@ -27,13 +27,14 @@ import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
 import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
 import { toPeerApiPayload } from '@/lib/peerConfigs'
-import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
+import { AdditionalReposList, FixTargetReposField } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
+import { serializeRepoListPayload, toReposWithId } from '@/lib/repoOptions'
 import { Send, Upload, Loader2, Link2, X } from 'lucide-react'
 import type { DefaultServerSettings, WaiverConfig } from '@/types'
 import { useAuth } from '@/lib/auth'
 
-const DUPLICATE_PREFIX = 'Duplicate additional repo names: '
+const DUPLICATE_PREFIX_RE = /^Duplicate (?:additional|analysis|PR) repo names: /i
 const QUICK_FILL_INVALID_ERROR =
   'Unrecognized job URL. Paste a Jenkins build URL or an HTTPS Prow Deck / GCS build URL.'
 const SOURCE_MODES = ['jenkins', 'prow', 'paste', 'upload'] as const
@@ -61,8 +62,11 @@ function isSameHttpOrigin(a: string, b: string): boolean {
  * validator message joined into the same detail cannot leak into the copy.
  */
 function duplicateNames(err: unknown): string | null {
-  const hit = apiDetailMessages(err).find((m) => m.startsWith(DUPLICATE_PREFIX))
-  return hit ? hit.slice(DUPLICATE_PREFIX.length) : null
+  for (const m of apiDetailMessages(err)) {
+    const match = DUPLICATE_PREFIX_RE.exec(m)
+    if (match) return m.slice(match[0].length)
+  }
+  return null
 }
 
 /** Submit-failure copy the user can act on; `null` when the API named nothing useful. */
@@ -136,7 +140,9 @@ export function NewAnalysisPage() {
   // Source repositories
   const [testsRepoUrl, setTestsRepoUrl] = useState('')
   const [testsRepoRef, setTestsRepoRef] = useState('')
-  const [additionalRepos, setAdditionalRepos] = useState<RepoWithId[]>([])
+  const [analysisRepos, setAnalysisRepos] = useState<RepoWithId[]>([])
+  const [fixTargetRepos, setFixTargetRepos] = useState<RepoWithId[]>([])
+  const [fixTargetIncludeAnalysisRepos, setFixTargetIncludeAnalysisRepos] = useState(false)
 
   // Jira integration
   const [enableJira, setEnableJira] = useState<boolean | null>(null)
@@ -181,16 +187,14 @@ export function NewAnalysisPage() {
       setAiCallTimeout(defaults.ai_call_timeout)
       setTestsRepoUrl(defaults.tests_repo_url)
       if (defaults.tests_repo_ref) setTestsRepoRef(defaults.tests_repo_ref)
-      if (defaults.additional_repos.length > 0) {
-        setAdditionalRepos(
-          defaults.additional_repos.map((r) => ({
-            id: crypto.randomUUID(),
-            name: r.name,
-            url: r.url,
-            ref: r.ref ?? '',
-          }))
-        )
+      const defaultAnalysisRepos = defaults.analysis_repos ?? defaults.additional_repos ?? []
+      if (defaultAnalysisRepos.length > 0) {
+        setAnalysisRepos(toReposWithId(defaultAnalysisRepos))
       }
+      if ((defaults.fix_target_repos ?? []).length > 0) {
+        setFixTargetRepos(toReposWithId(defaults.fix_target_repos))
+      }
+      setFixTargetIncludeAnalysisRepos(defaults.fix_target_include_analysis_repos ?? false)
       if (defaults.peer_ai_configs.length > 0) {
         setEnablePeers(true)
         setPeerConfigs(
@@ -469,13 +473,10 @@ export function NewAnalysisPage() {
           ? { peer_ai_configs: toPeerApiPayload(peerConfigs) }
           : !enablePeers ? { peer_ai_configs: [] } : {}
         ),
-        // Additional repos: send [] when list is empty to explicitly clear
-        ...(() => {
-          const validRepos = additionalRepos
-            .filter((r) => r.name.trim() && r.url.trim())
-            .map((r) => ({ name: r.name.trim(), url: r.url.trim(), ...(r.ref.trim() && { ref: r.ref.trim() }) }))
-          return { additional_repos: validRepos }
-        })(),
+        // Analysis & fix target repos: send [] when empty to explicitly clear defaults
+        analysis_repos: serializeRepoListPayload(analysisRepos),
+        fix_target_repos: serializeRepoListPayload(fixTargetRepos),
+        fix_target_include_analysis_repos: fixTargetIncludeAnalysisRepos,
         peer_analysis_max_rounds: maxRounds,
         ...(waiverPayload && { waiver: waiverPayload }),
       }
@@ -571,7 +572,9 @@ export function NewAnalysisPage() {
     maxRounds,
     testsRepoUrl,
     testsRepoRef,
-    additionalRepos,
+    analysisRepos,
+    fixTargetRepos,
+    fixTargetIncludeAnalysisRepos,
     enableJira,
     jiraUserToggled,
     jiraUrl,
@@ -1006,10 +1009,16 @@ export function NewAnalysisPage() {
                 />
               </div>
             </div>
-            <div className="space-y-2">
-              <FieldLabel>Additional Repositories</FieldLabel>
-              <AdditionalReposList repos={additionalRepos} setRepos={setAdditionalRepos} />
+            <div className="space-y-2" data-testid="analysis-repos-section">
+              <FieldLabel>Analysis Repos</FieldLabel>
+              <AdditionalReposList repos={analysisRepos} setRepos={setAnalysisRepos} />
             </div>
+            <FixTargetReposField
+              repos={fixTargetRepos}
+              setRepos={setFixTargetRepos}
+              includeAnalysisRepos={fixTargetIncludeAnalysisRepos}
+              setIncludeAnalysisRepos={setFixTargetIncludeAnalysisRepos}
+            />
           </Section>
 
           <hr className="border-border-muted" />

@@ -945,7 +945,7 @@ def test_format_chat_ai_user_error_upstream_401_and_invalid_key_non_echoing(
     )
     assert admin_msg == (
         "EnMaaS authentication failed. Check provider credentials in "
-        "Server Settings → Analysis."
+        "Server Settings → AI & Workflows → Server providers."
     )
     assert "sk-secret-999999" not in admin_msg
     assert "gateway.internal" not in admin_msg
@@ -995,7 +995,7 @@ def test_format_chat_ai_user_error_resolves_canonical_provider_casing_from_cache
     )
     assert msg == (
         f"{expected_label} authentication failed. Check provider credentials in "
-        "Server Settings → Analysis."
+        "Server Settings → AI & Workflows → Server providers."
     )
 
 

@@ -52,9 +52,11 @@ AI provider and model are resolved in this order (first non-empty wins):
 3. Settings DB value (admin server settings page → AI category)
 4. Environment variable (`AI_PROVIDER`/`AI_MODEL`)
 
-Other keys allowed in `.rootcoz/settings.json` (`ai_call_timeout`,
+Other keys allowed in `.rootcoz/settings.json` (`ai_thinking_level`, `ai_call_timeout`,
 `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`,
-`additional_repos`) use the same order: request → `settings.json` → server.
+`analysis_repos` [deprecated alias `additional_repos`, canonical wins], `fix_target_repos`,
+`fix_target_include_analysis_repos`, `issue_repo_url`) use the same order:
+request → `settings.json` → server (where a server default exists).
 
 When not configured, error messages are role-aware: admins are pointed to Server Settings → AI, users are told to contact an administrator. If a tests repo URL is set but AI is still unset at submit time, resolution may defer until after clone so `settings.json` can supply it. Unsupported `ai_provider` values fail immediately (even when deferring for a missing model).
 
@@ -69,18 +71,21 @@ Analyzed repositories can provide project-specific customization files under a `
     ROOTCOZ_PROMPT.md              # Custom analysis instructions for the AI
     ROOTCOZ_HISTORY_PROMPT.md      # Custom history analysis instructions
     ROOTCOZ_ISSUE_PROMPT.md        # Custom issue generation prompt
+    ROOTCOZ_PR_PROMPT.md           # Custom PR/MR creation prompt
     agents/                        # Custom pi agents for this project
     skills/                        # Custom pi skills for this project
     extensions/                    # Custom pi extensions for this project
 ```
 
-- **`settings.json`**: Optional non-sensitive analysis settings for the test repo. Validated against the JSON Schema in `src/rootcoz/schemas/rootcoz-settings.schema.json` (Pydantic model `RootcozRepoSettings`). Allowed keys only: `ai_provider`, `ai_model`, `ai_thinking_level`, `ai_call_timeout`, `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`, `additional_repos`. No secrets (tokens rejected). Priority for all allowed keys: request → `settings.json` → server. Loaded after the test repo is cloned (`rootcoz_repo_settings.py`).
-- **Prompt files**: `build_resources_section()` and `build_prompt_sections()` in `engine/core.py` scan `<repo>/.rootcoz/` for `ROOTCOZ_PROMPT.md` and `ROOTCOZ_HISTORY_PROMPT.md`. The issue prompt (`ROOTCOZ_ISSUE_PROMPT.md`) is fetched via the GitHub Contents API from `.rootcoz/` in `main.py`.
+- **`settings.json`**: Optional non-sensitive analysis settings for the test repo. Validated against the JSON Schema in `src/rootcoz/schemas/rootcoz-settings.schema.json` (Pydantic model `RootcozRepoSettings`). Allowed keys only: `ai_provider`, `ai_model`, `ai_thinking_level`, `ai_call_timeout`, `max_concurrent_ai_calls`, `peer_ai_configs`, `peer_analysis_max_rounds`, `analysis_repos` (legacy `additional_repos` is accepted as a deprecated alias; canonical wins when both are set), `fix_target_repos`, `fix_target_include_analysis_repos`, `issue_repo_url`. No secrets (tokens rejected). Priority for all allowed keys: request → `settings.json` → server. Loaded after the test repo is cloned (`rootcoz_repo_settings.py`).
+- **Prompt files**: `build_resources_section()` and `build_prompt_sections()` in `engine/core.py` scan `<repo>/.rootcoz/` for `ROOTCOZ_PROMPT.md` and `ROOTCOZ_HISTORY_PROMPT.md`. `.rootcoz/ROOTCOZ_ISSUE_PROMPT.md` and `.rootcoz/ROOTCOZ_PR_PROMPT.md` share one GitHub/GitLab fetch path in `main.py` (`_get_job_rootcoz_prompt()` → `_fetch_rootcoz_prompt_file()`, using the GitHub Contents API or the GitLab Repository Files API): issue prompts check `issue_repo_url` (when set) then `tests_repo_url`; PR/MR prompts check `tests_repo_url` then configured `fix_target_repos`. Deployment/per-repo read tokens are attached only for repos belonging to the run (`tests_repo_url`, `analysis_repos`, or `fix_target_repos`). For LLM-Assisted Fix chat sessions, `engine/chat.py` copies the built-in workflow prompt `src/rootcoz/agents/pr-workflow.md` to `<workspace>/base-pr-prompt.md`, overridden by per-request `pr_prompt` (`<workspace>/pr-prompt.md`) and repo-level `.rootcoz/ROOTCOZ_PR_PROMPT.md` files.
 - **Pi resources**: After cloning repos (analysis, re-analysis, and chat paths), `.rootcoz/{agents,skills,extensions}/` are copied into `<workspace>/.pi/` via `copy_rootcoz_pi_resources()` so pi's `DefaultResourceLoader` discovers them. Built-in agents from `src/rootcoz/agents/` are then copied via `copy_builtin_agents_to_workspace()` — existing user agent files with the same name are NOT overwritten (user agents take precedence). Analysis sessions use exactly the builtin tools `["read", "ls", "find", "grep"]` (no `subagent`); the `test-analyzer` agent file is loaded as `system_prompt`. Chat sessions still include `subagent`.
 - This is a **breaking change** — the previous legacy prompt filenames in the repo root are no longer supported. Only `.rootcoz/` is recognized.
 
 ## Chat and analysis tools
 
 - **Data access**: Use HTTP-backed custom tools via pi-sidecar (pi-sidecar ≥4.3.4) directly — no cwd MCP files are written. Rule 2598216's four-tool restriction applies to the analysis **builtin** list, not the separate authenticated HTTP `custom_tools`: existing history lookup and `classify_test_pattern` remain available through `analysis_http_tools()`. The read-only code-graph tools (`graft_find_code`, `graft_find_all`, `graft_file_api`, `graft_trace_calls`, `graft_repo_map`, `graft_check_freshness`) are available to **analysis and chat alike** — they are custom tools, never builtins, so the four-tool analysis list is unchanged and nothing writable or executable is added; they are built by one shared function (`graft_http.graph_http_tools`), the workspace is indexed once per process, and a stale, partial or unavailable graph degrades to `read`/`ls`/`find`/`grep`. No `subagent` in analysis builtins. Analysis, job chat, and admin chat each pass their existing builder output (Jira/GitHub only when credentials exist).
-- Per-job chat tools: `get_job_result`, `get_job_comments`, `get_job_tests`, `search_jira`, `get_jira_issue`, `search_github_issues`, `get_github_issue` (conditional on user credentials)
+- Per-job chat tools:
+  - Read tools: `get_job_result`, `get_job_comments`, `get_job_tests`, `search_jira`, `get_jira_issue`, `search_github_issues`, `get_github_issue` (conditional on credentials)
+  - Confirmed write tools (two-step draft + user confirmation code; conditional on server toggles and caller credentials): tracker issue tools (`propose_tracker_issue` + `create_github_issue` / `create_gitlab_issue` / `create_jira_issue`, where `gitlab` requires `GITLAB_URL` and the caller's saved `gitlab_token`) and PR/MR tools (`propose_pr` + `create_pr` for `github` / `gitlab`, gated on `enable_llm_assisted_fix`, the caller's saved forge token, and at least one effective `fix_target_repos` entry — strictly enforced server-side for all callers including admins)
 - Admin chat tools: `db_schema`, `db_query` (read-only SQL against the database), `get_report_totals`, `get_classification_overrides`, `get_issues_created` (pre-built analytics reports), `save_report` (generate downloadable HTML report)

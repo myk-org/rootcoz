@@ -22,6 +22,7 @@ function makeCapabilities(
       max_owner_bytes: 524288000,
       types: ['text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp'],
       report_github: { available: true, reason: 'available' },
+      report_gitlab: { available: true, reason: 'available' },
       report_jira: { available: true, reason: 'available' },
       feedback: { available: true, reason: 'available' },
       chat_ui: { available: false, reason: 'browser_chat_unsupported' },
@@ -152,6 +153,39 @@ it('maps pending, missing, and unavailable capability reasons and limit hints', 
     ),
   ).toEqual({
     disabledReason: 'Attachments are unavailable because this issue tracker is disabled on this server.',
+  })
+  expect(
+    attachmentPickerPropsFromCapability(
+      makeCapabilities({ report_gitlab: { available: false, reason: 'public_base_url_required' } }),
+      true,
+      'report_gitlab',
+    ),
+  ).toEqual({
+    disabledReason: 'Attachments require PUBLIC_BASE_URL to be configured on this server.',
+  })
+  expect(
+    attachmentPickerPropsFromCapability(
+      makeCapabilities({ report_gitlab: { available: false, reason: 'tracker_disabled' } }),
+      true,
+      'report_gitlab',
+    ),
+  ).toEqual({
+    disabledReason: 'Attachments are unavailable because this issue tracker is disabled on this server.',
+  })
+  expect(
+    attachmentPickerPropsFromCapability(
+      makeCapabilities({ report_gitlab: undefined }),
+      true,
+      'report_gitlab',
+    ),
+  ).toEqual({
+    disabledReason: 'Attachment capabilities are unavailable right now.',
+  })
+  expect(attachmentPickerPropsFromCapability(makeCapabilities(), true, 'report_gitlab')).toEqual({
+    hint: 'Up to 3 files (5 MiB each, 10 MiB total).',
+    maxFiles: 3,
+    maxFileBytes: 5242880,
+    maxTotalBytes: 10485760,
   })
   expect(
     attachmentPickerPropsFromCapability(

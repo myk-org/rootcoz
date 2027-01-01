@@ -4,6 +4,7 @@ import {
   deduplicateMatches,
   autoLinkAnalysis,
   buildFileUrl,
+  buildRepoUrls,
   isSafeHref,
   matchRepo,
   type LinkMatch,
@@ -343,5 +344,41 @@ describe('matchRepo', () => {
     const unmatched = matchRepo('conftest.py', multi)
     expect(unmatched).toEqual({ prefixMatched: false })
     expect(unmatched.repo).toBeUndefined()
+  })
+})
+
+describe('buildRepoUrls', () => {
+  it.each([
+    {
+      label: 'prefers analysis_repos over legacy additional_repos alongside tests_repo_url',
+      params: {
+        tests_repo_url: 'https://github.com/org/tests-repo',
+        tests_repo_ref: 'main',
+        analysis_repos: [{ name: 'app', url: 'https://github.com/org/app', ref: 'release-1' }],
+        additional_repos: [{ name: 'legacy', url: 'https://github.com/org/legacy' }],
+      },
+      expected: [
+        { name: 'tests-repo', url: 'https://github.com/org/tests-repo', ref: 'main' },
+        { name: 'app', url: 'https://github.com/org/app', ref: 'release-1' },
+      ],
+    },
+    {
+      label: 'falls back to legacy additional_repos when analysis_repos is absent',
+      params: {
+        tests_repo_url: 'https://github.com/org/tests-repo',
+        additional_repos: [{ name: 'legacy', url: 'https://github.com/org/legacy' }],
+      },
+      expected: [
+        { name: 'tests-repo', url: 'https://github.com/org/tests-repo', ref: 'HEAD' },
+        { name: 'legacy', url: 'https://github.com/org/legacy', ref: 'HEAD' },
+      ],
+    },
+    {
+      label: 'returns empty list when requestParams is undefined',
+      params: undefined,
+      expected: [],
+    },
+  ])('$label', ({ params, expected }) => {
+    expect(buildRepoUrls(params)).toEqual(expected)
   })
 })

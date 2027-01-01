@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -99,6 +100,26 @@ def _with_github_issue_config():
 
 
 @contextmanager
+def _with_gitlab_issue_config(**extra_env: str):
+    """Temporarily enable GitLab issue creation settings (with a server token) for tests."""
+    from rootcoz.config import clear_settings_cache
+
+    env = {
+        "GITLAB_URL": "https://gitlab.example.com",
+        "TESTS_REPO_URL": "https://gitlab.example.com/group/project",
+        "GITLAB_TOKEN": "glpat-server-never-used",  # pragma: allowlist secret  # gitleaks:allow
+        "ENABLE_GITLAB_ISSUES": "true",
+        **extra_env,
+    }
+    with patch.dict(os.environ, env):
+        clear_settings_cache()
+        try:
+            yield
+        finally:
+            clear_settings_cache()
+
+
+@contextmanager
 def _enable_feature(prop_name: str):
     """Context manager to enable a Settings boolean property for tests.
 
@@ -121,8 +142,14 @@ def _enable_feature(prop_name: str):
     raw_env_patches: dict[str, dict[str, str]] = {
         "github_issues_enabled": {
             "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
-            "GITHUB_TOKEN": "ghp_test_token",
+            "GITHUB_TOKEN": "ghp_test_token",  # pragma: allowlist secret  # gitleaks:allow
             "ENABLE_GITHUB_ISSUES": "true",
+        },
+        "gitlab_issues_enabled": {
+            "GITLAB_URL": "https://gitlab.example.com",
+            "TESTS_REPO_URL": "https://gitlab.example.com/group/project",
+            "GITLAB_TOKEN": "glpat-server-never-used",  # pragma: allowlist secret  # gitleaks:allow
+            "ENABLE_GITLAB_ISSUES": "true",
         },
         "jira_enabled": {
             # JIRA_URL is the deprecated alias — it fills both per-method
@@ -3802,6 +3829,177 @@ class TestGetIssuePrompt:
             resp = test_client.get(f"/results/{job_id}/issue-prompt")
         assert resp.status_code == 200 and resp.json()["prompt"] == ""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "endpoint",
+            "stored_key",
+            "extra_params",
+            "expected_filename",
+            "gitlab_url_expected",
+            "stored_prompt",
+            "gitlab_reply",
+            "github_reply",
+            "expected_prompt",
+        ),
+        [
+            (
+                "pr-prompt",
+                "pr_prompt",
+                {
+                    "fix_target_repos": [
+                        {"name": "app", "url": "https://gitlab.example.com/team/app"}
+                    ]
+                },
+                "ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com/team/app",
+                "Custom stored PR prompt",
+                None,
+                None,
+                "Custom stored PR prompt",
+            ),
+            (
+                "pr-prompt",
+                "pr_prompt",
+                {
+                    "fix_target_repos": [
+                        {"name": "app", "url": "https://gitlab.example.com/team/app"}
+                    ]
+                },
+                "ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com/team/app",
+                "",
+                "GitLab PR prompt",
+                None,
+                "GitLab PR prompt",
+            ),
+            (
+                "pr-prompt",
+                "pr_prompt",
+                {
+                    "fix_target_repos": [
+                        {"name": "app", "url": "https://gitlab.example.com/team/app"}
+                    ]
+                },
+                "ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com/team/app",
+                "",
+                None,
+                "Fallback GitHub PR prompt",
+                "Fallback GitHub PR prompt",
+            ),
+            (
+                "issue-prompt",
+                "issue_prompt",
+                {"issue_repo_url": "https://gitlab.example.com/team/issues"},
+                "ROOTCOZ_ISSUE_PROMPT.md",
+                "https://gitlab.example.com/team/issues",
+                "",
+                "GitLab issue prompt",
+                None,
+                "GitLab issue prompt",
+            ),
+        ],
+    )
+    async def test_prompt_endpoints_cross_forge_and_deployment_token(
+        self,
+        test_client,
+        monkeypatch,
+        endpoint: str,
+        stored_key: str,
+        extra_params: dict[str, Any],
+        expected_filename: str,
+        gitlab_url_expected: str,
+        stored_prompt: str,
+        gitlab_reply: str | None,
+        github_reply: str | None,
+        expected_prompt: str,
+    ):
+        monkeypatch.setenv("GITLAB_URL", "https://gitlab.example.com")
+        monkeypatch.setenv("GITLAB_TOKEN", "glpat-read-deploy")
+        monkeypatch.setenv("GITHUB_TOKEN", FAKE_GITHUB_TOKEN)
+        clear_settings_cache()
+
+        job_id = f"job-prompt-{endpoint}-{len(expected_prompt)}"
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            {
+                "status": "completed",
+                "summary": "",
+                "failures": [],
+                "request_params": {
+                    "tests_repo_url": "https://github.com/org/tests",
+                    "tests_repo_token": "",
+                    stored_key: stored_prompt,
+                    **extra_params,
+                },
+            },
+        )
+
+        gh_mock = AsyncMock(
+            return_value=httpx.Response(
+                200 if github_reply is not None else 404,
+                text=github_reply or "Not Found",
+                request=httpx.Request("GET", "https://api.github.com"),
+            )
+        )
+        gl_mock = AsyncMock(return_value=gitlab_reply)
+        with (
+            patch("rootcoz.main.fetch_gitlab_raw_file", gl_mock),
+            patch("rootcoz.main.httpx.AsyncClient") as MockClient,
+        ):
+            inst = MockClient.return_value.__aenter__.return_value
+            inst.get = gh_mock
+            resp = test_client.get(f"/results/{job_id}/{endpoint}")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"prompt": expected_prompt}
+        if stored_prompt:
+            gl_mock.assert_not_called()
+            gh_mock.assert_not_called()
+        elif endpoint == "issue-prompt":
+            gl_mock.assert_awaited_once()
+            assert gl_mock.call_args.args[0] == gitlab_url_expected
+            assert gl_mock.call_args.args[1] == f".rootcoz/{expected_filename}"
+            # Unrelated override repo must NEVER receive the deployment gitlab_token
+            assert gl_mock.call_args.args[3] == ""
+        else:
+            gh_mock.assert_awaited_once()
+            assert f"/.rootcoz/{expected_filename}" in gh_mock.call_args.args[0]
+            assert (
+                gh_mock.call_args.kwargs["headers"]["Authorization"]
+                == f"Bearer {FAKE_GITHUB_TOKEN}"
+            )
+            if github_reply is None:
+                gl_mock.assert_awaited_once()
+                assert gl_mock.call_args.args[0] == gitlab_url_expected
+                assert gl_mock.call_args.args[1] == f".rootcoz/{expected_filename}"
+                # Configured fix_target_repos receives deployment read token fallback
+                assert gl_mock.call_args.args[3] == "glpat-read-deploy"
+            else:
+                gl_mock.assert_not_called()
+
+    def test_capabilities_include_pr_mr_flags(self):
+        from rootcoz.main import _build_capabilities
+
+        off = _build_capabilities(Settings(_env_file=None))
+        assert off["llm_assisted_fix_enabled"] is False
+        assert "github_prs_enabled" not in off
+        assert "gitlab_mrs_enabled" not in off
+
+        on = _build_capabilities(
+            Settings(
+                _env_file=None,
+                enable_llm_assisted_fix=True,
+                gitlab_url="https://gitlab.example.com",
+            )
+        )
+        assert on["llm_assisted_fix_enabled"] is True
+        assert "github_prs_enabled" not in on
+        assert "gitlab_mrs_enabled" not in on
+
 
 def _make_child_preview_result(
     *,
@@ -3898,6 +4096,13 @@ class TestPreviewIssueEndpoints:
                 "CODE ISSUE",
             ),
             (
+                "preview-gitlab-issue",
+                "gitlab_issues_enabled",
+                "rootcoz.main.generate_github_issue_content",
+                "rootcoz.main.search_gitlab_duplicates",
+                "CODE ISSUE",
+            ),
+            (
                 "preview-jira-bug",
                 "jira_enabled",
                 "rootcoz.main.generate_jira_bug_content",
@@ -3955,7 +4160,15 @@ class TestPreviewIssueEndpoints:
                 {
                     "ENABLE_GITHUB_ISSUES": "false",
                     "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
-                    "GITHUB_TOKEN": "ghp_test_token",
+                    "GITHUB_TOKEN": "ghp_test_token",  # pragma: allowlist secret  # gitleaks:allow
+                },
+            ),
+            (
+                "preview-gitlab-issue",
+                {
+                    "ENABLE_GITLAB_ISSUES": "false",
+                    "GITLAB_URL": "https://gitlab.example.com",
+                    "TESTS_REPO_URL": "https://gitlab.example.com/group/project",
                 },
             ),
             (
@@ -4019,6 +4232,12 @@ class TestPreviewIssueEndpoints:
                 "rootcoz.main.search_github_duplicates",
             ),
             (
+                "preview-gitlab-issue",
+                "gitlab_issues_enabled",
+                "rootcoz.main.generate_github_issue_content",
+                "rootcoz.main.search_gitlab_duplicates",
+            ),
+            (
                 "preview-jira-bug",
                 "jira_enabled",
                 "rootcoz.main.generate_jira_bug_content",
@@ -4061,6 +4280,40 @@ class TestPreviewIssueEndpoints:
         assert kwargs["failure"].test_name == "test_alpha"
         assert kwargs["failure"].analysis.artifacts_evidence == "child-A evidence only"
         assert "child-B" not in kwargs["failure"].analysis.artifacts_evidence
+
+    @pytest.mark.asyncio
+    async def test_preview_gitlab_unconfigured_400_and_viewer_403(
+        self, test_client, monkeypatch: pytest.MonkeyPatch
+    ):
+        """preview-gitlab-issue returns 400 when GITLAB_URL is unset and 403 for viewers."""
+        job_id = "job-preview-gitlab-guards"
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        monkeypatch.delenv("GITLAB_URL", raising=False)
+        monkeypatch.delenv("ENABLE_GITLAB_ISSUES", raising=False)
+        clear_settings_cache()
+        try:
+            r400 = test_client.post(
+                f"/results/{job_id}/preview-gitlab-issue",
+                json={"test_name": "test_login_success"},
+            )
+        finally:
+            clear_settings_cache()
+        assert r400.status_code == 400
+        assert r400.json()["detail"]
+
+        _, viewer_key = await storage.create_user("viewer-gitlab-prev", role="viewer")
+        with _with_gitlab_issue_config():
+            r403 = test_client.post(
+                f"/results/{job_id}/preview-gitlab-issue",
+                json={"test_name": "test_login_success"},
+                headers={"Authorization": f"Bearer {viewer_key}"},
+            )
+        assert r403.status_code == 403
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("filter_verdict", ["filtered", "unjudged"])
@@ -4363,7 +4616,15 @@ class TestCreateIssueEndpoints:
                 {
                     "ENABLE_GITHUB_ISSUES": "false",
                     "TESTS_REPO_URL": "https://github.com/test-org/test-repo",
-                    "GITHUB_TOKEN": "ghp_test_token",
+                    "GITHUB_TOKEN": "ghp_test_token",  # pragma: allowlist secret  # gitleaks:allow
+                },
+            ),
+            (
+                "create-gitlab-issue",
+                {
+                    "ENABLE_GITLAB_ISSUES": "false",
+                    "GITLAB_URL": "https://gitlab.example.com",
+                    "TESTS_REPO_URL": "https://gitlab.example.com/group/project",
                 },
             ),
             (
@@ -4395,6 +4656,613 @@ class TestCreateIssueEndpoints:
                 clear_settings_cache()
         assert response.status_code == 403
         assert "disabled" in response.json()["detail"].lower()
+        if endpoint == "create-gitlab-issue":
+            events = (await storage.list_audit_events(action="issue.create"))["events"]
+            assert any(
+                e["target_id"] == job_id
+                and e["outcome"] == "denied"
+                and e["details"].get("tracker") == "gitlab"
+                for e in events
+            )
+
+    @pytest.mark.asyncio
+    async def test_creates_gitlab_issue_attribution_attachments_tracked_in_and_audit(
+        self, test_client
+    ):
+        """create-gitlab-issue files with caller token, AI attribution, Markdown attachments, tracked_in_type=gitlab, and audit row."""
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success", error_signature="sig-gl-1"),
+        )
+        caller_token = (
+            "glpat-caller-only-token-123"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user("gl-filer", gitlab_token=caller_token)
+
+        captured: dict[str, Any] = {}
+
+        async def _fake_post(
+            url: str, *, json: dict[str, Any], headers: dict[str, str]
+        ):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            req = httpx.Request("POST", url)
+            return httpx.Response(
+                201,
+                json={
+                    "web_url": "https://gitlab.example.com/group/project/-/issues/42",
+                    "iid": 42,
+                    "title": json["title"],
+                },
+                request=req,
+            )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.side_effect = _fake_post
+
+        with (
+            patch(
+                "rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client
+            ) as mock_cls,
+            _with_gitlab_issue_config(PUBLIC_BASE_URL="https://rootcoz.example.com"),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug: gitlab login failure",
+                    "body": "## Details\nLogin returns 500",
+                    "attachments": [
+                        {
+                            "filename": "evidence.log",
+                            "data_b64": base64.b64encode(b"trace line").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["url"] == "https://gitlab.example.com/group/project/-/issues/42"
+        assert data["number"] == 42
+        assert data["title"] == "Bug: gitlab login failure"
+        assert data["comment_id"] > 0
+
+        assert mock_cls.call_args.kwargs["follow_redirects"] is False
+        assert (
+            captured["url"]
+            == "https://gitlab.example.com/api/v4/projects/group%2Fproject/issues"
+        )
+        assert captured["headers"]["PRIVATE-TOKEN"] == caller_token
+        desc = captured["json"]["description"]
+        assert "Generated using AI" in desc
+        assert "https://rootcoz.example.com/api/issue-attachments/" in desc
+        assert r"- [evidence\.log](" in desc
+
+        all_comments = await storage.get_comments_for_job(job_id)
+        tracker_comment = next(c for c in all_comments if c["id"] == data["comment_id"])
+        assert data["url"] in tracker_comment["comment"]
+        assert "Bug: gitlab login failure" in tracker_comment["comment"]
+        assert tracker_comment["username"] == "gl-filer"
+
+        tracked = await storage.get_tracked_in_for_job(job_id)
+        links = [link for group in tracked.values() for link in group]
+        assert any(
+            link["tracked_in_type"] == "gitlab"
+            and link["tracked_in_url"] == data["url"]
+            for link in links
+        )
+
+        events = (await storage.list_audit_events(action="issue.create"))["events"]
+        assert any(
+            e["target_id"] == job_id
+            and e["outcome"] == "success"
+            and e["details"].get("tracker") == "gitlab"
+            for e in events
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("side_effect_kind", "expected_status", "expected_outcome"),
+        [
+            ("redirect", 502, "failure"),
+            ("unexpected", 500, "failure"),
+        ],
+    )
+    async def test_create_gitlab_issue_rejects_redirect_and_audits_failures(
+        self,
+        test_client,
+        side_effect_kind: str,
+        expected_status: int,
+        expected_outcome: str,
+    ):
+        """3xx redirects are rejected without following; refusals & failures audit tracker=gitlab."""
+        job_id = f"job-create-gl-{side_effect_kind}"
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        caller_token = (
+            "glpat-caller-redir-token-123"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user(
+            f"gl-{side_effect_kind}", gitlab_token=caller_token
+        )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        if side_effect_kind == "redirect":
+            req = httpx.Request(
+                "POST",
+                "https://gitlab.example.com/api/v4/projects/group%2Fproject/issues",
+            )
+            fake_client.post.return_value = httpx.Response(
+                302, headers={"location": "https://evil.example/steal"}, request=req
+            )
+            ctx_patch = patch(
+                "rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client
+            )
+        else:
+            ctx_patch = patch(
+                "rootcoz.main.create_gitlab_issue",
+                side_effect=RuntimeError("boom"),
+            )
+
+        with ctx_patch, _with_gitlab_issue_config():
+            if side_effect_kind == "unexpected":
+                with pytest.raises(RuntimeError, match="boom"):
+                    test_client.post(
+                        f"/results/{job_id}/create-gitlab-issue",
+                        json={
+                            "test_name": "test_login_success",
+                            "title": "Bug",
+                            "body": "Details",
+                        },
+                        headers=headers,
+                    )
+            else:
+                response = test_client.post(
+                    f"/results/{job_id}/create-gitlab-issue",
+                    json={
+                        "test_name": "test_login_success",
+                        "title": "Bug",
+                        "body": "Details",
+                    },
+                    headers=headers,
+                )
+                assert response.status_code == expected_status
+                detail = response.json()["detail"]
+                assert detail
+                assert "not filed" in detail
+                assert "evil.example" not in detail
+
+        events = (await storage.list_audit_events(action="issue.create"))["events"]
+        matching = [e for e in events if e["target_id"] == job_id]
+        assert len(matching) == 1
+        assert matching[0]["outcome"] == expected_outcome
+        assert matching[0]["details"].get("tracker") == "gitlab"
+        if side_effect_kind == "redirect":
+            assert matching[0]["details"].get("upstream_status") == 302
+
+    @pytest.mark.asyncio
+    async def test_create_gitlab_issue_refuses_deployment_token_without_http_call(
+        self, test_client
+    ):
+        """Caller token matching deployment GITLAB_TOKEN is refused (400), makes no HTTP call, never echoes token, and audits."""
+        from uuid import uuid4
+
+        from rootcoz.gitlab import (
+            GitLabDeploymentCredentialRefused,
+            create_gitlab_issue,
+        )
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        server_token = (
+            "$$GLTOKEN_deploy9999$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user("gl-same-as-deploy", gitlab_token=server_token)
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            _with_gitlab_issue_config(
+                GITLAB_TOKEN=server_token,
+                PUBLIC_BASE_URL="https://rootcoz.example.com",
+            ),
+        ):
+            with pytest.raises(GitLabDeploymentCredentialRefused) as direct_exc:
+                await create_gitlab_issue(
+                    title="Bug",
+                    body="Details",
+                    repo_url="https://gitlab.example.com/group/project",
+                    gitlab_url="https://gitlab.example.com",
+                    gitlab_token=server_token,
+                )
+            assert str(direct_exc.value)
+            assert server_token not in str(direct_exc.value)
+
+            response = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "attachments": [
+                        {
+                            "filename": "trace.log",
+                            "data_b64": base64.b64encode(b"line").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 400, response.text
+        detail = response.json()["detail"]
+        assert detail
+        assert server_token not in detail
+        fake_client.post.assert_not_called()
+
+        events = (await storage.list_audit_events(action="issue.create"))["events"]
+        matching = [e for e in events if e["target_id"] == job_id]
+        assert len(matching) == 1
+        assert matching[0]["outcome"] == "denied"
+        assert matching[0]["details"].get("tracker") == "gitlab"
+
+    @pytest.mark.asyncio
+    async def test_create_gitlab_issue_connect_timeout_unreachable_and_rolls_back_attachments(
+        self, test_client
+    ):
+        """ConnectTimeout reports GitLab API unreachable (not 'may already be filed') and rolls back reserved attachments."""
+        from uuid import uuid4
+
+        from rootcoz import issue_attachments
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        caller_token = (
+            "$$GLTOKEN_conn_timeout$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user("gl-conn-timeout", gitlab_token=caller_token)
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.side_effect = httpx.ConnectTimeout("timed out connecting")
+
+        deleted_ids: list[str] = []
+        orig_delete = issue_attachments.delete_stored
+
+        async def _spy_delete(rows):
+            deleted_ids.extend(row["id"] for row in rows)
+            return await orig_delete(rows)
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch("rootcoz.issue_attachments.delete_stored", side_effect=_spy_delete),
+            _with_gitlab_issue_config(PUBLIC_BASE_URL="https://rootcoz.example.com"),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "attachments": [
+                        {
+                            "filename": "evidence.log",
+                            "data_b64": base64.b64encode(b"trace").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 502, response.text
+        assert "not filed" in response.json()["detail"]
+        assert len(deleted_ids) == 1
+        assert await storage.get_issue_attachment(deleted_ids[0]) is None
+
+    @pytest.mark.asyncio
+    async def test_create_gitlab_issue_invalid_url_returns_400_without_echoing_and_rolls_back_attachments(
+        self, test_client
+    ):
+        """httpx.InvalidURL from client.post returns 400 without echoing URL/exception and rolls back attachments."""
+        from uuid import uuid4
+
+        from rootcoz import issue_attachments
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        caller_token = (
+            "$$GLTOKEN_invalid_url$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user("gl-invalid-url", gitlab_token=caller_token)
+
+        sentinel = "secret-internal-host-12345"
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.side_effect = httpx.InvalidURL(
+            f"Invalid port in https://{sentinel}:bad/api/v4"
+        )
+
+        deleted_ids: list[str] = []
+        orig_delete = issue_attachments.delete_stored
+
+        async def _spy_delete(rows):
+            deleted_ids.extend(row["id"] for row in rows)
+            return await orig_delete(rows)
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch("rootcoz.issue_attachments.delete_stored", side_effect=_spy_delete),
+            _with_gitlab_issue_config(PUBLIC_BASE_URL="https://rootcoz.example.com"),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": "Bug",
+                    "body": "Details",
+                    "attachments": [
+                        {
+                            "filename": "evidence.log",
+                            "data_b64": base64.b64encode(b"trace").decode("ascii"),
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+
+        assert response.status_code == 400, response.text
+        detail = response.json()["detail"]
+        assert detail
+        assert sentinel not in detail
+        assert len(deleted_ids) == 1
+        assert await storage.get_issue_attachment(deleted_ids[0]) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("job_repo", "additional_repos", "server_repo", "override_url", "expected"),
+        [
+            pytest.param(
+                "https://github.com/org/tests",
+                [],
+                "https://gitlab.example.com/group/server-default",
+                "",
+                "https://gitlab.example.com/group/server-default",
+                id="github-job-falls-back-to-gitlab-server-default",
+            ),
+            pytest.param(
+                "https://github.com/org/tests",
+                [
+                    {"name": "gh-extra", "url": "https://github.com/org/other"},
+                    {
+                        "name": "gl-extra",
+                        "url": "https://gitlab.example.com/group/extra-repo",
+                    },
+                ],
+                "https://gitlab.example.com/group/server-default",
+                "",
+                "https://gitlab.example.com/group/extra-repo",
+                id="github-job-picks-gitlab-additional-repo",
+            ),
+            pytest.param(
+                "https://github.com/org/tests",
+                [{"name": "gh-extra", "url": "https://github.com/org/other"}],
+                "https://github.com/org/server-tests",
+                "",
+                "",
+                id="no-gitlab-candidate-returns-empty",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/group/job-repo",
+                [],
+                "https://gitlab.example.com/group/server-default",
+                "https://github.com/org/explicit-non-gitlab",
+                "https://github.com/org/explicit-non-gitlab",
+                id="explicit-non-gitlab-override-returned-verbatim",
+            ),
+        ],
+    )
+    async def test_gitlab_repo_url_resolution_and_endpoints(
+        self,
+        test_client,
+        job_repo: str,
+        additional_repos: list[dict[str, str]],
+        server_repo: str,
+        override_url: str,
+        expected: str,
+    ):
+        """Implicit GitLab repo resolution skips non-GitLab hosts; explicit overrides fail with 400."""
+        from urllib.parse import quote
+        from uuid import uuid4
+
+        from rootcoz.config import get_settings
+        from rootcoz.main import _resolve_gitlab_repo_url
+
+        job_id = str(uuid4())
+        result_data = {
+            **_single_failure_result("test_login_success"),
+            "request_params": {
+                "tests_repo_url": job_repo,
+                "additional_repos": additional_repos,
+            },
+        }
+        await storage.save_result(job_id, "http://jenkins", "completed", result_data)
+        caller_token = (
+            "$$GLTOKEN_resolve123$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user(
+            f"gl-resolve-{uuid4().hex[:8]}", gitlab_token=caller_token
+        )
+
+        captured_urls: list[str] = []
+
+        async def _fake_post(
+            url: str, *, json: dict[str, Any], headers: dict[str, str]
+        ):
+            captured_urls.append(url)
+            req = httpx.Request("POST", url)
+            return httpx.Response(
+                201,
+                json={
+                    "web_url": "https://gitlab.example.com/group/project/-/issues/7",
+                    "iid": 7,
+                    "title": json["title"],
+                },
+                request=req,
+            )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.side_effect = _fake_post
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch(
+                "rootcoz.main.generate_github_issue_content",
+                new_callable=AsyncMock,
+                return_value={"title": "Draft title", "body": "Draft body"},
+            ),
+            patch(
+                "rootcoz.main.search_gitlab_duplicates",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_dup_search,
+            _with_gitlab_issue_config(TESTS_REPO_URL=server_repo),
+        ):
+            assert (
+                _resolve_gitlab_repo_url(get_settings(), result_data, override_url)
+                == expected
+            )
+
+            create_body: dict[str, Any] = {
+                "test_name": "test_login_success",
+                "title": "Bug",
+                "body": "Details",
+            }
+            if override_url:
+                create_body["gitlab_repo_url"] = override_url
+
+            create_resp = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json=create_body,
+                headers=headers,
+            )
+
+            if expected.startswith("https://gitlab.example.com/"):
+                assert create_resp.status_code == 201, create_resp.text
+                project_path = expected.removeprefix("https://gitlab.example.com/")
+                assert captured_urls == [
+                    f"https://gitlab.example.com/api/v4/projects/{quote(project_path, safe='')}/issues"
+                ]
+            else:
+                assert create_resp.status_code == 400, create_resp.text
+                assert create_resp.json()["detail"]
+                fake_client.post.assert_not_called()
+
+            if not expected:
+                preview_resp = test_client.post(
+                    f"/results/{job_id}/preview-gitlab-issue",
+                    json={"test_name": "test_login_success"},
+                    headers=headers,
+                )
+                assert preview_resp.status_code == 200, preview_resp.text
+                assert preview_resp.json()["similar_issues"] == []
+                mock_dup_search.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "endpoint",
+        ["preview-gitlab-issue", "create-gitlab-issue"],
+    )
+    async def test_gitlab_issue_endpoints_refuse_user_outside_allowed_users(
+        self, test_client, endpoint: str
+    ):
+        """Authenticated reviewers outside ALLOWED_USERS get 403 on GitLab preview/create, with denied audit on create and no GitLab HTTP call."""
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success"),
+        )
+        caller_token = (
+            "$$GLTOKEN_not_allowed$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = await _tracker_user(
+            f"unlisted-reviewer-{uuid4().hex[:8]}", gitlab_token=caller_token
+        )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+
+        payload: dict[str, Any] = {"test_name": "test_login_success"}
+        if endpoint == "create-gitlab-issue":
+            payload.update({"title": "Bug", "body": "Details"})
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch(
+                "rootcoz.main.search_gitlab_duplicates",
+                new_callable=AsyncMock,
+            ) as mock_dup_search,
+            _with_gitlab_issue_config(ALLOWED_USERS="only-permitted-user"),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json=payload,
+                headers=headers,
+            )
+
+        assert response.status_code == 403, response.text
+        fake_client.post.assert_not_called()
+        fake_client.get.assert_not_called()
+        mock_dup_search.assert_not_awaited()
+
+        if endpoint == "create-gitlab-issue":
+            events = (await storage.list_audit_events(action="issue.create"))["events"]
+            matching = [e for e in events if e["target_id"] == job_id]
+            assert len(matching) == 1
+            assert matching[0]["outcome"] == "denied"
+            assert matching[0]["details"].get("tracker") == "gitlab"
 
 
 class TestTrackerCredentialComesFromTheRow:
@@ -4418,12 +5286,27 @@ class TestTrackerCredentialComesFromTheRow:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("tracker", "endpoint", "body_field", "body_val"),
+        ("tracker", "endpoint", "body_field", "body_val", "use_bootstrap_admin"),
         [
-            ("GitHub", "create-github-issue", "github_token", ""),
-            ("GitHub", "create-github-issue", "github_token", "ghp_body"),
-            ("Jira", "create-jira-bug", "jira_token", ""),
-            ("Jira", "create-jira-bug", "jira_token", "body-tok"),
+            ("GitHub", "create-github-issue", "github_token", "", False),
+            (
+                "GitHub",
+                "create-github-issue",
+                "github_token",
+                "ghp_body",  # pragma: allowlist secret  # gitleaks:allow
+                False,
+            ),
+            ("GitLab", "create-gitlab-issue", "gitlab_token", "", False),
+            (
+                "GitLab",
+                "create-gitlab-issue",
+                "gitlab_token",
+                "glpat-body",  # pragma: allowlist secret  # gitleaks:allow
+                False,
+            ),
+            ("GitLab", "create-gitlab-issue", "gitlab_token", "", True),
+            ("Jira", "create-jira-bug", "jira_token", "", False),
+            ("Jira", "create-jira-bug", "jira_token", "body-tok", False),
         ],
     )
     async def test_create_without_row_token_refuses_even_with_server_or_body_token(
@@ -4433,22 +5316,31 @@ class TestTrackerCredentialComesFromTheRow:
         endpoint: str,
         body_field: str,
         body_val: str,
+        use_bootstrap_admin: bool,
     ):
-        """Empty account row refuses (400); never falls back to server or body credentials."""
+        """Empty account row (or bootstrap admin) refuses (400); never falls back to server or body credentials."""
         from rootcoz.error_messages import tracker_credential_message
 
-        job_id = f"job-empty-{tracker.lower()}-{bool(body_val)}"
+        job_id = f"job-empty-{tracker.lower()}-{bool(body_val)}-{use_bootstrap_admin}"
         await self._stored_run(job_id)
-        headers = await _tracker_user(f"empty-{tracker.lower()}-{bool(body_val)}")
-        create_fn = (
-            "rootcoz.main.create_github_issue"
-            if tracker == "GitHub"
-            else "rootcoz.main.create_jira_bug"
+        headers = (
+            None
+            if use_bootstrap_admin
+            else await _tracker_user(f"empty-{tracker.lower()}-{bool(body_val)}")
         )
+        create_fn = {
+            "GitHub": "rootcoz.main.create_github_issue",
+            "GitLab": "rootcoz.main.create_gitlab_issue",
+            "Jira": "rootcoz.main.create_jira_bug",
+        }[tracker]
         ctx = (
             _with_github_issue_config()
             if tracker == "GitHub"
-            else _enable_feature("jira_enabled")
+            else (
+                _with_gitlab_issue_config()
+                if tracker == "GitLab"
+                else _enable_feature("jira_enabled")
+            )
         )
         with patch(create_fn) as mock_create, ctx:
             response = test_client.post(
@@ -4462,11 +5354,13 @@ class TestTrackerCredentialComesFromTheRow:
                 headers=headers,
             )
         assert response.status_code == 400
-        assert response.json()["detail"] == tracker_credential_message(tracker)
+        assert response.json()["detail"] == tracker_credential_message(
+            tracker, has_profile=not use_bootstrap_admin
+        )
         mock_create.assert_not_called()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tracker", ["github", "jira"])
+    @pytest.mark.parametrize("tracker", ["github", "gitlab", "jira"])
     async def test_create_uses_row_credential_and_ignores_body_token(
         self, test_client, tracker: str
     ):
@@ -4497,6 +5391,34 @@ class TestTrackerCredentialComesFromTheRow:
                 )
             assert response.status_code == 201, response.text
             assert mock_create.call_args[1]["github_token"] == "ghp_row"
+        elif tracker == "gitlab":
+            row_tok = (
+                "glpat-row-caller-token"  # pragma: allowlist secret  # gitleaks:allow
+            )
+            headers = await _tracker_user("row-gl", gitlab_token=row_tok)
+            with (
+                patch(
+                    "rootcoz.main.create_gitlab_issue",
+                    return_value={
+                        "url": "https://gitlab.example.com/group/project/-/issues/7",
+                        "number": 7,
+                        "title": "Bug",
+                    },
+                ) as mock_create,
+                _with_gitlab_issue_config(),
+            ):
+                response = test_client.post(
+                    f"/results/{job_id}/create-gitlab-issue",
+                    json={
+                        "test_name": "test_row",
+                        "title": "Bug",
+                        "body": "Details",
+                        "gitlab_token": "glpat-body-ignored",  # pragma: allowlist secret  # gitleaks:allow
+                    },
+                    headers=headers,
+                )
+            assert response.status_code == 201, response.text
+            assert mock_create.call_args[1]["gitlab_token"] == row_tok
         else:
             headers = await _tracker_user("row-jira", jira_token="row-jira-pat")
             with (
@@ -4531,6 +5453,9 @@ class TestTrackerCredentialComesFromTheRow:
             ("github", True, False),
             ("github", False, False),
             ("github", True, True),
+            ("gitlab", True, False),
+            ("gitlab", False, False),
+            ("gitlab", True, True),
             ("jira", True, False),
             ("jira", False, False),
             ("jira", True, True),
@@ -4539,36 +5464,48 @@ class TestTrackerCredentialComesFromTheRow:
     async def test_preview_duplicate_search_uses_row_or_skips_cleanly(
         self, test_client, tracker: str, has_row_token: bool, row_read_fails: bool
     ):
-        """Preview uses row token (ignoring body); empty row or failed read skips duplicates."""
+        """Preview uses row token (ignoring body/server); empty row or failed read skips duplicates."""
         job_id = f"job-prev-{tracker}-{has_row_token}-{row_read_fails}"
         await self._stored_run(job_id)
         tokens: dict[str, str] = {}
         if has_row_token:
-            tokens = (
-                {"github_token": "ghp_row"}
-                if tracker == "github"
-                else {"jira_token": "row-jira-pat"}
-            )
+            tokens = {
+                "github": {"github_token": "ghp_row"},
+                "gitlab": {
+                    "gitlab_token": "glpat-row-dup-token",  # pragma: allowlist secret  # gitleaks:allow
+                },
+                "jira": {"jira_token": "row-jira-pat"},
+            }[tracker]
         headers = await _tracker_user(
             f"prev-{tracker}-{has_row_token}-{row_read_fails}", **tokens
         )
         gen_fn = (
-            "rootcoz.main.generate_github_issue_content"
-            if tracker == "github"
-            else "rootcoz.main.generate_jira_bug_content"
+            "rootcoz.main.generate_jira_bug_content"
+            if tracker == "jira"
+            else "rootcoz.main.generate_github_issue_content"
         )
-        dup_fn = (
-            "rootcoz.main.search_github_duplicates"
-            if tracker == "github"
-            else "rootcoz.main.search_jira_duplicates"
-        )
-        feature = "github_issues_enabled" if tracker == "github" else "jira_enabled"
-        endpoint = "preview-github-issue" if tracker == "github" else "preview-jira-bug"
-        body_cred = (
-            {"github_token": "ghp_body"}
-            if tracker == "github"
-            else {"jira_token": "body-tok"}
-        )
+        dup_fn = {
+            "github": "rootcoz.main.search_github_duplicates",
+            "gitlab": "rootcoz.main.search_gitlab_duplicates",
+            "jira": "rootcoz.main.search_jira_duplicates",
+        }[tracker]
+        feature = {
+            "github": "github_issues_enabled",
+            "gitlab": "gitlab_issues_enabled",
+            "jira": "jira_enabled",
+        }[tracker]
+        endpoint = {
+            "github": "preview-github-issue",
+            "gitlab": "preview-gitlab-issue",
+            "jira": "preview-jira-bug",
+        }[tracker]
+        body_cred = {
+            "github": {"github_token": "ghp_body"},
+            "gitlab": {
+                "gitlab_token": "glpat-body-ignored",  # pragma: allowlist secret  # gitleaks:allow
+            },
+            "jira": {"jira_token": "body-tok"},
+        }[tracker]
         row_patch = (
             patch(
                 "rootcoz.main.storage.get_user_tokens",
@@ -4577,17 +5514,24 @@ class TestTrackerCredentialComesFromTheRow:
             if row_read_fails
             else nullcontext()
         )
-        sample_dup = (
-            [{"url": "https://github.com/org/repo/issues/1", "title": "dup"}]
-            if tracker == "github"
-            else [
+        sample_dup = {
+            "github": [{"url": "https://github.com/org/repo/issues/1", "title": "dup"}],
+            "gitlab": [
+                {
+                    "number": 3,
+                    "url": "https://gitlab.example.com/group/project/-/issues/3",
+                    "title": "dup",
+                    "status": "opened",
+                }
+            ],
+            "jira": [
                 {
                     "key": "PROJ-1",
                     "url": "https://jira.example.com/browse/PROJ-1",
                     "title": "dup",
                 }
-            ]
-        )
+            ],
+        }[tracker]
         with (
             patch(gen_fn, return_value={"title": "T", "body": "B"}),
             patch(dup_fn, return_value=sample_dup) as mock_dup,
@@ -4605,6 +5549,11 @@ class TestTrackerCredentialComesFromTheRow:
             assert len(response.json()["similar_issues"]) == 1
             if tracker == "github":
                 assert mock_dup.call_args[1]["github_token"] == "ghp_row"
+            elif tracker == "gitlab":
+                expected_tok = (
+                    "glpat-row-dup-token"  # pragma: allowlist secret  # gitleaks:allow
+                )
+                assert mock_dup.call_args[1]["gitlab_token"] == expected_tok
             else:
                 assert (
                     mock_dup.call_args[1]["settings"].jira_pat.get_secret_value()
@@ -8417,8 +9366,8 @@ class TestResumeWaitingJobs:
         )
         params = _build_jenkins_request_params(body, get_settings(), "gemini", "m")
         params["submitted_by"] = "admin"
-        inherited = dict(params, additional_repos=None)
-        explicit = dict(params, additional_repos=[])
+        inherited = dict(params, analysis_repos=None)
+        explicit = dict(params, analysis_repos=[])
         jobs = [
             {
                 "job_id": job_id,
@@ -11803,6 +12752,144 @@ class TestValidateToken:
             jira_module._sa_token_cache.clear()
             jira_module._cloud_id_cache.clear()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "case",
+            "gitlab_url",
+            "submitted_token",
+            "http_result",
+            "expected_valid",
+        ),
+        [
+            (
+                "valid_200",
+                "https://gitlab.example.com",
+                "gitlab-val-token-01",  # pragma: allowlist secret
+                httpx.Response(200, json={"username": "gl-alice"}),
+                True,
+            ),
+            (
+                "invalid_401",
+                "https://gitlab.example.com",
+                "gitlab-val-token-02",  # pragma: allowlist secret
+                httpx.Response(401, json={"message": "401 Unauthorized"}),
+                False,
+            ),
+            (
+                "invalid_403",
+                "https://gitlab.example.com",
+                "gitlab-val-token-03",  # pragma: allowlist secret
+                httpx.Response(403, json={"message": "403 Forbidden"}),
+                False,
+            ),
+            (
+                "missing_url",
+                "",
+                "gitlab-val-token-04",  # pragma: allowlist secret
+                None,
+                False,
+            ),
+            (
+                "empty_token_no_server_fallback",
+                "https://gitlab.example.com",
+                "   ",
+                None,
+                False,
+            ),
+            (
+                "connect_error_no_leak",
+                "https://gitlab.example.com",
+                "gitlab-val-token-05",  # pragma: allowlist secret
+                httpx.ConnectError("refused gitlab-val-token-05"),
+                False,
+            ),
+            (
+                "non_ascii_token",
+                "https://gitlab.example.com",
+                "glpat-café",  # pragma: allowlist secret
+                None,
+                False,
+            ),
+            (
+                "invalid_url_exc",
+                "https://gitlab.example.com",
+                "gitlab-val-token-06",  # pragma: allowlist secret
+                httpx.InvalidURL(
+                    "Invalid port: https://user:secret-url-leak@gitlab.bad:99999"  # pragma: allowlist secret
+                ),
+                False,
+            ),
+        ],
+    )
+    async def test_gitlab_token_validation(
+        self,
+        test_client,
+        caplog,
+        case: str,
+        gitlab_url: str,
+        submitted_token: str,
+        http_result: httpx.Response | BaseException | None,
+        expected_valid: bool,
+    ):
+        """GitLab token validation probes <gitlab_url>/api/v4/user, never falls back to server token, and never leaks secrets."""
+        from rootcoz.main import app, get_settings
+
+        server_token = "gitlab-server-token-99"  # pragma: allowlist secret
+        scoped = _build_wait_settings(
+            gitlab_url=gitlab_url,
+            gitlab_token=SecretStr(server_token),
+            gitlab_ssl_verify=False,
+        )
+        app.dependency_overrides[get_settings] = lambda: scoped
+        patcher, mock_cls = TestIntegrationConnectionEndpoints._mock_async_client(
+            http_result, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        try:
+            with capture_main_logs(caplog, logging.DEBUG), patcher:
+                resp = test_client.post(
+                    "/api/validate-token",
+                    json={"token_type": "gitlab", "token": submitted_token},
+                    headers=_ADMIN_AUTH_HEADERS,
+                )
+        finally:
+            app.dependency_overrides.pop(get_settings, None)
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["valid"] is expected_valid
+        assert data["message"]
+        if expected_valid:
+            assert data["username"] == "gl-alice"
+        else:
+            assert not data.get("username")
+
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        for secret in (
+            server_token,
+            submitted_token.strip(),
+            "secret-url-leak",
+            "gitlab.bad",
+        ):
+            if secret:
+                assert secret not in resp.text and secret not in logged
+        if case == "invalid_url_exc":
+            assert gitlab_url not in resp.text
+
+        inst = mock_cls.return_value.__aenter__.return_value
+        if http_result is None:
+            mock_cls.assert_not_called()
+            inst.get.assert_not_called()
+        else:
+            assert mock_cls.call_args.kwargs["verify"] is False
+            assert mock_cls.call_args.kwargs["follow_redirects"] is False
+            assert (
+                inst.get.call_args.args[0] == "https://gitlab.example.com/api/v4/user"
+            )
+            assert inst.get.call_args.kwargs["headers"] == {
+                "PRIVATE-TOKEN": submitted_token
+            }
+
 
 class TestJiraPickerEndpoints:
     """Tests for POST /api/jira-projects and POST /api/jira-security-levels."""
@@ -13294,11 +14381,11 @@ class TestAdditionalReposDuplicateNames:
 
     def test_put_settings_refuses_a_duplicate_name(self, test_client) -> None:
         response = test_client.put(
-            "/api/admin/settings", json={"settings": {"additional_repos": self._DUP}}
+            "/api/admin/settings", json={"settings": {"analysis_repos": self._DUP}}
         )
         assert response.status_code == 400, response.json()
         assert self._MESSAGE in response.json()["detail"]
-        assert _settings_item(test_client, "additional_repos")["value"] == ""
+        assert _settings_item(test_client, "analysis_repos")["value"] == ""
 
     @pytest.mark.parametrize("source", ["stored_setting", "request_body"])
     def test_analysis_refuses_duplicate_additional_repos(
@@ -13661,10 +14748,17 @@ class TestAdminSettingsExportImport:
         ("key", "raw_value", "expected_export", "expected_masked_to", "secret_tokens"),
         [
             (
-                "additional_repos",
+                "analysis_repos",
                 "main:https://user:pass@github.com/org/repo@secret-token",  # pragma: allowlist secret
                 "main:https://github.com/org/repo",
                 "main:https://***@github.com/org/repo@***",
+                ["user:pass", "secret-token"],
+            ),
+            (
+                "fix_target_repos",
+                "app:https://user:pass@github.com/org/app@secret-token",  # pragma: allowlist secret
+                "app:https://github.com/org/app",
+                "app:https://***@github.com/org/app@***",
                 ["user:pass", "secret-token"],
             ),
             (
@@ -13696,14 +14790,14 @@ class TestAdminSettingsExportImport:
                 ["SECRET"],
             ),
             (
-                "additional_repos",
+                "analysis_repos",
                 "infra:https://git.example/infra?token=SECRET",  # pragma: allowlist secret
                 "infra:https://git.example/infra",
                 "infra:https://git.example/infra?***",
                 ["SECRET"],
             ),
             (
-                "additional_repos",
+                "analysis_repos",
                 "main:https://github.com/org/repo@secret-token,other:https://user:pass@github.com/org/other,",  # pragma: allowlist secret
                 None,
                 "***",
@@ -13766,6 +14860,538 @@ class TestIntegrationConnectionEndpoints:
         assert "exporters" in caps
         assert "greenwave_waivers" not in caps
         assert "greenwave_has_default_product_version" not in caps
+
+    @pytest.mark.parametrize(
+        ("env", "exp_enabled", "exp_url", "exp_server_tok", "exp_att_reason"),
+        [
+            (
+                {
+                    "GITLAB_URL": "https://gitlab.example.com/sub/",
+                    "GITLAB_TOKEN": "glpat-cap-server-tok",  # pragma: allowlist secret  # gitleaks:allow
+                    "PUBLIC_BASE_URL": "https://rootcoz.example.com",
+                },
+                True,
+                "https://gitlab.example.com/sub",
+                True,
+                "available",
+            ),
+            (
+                {
+                    "GITLAB_URL": "https://gitlab.example.com",
+                    "ENABLE_GITLAB_ISSUES": "false",
+                    "PUBLIC_BASE_URL": "https://rootcoz.example.com",
+                },
+                False,
+                "https://gitlab.example.com",
+                False,
+                "tracker_disabled",
+            ),
+            (
+                {
+                    "GITLAB_URL": "https://gitlab.example.com",
+                },
+                True,
+                "https://gitlab.example.com",
+                False,
+                "public_base_url_required",
+            ),
+            (
+                {},
+                False,
+                "",
+                False,
+                "tracker_disabled",
+            ),
+        ],
+    )
+    def test_capabilities_gitlab_fields(
+        self,
+        test_client,
+        monkeypatch: pytest.MonkeyPatch,
+        env: dict[str, str],
+        exp_enabled: bool,
+        exp_url: str,
+        exp_server_tok: bool,
+        exp_att_reason: str,
+    ) -> None:
+        """GET /api/capabilities exposes gitlab_issues_enabled, gitlab_url, server_gitlab_token, and report_gitlab."""
+        for key in (
+            "GITLAB_URL",
+            "GITLAB_TOKEN",
+            "ENABLE_GITLAB_ISSUES",
+            "PUBLIC_BASE_URL",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        clear_settings_cache()
+        try:
+            resp = test_client.get("/api/capabilities")
+        finally:
+            clear_settings_cache()
+        assert resp.status_code == 200
+        caps = resp.json()
+        assert caps["gitlab_issues_enabled"] is exp_enabled
+        assert caps["gitlab_url"] == exp_url
+        assert caps["server_gitlab_token"] is exp_server_tok
+        assert caps["issue_attachments"]["report_gitlab"] == {
+            "available": exp_att_reason == "available",
+            "reason": exp_att_reason,
+        }
+
+    @pytest.mark.parametrize(
+        ("repo_url", "gitlab_url", "expected"),
+        [
+            (
+                "https://gitlab.example.com/group/project",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "group/project"),
+            ),
+            (
+                "http://gitlab.example.com/group/project.git",
+                "http://gitlab.example.com",
+                ("http://gitlab.example.com", "group/project"),
+            ),
+            (
+                "git://gitlab.example.com/group/project.git",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "group/project"),
+            ),
+            (
+                "https://GITLAB.EXAMPLE.COM/group/sub/deep/project/",
+                "https://gitlab.example.com/",
+                ("https://gitlab.example.com", "group/sub/deep/project"),
+            ),
+            (
+                "https://gitlab.example.com:443/group/project?ref=main#top",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "group/project"),
+            ),
+            (
+                "https://gitlab.example.com:8443/group/project.git",
+                "https://gitlab.example.com:8443",
+                ("https://gitlab.example.com:8443", "group/project"),
+            ),
+            (
+                "https://gitlab.example.com/gitlab/group/sub/project.git",
+                "https://gitlab.example.com/gitlab",
+                ("https://gitlab.example.com/gitlab", "group/sub/project"),
+            ),
+            (
+                "https://oauth2:glpat-embedded-secret@gitlab.example.com/group/project",  # pragma: allowlist secret  # gitleaks:allow
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "group/project"),
+            ),
+            (
+                "https://gitlab.example.com/group/proj//",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "group/proj"),
+            ),
+            (
+                "https://gitlab.example.com/group/proj.GIT",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "group/proj"),
+            ),
+        ],
+    )
+    def test_parse_gitlab_repo_url_valid(
+        self, repo_url: str, gitlab_url: str, expected: tuple[str, str]
+    ) -> None:
+        from rootcoz.gitlab import parse_gitlab_repo_url
+
+        assert parse_gitlab_repo_url(repo_url, gitlab_url) == expected
+
+    @pytest.mark.parametrize(
+        ("repo_url", "gitlab_url", "secret_sentinel"),
+        [
+            (
+                "https://gitlab.example.com/group/project",
+                "",
+                "",
+            ),
+            (
+                "",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://oauth2:glpat-host-mismatch-secret@other.example.com/group/project",  # pragma: allowlist secret  # gitleaks:allow
+                "https://gitlab.example.com",
+                "glpat-host-mismatch-secret",  # pragma: allowlist secret  # gitleaks:allow
+            ),
+            (
+                "https://gitlab.example.com:9443/group/project",
+                "https://gitlab.example.com:8443",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/gitlab2/group/project",
+                "https://gitlab.example.com/gitlab",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/single-segment",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/group/../other/project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/group/..proj",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/group/project\nsecret_line",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://oauth2:glpat-ctrl-secret@gitlab.example.com/group/proj\x00ect",  # pragma: allowlist secret  # gitleaks:allow
+                "https://gitlab.example.com",
+                "glpat-ctrl-secret",  # pragma: allowlist secret  # gitleaks:allow
+            ),
+            (
+                "ftp://gitlab.example.com/group/project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/group/proj@bad",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/group/proj/.git",
+                "https://gitlab.example.com",
+                "",
+            ),
+        ],
+    )
+    def test_parse_gitlab_repo_url_invalid_without_echoing_secret(
+        self, repo_url: str, gitlab_url: str, secret_sentinel: str
+    ) -> None:
+        from rootcoz.gitlab import parse_gitlab_repo_url
+
+        with pytest.raises(ValueError) as exc_info:
+            parse_gitlab_repo_url(repo_url, gitlab_url)
+        if secret_sentinel:
+            assert secret_sentinel not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("raw_token", "expected_headers"),
+        [
+            (
+                "  $$GLTOKEN_dup_search$$  ",  # pragma: allowlist secret  # gitleaks:allow
+                {
+                    "PRIVATE-TOKEN": "$$GLTOKEN_dup_search$$"  # pragma: allowlist secret  # gitleaks:allow
+                },
+            ),
+            ("", {}),
+        ],
+    )
+    async def test_search_gitlab_duplicates_maps_results_and_strips_token(
+        self, raw_token: str, expected_headers: dict[str, str]
+    ) -> None:
+        from rootcoz.gitlab import search_gitlab_duplicates
+
+        req = httpx.Request(
+            "GET",
+            "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fproj/issues",
+        )
+        payload: list[Any] = [
+            {
+                "iid": i,
+                "title": f"Issue {i}",
+                "web_url": f"https://gitlab.example.com/group/sub/proj/-/issues/{i}",
+                "state": "opened" if i % 2 else "closed",
+            }
+            for i in range(1, 7)
+        ]
+        payload.insert(1, "non-dict-ignored")
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(200, json=payload, request=req)
+
+        with patch(
+            "rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client
+        ) as client_cls:
+            results = await search_gitlab_duplicates(
+                "  login failure  ",
+                "https://gitlab.example.com/group/sub/proj.git",
+                "https://gitlab.example.com",
+                raw_token,
+                verify_ssl=False,
+            )
+
+        client_cls.assert_called_once_with(
+            verify=False, timeout=10.0, follow_redirects=False
+        )
+        fake_client.get.assert_awaited_once_with(
+            "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fproj/issues",
+            params={"search": "login failure", "per_page": 5},
+            headers=expected_headers,
+        )
+        assert results == [
+            {
+                "number": 1,
+                "title": "Issue 1",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/1",
+                "status": "opened",
+            },
+            {
+                "number": 2,
+                "title": "Issue 2",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/2",
+                "status": "closed",
+            },
+            {
+                "number": 3,
+                "title": "Issue 3",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/3",
+                "status": "opened",
+            },
+            {
+                "number": 4,
+                "title": "Issue 4",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/4",
+                "status": "closed",
+            },
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("title", "repo_url", "gitlab_url", "token"),
+        [
+            ("   ", "https://gitlab.example.com/g/p", "https://gitlab.example.com", ""),
+            ("Bug", "https://other.example.com/g/p", "https://gitlab.example.com", ""),
+            ("Bug", "https://gitlab.example.com/g/p", "", ""),
+            (
+                "Bug",
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+                "bad\ntoken",
+            ),
+        ],
+    )
+    async def test_search_gitlab_duplicates_short_circuits_without_http(
+        self, title: str, repo_url: str, gitlab_url: str, token: str
+    ) -> None:
+        from rootcoz.gitlab import search_gitlab_duplicates
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient") as client_cls:
+            results = await search_gitlab_duplicates(title, repo_url, gitlab_url, token)
+
+        assert results == []
+        client_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outcome",
+        ["non_200", "invalid_json", "non_list_json", "request_error"],
+    )
+    async def test_search_gitlab_duplicates_swallows_errors(self, outcome: str) -> None:
+        from rootcoz.gitlab import search_gitlab_duplicates
+
+        req = httpx.Request(
+            "GET",
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        if outcome == "non_200":
+            fake_client.get.return_value = httpx.Response(500, text="err", request=req)
+        elif outcome == "invalid_json":
+            fake_client.get.return_value = httpx.Response(
+                200, content=b"not-json", request=req
+            )
+        elif outcome == "non_list_json":
+            fake_client.get.return_value = httpx.Response(
+                200, json={"error": "unexpected"}, request=req
+            )
+        else:
+            fake_client.get.side_effect = httpx.ConnectError("down", request=req)
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            results = await search_gitlab_duplicates(
+                "failure title",
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+            )
+
+        assert results == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "ref", "token", "expected"),
+        [
+            (200, "main", "  glpat-read  ", "PR prompt body"),
+            (200, "", "", "Default branch prompt"),
+            (404, "main", "glpat-read", None),
+            (500, "", "glpat-read", None),
+        ],
+    )
+    async def test_fetch_gitlab_raw_file(
+        self, status: int, ref: str, token: str, expected: str | None
+    ) -> None:
+        from rootcoz.gitlab import fetch_gitlab_raw_file
+
+        expected_url = (
+            "https://gitlab.example.com/api/v4/projects/group%2Fproj"
+            "/repository/files/.rootcoz%2FROOTCOZ_PR_PROMPT.md/raw"
+        )
+        req = httpx.Request("GET", expected_url)
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(
+            status, text=expected or "err", request=req
+        )
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client) as cls:
+            result = await fetch_gitlab_raw_file(
+                "https://gitlab.example.com/group/proj",
+                ".rootcoz/ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com",
+                token,
+                ref=ref,
+                verify_ssl=False,
+            )
+
+        assert result == expected
+        assert cls.call_args.kwargs["verify"] is False
+        assert cls.call_args.kwargs["follow_redirects"] is False
+        assert fake_client.get.call_args.args[0] == expected_url
+        assert fake_client.get.call_args.kwargs["params"] == (
+            {"ref": ref} if ref else None
+        )
+        expected_headers = {"PRIVATE-TOKEN": token.strip()} if token.strip() else {}
+        assert fake_client.get.call_args.kwargs["headers"] == expected_headers
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("repo_url", "file_path", "gitlab_url", "token"),
+        [
+            (
+                "https://github.com/org/repo",
+                ".rootcoz/ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/g/p",
+                "",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com/g/p",
+                ".rootcoz/ROOTCOZ_PR_PROMPT.md",
+                "https://gitlab.example.com",
+                "bad\ntoken",
+            ),
+        ],
+    )
+    async def test_fetch_gitlab_raw_file_short_circuits_without_http(
+        self, repo_url: str, file_path: str, gitlab_url: str, token: str
+    ) -> None:
+        from rootcoz.gitlab import fetch_gitlab_raw_file
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient") as client_cls:
+            result = await fetch_gitlab_raw_file(repo_url, file_path, gitlab_url, token)
+
+        assert result is None
+        client_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_gitlab_issue_strips_token_whitespace(self) -> None:
+        from rootcoz.gitlab import create_gitlab_issue
+
+        req = httpx.Request(
+            "POST",
+            "https://gitlab.example.com/api/v4/projects/group%2Fproj/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            201,
+            json={
+                "iid": 42,
+                "title": "Bug",
+                "web_url": "https://gitlab.example.com/group/proj/-/issues/42",
+            },
+            request=req,
+        )
+        raw_token = (
+            "  $$GLTOKEN_padded123$$  "  # pragma: allowlist secret  # gitleaks:allow
+        )
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            created = await create_gitlab_issue(
+                title="Bug",
+                body="Details",
+                repo_url="https://gitlab.example.com/group/proj",
+                gitlab_url="https://gitlab.example.com",
+                gitlab_token=raw_token,
+            )
+
+        assert created["number"] == 42
+        sent_headers = fake_client.post.call_args.kwargs["headers"]
+        assert sent_headers["PRIVATE-TOKEN"] == raw_token.strip()
+
+    @pytest.mark.parametrize(
+        "exc_kind",
+        ["redirect", "ssl", "connect_error"],
+    )
+    def test_gitlab_issue_refusal_marks_not_filed(self, exc_kind: str) -> None:
+        import ssl
+
+        from rootcoz.main import _gitlab_issue_refusal
+
+        req = httpx.Request(
+            "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
+        )
+        if exc_kind == "redirect":
+            resp = httpx.Response(
+                302, headers={"location": "https://other"}, request=req
+            )
+            exc: Exception = httpx.HTTPStatusError(
+                "redirect", request=req, response=resp
+            )
+        elif exc_kind == "ssl":
+            exc = httpx.ConnectError("tls failed", request=req)
+            exc.__cause__ = ssl.SSLCertVerificationError("self-signed")
+        else:
+            exc = httpx.ConnectError("refused", request=req)
+
+        refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        assert refusal.status_code == 502
+        assert "so your bug report was not filed" in refusal.detail
+
+    def test_gitlab_issue_refusal_post_send_ssl_drop_warns_may_have_filed(
+        self,
+    ) -> None:
+        import ssl
+
+        from rootcoz.main import _gitlab_issue_refusal
+
+        req = httpx.Request(
+            "POST", "https://gitlab.example.com/api/v4/projects/g%2Fp/issues"
+        )
+        exc = httpx.ReadError("eof", request=req)
+        exc.__cause__ = ssl.SSLEOFError("eof")
+
+        refusal = _gitlab_issue_refusal(exc, subject="bug report")
+        assert refusal.status_code == 502
+        assert "not filed" not in refusal.detail
+        assert "dropped the connection" in refusal.detail
+        assert "may have been filed" in refusal.detail
 
     def test_greenwave_basic_mode_authenticated_request(self, test_client) -> None:
         """A non-bearer mode: the basic strategy authenticates the probe."""
@@ -14045,16 +15671,18 @@ class TestIntegrationConnectionEndpoints:
         return patch("rootcoz.main.httpx.AsyncClient", factory)
 
     @staticmethod
-    def _mock_async_client(get_responses):
+    def _mock_async_client(
+        get_responses, *, target: str = "rootcoz.main.httpx.AsyncClient"
+    ):
         mock_instance = AsyncMock()
-        if isinstance(get_responses, list):
+        if isinstance(get_responses, (list, BaseException)):
             mock_instance.get.side_effect = get_responses
         else:
             mock_instance.get.return_value = get_responses
         mock_client_cls = MagicMock()
         mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_instance)
         mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
-        return patch("rootcoz.main.httpx.AsyncClient", mock_client_cls), mock_client_cls
+        return patch(target, mock_client_cls), mock_client_cls
 
     @staticmethod
     def _http_response(status: int, payload: Any, url: str) -> httpx.Response:
@@ -14666,6 +16294,196 @@ class TestIntegrationConnectionEndpoints:
                 "https://api.datadoghq.com/api/v1/validate"
             ]
 
+    @pytest.mark.parametrize(
+        (
+            "case",
+            "gitlab_url",
+            "token_value",
+            "ssl_verify",
+            "http_result",
+            "expected_ok",
+        ),
+        [
+            (
+                "ok",
+                "https://gitlab.example.com/",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(200, json={"username": "gl-bot"}),
+                True,
+            ),
+            (
+                "ok_ssl_verify_false",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                False,
+                httpx.Response(200, json={"username": "gl-bot"}),
+                True,
+            ),
+            (
+                "missing_url",
+                "",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                None,
+                False,
+            ),
+            (
+                "missing_token",
+                "https://gitlab.example.com",
+                None,
+                True,
+                None,
+                False,
+            ),
+            (
+                "non_ascii_token",
+                "https://gitlab.example.com",
+                "glpat-café",  # pragma: allowlist secret
+                True,
+                None,
+                False,
+            ),
+            (
+                "http_401",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(401, json={"message": "Unauthorized"}),
+                False,
+            ),
+            (
+                "http_403",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(403, json={"message": "Forbidden"}),
+                False,
+            ),
+            (
+                "redirect_302",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(
+                    302, headers={"Location": "https://login.example.com/sign_in"}
+                ),
+                False,
+            ),
+            (
+                "invalid_json",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(200, text="<html>login</html>"),
+                False,
+            ),
+            (
+                "missing_username",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.Response(200, json={"id": 1}),
+                False,
+            ),
+            (
+                "ssl_error",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                "ssl_error",
+                False,
+            ),
+            (
+                "connect_error",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.ConnectError("connection refused"),
+                False,
+            ),
+            (
+                "timeout",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.TimeoutException("timed out"),
+                False,
+            ),
+            (
+                "invalid_url_exc",
+                "https://gitlab.example.com",
+                "gitlab-admin-token-4409",  # pragma: allowlist secret
+                True,
+                httpx.InvalidURL(
+                    "Invalid port: https://user:secret-url-leak@gitlab.bad:99999"  # pragma: allowlist secret
+                ),
+                False,
+            ),
+        ],
+    )
+    def test_gitlab_connection_cases(
+        self,
+        test_client,
+        caplog,
+        case: str,
+        gitlab_url: str,
+        token_value: str | None,
+        ssl_verify: bool,
+        http_result: httpx.Response | BaseException | str | None,
+        expected_ok: bool,
+    ) -> None:
+        settings = Settings(
+            _env_file=None,
+            gitlab_url=gitlab_url,
+            gitlab_token=SecretStr(token_value) if token_value is not None else None,
+            gitlab_ssl_verify=ssl_verify,
+        )
+        effective_result: httpx.Response | BaseException | None
+        if http_result == "ssl_error":
+            ssl_exc = httpx.ConnectError("tls handshake failed")
+            ssl_exc.__cause__ = ssl.SSLError("CERTIFICATE_VERIFY_FAILED")
+            effective_result = ssl_exc
+        else:
+            effective_result = http_result
+
+        patcher, mock_cls = self._mock_async_client(
+            effective_result, target="rootcoz.gitlab.httpx.AsyncClient"
+        )
+        with (
+            capture_main_logs(caplog, logging.DEBUG),
+            patch("rootcoz.main.get_settings", return_value=settings),
+            patcher,
+        ):
+            resp = test_client.post("/api/admin/settings/test/gitlab")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is expected_ok
+        assert data["message"]
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        for secret in (token_value, "secret-url-leak", "gitlab.bad"):
+            if secret:
+                assert secret not in resp.text and secret not in logged
+        if case == "invalid_url_exc":
+            assert gitlab_url not in resp.text
+
+        inst = mock_cls.return_value.__aenter__.return_value
+        if effective_result is None:
+            mock_cls.assert_not_called()
+            inst.get.assert_not_called()
+        else:
+            assert mock_cls.call_args.kwargs["verify"] is ssl_verify
+            assert mock_cls.call_args.kwargs["follow_redirects"] is False
+            assert (
+                inst.get.call_args.args[0] == "https://gitlab.example.com/api/v4/user"
+            )
+            assert inst.get.call_args.kwargs["headers"] == {
+                "PRIVATE-TOKEN": token_value
+            }
+            if expected_ok:
+                assert data["details"] == {"username": "gl-bot"}
+
     def test_error_redaction_and_overall_route_deadline(
         self, test_client, caplog
     ) -> None:
@@ -14733,13 +16551,18 @@ class TestUserTokenTestEndpoint:
     """Tests for POST /api/user/tokens/test/{integration} (#537)."""
 
     _FAKE_GITHUB_TOKEN = "ghp_own_saved_token_4731"  # pragma: allowlist secret
+    _FAKE_GITLAB_TOKEN = "gitlab-own-saved-token-8812"  # pragma: allowlist secret
     _FAKE_JIRA_TOKEN = "jira_own_saved_token_9182"  # pragma: allowlist secret
 
     async def test_saved_tokens_probe_and_row_isolation(self, test_client) -> None:
         """Probes caller's own row (ignoring username params), returns 200 on failure, never writes jira_verified_method."""
         from rootcoz.main import _IntegrationTestError
 
-        await _tracker_user("other-user", github_token="ghp_other_users_token")
+        await _tracker_user(
+            "other-user",
+            github_token="ghp_other_users_token",
+            gitlab_token="gitlab-other-users-token",  # pragma: allowlist secret
+        )
         gh_headers = await _tracker_user("own-gh", github_token=self._FAKE_GITHUB_TOKEN)
         probe = AsyncMock(return_value={"login": "octocat"})
         with patch("rootcoz.main._integration_test_get_json", probe):
@@ -14764,6 +16587,52 @@ class TestUserTokenTestEndpoint:
             )
         assert bad_gh.status_code == 200 and bad_gh.json()["ok"] is False
         assert "GitHub connection failed" in bad_gh.json()["message"]
+
+        gl_headers = await _tracker_user("own-gl", gitlab_token=self._FAKE_GITLAB_TOKEN)
+        gl_settings = Settings(
+            _env_file=None,
+            gitlab_url="https://gitlab.example.com",
+            gitlab_token=SecretStr("gitlab-server-never-used"),
+            gitlab_ssl_verify=False,
+        )
+        gl_ok_patcher, gl_ok_cls = (
+            TestIntegrationConnectionEndpoints._mock_async_client(
+                httpx.Response(200, json={"username": "gl-own"}),
+                target="rootcoz.gitlab.httpx.AsyncClient",
+            )
+        )
+        with (
+            patch("rootcoz.main.get_settings", return_value=gl_settings),
+            gl_ok_patcher,
+        ):
+            ok_gl = test_client.post(
+                "/api/user/tokens/test/gitlab?username=other-user",
+                headers=gl_headers,
+                json={"username": "other-user"},
+            )
+        assert ok_gl.status_code == 200 and ok_gl.json()["ok"] is True
+        assert ok_gl.json()["details"] == {"username": "gl-own"}
+        assert gl_ok_cls.call_args.kwargs["verify"] is False
+        assert gl_ok_cls.call_args.kwargs["follow_redirects"] is False
+        gl_inst = gl_ok_cls.return_value.__aenter__.return_value
+        assert gl_inst.get.call_args.kwargs["headers"] == {
+            "PRIVATE-TOKEN": self._FAKE_GITLAB_TOKEN
+        }
+
+        gl_fail_patcher, _ = TestIntegrationConnectionEndpoints._mock_async_client(
+            httpx.Response(401, json={"message": "Unauthorized"}),
+            target="rootcoz.gitlab.httpx.AsyncClient",
+        )
+        with (
+            patch("rootcoz.main.get_settings", return_value=gl_settings),
+            gl_fail_patcher,
+        ):
+            bad_gl = test_client.post(
+                "/api/user/tokens/test/gitlab", headers=gl_headers
+            )
+        assert bad_gl.status_code == 200 and bad_gl.json()["ok"] is False
+        assert bad_gl.json()["message"]
+        assert self._FAKE_GITLAB_TOKEN not in bad_gl.text
 
         jira_headers = await _tracker_user(
             "own-jira", jira_email="own@example.com", jira_token=self._FAKE_JIRA_TOKEN
@@ -14791,8 +16660,12 @@ class TestUserTokenTestEndpoint:
         ("case", "integration", "expected_status", "expected_snippet"),
         [
             ("viewer", "github", 403, ""),
+            ("viewer_gitlab", "gitlab", 403, ""),
             ("unknown_integration", "jenkins", 400, "Unknown integration: jenkins"),
             ("bootstrap_admin", "github", 200, "no profile to store one"),
+            ("bootstrap_admin_gitlab", "gitlab", 200, ""),
+            ("no_saved_gitlab", "gitlab", 200, ""),
+            ("unset_gitlab_url", "gitlab", 200, ""),
             ("no_saved_jira", "jira", 200, "Profile Settings"),
             ("legacy_sa_only", "jira", 200, "not a recognized"),
             ("legacy_sa_and_regular", "jira", 200, "service account token"),
@@ -14806,11 +16679,15 @@ class TestUserTokenTestEndpoint:
         expected_status: int,
         expected_snippet: str,
     ) -> None:
-        if case == "viewer":
-            _, key = await storage.create_user("token-viewer", role="viewer")
+        if case in ("viewer", "viewer_gitlab"):
+            _, key = await storage.create_user(f"token-{case}", role="viewer")
             headers: dict[str, str] | None = {"Authorization": f"Bearer {key}"}
-        elif case == "bootstrap_admin":
+        elif case in ("bootstrap_admin", "bootstrap_admin_gitlab"):
             headers = None
+        elif case == "unset_gitlab_url":
+            headers = await _tracker_user(
+                "own-gl-no-url", gitlab_token=self._FAKE_GITLAB_TOKEN
+            )
         elif case == "legacy_sa_only":
             headers = await _tracker_user("own-leg-1", jira_sa_token="legacy-pat")
         elif case == "legacy_sa_and_regular":
@@ -14823,19 +16700,41 @@ class TestUserTokenTestEndpoint:
         else:
             headers = await _tracker_user(f"own-{case}")
 
+        # Configure server gitlab_url + server gitlab_token for all cases except
+        # unset_gitlab_url, proving missing user token NEVER falls back to server token.
+        gl_settings = Settings(
+            _env_file=None,
+            gitlab_url=""
+            if case == "unset_gitlab_url"
+            else "https://gitlab.example.com",
+            gitlab_token=SecretStr("gitlab-server-no-fallback"),
+        )
         probe = AsyncMock(return_value={"displayName": "never"})
+        gl_patcher, gl_cls = TestIntegrationConnectionEndpoints._mock_async_client(
+            httpx.Response(200, json={"username": "never"}),
+            target="rootcoz.gitlab.httpx.AsyncClient",
+        )
+        settings_ctx = (
+            patch("rootcoz.main.get_settings", return_value=gl_settings)
+            if integration == "gitlab"
+            else _enable_feature("jira_enabled")
+        )
         with (
-            _enable_feature("jira_enabled"),
+            settings_ctx,
             patch("rootcoz.main._integration_test_get_json", probe),
+            gl_patcher,
         ):
             resp = test_client.post(
                 f"/api/user/tokens/test/{integration}", headers=headers
             )
         assert resp.status_code == expected_status
         probe.assert_not_called()
+        gl_cls.assert_not_called()
         if expected_status == 200:
             assert resp.json()["ok"] is False
-            assert expected_snippet in resp.json()["message"]
+            assert resp.json()["message"]
+            if expected_snippet:
+                assert expected_snippet in resp.json()["message"]
         elif expected_snippet:
             assert expected_snippet in resp.json()["detail"]
 
@@ -14848,6 +16747,9 @@ class TestUserTokenTestEndpoint:
         gh_headers = await _tracker_user(
             "own-gh-leak", github_token=self._FAKE_GITHUB_TOKEN
         )
+        gl_headers = await _tracker_user(
+            "own-gl-leak", gitlab_token=self._FAKE_GITLAB_TOKEN
+        )
         jira_headers = await _tracker_user(
             "own-jira-leak",
             jira_email="leak@example.com",
@@ -14856,9 +16758,15 @@ class TestUserTokenTestEndpoint:
         probe = AsyncMock(
             side_effect=_IntegrationTestError("authentication failed (HTTP 401)")
         )
+        gl_patcher, _ = TestIntegrationConnectionEndpoints._mock_async_client(
+            httpx.Response(401, json={"message": "Unauthorized"}),
+            target="rootcoz.gitlab.httpx.AsyncClient",
+        )
+        gl_settings = Settings(_env_file=None, gitlab_url="https://gitlab.example.com")
         with (
             capture_main_logs(caplog, logging.DEBUG),
             patch("rootcoz.main._integration_test_get_json", probe),
+            gl_patcher,
         ):
             bodies = [
                 test_client.post(
@@ -14868,8 +16776,21 @@ class TestUserTokenTestEndpoint:
                     "/api/user/tokens/test/jira", headers=jira_headers
                 ).text,
             ]
+            with patch("rootcoz.main.get_settings", return_value=gl_settings):
+                gl_resp = test_client.post(
+                    "/api/user/tokens/test/gitlab", headers=gl_headers
+                )
+                assert gl_resp.status_code == 200
+                assert gl_resp.json()["ok"] is False
+                assert gl_resp.json()["message"]
+                bodies.append(gl_resp.text)
         logged = "\n".join(r.getMessage() for r in caplog.records)
-        for token in (self._FAKE_GITHUB_TOKEN, self._FAKE_JIRA_TOKEN):
+        assert caplog.records
+        for token in (
+            self._FAKE_GITHUB_TOKEN,
+            self._FAKE_GITLAB_TOKEN,
+            self._FAKE_JIRA_TOKEN,
+        ):
             assert all(token not in b for b in bodies) and token not in logged
         assert "integration=github ok=False" in logged
         assert "integration=jira ok=False" in logged
@@ -17533,7 +19454,7 @@ _MALFORMED_BY_FIELD = {
     "jenkins_url": "https://jenkins.example.com:badport",
     "jira_site_url": "https://site.atlassian.net\x00",
     "prow_url": "https://prow.example.com:badport",
-    "additional_repos": [{"name": "extra", "url": "https://[bad/repo"}],
+    "analysis_repos": [{"name": "extra", "url": "https://[bad/repo"}],
 }
 
 
@@ -17585,7 +19506,7 @@ class TestRequestBoundaryUrlValidation:
         )
 
     @pytest.mark.parametrize(
-        "field", ["tests_repo_url", "jenkins_url", "jira_site_url", "additional_repos"]
+        "field", ["tests_repo_url", "jenkins_url", "jira_site_url", "analysis_repos"]
     )
     def test_re_analyze_and_analyze_in_place_answer_422(
         self, test_client, field: str
@@ -17616,7 +19537,7 @@ class TestRequestBoundaryUrlValidation:
                 ),
             },
         )
-        for field in ("tests_repo_url", "additional_repos"):
+        for field in ("tests_repo_url", "analysis_repos"):
             response = test_client.post(
                 f"/api/failures/{fa.id}/re-analyze",
                 json={field: _MALFORMED_BY_FIELD[field]},
@@ -17725,7 +19646,7 @@ class TestStoredUrlDegradation:
                 "job-562-bg", None, shim, settings
             )
         assert effective.additional_repos == []
-        assert "Ignoring malformed stored additional_repos setting" in caplog.text
+        assert "Ignoring malformed stored analysis_repos setting" in caplog.text
 
         # A stored entry whose URL ``AdditionalRepo`` refuses: skipped, masked.
         caplog.clear()

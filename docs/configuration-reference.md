@@ -78,7 +78,9 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    An empty `JENKINS_URL` means Jenkins is not configured, and each request can still carry its own credentials. For the service account, API token, least-privilege permissions, and build artifact handling, see [Configure Jenkins and build artifacts](configure-jenkins.html).
 
-4. **AI category.**
+4. **AI & Workflows category** (UI: one `AI & Workflows` tab with three horizontal sub-tabs, in order: `Analysis`, `Server providers`, and `LLM-Assisted Fix`).
+
+   **Analysis** sub-tab:
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
@@ -87,7 +89,6 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    | `AI_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
    | `ENABLE_FREE_MODELS` | `false` | boolean | no | no | **no** |
    | `FREE_MODELS_MAX_THINKING_LEVEL` | `off` | `off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max` | no | no | yes |
-   | `AMBIENT_AUTH_PROVIDERS` | `google-vertex-claude` | comma-separated provider IDs | no | no | yes |
    | `AI_CALL_TIMEOUT` | `10` | integer > 0 (minutes) | no | no | yes |
    | `MAX_CONCURRENT_AI_CALLS` | `3` | integer > 0 | no | no | yes |
    | `PEER_AI_CONFIGS` | empty | string | no | no | yes |
@@ -97,6 +98,31 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
    `AI_PROVIDER` accepts any exact provider ID that pi-sidecar reports, provided the `provider/model` pair appears in its catalogue. `claude` and `gemini` are convenience aliases that resolve through the mapping described above; they are not the only accepted values. The chart's `ai.provider` accepts the same freedom — any provider ID string, including a custom provider registered through the sidecar agent dir (the chart's install-time credential checks only apply to the two built-in aliases). Values are lowercased on load. To see what your sidecar actually exposes, read the provider list from `GET /api/ai-models` (each model also carries `reasoning: true|false`). `AI_THINKING_LEVEL` sets the default reasoning effort (`off` by default; non-reasoning models clamp safely to `off` in the sidecar). `FREE_MODELS_MAX_THINKING_LEVEL` caps the thinking level for users accessing admin-declared free pairs without a full `can_use_server_providers` grant (`off` by default to prevent unbounded server reasoning token spend). `PEER_AI_CONFIGS` uses `provider:model[:thinking=<level>]`, comma-separated; model names may contain colons (for example `openrouter:deepseek/deepseek-r1:free:thinking=high`) and commas inside square brackets (for example `openai:gpt-5.4[context=272k,reasoning=medium]:thinking=medium`). Omit `:thinking=<level>` on a peer to inherit the primary `ai_thinking_level`.
 
    > **Note:** An unsupported `AI_PROVIDER` value fails at submit time, immediately, even when the model is not yet resolved. Blank provider strings mean "not configured" and defer the error to a clearer message later.
+
+   The `Analysis` sub-tab also renders `ENABLE_AUTO_REVIEW`, `MAX_CONCURRENT_ANALYSES`, `TAG_FACETS`, and `GET_JOB_ARTIFACTS` — documented under the **Server** category below (`GET_JOB_ARTIFACTS` under **CI Sources**, the one setting both sources read).
+
+   **Server providers** sub-tab:
+
+   | Variable | Default | Type | Secret | Restart | After login |
+   | --- | --- | --- | --- | --- | --- |
+   | `AMBIENT_AUTH_PROVIDERS` | `google-vertex-claude` | comma-separated provider IDs | no | no | yes |
+   | `ACTIVE_SERVER_PROVIDERS` | empty | comma-separated provider IDs | no | no | yes |
+
+   `ACTIVE_SERVER_PROVIDERS` (default empty — every provider is active) restricts which providers offer their models on the server's own credentials: uncheck a provider to stop offering its models on server credentials (users who add their own API key can still use them); an ambient-auth provider has no user-key fallback, so unchecking one hides it from users entirely. Below the settings rows, the sub-tab carries the *Server AI providers* credentials card — per-provider key storage and verification plus the Active server providers picker described in [Managing Users and Server Settings](manage-users-and-server-settings.html).
+
+   **LLM-Assisted Fix** sub-tab:
+
+   | Variable | Default | Type | Secret | Restart | After login |
+   | --- | --- | --- | --- | --- | --- |
+   | `ENABLE_LLM_ASSISTED_FIX` | `false` | boolean | no | no | yes |
+   | `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` | `false` | boolean | no | no | yes |
+   | `FIX_TARGET_REPOS` | empty | string | no | no | yes |
+
+   `ENABLE_LLM_ASSISTED_FIX` (`enable_llm_assisted_fix`) is the single LLM-Assisted Fix toggle — PR/MR creation from reports and chat for repositories in `fix_target_repos`. It has no auto-enable rule — it defaults to `false`, so an administrator has to turn it on explicitly. When `true`, a report's failure cards offer an `LLM-Assisted Fix` action (opening the shared job chat drawer) and chat sessions can open pull requests through their `propose_pr` / `create_pr` tools; `GET /api/capabilities` reports `llm_assisted_fix_enabled: true`. GitLab merge requests additionally require `GITLAB_URL` configured — without one, MR creation stays off (a GitHub-hosted tests repository can open MRs on a GitLab project configured in `fix_target_repos` once `GITLAB_URL` is set). When `false` the PR/MR creation endpoints answer `403` telling you an administrator has to enable it in Server Settings → AI & Workflows → LLM-Assisted Fix, and chat does not advertise the PR tools at all. The toggle gates creation, never the credential: a PR/MR is always opened with the token saved in the caller's Profile Settings — a GitHub fine-grained personal access token with `Contents: Read & Write` and `Pull requests: Read & Write` (covering the target repository and the caller's fork when one is used), a classic GitHub token with the `repo` scope, or a GitLab personal access token with the `api` scope honouring `GITLAB_SSL_VERIFY` like every other GitLab call — never the server's `GITHUB_TOKEN`/`GITLAB_TOKEN`, and a saved token equal to the deployment's own is refused outright. While chat can inspect all workspace repositories (`tests_repo_url`, `analysis_repos`, and `fix_target_repos`), PR/MR creation is **strictly restricted** to the effective `fix_target_repos` set (`fix_target_repos` set per request, in `.rootcoz/settings.json`, or via `FIX_TARGET_REPOS`, plus the run's `tests_repo_url` always and `analysis_repos` when `fix_target_include_analysis_repos` / `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` is enabled; a repository may appear in both lists) — enforced on `POST /api/chat-pr/propose` and `POST /api/chat-pr` for all callers including admins (`403`, audited as `denied` with `reason: "repo_not_in_fix_target_repos"`). In chat, the AI follows the built-in base PR workflow prompt (`base-pr-prompt.md`, copied from `src/rootcoz/agents/pr-workflow.md`), overridden by any per-request `pr_prompt` (`pr-prompt.md`) and repo-specific `.rootcoz/ROOTCOZ_PR_PROMPT.md` files. See [Creating Follow-Up Issues and Pushing Results](create-follow-up-issues-and-push-results.html).
+
+   `FIX_TARGET_REPOS` (`fix_target_repos`) configures repositories allowed as PR/MR targets, cloned **only for chat and `LLM-Assisted Fix` — never cloned during analysis**. It uses the same comma-separated `name:url[:ref][@token]` or JSON list of `{name, url, ref}` format; a repository may appear in both `analysis_repos` and `fix_target_repos`. Both `POST /api/chat-pr/propose` and `POST /api/chat-pr` strictly reject (`403`, audited as `denied` with `reason: "repo_not_in_fix_target_repos"`) any repository outside the effective `fix_target_repos` set for **all callers including admins** (re-checked at create time as well).
+
+   `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` (`fix_target_include_analysis_repos`, default `false`) additionally includes `analysis_repos` in the allowed `fix_target_repos` set for PR/MR creation when enabled (`tests_repo_url` is always included; deduplicated by canonical URL, preserving `fix_target_repos` entry metadata first).
 
 5. **Jira category.**
 
@@ -148,21 +174,44 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    **Upgrade note (env selection removed):** older releases selected the auth method via the `JIRA_AUTH_MODE` environment variable (and, before that, inferred it from the configured credentials). Neither exists anymore — a `JIRA_AUTH_MODE` env var is ignored. Deployments that previously relied on it must select the method in the Server Settings UI (`Jira → Auth method`) or via `PUT /api/admin/settings`, or Jira will be disabled.
 
-6. **GitHub category.**
+6. **Git providers category** (UI: one `Git providers` tab with two horizontal sub-tabs: `GitHub` and `GitLab`, with `GitHub` active by default).
+
+   GitHub sub-tab:
 
    | Variable | Default | Type | Secret | Restart | After login |
    | --- | --- | --- | --- | --- | --- |
    | `GITHUB_TOKEN` | unset | string | yes | no | yes |
-   | `TESTS_REPO_URL` | unset | string | no | no | yes |
-   | `TESTS_REPO_TOKEN` | unset | string | yes | no | yes |
    | `FEEDBACK_REPO_URL` | `https://github.com/myk-org/rootcoz` | string | no | no | yes |
    | `ENABLE_GITHUB_ISSUES` | unset | boolean | no | no | yes |
+
+   `TESTS_REPO_URL` and `TESTS_REPO_TOKEN` are not part of this sub-tab — they live under the **Repos & workspace** tab.
 
    With `ENABLE_GITHUB_ISSUES` unset, GitHub issue creation auto-enables when both `TESTS_REPO_URL` and `GITHUB_TOKEN` are configured. The user-facing feedback dialog stays available whenever the toggle is not explicitly `false`. `FEEDBACK_REPO_URL` sets the GitHub repository URL where user feedback issues from `POST /api/feedback/create` and `rootcoz feedback-create` are filed. A blank or whitespace-only value coerces back to `https://github.com/myk-org/rootcoz` and never falls through to `TESTS_REPO_URL`. Embedded URL userinfo is stripped in `GET /api/default-server-settings`, and an invalid URL fails feedback creation with `400` naming `FEEDBACK_REPO_URL` without echoing its value.
 
    When `GITHUB_TOKEN` is set on the server, RootCoz also sends it on read-only release-metadata lookups (`GET /api/releases/latest`, independent of `ENABLE_GITHUB_ISSUES`) to avoid unauthenticated GitHub rate limits; when unset, release lookups stay unauthenticated, and failed upstream lookups are cached for 60 seconds (cleared immediately if `GITHUB_TOKEN` changes).
 
    The toggle also governs the read-only GitHub duplicate search that runs during analysis, and there it means only *creation*: an explicit `false` disables the duplicate search too, but leaving it unset keeps that search available on a deployment that cannot file issues (no `TESTS_REPO_URL`) as long as `GITHUB_TOKEN` is set and the run has a GitHub repository in scope. The search uses the deployment token only — never a user's.
+
+   PR/MR creation is no longer configured here: the single `ENABLE_LLM_ASSISTED_FIX` toggle lives under **AI & Workflows → LLM-Assisted Fix** together with `FIX_TARGET_REPOS` and `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` (see category 4).
+
+   GitLab sub-tab:
+
+   | Variable | Default | Type | Secret | Restart | After login |
+   | --- | --- | --- | --- | --- | --- |
+   | `GITLAB_URL` | empty | string | no | no | yes |
+   | `GITLAB_TOKEN` | unset | string | yes | no | yes |
+   | `GITLAB_SSL_VERIFY` | `true` | boolean | no | no | yes |
+   | `ENABLE_GITLAB_ISSUES` | unset | boolean | no | no | yes |
+
+   `GITLAB_URL` is the base URL of the GitLab instance (for example `https://gitlab.com` or a self-hosted `https://gitlab.example.com`); an empty value disables the GitLab integration. The URL is normalised (a trailing slash is stripped, anything that is not a valid `http://` or `https://` URL is rejected — query strings, fragments, and control characters are refused too — and any embedded username/password userinfo is stripped and discarded — it is never used for auth) and `GITLAB_SSL_VERIFY` turns TLS verification off for instances with self-signed certificates. `GITLAB_TOKEN` is the server's GitLab personal access token for server-scoped GitLab API access. The GitLab sub-tab carries its own `Test connection` button, which probes `GET <GITLAB_URL>/api/v4/user` with the configured token and never follows redirects.
+
+   Per-user GitLab tokens saved in Profile Settings are a separate credential: they are validated and tested against the server's `GITLAB_URL` and `GITLAB_SSL_VERIFY`, but never fall back to the server's `GITLAB_TOKEN` — a caller without a saved token of their own gets a no-credential result, never a probe with the deployment token.
+
+   `ENABLE_GITLAB_ISSUES` is the explicit GitLab issue-creation toggle. When unset, GitLab issue creation auto-enables as soon as `GITLAB_URL` is configured: the smart `GitLab Issue` button on a report's failure cards (it appears when the job's test or additional repositories are hosted on the configured GitLab instance), `POST /results/{job_id}/preview-gitlab-issue`, and `POST /results/{job_id}/create-gitlab-issue` all become available, and `GET /api/capabilities` reports `gitlab_issues_enabled: true`. An explicit `false` disables issue creation only: the endpoints answer `403`, the button is greyed out with `GitLab issues are disabled on this server`, and the rest of the GitLab integration (token validation, `Test connection`) keeps working. An explicit `true` without `GITLAB_URL` logs a warning and the integration stays off. The toggle gates creation, never the credential: issue creation always uses the `gitlab_token` saved in the caller's Profile Settings and never falls back to the server's `GITLAB_TOKEN`.
+
+   MR creation is likewise governed by `ENABLE_LLM_ASSISTED_FIX` under **AI & Workflows → LLM-Assisted Fix** — GitLab targets additionally require `GITLAB_URL` configured (see category 4).
+
+   **Upgrade note (tab rename):** the tab was previously named `GitHub issues`; the GitHub rows above are unchanged, and a saved `GitHub issues` bookmark opens the `Git providers` tab with the `GitHub` sub-tab active.
 
 7. **Report Portal category.**
 
@@ -199,7 +248,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Same enable semantics as Report Portal: when `ENABLE_DATADOG` is unset, the exporter is enabled automatically once `DATADOG_API_KEY`, `DATADOG_APP_KEY`, **and** `DATADOG_SITE` are all configured; set `ENABLE_DATADOG=false` to force it off. RootCoz posts to the Datadog **v2 event intake** (`https://event-management-intake.{site}/api/v2/events`), which authenticates every request with **both** keys. `DATADOG_API_KEY` is the API key (32 hex characters, sent as the `DD-API-KEY` header) that identifies the organization; `DATADOG_APP_KEY` is the application key (`ddapp…` prefix or exactly 40 hex characters, sent as the `DD-APPLICATION-KEY` header) that authorizes the request. The v2 intake rejects an API key on its own, which is why the exporter stays disabled until both are set. A missing key fails fast with its own message naming that setting. An application key pasted into `DATADOG_API_KEY` is rejected with an error telling you to move it to `DATADOG_APP_KEY`, and a 32-hex API key pasted into `DATADOG_APP_KEY` is rejected the same way. Service Access Tokens (`ddsat…` prefix — no event write scope exists in Datadog) are rejected in either slot. Leave the application key's scopes empty (unscoped) when creating it in Datadog: Datadog defines no `events_write` scope, so selecting any scope restricts the key to only those scopes and causes `POST /api/v2/events` to fail with `403 Forbidden`. For least privilege, create an unscoped application key under a dedicated Datadog service account — `Actions API access` is not needed. `DATADOG_SITE` is the Datadog site hostname (`datadoghq.eu`, `datadoghq.com`, …) — there is no built-in default, you choose your regional site. Server Settings offers Datadog's published sites as a picker rather than a free-text box, and the server stores the bare hostname: a pasted `https://datadoghq.eu/` or `api.datadoghq.com` is saved as `datadoghq.eu` / `datadoghq.com`, so one site never ends up with two spellings. A value that is not a hostname is rejected at save time with the accepted sites named, instead of being stored and failing later at push time; the picker still accepts a typed hostname, so a newly published region works before the list is updated — and it is used both for the intake host and for the connection test. `DATADOG_SERVICE` and `DATADOG_ENV` optionally feed the `service:` and `env:` tags on emitted events; the tags are omitted when unset. The Server Settings **Test connection** button validates the API key only, with the documented `GET https://api.{site}/api/v1/validate`. There is no documented side-effect-free probe for the event-write permission the intake needs, so the application key is checked for presence and shape (prefix/hex format, right slot, not a Service Access Token) and reported as present; Datadog validates its write permission when the first event is published — a failed first push is the only true test of that permission.
 
-   The three `DD_PUSH_*` toggles mirror the `RP_PUSH_*` trio and control what goes into each event: `DD_PUSH_CLASSIFICATIONS` adds the `tfa.classification` tag, the `[classification]` title prefix, and the classification line in the event message; `DD_PUSH_ROOTCOZ_URL` adds the RootCoz report link to the event message (only when `PUBLIC_BASE_URL` is set); `DD_PUSH_TRACKER_LINKS` adds the tracked-in Jira/GitHub issue links to the event message. Every event is sent with `category: alert` — the v2 schema's `category` is an enum of `change` | `alert` with no generic event category, and a failed test is an alert — and the exporter never sets a severity: classification (root cause) and severity are unrelated axes. Datadog's documented v2 limits are enforced: a title over 500 characters or a message over 4000 is truncated and marked `… [truncated]`, never silently cut. `DD_ALLOW_UNREVIEWED_PUSH` is the Datadog-side escape hatch for the manual-push review gate: by default a manual push is refused with `409 job has N unreviewed failure(s) — review them before pushing` until every failure in the pushed scope is reviewed (same child-scoping as Report Portal); set it to `true` to let Datadog pushes through regardless. Each exporter's toggle is independent — enabling the Report Portal one does not ungate Datadog, and unknown/future exporters have no toggle and stay gated.
+   The three `DD_PUSH_*` toggles mirror the `RP_PUSH_*` trio and control what goes into each event: `DD_PUSH_CLASSIFICATIONS` adds the `tfa.classification` tag, the `[classification]` title prefix, and the classification line in the event message; `DD_PUSH_ROOTCOZ_URL` adds the RootCoz report link to the event message (only when `PUBLIC_BASE_URL` is set); `DD_PUSH_TRACKER_LINKS` adds the tracked-in Jira/GitHub/GitLab issue links to the event message. Every event is sent with `category: alert` — the v2 schema's `category` is an enum of `change` | `alert` with no generic event category, and a failed test is an alert — and the exporter never sets a severity: classification (root cause) and severity are unrelated axes. Datadog's documented v2 limits are enforced: a title over 500 characters or a message over 4000 is truncated and marked `… [truncated]`, never silently cut. `DD_ALLOW_UNREVIEWED_PUSH` is the Datadog-side escape hatch for the manual-push review gate: by default a manual push is refused with `409 job has N unreviewed failure(s) — review them before pushing` until every failure in the pushed scope is reviewed (same child-scoping as Report Portal); set it to `true` to let Datadog pushes through regardless. Each exporter's toggle is independent — enabling the Report Portal one does not ungate Datadog, and unknown/future exporters have no toggle and stay gated.
 
    Every push also writes a metrics scoreboard: one `POST https://api.{site}/api/v2/series` after the events, carrying two gauges (series type `3`). `rootcoz.failures.classification` is tagged `job_name`, `build_number`, and `tfa.classification`; `rootcoz.failures.pattern` is tagged `job_name`, `build_number`, and `tfa.failure_pattern`. A child-scoped push adds `child_job_name`, `child_build_number` and `rootcoz.scope_id` to that identity — the same scope tags its events carry — so a child writes its own series instead of overwriting the parent build's scoreboard or another child's. `rootcoz.scope_id` is a hash of the child job name and child build number: the readable `child_job_name` tag is lossy by construction (`linux/py311` and `linux_py311` collapse to the same value), and a gauge is keyed on its tags, so the pair needs one value that cannot collide. Every category the vocabulary can produce is sent on every push, zeros included, because Datadog keeps the last value of a series it stops receiving — a skipped category would leave the previous build's count in place and the dashboard would double-count. A value is the current number of that build's failed tests in that category within the pushed scope: a re-push sets the same counts instead of adding, and a child-scoped push counts only that child. Points carry the push time, the same second the events of that run carry. A value outside the stored vocabulary is folded into an `unknown` series rather than published under its own name: the series list has to stay enumerable, or nothing can ever reset that value. With `DD_PUSH_CLASSIFICATIONS` off the classification gauges are still sent, all zeros — a gauge is overwritten or not, and omitting it leaves the counts a previous push published in place. A push with no failures still posts the zero-filled series, so a job that re-runs clean resets its scoreboard instead of keeping the last failed counts. `rootcoz.push_id` and `rootcoz.analysis_id` are deliberately **not** metric tags — a tag that changes every push would leave the previous push's last value in place (the double-count returns) and each new tag combination would bill as a new custom metric; both ids remain on the events. Metric tag values are lowercase and identical to the event tags (`CODE ISSUE` → `code_issue`; `tfa.classification` on events is lowercase too), so one dashboard filter matches either. The events also carry `team`, `tier`, and `version` when the job declares them (`--team`/`--tier`/`--version`, `metadata-rules.yaml`, the UI, or the API; an undeclared dimension is omitted, never empty) and `reviewed_by` when the test was human-reviewed. The `--tag` and `--label` CLI flags stay RootCoz-only and are never forwarded to Datadog, and `--source file` and `--source raw` pushes export `build_number:0` because neither source has a CI build number. The same metrics request also carries one count series, `rootcoz.jobs.by_metadata` (series type `1`, `interval` `1`, value `1.0`), tagged **only** with the declared `team`, `tier`, and `version`: no `job_name`, no `build_number`, no other per-build identity, so a series is not minted per job. Summed with `.as_count()` and grouped by `team`, it counts pushes — it is sent on every push, including a child-scoped push and a run with no failures, and it is append-only, so a re-push adds a point and a changed metadata value starts a point on its own series. The scoreboard is skipped when the push aborted on rejected credentials (`401`/`403`), and a metrics failure never undoes the events already sent: it is reported in the push result as `series` (the count Datadog accepted) and `series_error`, and the dialog says the events went through.
 
@@ -302,20 +351,29 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    Both are validated on load rather than transformed. `PROW_URL` must start with `https://`, must contain a hostname, and must not embed credentials (`prow_validation.normalize_prow_url`) — surrounding whitespace is trimmed, but a trailing slash is left in place, so `https://prow.example.com/` and `https://prow.example.com` are both accepted and stay as written. `GCS_BUCKET` must match `[a-z0-9][a-z0-9._-]*` after trimming (`normalize_gcs_bucket`), so a `gs://` prefix is **rejected** rather than stripped; pass the bare bucket name. Both are also request-tunable, so a per-build submission can override the server default.
 
-12. **Server category.**
+12. **Repos & workspace and Server categories.**
+
+    **Repos & workspace** tab:
+
+    | Variable | Default | Type | Secret | Restart | After login |
+    | --- | --- | --- | --- | --- | --- |
+    | `TESTS_REPO_URL` | unset | string | no | no | yes |
+    | `TESTS_REPO_TOKEN` | unset | string | yes | no | yes |
+    | `ANALYSIS_REPOS` | empty | string | no | no | yes |
+    | `MAX_CONCURRENT_REPO_CLONES` | `10` | integer > 0 | no | no | yes |
+    | `ANALYSIS_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
+    | `CHAT_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
+    | `REPO_CLONE_TIMEOUT_SECONDS` | `900` | integer > 0 | no | no | yes |
+    | `MAX_WORKSPACE_GRAPH_MB` | `1024` | integer 16–1048576 | no | no | yes |
+    | `GRAFT_BUILD_TIMEOUT_SECONDS` | `120` | integer 30–1800 | no | no | yes |
+    | `MAX_CONCURRENT_GRAFT_BUILDS` | `4` | integer 1–16 | no | no | yes |
+
+    **Server** category:
 
     | Variable | Default | Type | Secret | Restart | After login |
     | --- | --- | --- | --- | --- | --- |
     | `PUBLIC_BASE_URL` | unset | string | no | no | yes |
-    | `ADDITIONAL_REPOS` | empty | string | no | no | yes |
-    | `MAX_CONCURRENT_REPO_CLONES` | `10` | integer > 0 | no | no | yes |
     | `MAX_CONCURRENT_ANALYSES` | `10` | integer > 0 | no | no | yes |
-    | `ANALYSIS_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
-    | `CHAT_CLONE_DEPTH` | `1` | integer ≥ 1 | no | no | yes |
-    | `REPO_CLONE_TIMEOUT_SECONDS` | `900` | integer > 0 | no | no | yes |
-   | `MAX_WORKSPACE_GRAPH_MB` | `1024` | integer 16–1048576 | no | no | yes |
-   | `GRAFT_BUILD_TIMEOUT_SECONDS` | `120` | integer 30–1800 | no | no | yes |
-   | `MAX_CONCURRENT_GRAFT_BUILDS` | `4` | integer 1–16 | no | no | yes |
     | `METADATA_RULES_FILE` | empty | string | no | **yes** | yes (restart) |
     | `TAG_FACETS` | `[]` | JSON array | no | no | yes |
     | `LOG_LEVEL` | empty (`INFO`) | string | no | **yes** | yes (restart) |
@@ -337,7 +395,11 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    **Chat sessions have a second, independent reason a graph can be skipped: a time limit.** Indexing a chat workspace is bounded (about three minutes), and repositories the clock did not reach get the same backoff marker — so raising `MAX_WORKSPACE_GRAPH_MB` cannot prevent it. The chat still starts: the model keeps `read`, `ls`, `find` and `grep` and simply has no code-graph tools for those repositories. This applies to chat only; an analysis workspace is indexed with no deadline.
 
-    `ADDITIONAL_REPOS` uses `name:url,name:url`, with an optional `:ref` and `@token` suffix per entry; names must be unique. `PUBLIC_BASE_URL` is the only origin RootCoz builds absolute links from; request `Host` and `X-Forwarded-*` headers are never trusted, which blocks host-header injection in result and tracker links. `PUBLIC_BASE_URL` must use `http://` or `https://` with a hostname and no userinfo, query string, or fragment, and any configured deployment path prefix is preserved. Setting `PUBLIC_BASE_URL` is required whenever attaching files to any GitHub, Jira, direct-chat, or feedback issue because RootCoz publishes absolute `/api/issue-attachments/{attachment_id}` links in the issue body, including pre-published fallback links on Jira. Without `PUBLIC_BASE_URL`, file-bearing creates fail with `400` before any tracker write and `GET /api/capabilities` reports `reason: "public_base_url_required"`, while text-only issue creation remains available. Hosted attachment links require RootCoz authentication with no anonymous exception or signed bearer URL: run-scoped attachments allow `viewer` and above while the job exists and expire when the job is deleted or pruned by retention, whereas run-less feedback and unbound chat attachments allow only the active immutable uploader account or an `admin` and expire when that account is deleted. Native copies uploaded to Jira follow Jira's own permissions and retention.
+    `ANALYSIS_REPOS` (`analysis_repos`, deprecated alias `ADDITIONAL_REPOS` / `additional_repos`) configures extra repositories cloned beside the test repository during analysis and chat so the AI can read the code under test. It accepts comma-separated `name:url` entries (with optional `:ref` and `@token` suffixes per entry) or a JSON list of `{name, url, ref}` objects; repository names must be unique. When `ANALYSIS_REPOS` is unset, `ADDITIONAL_REPOS` is still read as a deprecated fallback (canonical `ANALYSIS_REPOS` always wins).
+
+    `FIX_TARGET_REPOS` and `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` are not part of this tab — they live under **AI & Workflows → LLM-Assisted Fix** (see category 4).
+
+    `PUBLIC_BASE_URL` is the only origin RootCoz builds absolute links from; request `Host` and `X-Forwarded-*` headers are never trusted, which blocks host-header injection in result and tracker links. `PUBLIC_BASE_URL` must use `http://` or `https://` with a hostname and no userinfo, query string, or fragment, and any configured deployment path prefix is preserved. Setting `PUBLIC_BASE_URL` is required whenever attaching files to any GitHub, Jira, direct-chat, or feedback issue because RootCoz publishes absolute `/api/issue-attachments/{attachment_id}` links in the issue body, including pre-published fallback links on Jira. Without `PUBLIC_BASE_URL`, file-bearing creates fail with `400` before any tracker write and `GET /api/capabilities` reports `reason: "public_base_url_required"`, while text-only issue creation remains available. Hosted attachment links require RootCoz authentication with no anonymous exception or signed bearer URL: run-scoped attachments allow `viewer` and above while the job exists and expire when the job is deleted or pruned by retention, whereas run-less feedback and unbound chat attachments allow only the active immutable uploader account or an `admin` and expire when that account is deleted. Native copies uploaded to Jira follow Jira's own permissions and retention.
 
     `MAX_CONCURRENT_REPO_CLONES` is the clone width for **both** paths — analysis and chat clone through the same fan-out and compete for the same process-wide slots. It is the only clone limit: `max_concurrent_ai_calls` describes LLM call width and has no bearing on cloning, so raising the clone ceiling raises the observed concurrency (and lowering it lowers it) with no other setting to cap it. Extra clone slots are consumed by the prompt's resource section, `copy_rootcoz_pi_resources` and graph indexing before the first AI call, not wasted.
 
@@ -357,7 +419,7 @@ The practical consequence is that `ANTHROPIC_API_KEY` alone does not authenticat
 
    The four Support Chat variables configure the admin-only assistant described in [Managing Users and Server Settings](manage-users-and-server-settings.html). `ENABLE_SUPPORT_CHAT` is opt-in and defaults to `false`, and turning it on does not finish the setup: `SUPPORT_CHAT_PROVIDER` and `SUPPORT_CHAT_MODEL` must be selected explicitly, with no fallback to `AI_PROVIDER` / `AI_MODEL` — a missing pair is refused with `400` naming Server Settings → Server → Support Chat. The three dependent rows are shown only while `ENABLE_SUPPORT_CHAT` is on; hiding them never clears a stored value. `SUPPORT_CHAT_ALLOW_WRITES` (default `false`) keeps the chat in Read-Only mode; `true` lets it propose setting changes that an admin applies through an explicit Apply / Cancel card, never through a direct write. All four apply at runtime without a restart.
    
-   `ENABLE_FREE_MODELS` lets every user run the admin-declared free provider+model pairs (Users page → *Free AI models*) on server credentials; the free-providers grant is not needed for admins or users who already have `can_use_server_providers`.
+   `ENABLE_FREE_MODELS` lets every user run the admin-declared free provider+model pairs (Server Settings → AI & Workflows → Server providers → *Server AI providers* card) on server credentials; the free-providers grant is not needed for admins or users who already have `can_use_server_providers`.
 
    `AMBIENT_AUTH_PROVIDERS` lists provider IDs that authenticate via ambient credentials (ADC, OAuth, CLI login) and never consume a per-session user API key. They are excluded from the user credential flow even when the sidecar reports them as key-capable — without this, users can store a key the provider ignores (and any garbage key passes verification, because the provider authenticates via ADC regardless). Their models remain available with server credentials. Set it to an empty string to trust the sidecar's capability reporting entirely.
 
@@ -471,19 +533,22 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `JENKINS_SSL_VERIFY` | `jenkins_ssl_verify` | CI Sources | runtime |
 | `JENKINS_TIMEOUT` | `jenkins_timeout` | CI Sources | runtime |
 | `JENKINS_ARTIFACTS_MAX_SIZE_MB` | `jenkins_artifacts_max_size_mb` | CI Sources | runtime |
-| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | Analysis | runtime |
-| `AI_PROVIDER` | `ai_provider` | AI | runtime |
-| `AI_MODEL` | `ai_model` | AI | runtime |
-| `AI_THINKING_LEVEL` | `ai_thinking_level` | AI | runtime |
-| `AI_CALL_TIMEOUT` | `ai_call_timeout` | AI | runtime |
-| `MAX_CONCURRENT_AI_CALLS` | `max_concurrent_ai_calls` | AI | runtime |
-| `PEER_AI_CONFIGS` | `peer_ai_configs` | AI | runtime |
-| `PEER_ANALYSIS_MAX_ROUNDS` | `peer_analysis_max_rounds` | AI | runtime |
-| `RECORD_TRANSCRIPTS` | `record_transcripts` | AI | runtime (sidecar live toggle) |
-| `ENABLE_FREE_MODELS` | `enable_free_models` | AI | runtime |
-| `FREE_MODELS_MAX_THINKING_LEVEL` | `free_models_max_thinking_level` | AI | runtime |
-| `AMBIENT_AUTH_PROVIDERS` | `ambient_auth_providers` | AI | runtime |
-| `ACTIVE_SERVER_PROVIDERS` | `active_server_providers` | AI | runtime |
+| `GET_JOB_ARTIFACTS` | `get_job_artifacts` | AI & Workflows | runtime |
+| `AI_PROVIDER` | `ai_provider` | AI & Workflows | runtime |
+| `AI_MODEL` | `ai_model` | AI & Workflows | runtime |
+| `AI_THINKING_LEVEL` | `ai_thinking_level` | AI & Workflows | runtime |
+| `AI_CALL_TIMEOUT` | `ai_call_timeout` | AI & Workflows | runtime |
+| `MAX_CONCURRENT_AI_CALLS` | `max_concurrent_ai_calls` | AI & Workflows | runtime |
+| `PEER_AI_CONFIGS` | `peer_ai_configs` | AI & Workflows | runtime |
+| `PEER_ANALYSIS_MAX_ROUNDS` | `peer_analysis_max_rounds` | AI & Workflows | runtime |
+| `RECORD_TRANSCRIPTS` | `record_transcripts` | AI & Workflows | runtime (sidecar live toggle) |
+| `ENABLE_FREE_MODELS` | `enable_free_models` | AI & Workflows | runtime |
+| `FREE_MODELS_MAX_THINKING_LEVEL` | `free_models_max_thinking_level` | AI & Workflows | runtime |
+| `AMBIENT_AUTH_PROVIDERS` | `ambient_auth_providers` | AI & Workflows | runtime |
+| `ACTIVE_SERVER_PROVIDERS` | `active_server_providers` | AI & Workflows | runtime |
+| `ENABLE_LLM_ASSISTED_FIX` | `enable_llm_assisted_fix` | AI & Workflows | runtime |
+| `FIX_TARGET_REPOS` | `fix_target_repos` | AI & Workflows | runtime |
+| `FIX_TARGET_INCLUDE_ANALYSIS_REPOS` | `fix_target_include_analysis_repos` | AI & Workflows | runtime |
 | `JIRA_EMAIL` | `jira_email` | Jira | runtime (sensitive) |
 | `JIRA_API_TOKEN` | `jira_api_token` | Jira | runtime (sensitive) |
 | `JIRA_CLOUD_URL` | `jira_cloud_url` | Jira | runtime |
@@ -501,11 +566,15 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `JIRA_MAX_RESULTS` | `jira_max_results` | Jira | runtime |
 | `ENABLE_JIRA` | `enable_jira` | Jira | runtime |
 | `ENABLE_JIRA_ISSUES` | `enable_jira_issues` | Jira | runtime |
-| `GITHUB_TOKEN` | `github_token` | GitHub | runtime (sensitive) |
-| `TESTS_REPO_URL` | `tests_repo_url` | GitHub | runtime |
-| `TESTS_REPO_TOKEN` | `tests_repo_token` | GitHub | runtime (sensitive) |
-| `FEEDBACK_REPO_URL` | `feedback_repo_url` | GitHub | runtime |
-| `ENABLE_GITHUB_ISSUES` | `enable_github_issues` | GitHub | runtime |
+| `GITHUB_TOKEN` | `github_token` | Git providers | runtime (sensitive) |
+| `FEEDBACK_REPO_URL` | `feedback_repo_url` | Git providers | runtime |
+| `ENABLE_GITHUB_ISSUES` | `enable_github_issues` | Git providers | runtime |
+| `GITLAB_URL` | `gitlab_url` | Git providers | runtime |
+| `GITLAB_TOKEN` | `gitlab_token` | Git providers | runtime (sensitive) |
+| `GITLAB_SSL_VERIFY` | `gitlab_ssl_verify` | Git providers | runtime |
+| `ENABLE_GITLAB_ISSUES` | `enable_gitlab_issues` | Git providers | runtime |
+| `TESTS_REPO_URL` | `tests_repo_url` | Repos & workspace | runtime |
+| `TESTS_REPO_TOKEN` | `tests_repo_token` | Repos & workspace | runtime (sensitive) |
 | `ENABLE_REPORTPORTAL` | `enable_reportportal` | Report Portal | runtime |
 | `REPORTPORTAL_URL` | `reportportal_url` | Report Portal | runtime |
 | `REPORTPORTAL_API_TOKEN` | `reportportal_api_token` | Report Portal | runtime (sensitive) |
@@ -577,12 +646,12 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `PROW_ARTIFACT_MAX_FILE_SIZE_MB` | `prow_artifact_max_file_size_mb` | CI Sources | runtime |
 | `PROW_ARTIFACTS_MAX_OBJECTS` | `prow_artifacts_max_objects` | CI Sources | runtime |
 | `PUBLIC_BASE_URL` | `public_base_url` | Server | runtime |
-| `ADDITIONAL_REPOS` | `additional_repos` | Server | runtime |
-| `MAX_CONCURRENT_REPO_CLONES` | `max_concurrent_repo_clones` | Server | runtime |
-| `MAX_CONCURRENT_ANALYSES` | `max_concurrent_analyses` | Server | runtime |
+| `ANALYSIS_REPOS` (deprecated alias: `ADDITIONAL_REPOS`) | `analysis_repos` (alias: `additional_repos`) | Repos & workspace | runtime |
+| `MAX_CONCURRENT_REPO_CLONES` | `max_concurrent_repo_clones` | Repos & workspace | runtime |
+| `MAX_CONCURRENT_ANALYSES` | `max_concurrent_analyses` | AI & Workflows | runtime |
 | `ANALYSIS_CLONE_DEPTH` | `analysis_clone_depth` | Repos & workspace | runtime |
-| `CHAT_CLONE_DEPTH` | `chat_clone_depth` | Server | runtime |
-| `REPO_CLONE_TIMEOUT_SECONDS` | `repo_clone_timeout_seconds` | Server | runtime |
+| `CHAT_CLONE_DEPTH` | `chat_clone_depth` | Repos & workspace | runtime |
+| `REPO_CLONE_TIMEOUT_SECONDS` | `repo_clone_timeout_seconds` | Repos & workspace | runtime |
 | `MAX_WORKSPACE_GRAPH_MB` | `max_workspace_graph_mb` | Repos & workspace | runtime |
 | `GRAFT_BUILD_TIMEOUT_SECONDS` | `graft_build_timeout_seconds` | Repos & workspace | runtime |
 | `MAX_CONCURRENT_GRAFT_BUILDS` | `max_concurrent_graft_builds` | Repos & workspace | runtime |
@@ -590,12 +659,12 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `POLL_INTERVAL_MINUTES` | `poll_interval_minutes` | CI Sources | runtime |
 | `MAX_WAIT_MINUTES` | `max_wait_minutes` | CI Sources | runtime |
 | `METADATA_RULES_FILE` | `metadata_rules_file` | Dashboard | restart |
-| `TAG_FACETS` | `tag_facets` | Analysis | live |
+| `TAG_FACETS` | `tag_facets` | AI & Workflows | live |
 | `LOG_LEVEL` | `log_level` | Server | restart |
 | `LOG_MAX_BYTES` | `log_max_bytes` | Server | runtime |
 | `LOG_BACKUP_COUNT` | `log_backup_count` | Server | runtime |
 | `LOG_MIN_FREE_BYTES` | `log_min_free_bytes` | Server | runtime |
-| `ENABLE_AUTO_REVIEW` | `enable_auto_review` | Server | runtime |
+| `ENABLE_AUTO_REVIEW` | `enable_auto_review` | AI & Workflows | runtime |
 | `AUTO_PUSH_EXPORTERS` | `auto_push_exporters` | Server | runtime |
 | `ENABLE_SUPPORT_CHAT` | `enable_support_chat` | Server | runtime |
 | `SUPPORT_CHAT_PROVIDER` | `support_chat_provider` | Server | runtime |
@@ -655,7 +724,7 @@ Every environment variable rootcoz or the sidecar consumes, in exactly one row. 
 | `ROOTCOZ_BUILD_REF` | — (no setting) | Build | restart (image build) |
 | `ROOTCOZ_BUILD_BUILT_AT` | — (no setting) | Build | restart (image build) |
 
-`ADMIN_KEY` also bootstraps the `admin` superuser before any settings exist; keep the env var authoritative for bootstrap. Admin-managed server provider API keys (the `GEMINI_API_KEY` replacement for server-credential sessions) live in the encrypted `server_ai_providers` table, managed under Server Settings → AI — they are not env vars. Likewise, `greenwave_auth_mode` (and `jira_auth_mode`) is DB-only in Server Settings and has no environment variable.
+`ADMIN_KEY` also bootstraps the `admin` superuser before any settings exist; keep the env var authoritative for bootstrap. Admin-managed server provider API keys (the `GEMINI_API_KEY` replacement for server-credential sessions) live in the encrypted `server_ai_providers` table, managed under Server Settings → AI & Workflows → Server providers — they are not env vars. Likewise, `greenwave_auth_mode` (and `jira_auth_mode`) is DB-only in Server Settings and has no environment variable.
 
 ### Variables that never reach the Server Settings UI
 
@@ -706,7 +775,7 @@ Whether the provider ends up registered and usable, and what credentials it actu
 
 ### Transcript retention
 
-Recording is **off by default** — an administrator must enable it (Server Settings → AI or `RECORD_TRANSCRIPTS`), and rootcoz never deletes transcript files. Retention is the sidecar's pruning job, controlled by two budgets it reads at container start:
+Recording is **off by default** — an administrator must enable it (Server Settings → AI & Workflows → Analysis, or `RECORD_TRANSCRIPTS`), and rootcoz never deletes transcript files. Retention is the sidecar's pruning job, controlled by two budgets it reads at container start:
 
 | Setting | Variable | Default | Bounds | Meaning |
 | --- | --- | --- | --- | --- |
@@ -727,7 +796,7 @@ A budget needs a **restart** in every one of those surfaces: unlike `RECORD_TRAN
 
 Pi-sidecar >=4.9.0 reads an **agent dir** at process start: `models.json` registers custom pi providers (listed by `GET /api/ai-models`, usable as `AI_PROVIDER`/`AI_MODEL`), `auth.json` supplies provider credentials, and `settings.json` seeds the sidecar's in-memory settings store. Point the sidecar at a persistent dir with `PI_SIDECAR_AGENT_DIR` (unset means an ephemeral scratch dir, i.e. no custom providers). A `models.json` `apiKey` may reference an environment variable — `"$MYGATEWAY_API_KEY"` resolves against the sidecar process environment, so the variable must be exported on the same container.
 
-Only an entry that carries an `apiKey` authenticates its provider. An entry that merely names a provider without one — typically `modelOverrides` only, e.g. `{"openai": {"modelOverrides": {"gpt-5.6-sol": {"contextWindow": 1050000}}}}` — changes model metadata and nothing else; the provider's key then comes from pi's own environment resolution, `<PROVIDER_ID>_API_KEY` with every non-alphanumeric character folded to `_` (`openai` → `OPENAI_API_KEY`), or `GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`/`gemini`. That environment credential is also what RootCoz offers as a deployment credential for the provider in Server Settings → AI → Server providers. A provider whose entry carries an `apiKey` of its own (literal or `"$VAR"`) is a server credential held by the sidecar: no key is stored in RootCoz and none is resolved from the deployment env, yet the provider is offered in the **Active server providers** picker and listed as a row in Server providers — saving a restriction there must not silently block a provider the deployment configured.
+Only an entry that carries an `apiKey` authenticates its provider. An entry that merely names a provider without one — typically `modelOverrides` only, e.g. `{"openai": {"modelOverrides": {"gpt-5.6-sol": {"contextWindow": 1050000}}}}` — changes model metadata and nothing else; the provider's key then comes from pi's own environment resolution, `<PROVIDER_ID>_API_KEY` with every non-alphanumeric character folded to `_` (`openai` → `OPENAI_API_KEY`), or `GEMINI_API_KEY` / `GOOGLE_API_KEY` for `google`/`gemini`. That environment credential is also what RootCoz offers as a deployment credential for the provider in Server Settings → AI & Workflows → Server providers. A provider whose entry carries an `apiKey` of its own (literal or `"$VAR"`) is a server credential held by the sidecar: no key is stored in RootCoz and none is resolved from the deployment env, yet the provider is offered in the **Active server providers** picker and listed as a row in Server providers — saving a restriction there must not silently block a provider the deployment configured.
 
 Two operational rules follow from "read at process start": changing any file requires a sidecar restart (the Helm chart handles this with a checksum-annotated rolling restart; in Docker Compose restart the container), and `rootcoz ai-models` refresh does not re-read the directory. There is no provider allowlist on the RootCoz side — any exact provider/model pair present in the sidecar catalogue is accepted, so a custom provider is selected the same way as a built-in one.
 
@@ -894,9 +963,9 @@ Change settings after login without touching a restart. Open Server Settings, ed
 
 Sensitive values are returned masked as `••••••••`. `GET /api/admin/settings?reveal_key=ADMIN_KEY` unmasks one key, and `reveal_key=__all__` unmasks everything. Responses also report whether the value came from the database, the environment, or the code default, and flag when an environment variable of the same name also exists. See [API Endpoint Reference](api-reference.html).
 
-Encryption uses Fernet (AES-128-CBC plus HMAC-SHA256). Sensitive fields are `JENKINS_USER`, `JENKINS_PASSWORD`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, `GREENWAVE_BASIC_PASSWORD`, `SMTP_PASSWORD`, `SLACK_WEBHOOK_URL`, `ADMIN_KEY`, and `VAPID_PRIVATE_KEY`. They are encrypted before storage and never logged at any level. They are stripped from ordinary API responses, with one exception an administrator should know about: `GET /api/admin/settings` decrypts them and masks them by default, but returns them in full when called with `reveal_key`. Treat that response as secret-bearing.
+Encryption uses Fernet (AES-128-CBC plus HMAC-SHA256). Sensitive fields are `JENKINS_USER`, `JENKINS_PASSWORD`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `TESTS_REPO_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, `GREENWAVE_BASIC_PASSWORD`, `SMTP_PASSWORD`, `SLACK_WEBHOOK_URL`, `ADMIN_KEY`, and `VAPID_PRIVATE_KEY`. They are encrypted before storage and never logged at any level. They are stripped from ordinary API responses, with one exception an administrator should know about: `GET /api/admin/settings` decrypts them and masks them by default, but returns them in full when called with `reveal_key`. Treat that response as secret-bearing.
 
-Blank strings normalise consistently: optional strings become unset, `AI_PROVIDER` is lowercased and normalised, `DEFAULT_USER_ROLE` is validated against the three allowed roles, and secret strings lose surrounding whitespace — but only twelve of them: `GITHUB_TOKEN`, `TESTS_REPO_TOKEN`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, and `GREENWAVE_BASIC_PASSWORD`. `ADMIN_KEY`, `VAPID_PRIVATE_KEY`, `SMTP_PASSWORD`, and `SLACK_WEBHOOK_URL` are **not** trimmed, so a value pasted with surrounding whitespace keeps it, and a trailing newline — easy to pick up from a mounted Kubernetes Secret or `echo` — stays part of the value and will not match on comparison. Pass those without surrounding whitespace.
+Blank strings normalise consistently: optional strings become unset, `AI_PROVIDER` is lowercased and normalised, `DEFAULT_USER_ROLE` is validated against the three allowed roles, and secret strings lose surrounding whitespace — but only thirteen of them: `GITHUB_TOKEN`, `GITLAB_TOKEN`, `TESTS_REPO_TOKEN`, `JIRA_API_TOKEN`, `JIRA_PAT`, `JIRA_OAUTH_CLIENT_SECRET`, `JIRA_ATST_TOKEN`, `REPORTPORTAL_API_TOKEN`, `DATADOG_API_KEY`, `DATADOG_APP_KEY`, `GREENWAVE_API_TOKEN`, `GREENWAVE_OIDC_CLIENT_SECRET`, and `GREENWAVE_BASIC_PASSWORD`. `ADMIN_KEY`, `VAPID_PRIVATE_KEY`, `SMTP_PASSWORD`, and `SLACK_WEBHOOK_URL` are **not** trimmed, so a value pasted with surrounding whitespace keeps it, and a trailing newline — easy to pick up from a mounted Kubernetes Secret or `echo` — stays part of the value and will not match on comparison. Pass those without surrounding whitespace.
 
 ## Troubleshooting
 - `AI_PROVIDER is required` at startup.  

@@ -145,7 +145,8 @@ export function buildFileUrl(baseUrl: string, filePath: string, lineNumber?: str
 export function buildRepoUrls(requestParams?: {
   tests_repo_url?: string
   tests_repo_ref?: string
-  additional_repos?: Array<{ name: string; url: string; ref?: string }>
+  analysis_repos?: Array<{ name?: string; url: string; ref?: string }>
+  additional_repos?: Array<{ name?: string; url: string; ref?: string }>
   [key: string]: unknown
 }): RepoUrl[] {
   if (!requestParams) return []
@@ -153,9 +154,9 @@ export function buildRepoUrls(requestParams?: {
   const testsUrl = requestParams.tests_repo_url
   const testsRef = (requestParams.tests_repo_ref as string) ?? ''
   if (testsUrl) urls.push({ name: repoNameFromUrl(String(testsUrl)), url: String(testsUrl), ref: testsRef || 'HEAD' })
-  const additional = requestParams.additional_repos
-  if (additional) {
-    for (const ar of additional) {
+  const extraRepos = requestParams.analysis_repos ?? requestParams.additional_repos
+  if (extraRepos) {
+    for (const ar of extraRepos) {
       if (ar.url) urls.push({ name: ar.name || repoNameFromUrl(ar.url), url: ar.url, ref: ar.ref || 'HEAD' })
     }
   }

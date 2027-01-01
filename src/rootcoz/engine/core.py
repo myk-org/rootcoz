@@ -90,19 +90,36 @@ def require_workspace(repo_path: Path | None) -> Path:
     return repo_path
 
 
+def _resolve_repo_entries(
+    request_repos: list[AdditionalRepo] | None,
+    setting_raw: str,
+) -> list[AdditionalRepo]:
+    """Resolve a repo list from request or settings string (shared helper)."""
+    if request_repos is not None:
+        return list(request_repos)
+    parsed = parse_additional_repos(setting_raw)
+    return [AdditionalRepo(**r) for r in parsed] if parsed else []
+
+
 def resolve_additional_repos(
     request: BaseAnalysisRequest, settings: Settings
 ) -> list[AdditionalRepo]:
-    """Resolve additional repos from request or settings.
+    """Resolve analysis repos from request or ``settings.analysis_repos``.
 
     Request value takes priority over settings env var.
     Returns list of AdditionalRepo objects, or empty list.
     """
-    if request.additional_repos is not None:
-        return request.additional_repos
+    raw_setting = getattr(settings, "analysis_repos", "")
+    if not isinstance(raw_setting, str):
+        raw_setting = getattr(settings, "additional_repos", "")
+    return _resolve_repo_entries(request.analysis_repos, raw_setting)
 
-    parsed = parse_additional_repos(settings.additional_repos)
-    return [AdditionalRepo(**r) for r in parsed] if parsed else []
+
+def resolve_fix_target_repos(
+    request: BaseAnalysisRequest, settings: Settings
+) -> list[AdditionalRepo]:
+    """Resolve PR/MR fix-target repos from request or ``settings.fix_target_repos``."""
+    return _resolve_repo_entries(request.fix_target_repos, settings.fix_target_repos)
 
 
 # A thread lock keeps the process-wide count safe even across event loops.
@@ -864,6 +881,7 @@ def _rootcoz_prompt_fingerprint(path: Path) -> str:
 
 
 ROOTCOZ_ISSUE_PROMPT_FILENAME = "ROOTCOZ_ISSUE_PROMPT.md"
+ROOTCOZ_PR_PROMPT_FILENAME = "ROOTCOZ_PR_PROMPT.md"
 
 # Subdirectories under .rootcoz/ that are copied to workspace .pi/
 _ROOTCOZ_PI_SUBDIRS = ("agents", "skills", "extensions")
@@ -3394,6 +3412,7 @@ async def analyze_failure_group(
 
 # Path to built-in agents shipped with rootcoz
 ORCHESTRATOR_AGENTS_DIR = Path(__file__).parent.parent / "agents"
+BUILTIN_PR_WORKFLOW_FILENAME = "pr-workflow.md"
 
 
 def copy_builtin_agents_to_workspace(workspace: Path) -> None:
@@ -3422,6 +3441,8 @@ def copy_builtin_agents_to_workspace(workspace: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
 
     for agent_file in sorted(ORCHESTRATOR_AGENTS_DIR.glob("*.md")):
+        if agent_file.name == BUILTIN_PR_WORKFLOW_FILENAME:
+            continue
         target = dest / agent_file.name
         if target.is_symlink() or target.exists():
             logger.debug(

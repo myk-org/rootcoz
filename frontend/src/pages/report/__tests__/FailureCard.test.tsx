@@ -1,14 +1,24 @@
+import { useEffect, type ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ReportProvider } from '../ReportContext'
+import { useReportDispatch, useReportState } from '../reportState'
 import { FailureCard, CodeFixLiteralBlock } from '../FailureCard'
-import type { FailureAnalysis, GroupedFailure, PeerDebate, TokenUsageSummary } from '@/types'
+import type { AnalysisResult, FailureAnalysis, GroupedFailure, PeerDebate, TokenUsageSummary } from '@/types'
 
 const auth = { role: 'reviewer', isOperator: false, isAdmin: false, username: 'tester' }
 vi.mock('@/lib/auth', () => ({ useAuth: () => auth }))
+
+const bugCreationDialogSpy = vi.fn()
+vi.mock('../BugCreationDialog', () => ({
+  BugCreationDialog: (props: { open: boolean; target: string; availableRepos?: Array<{ name: string; url: string; ref?: string }> }) => {
+    bugCreationDialogSpy(props)
+    return props.open ? <div data-testid="bug-creation-dialog" data-target={props.target} /> : null
+  },
+}))
 
 const usage: TokenUsageSummary = {
   total_input_tokens: 1500,
@@ -218,5 +228,421 @@ describe('CodeFixLiteralBlock', () => {
     await waitFor(() => {
       expect(navigator.clipboard.writeText).toHaveBeenCalledWith('def fix():\n    return 1')
     })
+  })
+})
+
+describe('FailureCard issue buttons and GitLab routing', () => {
+  interface SeedOptions {
+    githubIssuesEnabled?: boolean
+    gitlabIssuesEnabled?: boolean
+    llmAssistedFixEnabled?: boolean
+    gitlabUrl?: string
+    jiraIssuesEnabled?: boolean
+    requestParams?: Partial<NonNullable<AnalysisResult['request_params']>>
+  }
+
+  function SeedReportState({ opts, children }: { opts: SeedOptions; children: ReactNode }) {
+    const dispatch = useReportDispatch()
+    useEffect(() => {
+      dispatch({ type: 'SET_GITHUB_ISSUES_ENABLED', payload: opts.githubIssuesEnabled ?? false })
+      dispatch({ type: 'SET_GITLAB_ISSUES_ENABLED', payload: opts.gitlabIssuesEnabled ?? false })
+      dispatch({ type: 'SET_LLM_ASSISTED_FIX_ENABLED', payload: opts.llmAssistedFixEnabled ?? false })
+      dispatch({ type: 'SET_GITLAB_URL', payload: opts.gitlabUrl ?? '' })
+      dispatch({ type: 'SET_JIRA_ISSUES_ENABLED', payload: opts.jiraIssuesEnabled ?? false })
+      if (opts.requestParams) {
+        const result: AnalysisResult = {
+          job_id: 'job-1',
+          job_name: 'main-job',
+          build_number: 1,
+          jenkins_url: null,
+          status: 'completed',
+          summary: '',
+          ai_provider: 'openai',
+          ai_model: 'gpt-4',
+          failures: [],
+          child_job_analyses: [],
+          request_params: {
+            ai_provider: 'openai',
+            ai_model: 'gpt-4',
+            ...opts.requestParams,
+          },
+        }
+        dispatch({
+          type: 'SET_RESULT',
+          payload: { result, createdAt: '', completedAt: '', analysisStartedAt: '' },
+        })
+      }
+    }, [dispatch, opts])
+    return <>{children}</>
+  }
+
+  function ChatDrawerStateProbe() {
+    const { chatDrawerOpen, chatDrawerSeed } = useReportState()
+    return (
+      <div
+        data-testid="chat-drawer-state"
+        data-open={String(chatDrawerOpen)}
+        data-pr-mode={String(chatDrawerSeed?.prMode ?? false)}
+        data-seed-key={chatDrawerSeed?.key ?? ''}
+      >
+        {chatDrawerSeed?.message ?? ''}
+      </div>
+    )
+  }
+
+  function renderCardWithState(
+    opts: SeedOptions,
+    cardProps?: { childJobName?: string; childBuildNumber?: number },
+  ) {
+    const group: GroupedFailure = {
+      id: 'group-id-0',
+      signature: 'shared',
+      tests: [member('test-0', realAnalysis)],
+      count: 1,
+    }
+    render(
+      <MemoryRouter>
+        <TooltipProvider delayDuration={0}>
+          <ReportProvider>
+            <SeedReportState opts={opts}>
+              <FailureCard
+                group={group}
+                jobId="job-1"
+                index={0}
+                childJobName={cardProps?.childJobName}
+                childBuildNumber={cardProps?.childBuildNumber}
+              />
+              <ChatDrawerStateProbe />
+            </SeedReportState>
+          </ReportProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /test-0/i }))
+  }
+
+  beforeEach(() => {
+    sessionStorage.clear()
+    auth.role = 'reviewer'
+    auth.isOperator = false
+    bugCreationDialogSpy.mockClear()
+  })
+
+  it.each([
+    {
+      label: 'GitLab-only configured instance hides GitHub Issue and shows GitLab Issue',
+      opts: {
+        gitlabUrl: 'https://gitlab.example.com',
+        gitlabIssuesEnabled: true,
+        requestParams: { tests_repo_url: 'https://gitlab.example.com/group/tests-repo' },
+      },
+      expectGitHub: false,
+      expectGitLab: true,
+    },
+    {
+      label: 'GitLab-only gitlab.com fallback hides GitHub Issue and shows GitLab Issue',
+      opts: {
+        gitlabUrl: '',
+        gitlabIssuesEnabled: false,
+        requestParams: { tests_repo_url: 'https://gitlab.com/group/tests-repo' },
+      },
+      expectGitHub: false,
+      expectGitLab: true,
+    },
+    {
+      label: 'mixed GitHub and GitLab repos render both GitHub Issue and GitLab Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: {
+          tests_repo_url: 'https://github.com/org/tests-repo',
+          additional_repos: [{ name: 'app-repo', url: 'https://gitlab.example.com/group/app-repo', ref: 'main' }],
+        },
+      },
+      expectGitHub: true,
+      expectGitLab: true,
+    },
+    {
+      label: 'GitHub-only repo without GitLab issue_repo_url hides GitLab Issue even when gitlabIssuesEnabled and gitlabUrl are set',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://github.com/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'GitHub-only repo with GitLab issue_repo_url shows both GitHub Issue and GitLab Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: {
+          tests_repo_url: 'https://github.com/org/tests-repo',
+          issue_repo_url: 'https://gitlab.example.com/group/issues-repo',
+        },
+      },
+      expectGitHub: true,
+      expectGitLab: true,
+    },
+    {
+      label: 'GitHub-only repo omits GitLab Issue when GitLab issues are disabled',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: false,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://github.com/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'no repos omits GitLab Issue when gitlabUrl is empty',
+      opts: {
+        githubIssuesEnabled: false,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: '',
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+  ])('$label', ({ opts, expectGitHub, expectGitLab }) => {
+    renderCardWithState(opts)
+
+    const ghBtn = screen.queryByRole('button', { name: 'GitHub Issue' })
+    const glBtn = screen.queryByRole('button', { name: 'GitLab Issue' })
+    if (expectGitHub) expect(ghBtn).toBeInTheDocument()
+    else expect(ghBtn).toBeNull()
+    if (expectGitLab) expect(glBtn).toBeInTheDocument()
+    else expect(glBtn).toBeNull()
+  })
+
+  it.each([
+    {
+      label: 'unset gitlabUrl explains GitLab URL is not configured',
+      gitlabUrl: '',
+      repoUrl: 'https://gitlab.com/group/tests-repo',
+      expectedTooltip: /GitLab URL.*not configured/i,
+    },
+    {
+      label: 'configured gitlabUrl with disabled feature explains GitLab issues are disabled',
+      gitlabUrl: 'https://gitlab.example.com',
+      repoUrl: 'https://gitlab.example.com/group/tests-repo',
+      expectedTooltip: /GitLab issues are disabled/i,
+    },
+  ])('disables GitLab Issue with a specific tooltip when $label', async ({ gitlabUrl, repoUrl, expectedTooltip }) => {
+    const user = userEvent.setup()
+    renderCardWithState({
+      gitlabIssuesEnabled: false,
+      gitlabUrl,
+      requestParams: { tests_repo_url: repoUrl },
+    })
+
+    const btn = screen.getByRole('button', { name: 'GitLab Issue' })
+    expect(btn).toBeDisabled()
+    await user.hover(btn.parentElement!)
+    expect((await screen.findAllByText(expectedTooltip)).length).toBeGreaterThan(0)
+  })
+
+  it('opens BugCreationDialog with target="gitlab" and GitLab repos on click', async () => {
+    const user = userEvent.setup()
+    const repoUrl = 'https://gitlab.example.com/group/tests-repo'
+    renderCardWithState({
+      gitlabIssuesEnabled: true,
+      gitlabUrl: 'https://gitlab.example.com',
+      requestParams: { tests_repo_url: repoUrl },
+    })
+
+    const btn = screen.getByRole('button', { name: 'GitLab Issue' })
+    expect(btn).toBeEnabled()
+    await user.click(btn)
+
+    expect(screen.getByTestId('bug-creation-dialog')).toHaveAttribute('data-target', 'gitlab')
+    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        open: true,
+        target: 'gitlab',
+        availableRepos: [expect.objectContaining({ url: repoUrl })],
+      }),
+    )
+  })
+
+  it('passes filtered availableRepos to BugCreationDialog for each target in mixed-repo jobs', async () => {
+    const user = userEvent.setup()
+    const ghUrl = 'https://github.com/org/tests-repo'
+    const glUrl = 'https://gitlab.example.com/group/product-repo'
+    renderCardWithState({
+      githubIssuesEnabled: true,
+      gitlabIssuesEnabled: true,
+      gitlabUrl: 'https://gitlab.example.com',
+      requestParams: {
+        tests_repo_url: ghUrl,
+        additional_repos: [{ name: 'product-repo', url: glUrl, ref: 'main' }],
+      },
+    })
+
+    await user.click(screen.getByRole('button', { name: 'GitHub Issue' }))
+    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        open: true,
+        target: 'github',
+        availableRepos: [expect.objectContaining({ url: ghUrl })],
+      }),
+    )
+
+    await user.click(screen.getByRole('button', { name: 'GitLab Issue' }))
+    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        open: true,
+        target: 'gitlab',
+        availableRepos: [expect.objectContaining({ url: glUrl })],
+      }),
+    )
+  })
+
+  it.each([
+    { label: 'shown when only gitlabIssuesEnabled is true', opts: { githubIssuesEnabled: false, gitlabIssuesEnabled: true, jiraIssuesEnabled: false }, expected: true },
+    { label: 'hidden when all issue trackers are disabled', opts: { githubIssuesEnabled: false, gitlabIssuesEnabled: false, jiraIssuesEnabled: false }, expected: false },
+  ])('Include links checkbox is $label', ({ opts, expected }) => {
+    renderCardWithState(opts)
+    const checkbox = screen.queryByRole('checkbox', { name: /include links/i })
+    if (expected) expect(checkbox).toBeInTheDocument()
+    else expect(checkbox).toBeNull()
+  })
+
+  it.each([
+    {
+      label: 'hidden when llmAssistedFixEnabled is false',
+      role: 'reviewer',
+      opts: {
+        llmAssistedFixEnabled: false,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://github.com/org/tests-repo' },
+      },
+      expectApplyFix: false,
+    },
+    {
+      label: 'hidden for viewer role even when llmAssistedFixEnabled is true',
+      role: 'viewer',
+      opts: {
+        llmAssistedFixEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://github.com/org/tests-repo' },
+      },
+      expectApplyFix: false,
+    },
+    {
+      label: 'shown for reviewer when llmAssistedFixEnabled is true (even without gitlabUrl)',
+      role: 'reviewer',
+      opts: {
+        llmAssistedFixEnabled: true,
+        gitlabUrl: '',
+        requestParams: { tests_repo_url: 'https://github.com/org/tests-repo' },
+      },
+      expectApplyFix: true,
+    },
+    {
+      label: 'shown for operator when llmAssistedFixEnabled is true',
+      role: 'operator',
+      opts: {
+        llmAssistedFixEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://gitlab.example.com/group/tests-repo' },
+      },
+      expectApplyFix: true,
+    },
+  ])('LLM-Assisted Fix button visibility: $label', ({ role, opts, expectApplyFix }) => {
+    auth.role = role
+    renderCardWithState(opts)
+
+    const applyFix = screen.queryByRole('button', { name: 'LLM-Assisted Fix' })
+    if (expectApplyFix) expect(applyFix).toBeInTheDocument()
+    else expect(applyFix).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Apply Fix' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'GitHub PR' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'GitLab MR' })).toBeNull()
+  })
+
+  it('passes issue_repo_url first to BugCreationDialog using analysis_repos', async () => {
+    const user = userEvent.setup()
+    renderCardWithState({
+      githubIssuesEnabled: true,
+      requestParams: {
+        tests_repo_url: 'https://github.com/org/tests-repo',
+        issue_repo_url: 'https://github.com/org/issues-repo',
+        analysis_repos: [{ name: 'app', url: 'https://github.com/org/app-repo', ref: 'main' }],
+      },
+    })
+
+    await user.click(screen.getByRole('button', { name: 'GitHub Issue' }))
+    expect(bugCreationDialogSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        target: 'github',
+        availableRepos: [
+          expect.objectContaining({ url: 'https://github.com/org/issues-repo' }),
+          expect.objectContaining({ url: 'https://github.com/org/tests-repo' }),
+          expect.objectContaining({ url: 'https://github.com/org/app-repo' }),
+        ],
+      }),
+    )
+  })
+
+  it('dispatches OPEN_CHAT_DRAWER with prMode seed, fix_target_repos rule, and unique key on each LLM-Assisted Fix click', async () => {
+    const user = userEvent.setup()
+    renderCardWithState(
+      { llmAssistedFixEnabled: true },
+      { childJobName: 'child-suite', childBuildNumber: 42 },
+    )
+
+    const probe = screen.getByTestId('chat-drawer-state')
+    expect(probe).toHaveAttribute('data-open', 'false')
+
+    await user.click(screen.getByRole('button', { name: 'LLM-Assisted Fix' }))
+    expect(probe).toHaveAttribute('data-open', 'true')
+    expect(probe).toHaveAttribute('data-pr-mode', 'true')
+    const firstKey = probe.getAttribute('data-seed-key')
+    expect(firstKey).toBeTruthy()
+    expect(probe.textContent).toContain('test-0')
+    expect(probe.textContent).toContain('child-suite #42')
+    expect(probe.textContent).toContain('boom')
+    expect(probe.textContent).toContain('CODE ISSUE')
+    expect(probe.textContent).toContain('base-pr-prompt.md')
+    expect(probe.textContent).toContain('.rootcoz/ROOTCOZ_PR_PROMPT.md')
+    expect(probe.textContent).toMatch(/ONLY be opened against repositories in `fix_target_repos`/i)
+    expect(probe.textContent).toMatch(/propose what to open and where/i)
+
+    await user.click(screen.getByRole('button', { name: 'LLM-Assisted Fix' }))
+    expect(probe.getAttribute('data-seed-key')).not.toBe(firstKey)
+  })
+
+  it('renders Actions row controls in exact order: Re-analyze -> GitHub Issue -> GitLab Issue -> Jira Ticket -> LLM-Assisted Fix -> Include links', () => {
+    auth.role = 'operator'
+    auth.isOperator = true
+    renderCardWithState({
+      githubIssuesEnabled: true,
+      gitlabIssuesEnabled: true,
+      llmAssistedFixEnabled: true,
+      jiraIssuesEnabled: true,
+      gitlabUrl: 'https://gitlab.example.com',
+      requestParams: {
+        tests_repo_url: 'https://github.com/org/tests-repo',
+        analysis_repos: [{ name: 'gl', url: 'https://gitlab.example.com/group/app', ref: 'main' }],
+      },
+    })
+
+    const orderedControls = [
+      screen.getByRole('button', { name: 'Re-analyze' }),
+      screen.getByRole('button', { name: 'GitHub Issue' }),
+      screen.getByRole('button', { name: 'GitLab Issue' }),
+      screen.getByRole('button', { name: 'Jira Ticket' }),
+      screen.getByRole('button', { name: 'LLM-Assisted Fix' }),
+      screen.getByRole('checkbox', { name: /include links/i }),
+    ]
+    for (let i = 0; i < orderedControls.length - 1; i++) {
+      expect(orderedControls[i].compareDocumentPosition(orderedControls[i + 1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
   })
 })

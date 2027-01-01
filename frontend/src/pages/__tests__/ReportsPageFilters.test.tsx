@@ -400,4 +400,99 @@ describe('ReportsPage filters', () => {
     expect(within(emptyRow).getByText('—')).toBeInTheDocument()
   })
 
+  it('renders GitLab Issues count, issue-type labels, and links in the Issues Created report', async () => {
+    const fallback = apiGet.getMockImplementation()!
+    apiGet.mockImplementation((path: string) => {
+      if (path.startsWith('/api/reports/issues-created')) {
+        return Promise.resolve({
+          total: 4,
+          github_total: 1,
+          gitlab_total: 2,
+          jira_total: 1,
+          issues: [
+            {
+              issue_type: 'GitHub Issue',
+              title: 'GH flaky test',
+              url: 'https://github.com/org/repo/issues/10',
+              test_name: 'test_gh',
+              job_name: 'job-gh',
+              job_id: 'j-gh',
+              build_number: 11,
+              created_by: 'alice',
+              created_at: '2026-04-01 10:00:00',
+            },
+            {
+              issue_type: 'GitLab Issue',
+              title: 'GL regression',
+              url: 'https://gitlab.example.com/group/proj/-/issues/42',
+              test_name: 'test_gl',
+              job_name: 'job-gl',
+              job_id: 'j-gl',
+              build_number: 22,
+              created_by: 'bob',
+              created_at: '2026-04-02 11:00:00',
+            },
+            {
+              issue_type: 'Jira Bug',
+              title: 'PROJ-123 crash',
+              url: 'https://jira.example.com/browse/PROJ-123',
+              test_name: 'test_jira',
+              job_name: 'job-jira',
+              job_id: 'j-jira',
+              build_number: 33,
+              created_by: 'carol',
+              created_at: '2026-04-03 12:00:00',
+            },
+          ],
+        })
+      }
+      return fallback(path)
+    })
+
+    renderReports('/reports?report=issues-created')
+
+    const gitlabCard = (await screen.findByText('GitLab Issues')).parentElement!
+    expect(within(gitlabCard).getByText('2')).toBeInTheDocument()
+    expect(within(screen.getByText('Total Issues').parentElement!).getByText('4')).toBeInTheDocument()
+    expect(within(screen.getByText('GitHub Issues').parentElement!).getByText('1')).toBeInTheDocument()
+    expect(within(screen.getByText('Jira Tickets').parentElement!).getByText('1')).toBeInTheDocument()
+
+    expect(screen.getByText('GitHub Issue')).toBeInTheDocument()
+    expect(screen.getByText('GitLab Issue')).toBeInTheDocument()
+    expect(screen.getByText('Jira Bug')).toBeInTheDocument()
+
+    expect(screen.getByRole('link', { name: 'GH flaky test' })).toHaveAttribute(
+      'href',
+      'https://github.com/org/repo/issues/10',
+    )
+    expect(screen.getByRole('link', { name: 'GL regression' })).toHaveAttribute(
+      'href',
+      'https://gitlab.example.com/group/proj/-/issues/42',
+    )
+    expect(screen.getByRole('link', { name: 'PROJ-123 crash' })).toHaveAttribute(
+      'href',
+      'https://jira.example.com/browse/PROJ-123',
+    )
+  })
+
+  it('defaults GitLab Issues count to 0 when gitlab_total is omitted', async () => {
+    const fallback = apiGet.getMockImplementation()!
+    apiGet.mockImplementation((path: string) => {
+      if (path.startsWith('/api/reports/issues-created')) {
+        return Promise.resolve({
+          total: 1,
+          github_total: 1,
+          jira_total: 0,
+          issues: [],
+        })
+      }
+      return fallback(path)
+    })
+
+    renderReports('/reports?report=issues-created')
+
+    const gitlabCard = (await screen.findByText('GitLab Issues')).parentElement!
+    expect(within(gitlabCard).getByText('0')).toBeInTheDocument()
+  })
+
 })
