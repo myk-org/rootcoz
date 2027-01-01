@@ -2106,9 +2106,9 @@ class TestReportsAPI:
     ) -> None:
         """Plain session without can_view_reports gets 403; admin key gets 200."""
         cookies = _register_and_login(seeded_reports_api, "plainuser")
-        with TestClient(seeded_reports_api.app) as anonymous:
-            for path in _REPORT_ENDPOINTS:
-                assert anonymous.get(path, cookies=cookies).status_code == 403, path
+        anonymous = TestClient(seeded_reports_api.app)
+        for path in _REPORT_ENDPOINTS:
+            assert anonymous.get(path, cookies=cookies).status_code == 403, path
         for path in _REPORT_ENDPOINTS:
             assert (
                 seeded_reports_api.get(path, headers=_ADMIN_HEADERS).status_code == 200
@@ -2204,24 +2204,22 @@ class TestReportsAPI:
             ).status_code
             == 200
         )
-        with TestClient(reports_api_client.app) as reporter_client:
-            rep = reporter_client.get(
-                "/api/reports/classification-overrides", cookies=reporter_cookies
-            )
-            assert rep.status_code == 200 and (
-                rep.json()["human_reviewed"],
-                rep.json()["auto_reviewed"],
-                rep.json()["group_accuracy_pct"],
-            ) == (3, 1, 50.0)
+        rep = TestClient(reports_api_client.app).get(
+            "/api/reports/classification-overrides", cookies=reporter_cookies
+        )
+        assert rep.status_code == 200 and (
+            rep.json()["human_reviewed"],
+            rep.json()["auto_reviewed"],
+            rep.json()["group_accuracy_pct"],
+        ) == (3, 1, 50.0)
 
         plain_cookies = _register_and_login(reports_api_client, "no_reports_viewer")
-        with TestClient(reports_api_client.app) as plain_client:
-            assert (
-                plain_client.get(
-                    "/api/reports/classification-overrides", cookies=plain_cookies
-                ).status_code
-                == 403
-            )
+        assert (
+            TestClient(reports_api_client.app)
+            .get("/api/reports/classification-overrides", cookies=plain_cookies)
+            .status_code
+            == 403
+        )
 
 
 class TestPerAnalysisMetadataReports:

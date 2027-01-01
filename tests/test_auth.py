@@ -851,14 +851,15 @@ class TestProxyHeaders:
             assert needs.status_code == 200
             assert needs.json() == {"needs_key": False, "username": "someuser"}
 
-    def test_proxy_disabled_cookie_only_and_empty_header(self, client, temp_db_path):
+    def test_proxy_disabled_cookie_only_and_empty_header(self, temp_db_path):
         """Disabled setting, cookie-only, and blank proxy headers all return 401."""
-        assert (
-            client.get(
-                "/api/auth/me", headers={"X-Forwarded-User": "sso-user"}
-            ).status_code
-            == 401
-        )
+        for c in make_app_client(temp_db_path):
+            assert (
+                c.get(
+                    "/api/auth/me", headers={"X-Forwarded-User": "sso-user"}
+                ).status_code
+                == 401
+            )
         for c in make_app_client(temp_db_path, {"TRUST_PROXY_HEADERS": "true"}):
             assert (
                 c.get(
