@@ -12,6 +12,7 @@ import ssl
 import sys
 import threading
 import time
+from collections.abc import Coroutine, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -25261,6 +25262,25 @@ class TestGreenwaveConnectionWaiverProbe:
         assert "unexpected" not in data["message"]
 
 
+@contextmanager
+def _accept_analysis_without_running_it() -> Iterator[None]:
+    """Accept an analysis request, but put a finished task in place of its work."""
+
+    def _finished(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[None]:
+        coro.close()
+        return asyncio.create_task(asyncio.sleep(0))
+
+    with (
+        patch(
+            "rootcoz.main._resolve_ai_config_allow_defer",
+            new_callable=AsyncMock,
+            return_value=("claude", "claude-sonnet-4-6"),
+        ),
+        patch("rootcoz.main._spawn_background", side_effect=_finished),
+    ):
+        yield
+
+
 class TestGetResultChildMetadata:
     """Tests for child_metadata attachment on GET /results/{job_id}."""
 
@@ -25880,17 +25900,7 @@ class TestGetResultChildMetadata:
                 assert bad_resp.status_code == 422, bad_waiver
 
             # 3. POST /analyze and POST /submit accept waiver, persist in SQLite, return on GET /results/{job_id}
-            with (
-                patch(
-                    "rootcoz.main._resolve_ai_config_allow_defer",
-                    new_callable=AsyncMock,
-                    return_value=("claude", "claude-sonnet-4-6"),
-                ),
-                patch(
-                    "rootcoz.main._spawn_background",
-                    side_effect=lambda coro: (coro.close(), MagicMock())[1],
-                ),
-            ):
+            with _accept_analysis_without_running_it():
                 analyze_resp = client.post(
                     "/analyze",
                     json={
@@ -25942,17 +25952,7 @@ class TestGetResultChildMetadata:
                 )
 
             asyncio.run(_finish_submit())
-            with (
-                patch(
-                    "rootcoz.main._resolve_ai_config_allow_defer",
-                    new_callable=AsyncMock,
-                    return_value=("claude", "claude-sonnet-4-6"),
-                ),
-                patch(
-                    "rootcoz.main._spawn_background",
-                    side_effect=lambda coro: (coro.close(), MagicMock())[1],
-                ),
-            ):
+            with _accept_analysis_without_running_it():
                 inplace_resp = client.post(f"/results/{submit_job_id}/analyze")
             assert inplace_resp.status_code == 202, inplace_resp.text
             assert (
@@ -26019,17 +26019,7 @@ class TestGetResultChildMetadata:
                 )
 
             asyncio.run(_test_storage_waiver_sentinel())
-            with (
-                patch(
-                    "rootcoz.main._resolve_ai_config_allow_defer",
-                    new_callable=AsyncMock,
-                    return_value=("claude", "claude-sonnet-4-6"),
-                ),
-                patch(
-                    "rootcoz.main._spawn_background",
-                    side_effect=lambda coro: (coro.close(), MagicMock())[1],
-                ),
-            ):
+            with _accept_analysis_without_running_it():
                 clear_resp = client.post(
                     f"/results/{submit_job_id}/analyze",
                     json={"waiver": None},

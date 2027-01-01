@@ -107,8 +107,7 @@ class TestDashboardTestNames:
 
         from rootcoz.main import app
 
-        with TestClient(app) as anonymous:
-            resp = anonymous.get("/api/dashboard/test-names")
+        resp = TestClient(app).get("/api/dashboard/test-names")
         assert resp.status_code == 401
 
 

@@ -26,6 +26,7 @@ from rootcoz.backups.base import (
     parse_schedule_time,
     run_destination_io,
     shutdown_io_executor,
+    wait_for_destination_io,
 )
 from rootcoz.backups.local import (
     LocalBackupDestination,
@@ -92,4 +93,5 @@ __all__ = [
     "run_destination_io",
     "shutdown_io_executor",
     "validate_local_backup_dir_syntax",
+    "wait_for_destination_io",
 ]
