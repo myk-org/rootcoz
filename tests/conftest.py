@@ -574,35 +574,42 @@ def assert_no_leaked_background_tasks(db_path: Path, before: set) -> None:
     )
 
 
-_stop_client = TestClient.__exit__
+# At shutdown the app waits for everything in ``main._background_tasks``. A fake task,
+# or one of a second running app, never finishes in that event loop, so the test would
+# wait for the whole ``SHUTDOWN_DRAIN_SECONDS`` (#912). The two checks below fail it.
+_running_apps: list[Any] = []
+_start_client, _stop_client = TestClient.__enter__, TestClient.__exit__
+
+
+def _start_client_checked(self: TestClient) -> TestClient:
+    """Refuse to start an app that is already running."""
+    if any(app is self.app for app in _running_apps):
+        pytest.fail(
+            "This app is already running. A second client of it is TestClient(app) "
+            "without `with`. For another environment, leave the first client before "
+            "you start the next one."
+        )
+    client = _start_client(self)
+    _running_apps.append(self.app)
+    return client
 
 
 def _stop_client_checked(self: TestClient, *args: Any) -> None:
-    """Fail a test whose app would wait at shutdown for work that is not its own.
-
-    The shutdown waits for everything in ``main._background_tasks``. A fake task, or
-    one of a second running app, never finishes in this event loop, so the test would
-    wait for the whole ``SHUTDOWN_DRAIN_SECONDS`` (#912).
-    """
+    """Fail a test that left fake background tasks in the app."""
+    _running_apps.remove(self.app)
     main = sys.modules.get("rootcoz.main")
-    foreign: list[Any] = []
-    if main is not None and self.app is main.app and self.portal is not None:
-        loop = self.portal.call(asyncio.get_running_loop)
-        foreign = [
-            t
-            for t in main._background_tasks
-            if not isinstance(t, asyncio.Task) or t.get_loop() is not loop
-        ]
-        main._background_tasks.difference_update(foreign)
+    tracked = main._background_tasks if main and self.app is main.app else set()
+    fakes = {t for t in tracked if not isinstance(t, asyncio.Task)}
+    tracked -= fakes
     _stop_client(self, *args)
-    if foreign and args[0] is None:  # never hide the test's own error
+    if fakes and args[0] is None:  # never hide the test's own error
         pytest.fail(
-            f"The app stopped with {len(foreign)} background task(s) that are not its "
-            "own. Do not start the app twice: a second client is TestClient(app) "
-            "without `with`. A fake _spawn_background must return a real asyncio task."
+            f"The app stopped with {len(fakes)} fake background task(s). A fake "
+            "_spawn_background must return a real asyncio task."
         )
 
 
+TestClient.__enter__ = _start_client_checked  # type: ignore[method-assign]
 TestClient.__exit__ = _stop_client_checked  # type: ignore[method-assign]
 
 
