@@ -2,6 +2,10 @@
 
 AI-powered CI failure analysis -- classifies test failures as code issues or product bugs. Supports Jenkins, Prow, and JUnit XML input.
 
+See what it does in two minutes:
+
+https://github.com/user-attachments/assets/40313068-2776-4bb1-871a-63065f64e280
+
 **[Documentation](https://myk-org.github.io/rootcoz/)** -- configuration, API reference, integrations, and more.
 
 ## Dependency updates
