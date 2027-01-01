@@ -330,6 +330,12 @@ def is_destination_io_busy() -> bool:
         return _write_in_flight or _read_in_flight_count > 0
 
 
+async def wait_for_destination_io(poll: float = 0.05) -> None:
+    """Block until no backup-I/O worker is running. The caller sets the time limit."""
+    while is_destination_io_busy():
+        await asyncio.sleep(poll)
+
+
 def shutdown_io_executor() -> None:
     """Shut down the dedicated backup-I/O executors without blocking on wedged threads."""
     global _write_executor, _read_executor
@@ -376,27 +382,23 @@ async def run_destination_io[T](
                 )
             _read_in_flight_count += 1
 
-    def _wrapped() -> T:
+    def _release_slot(_done: object = None) -> None:
         global _read_in_flight_count, _write_in_flight
-        try:
-            return func(*args, **kwargs)
-        finally:
-            with _io_lock:
-                if is_write:
-                    _write_in_flight = False
-                else:
-                    _read_in_flight_count = max(0, _read_in_flight_count - 1)
-
-    executor = _get_write_executor() if is_write else _get_read_executor()
-    try:
-        future = executor.submit(_wrapped)
-    except Exception:
         with _io_lock:
             if is_write:
                 _write_in_flight = False
             else:
                 _read_in_flight_count = max(0, _read_in_flight_count - 1)
+
+    executor = _get_write_executor() if is_write else _get_read_executor()
+    try:
+        future = executor.submit(func, *args, **kwargs)
+    except Exception:
+        _release_slot()
         raise
+    # On the future, not inside the worker: a job that is cancelled while it is still
+    # queued never runs, and would hold its slot until the next restart (#914).
+    future.add_done_callback(_release_slot)
 
     try:
         return await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)

@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
@@ -490,6 +491,35 @@ async def test_run_destination_io_times_out_without_blocking_event_loop() -> Non
     finally:
         gate.set()
         await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_write", [True, False])
+async def test_run_destination_io_cancelled_before_it_starts_frees_its_slot(
+    monkeypatch: pytest.MonkeyPatch, is_write: bool
+) -> None:
+    """A queued job that never runs must not count as running forever (#914)."""
+    gate = threading.Event()
+    ran: list[bool] = []
+    with ThreadPoolExecutor(max_workers=1) as busy_pool:
+        name = "_get_write_executor" if is_write else "_get_read_executor"
+        monkeypatch.setattr(backups.base, name, lambda: busy_pool)
+        busy_pool.submit(gate.wait, 5.0)
+        try:
+            job = asyncio.create_task(
+                run_destination_io(
+                    lambda: ran.append(True), timeout=5.0, is_write=is_write
+                )
+            )
+            await asyncio.sleep(0)
+            assert backups.is_destination_io_busy() is True
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+            assert backups.is_destination_io_busy() is False
+        finally:
+            gate.set()
+    assert ran == []
 
 
 # ---------------------------------------------------------------------------

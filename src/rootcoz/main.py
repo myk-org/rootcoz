@@ -3803,6 +3803,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 # behind for the next boot's reclaim.
                 await wait_for_reaper()
                 await _wait_for_backup_threads(cancel_pending=True)
+                # Cancelling the task above does not stop its worker thread: let an
+                # archive that is being stored finish instead of leaving a torn
+                # staging file (#914).
+                await backups.wait_for_destination_io()
         unfinished = [task for task in pending if not task.done()]
         # The escape is the ceiling, and it fires for every way work can outlive
         # this lifespan: a tracked task that is not ``done()`` (a cancelled task
