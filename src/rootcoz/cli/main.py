@@ -7092,13 +7092,6 @@ def _reply_terminal(
     return predicate
 
 
-def _echo_chat_reply(message: dict[str, Any]) -> None:
-    if message.get("status") == "failed":
-        typer.echo(f"\nError: {message.get('content', '')}", err=True)
-    else:
-        typer.echo(f"\n{message.get('content', '')}")
-
-
 def _echo_turn_warning(
     fetch: Callable[[int], dict[str, Any]], reply: dict[str, Any]
 ) -> None:
@@ -7121,6 +7114,41 @@ def _echo_turn_warning(
     for message in history.get("messages", []):
         if message.get("role") == "system" and message.get("id", 0) > reply_id:
             typer.echo(f"\nNote: {message.get('content', '')}")
+
+
+def _print_chat_reply(
+    fetch: Callable[[int], dict[str, Any]],
+    predicate: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    budget: int,
+    history_command: str,
+) -> None:
+    """Wait for this turn's reply and print it; exit 1 when there is no answer.
+
+    A failed turn and a spent budget both leave a script without an answer, so
+    neither may look like success.
+    """
+    reply = _await_chat(
+        lambda: _last_page(fetch, fetch(0)),
+        predicate,
+        budget=budget,
+        timeout_message=(
+            "\nTimed out waiting for response. "
+            f"Use 'rootcoz {history_command}' to check later."
+        ),
+    )
+    if reply is None:
+        raise typer.Exit(code=1)
+    content = str(reply.get("content") or "")
+    if reply.get("status") == "failed":
+        # Most failed rows already start with the word.
+        typer.echo(f"\nError: {content.removeprefix('Error: ')}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"\n{content}")
+    # shortcut: reads the newest page once, so a notice written after that read
+    # can be missed; upgrade to a short retry if a warned turn ever prints
+    # without its notice.
+    _echo_turn_warning(fetch, reply)
 
 
 @chat_app.command("init")
@@ -7230,26 +7258,12 @@ def chat_send(
         user_msg_id = data.get("user_message", {}).get("id")
         typer.echo("Message queued. Waiting for AI response...")
         client = _get_client()
-        reply = _await_chat(
-            lambda: _last_page(
-                lambda offset: client.get_chat_history(job_id, offset=offset),
-                client.get_chat_history(job_id),
-            ),
+        _print_chat_reply(
+            lambda offset: client.get_chat_history(job_id, offset=offset),
             _reply_terminal(user_msg_id),
             budget=CHAT_WAIT_SECONDS,
-            timeout_message=(
-                "\nTimed out waiting for response. "
-                "Use 'rootcoz chat history' to check later."
-            ),
+            history_command="chat history",
         )
-        if reply is not None:
-            _echo_chat_reply(reply)
-            # shortcut: reads the newest page once, so a notice written after
-            # that read can be missed; upgrade to a short retry if a warned turn
-            # ever prints without its notice.
-            _echo_turn_warning(
-                lambda offset: client.get_chat_history(job_id, offset=offset), reply
-            )
 
 
 @chat_app.command("abort")
@@ -7357,24 +7371,12 @@ def admin_chat_send(
         user_msg_id = data.get("user_message", {}).get("id")
         typer.echo("Message queued. Waiting for AI response...")
         # Admin chat has no preparation to wait for, so its budget stays at 120 s.
-        reply = _await_chat(
-            lambda: _last_page(
-                lambda offset: client.get_admin_chat_history(offset=offset),
-                client.get_admin_chat_history(),
-            ),
+        _print_chat_reply(
+            lambda offset: client.get_admin_chat_history(offset=offset),
             _reply_terminal(user_msg_id),
             budget=120,
-            timeout_message=(
-                "\nTimed out waiting for response. "
-                "Use 'rootcoz admin-chat history' to check later."
-            ),
+            history_command="admin-chat history",
         )
-        if reply is not None:
-            _echo_chat_reply(reply)
-            # shortcut: one newest-page read, as in ``chat send``.
-            _echo_turn_warning(
-                lambda offset: client.get_admin_chat_history(offset=offset), reply
-            )
 
 
 @admin_chat_app.command("history")
@@ -7543,23 +7545,12 @@ def admin_support_chat_send(
         user_msg_id = data.get("user_message", {}).get("id")
         assistant_msg_id = data.get("assistant_message_id")
         typer.echo("Message queued. Waiting for AI response...")
-        reply = _await_chat(
-            lambda: _last_page(
-                lambda offset: client.get_support_chat_history(offset=offset),
-                client.get_support_chat_history(),
-            ),
+        _print_chat_reply(
+            lambda offset: client.get_support_chat_history(offset=offset),
             _reply_terminal(user_msg_id, assistant_msg_id=assistant_msg_id),
             budget=120,
-            timeout_message=(
-                "\nTimed out waiting for response. "
-                "Use 'rootcoz admin support-chat history' to check later."
-            ),
+            history_command="admin support-chat history",
         )
-        if reply is not None:
-            _echo_chat_reply(reply)
-            _echo_turn_warning(
-                lambda offset: client.get_support_chat_history(offset=offset), reply
-            )
 
 
 @admin_support_chat_app.command("history")
