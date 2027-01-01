@@ -1392,18 +1392,18 @@ def cleanup_chat_workspace(
     from rootcoz.engine.graft import graph_lock_seconds, reap_graph
     from rootcoz.engine.graft_http import unregister_workspace
 
-    for target in targets:
-        unregister_workspace(target)
-    graph = reap_graph(job_id, workspace)
-    if isinstance(graph, _Abandoned):
-        return ABANDON
-    total = graph
     lock_seconds = graph_lock_seconds()
     deadline = time.monotonic() + lock_seconds
-    # Hold each workspace lock (bounded) for the delete so an in-flight builder
-    # or cleanup on a nested user dir cannot race workspace removal or wedge the
-    # shared cleanup reaper.
+    # Bound both session revocation and workspace locks under one shared
+    # deadline so an in-flight builder or slow metrics write on a nested user
+    # dir cannot race workspace removal or wedge the shared cleanup reaper.
     try:
+        for target in targets:
+            unregister_workspace(target, deadline=deadline)
+        graph = reap_graph(job_id, workspace)
+        if isinstance(graph, _Abandoned):
+            return ABANDON
+        total = graph
         with ExitStack() as stack:
             for target in targets:
                 stack.enter_context(workspace_lock(target, deadline=deadline))

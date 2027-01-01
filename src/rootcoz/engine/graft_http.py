@@ -368,6 +368,13 @@ def cloned_graph_roots(workspace: Path) -> dict[str, Path]:
     }
 
 
+def _is_workspace_deleting(workspace: Path) -> bool:
+    """True when the workspace or its enclosing job dir is marked for deletion."""
+    from rootcoz.temp_paths import delete_marker
+
+    return delete_marker(workspace).exists() or delete_marker(workspace.parent).exists()
+
+
 def register_workspace(
     workspace: Path, repos: dict[str, Path], *, job_id: str | None = None
 ) -> list[dict[str, Any]]:
@@ -387,7 +394,7 @@ def register_workspace(
             for name, root in roots.items()
         ):
             return []
-        if not install_graph_skill(workspace):
+        if _is_workspace_deleting(workspace):
             return []
         with _lock:
             lease = _leases.get(workspace)
@@ -396,46 +403,77 @@ def register_workspace(
                 _leases[workspace] = lease
         # Lock order: workspace lease, then registry lock. Never wait for a
         # workspace write while holding the registry lock.
-        with lease, _lock:
-            if _server is None:
-                _server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-                _server.daemon_threads = True
-                _thread = threading.Thread(target=_server.serve_forever, daemon=True)
-                try:
-                    _thread.start()
-                except RuntimeError:
-                    _server.server_close()
-                    _server, _thread = None, None
-                    return []
-            key: _SessionKey = (workspace, job_id)
-            existing = _sessions.get(key)
-            if existing is not None and existing[1] == roots:
-                entry = existing
-            else:
-                entry = (secrets.token_urlsafe(32), roots, job_id, lease)
-                _sessions[key] = entry
-            return build_graph_tools(
-                f"http://127.0.0.1:{_server.server_port}", entry[0], list(roots)
-            )
+        with lease:
+            if (
+                _is_workspace_deleting(workspace)
+                or workspace.is_symlink()
+                or not workspace.is_dir()
+                or any(
+                    (workspace / name).is_symlink()
+                    or not root.is_dir()
+                    or root != (workspace / name).resolve()
+                    for name, root in roots.items()
+                )
+            ):
+                return []
+            if not install_graph_skill(workspace):
+                return []
+            with _lock:
+                if _server is None:
+                    _server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+                    _server.daemon_threads = True
+                    _thread = threading.Thread(
+                        target=_server.serve_forever, daemon=True
+                    )
+                    try:
+                        _thread.start()
+                    except RuntimeError:
+                        _server.server_close()
+                        _server, _thread = None, None
+                        return []
+                key: _SessionKey = (workspace, job_id)
+                existing = _sessions.get(key)
+                if existing is not None and existing[1] == roots:
+                    entry = existing
+                else:
+                    entry = (secrets.token_urlsafe(32), roots, job_id, lease)
+                    _sessions[key] = entry
+                return build_graph_tools(
+                    f"http://127.0.0.1:{_server.server_port}", entry[0], list(roots)
+                )
     except OSError, RuntimeError, ValueError:
         return []
 
 
-def unregister_workspace(workspace: Path) -> None:
-    """Revoke a workspace token and stop the listener after the last session."""
+def unregister_workspace(workspace: Path, *, deadline: float | None = None) -> None:
+    """Revoke a workspace token and stop the listener after the last session.
+
+    When *deadline* is provided, bounds waiting on the workspace lease and
+    raises :class:`TimeoutError` if the lease is not acquired before the clock
+    expires.
+    """
     global _server, _thread
     workspace = workspace.resolve()
     with _lock:
         lease = _leases.get(workspace)
     if lease is None:
         return
-    with lease, _lock:
-        for key in [key for key in _sessions if key[0] == workspace]:
-            _sessions.pop(key, None)
-        if not _sessions and _server is not None:
-            server, thread = _server, _thread
-            _server, _thread = None, None
-            server.shutdown()
-            server.server_close()
-            if thread is not None:
-                thread.join(timeout=2)
+    if deadline is None:
+        lease.acquire()
+    else:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not lease.acquire(timeout=remaining):
+            raise TimeoutError("graft workspace lease deadline")
+    try:
+        with _lock:
+            for key in [key for key in _sessions if key[0] == workspace]:
+                _sessions.pop(key, None)
+            if not _sessions and _server is not None:
+                server, thread = _server, _thread
+                _server, _thread = None, None
+                server.shutdown()
+                server.server_close()
+                if thread is not None:
+                    thread.join(timeout=2)
+    finally:
+        lease.release()
