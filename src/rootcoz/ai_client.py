@@ -1609,6 +1609,30 @@ def sidecar_declared_provider_ids(manifest: Any = _UNREAD_MANIFEST) -> set[str]:
     return _manifest_credential_provider_ids(providers or {})
 
 
+def _declared_models(config: object) -> list[dict[str, Any]]:
+    """The usable ``models[]`` entries of one manifest provider."""
+    models = config.get("models") if isinstance(config, dict) else None
+    return [
+        entry
+        for entry in (models if isinstance(models, list) else ())
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+    ]
+
+
+def _manifest_reasoning() -> dict[tuple[str, str], bool]:
+    """Declared ``reasoning`` flags: ``{(provider, model id): flag}``.
+
+    Every declared provider counts, flagged or not, under its exact ID: the
+    runtime resolves a provider by it. Nothing else of an entry leaves here.
+    """
+    return {
+        (provider, entry["id"]): entry["reasoning"]
+        for provider, config in (_agent_manifest() or {}).items()
+        for entry in _declared_models(config)
+        if isinstance(entry.get("reasoning"), bool)
+    }
+
+
 def _manifest_session_models() -> dict[str, set[str]]:
     """Declared model ids per flagged provider: ``{lowercase provider: {ids}}``.
 
@@ -1622,14 +1646,7 @@ def _manifest_session_models() -> dict[str, set[str]]:
     for provider, config in (_agent_manifest() or {}).items():
         if not isinstance(provider, str) or not _is_key_scoped_provider(config):
             continue
-        models = config.get("models")
-        ids = {
-            entry["id"]
-            for entry in (models if isinstance(models, list) else ())
-            if isinstance(entry, dict)
-            and isinstance(entry.get("id"), str)
-            and entry["id"]
-        }
+        ids = {entry["id"] for entry in _declared_models(config)}
         if ids:
             declared[provider.lower()] = ids
     return declared

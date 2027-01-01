@@ -76,7 +76,11 @@ async def keyed_db(tmp_path, monkeypatch):
 
 
 def _use_manifest(
-    monkeypatch, tmp_path, models: list[dict], api_key: str = "$ENMAAS_API_KEY"
+    monkeypatch,
+    tmp_path,
+    models: list[dict],
+    api_key: str = "$ENMAAS_API_KEY",
+    unflagged: dict[str, list[dict]] | None = None,
 ) -> None:
     agent_dir = tmp_path / "pi-sidecar-agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
@@ -86,7 +90,8 @@ def _use_manifest(
             "apiKey": api_key,
             "baseUrl": "https://gw.example/v1",
             "models": models,
-        }
+        },
+        **{name: {"models": declared} for name, declared in (unflagged or {}).items()},
     }
     (agent_dir / "models.json").write_text(json.dumps({"providers": providers}))
     monkeypatch.setenv("PI_SIDECAR_AGENT_DIR", str(agent_dir))
@@ -475,13 +480,71 @@ async def test_rejected_personal_key_fallback_and_no_secret_leak(
 
 
 @pytest.mark.asyncio
-async def test_key_scoped_catalog_falls_back_to_live_reasoning_when_stored_null(
-    keyed_db, discovery
+@pytest.mark.parametrize(
+    ("live", "declared", "stored", "expected"),
+    [
+        (False, None, None, False),
+        (True, False, False, True),
+        (False, True, True, False),
+        (None, True, False, True),
+        (None, False, True, False),
+        (None, None, True, True),
+        (None, None, False, False),
+    ],
+)
+async def test_reasoning_follows_what_a_session_runs_with(
+    keyed_db, monkeypatch, tmp_path, discovery, live, declared, stored, expected
 ):
-    """Pre-upgrade key-scoped rows with reasoning=NULL backfill from live catalog."""
-    await storage.set_server_provider_key_models(
-        "openai", [{"id": "gpt-4o", "name": "GPT-4o"}]
+    """Live catalog, then models.json, then the stored listing (#902).
+
+    The live catalog leaves out a provider whose only key is stored in RootCoz.
+    """
+    entry = {"id": DECLARED}
+    _use_manifest(
+        monkeypatch,
+        tmp_path,
+        [entry if declared is None else {**entry, "reasoning": declared}],
     )
-    discovery(catalog=[_m("openai", "gpt-4o", name="GPT-4o", reasoning=False)])
+    await storage.set_server_provider_key_models(
+        FLAGGED, [entry if stored is None else {**entry, "reasoning": stored}]
+    )
+    discovery(
+        catalog=[_m("openai", "other")]
+        if live is None
+        else [_m(FLAGGED, DECLARED, reasoning=live)]
+    )
     scoped = await ai_catalog.load_scoped_catalog("")
-    assert scoped.providers["openai"][0]["reasoning"] is False
+    assert [(m["id"], m["reasoning"]) for m in scoped.providers[FLAGGED]] == [
+        (DECLARED, expected)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "unflagged", "catalog"),
+    [
+        # A built-in provider with a stored key needs no trustKeyScopedListing.
+        ("openai", {"openai": True}, []),
+        # Two providers that differ only in case keep their own flags.
+        (FLAGGED, {FLAGGED: True, FLAGGED.lower(): False}, []),
+        (FLAGGED, {}, [(FLAGGED, True), (FLAGGED.lower(), False)]),
+    ],
+)
+async def test_reasoning_belongs_to_the_exact_provider(
+    keyed_db, monkeypatch, tmp_path, discovery, provider, unflagged, catalog
+):
+    _use_manifest(
+        monkeypatch,
+        tmp_path,
+        [],
+        unflagged={
+            name: [{"id": DECLARED, "reasoning": flag}]
+            for name, flag in unflagged.items()
+        },
+    )
+    await storage.set_server_provider_key_models(
+        provider, [{"id": DECLARED, "reasoning": False}]
+    )
+    discovery(catalog=[_m(name, DECLARED, reasoning=flag) for name, flag in catalog])
+    scoped = await ai_catalog.load_scoped_catalog("")
+    assert [m["reasoning"] for m in scoped.providers[provider]] == [True]
