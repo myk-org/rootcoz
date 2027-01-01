@@ -167,10 +167,10 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
     sentence names an auth method or a setting the reader cannot change.
 
     Args:
-        tracker: ``"github"`` or ``"jira"``.
+        tracker: ``"github"``, ``"gitlab"``, or ``"jira"``.
         reason: The reason code from the chat tracker state.
     """
-    kind = "GitHub" if tracker == "github" else "Jira"
+    kind = {"github": "GitHub", "gitlab": "GitLab", "jira": "Jira"}.get(tracker, "Jira")
     if reason == "server_unconfigured":
         # Verbatim the sentence #536 requirement 4 mandates: em dash, lowercase
         # "an". Pinned by tests and docs, so it is one string, not a style call.
@@ -194,6 +194,13 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
             "Nowhere to file this issue: this run has no GitHub test repository "
             "and no additional repo, and an issue from job chat may only go to "
             "them. A token cannot add one."
+        )
+    if reason == "no_fix_target_repo":
+        return (
+            f"No {kind} repository is configured in fix_target_repos for this run. "
+            "Add a repository to fix_target_repos (or enable "
+            "fix_target_include_analysis_repos) in Server Settings or "
+            ".rootcoz/settings.json."
         )
     if reason == "no_token":
         return (

@@ -111,10 +111,16 @@ interface TestSetting {
 }
 
 const FIXTURE_CATEGORY_ORDER = [
-  'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
+  'Server', 'Dashboard', 'CI Sources', 'AI & Workflows', 'Jira', 'Git providers',
   'Results exporters', 'Auth & Security', 'Notifications',
   'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
 ]
+
+// Consolidated Git providers tab: one sub-tab section per provider,
+// matching CI Sources and Results exporters.
+const GIT_PROVIDERS_CATEGORY = 'Git providers'
+const GITHUB_SECTION = { section: 'git_github', section_label: 'GitHub', section_collapsible: true }
+const GITLAB_SECTION = { section: 'git_gitlab', section_label: 'GitLab', section_collapsible: true }
 
 // The consolidated Results exporters tab: one sub-tab section per exporter,
 // shipped alphabetically. The frontend never enumerates them — the server sends
@@ -123,6 +129,12 @@ const EXPORTERS_CATEGORY = 'Results exporters'
 const DATADOG_SECTION = { section: 'datadog', section_label: 'Datadog', section_collapsible: true }
 const GREENWAVE_SECTION = { section: 'greenwave', section_label: 'Greenwave', section_collapsible: true }
 const REPORT_PORTAL_SECTION = { section: 'reportportal', section_label: 'Report Portal', section_collapsible: true }
+
+// Collapsible sub-sections inside AI & Workflows, matching the server's
+// section metadata order: Analysis → Server providers → LLM-Assisted Fix.
+const ANALYSIS_SECTION = { section: 'analysis', section_label: 'Analysis', section_collapsible: true }
+const SERVER_PROVIDERS_SECTION = { section: 'server_providers', section_label: 'Server providers', section_collapsible: true }
+const LLM_FIX_SECTION = { section: 'llm_assisted_fix', section_label: 'LLM-Assisted Fix', section_collapsible: true }
 
 const FIXTURE_TRANSCRIPT_KEYS = new Set([
   'pi_sidecar_transcripts_dir',
@@ -205,9 +217,9 @@ const baseSettings = (): TestSetting[] => [
   mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
   mk('wait_for_completion', 'Server', 'true', { type: 'boolean' }),
   mk('metadata_rules_file', 'Dashboard', '', { restart_required: true }),
-  mk('ai_provider', 'Analysis', 'gemini'),
-  mk('ai_model', 'Analysis', 'gemini-2.5-pro'),
-  mk('active_server_providers', 'Analysis', '', { options: ['gemini', 'openai', 'vertex-claude'] }),
+  mk('ai_provider', 'AI & Workflows', 'gemini', ANALYSIS_SECTION),
+  mk('ai_model', 'AI & Workflows', 'gemini-2.5-pro', ANALYSIS_SECTION),
+  mk('active_server_providers', 'AI & Workflows', '', { options: ['gemini', 'openai', 'vertex-claude'], ...SERVER_PROVIDERS_SECTION }),
   mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', { section: 'jenkins', section_label: 'Jenkins', section_collapsible: true }),
   mk('jenkins_user', 'CI Sources', 'bot', { section: 'jenkins', section_label: 'Jenkins', section_collapsible: true }),
   mk('jenkins_password', 'CI Sources', 'secret', { sensitive: true, section: 'jenkins', section_label: 'Jenkins', section_collapsible: true }),
@@ -231,7 +243,11 @@ const baseSettings = (): TestSetting[] => [
   mk('jira_atst_token', 'Jira', '', { sensitive: true }),
   mk('jira_server_url', 'Jira', 'https://jira.example.com'),
   mk('jira_server_ssl_verify', 'Jira', 'true', { type: 'boolean' }),
-  mk('github_token', 'GitHub issues', 'gh_tok', { sensitive: true }),
+  mk('github_token', GIT_PROVIDERS_CATEGORY, 'gh_tok', { sensitive: true, ...GITHUB_SECTION }),
+  mk('gitlab_url', GIT_PROVIDERS_CATEGORY, 'https://gitlab.example.com', GITLAB_SECTION),
+  mk('gitlab_token', GIT_PROVIDERS_CATEGORY, 'gl_tok', { sensitive: true, ...GITLAB_SECTION }),
+  mk('gitlab_ssl_verify', GIT_PROVIDERS_CATEGORY, 'true', { type: 'boolean', ...GITLAB_SECTION }),
+  mk('enable_gitlab_issues', GIT_PROVIDERS_CATEGORY, 'false', { type: 'boolean', ...GITLAB_SECTION }),
   // Results exporters — Datadog first, alphabetically.
   mk('datadog_api_key', EXPORTERS_CATEGORY, '', { sensitive: true, ...DATADOG_SECTION }),
   mk('enable_datadog', EXPORTERS_CATEGORY, 'false', { type: 'boolean', ...DATADOG_SECTION }),
@@ -1098,20 +1114,29 @@ describe('ServerSettingsPage test connection buttons', () => {
     renderPage()
     await waitForRow('public_base_url')
 
-    for (const tab of ['Jira', 'GitHub issues']) {
-      fireEvent.click(screen.getByRole('tab', { name: tab }))
-      const btn = await screen.findByRole('button', { name: `Test connection (${tab})` })
-      expect(btn).toBeInTheDocument()
-      expect(btn).toHaveTextContent('Test connection')
-      // WCAG 2.5.3 Label in Name: accessible name must begin with the visible label verbatim
-      expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
-    }
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    const jiraBtn = await screen.findByRole('button', { name: 'Test connection (Jira)' })
+    expect(jiraBtn).toBeInTheDocument()
+    expect(jiraBtn).toHaveTextContent('Test connection')
+    // WCAG 2.5.3 Label in Name: accessible name must begin with the visible label verbatim
+    expect(jiraBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
 
-    // The GitHub button really resolves a GitHub probe when clicked
-    fireEvent.click(screen.getByRole('tab', { name: 'GitHub issues' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Test connection (GitHub issues)' }))
-    await waitFor(() => expect(testIntegration).toHaveBeenCalledWith('github'))
-    expect(await screen.findByRole('status')).toHaveTextContent('Connection successful')
+    // Git providers renders sub-tab sections with section-scoped test buttons
+    fireEvent.click(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY }))
+    await waitForSection('git_github')
+    for (const [integration, secId, label] of [
+      ['github', 'git_github', 'GitHub'],
+      ['gitlab', 'git_gitlab', 'GitLab'],
+    ] as const) {
+      await selectSubtab(secId, label)
+      const btn = screen.getByRole('button', { name: `Test connection (${label})` })
+      expect(btn).toHaveTextContent('Test connection')
+      expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
+      expect(section(secId)!).toContainElement(btn)
+      fireEvent.click(btn)
+      await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith(integration))
+      expect(await within(section(secId)!).findByRole('status')).toHaveTextContent('Connection successful')
+    }
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForSection('jenkins')
@@ -1143,7 +1168,7 @@ describe('ServerSettingsPage test connection buttons', () => {
       await within(section(secId)!).findByRole('status')
     }
 
-    for (const tab of ['Server', 'Dashboard', 'Analysis', 'Auth & Security', 'Notifications']) {
+    for (const tab of ['Server', 'Dashboard', 'AI & Workflows', 'Auth & Security', 'Notifications']) {
       fireEvent.click(screen.getByRole('tab', { name: tab }))
       await waitFor(() =>
         expect(screen.queryByRole('button', { name: /^Test connection \(.+\)$/ })).toBeNull(),
@@ -2570,7 +2595,8 @@ describe('ServerSettingsPage secrets & reveal cache', () => {
 describe('ServerSettingsPage active server providers & AI defaults', () => {
   async function openAnalysisTab() {
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'AI & Workflows' }))
+    await selectSubtab('server_providers', 'Server providers')
     await waitForRow('active_server_providers')
   }
 
@@ -2662,7 +2688,8 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
   it('toggling changes only the draft: no save fires before Save, Cancel restores, toggle-back clears the dirty state, and case-insensitive stored ids save canonically', async () => {
     get.mockResolvedValue(restricted('Gemini,OpenAI') as never)
     const first = renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'AI & Workflows' }))
+    await selectSubtab('server_providers', 'Server providers')
     await waitForRow('active_server_providers')
     expect(screen.getByRole('checkbox', { name: 'vertex-claude' })).not.toBeChecked()
 
@@ -2690,7 +2717,8 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
     // Cancel on a fresh draft restores the stored value and fires no save
     first.unmount()
     const second = renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'AI & Workflows' }))
+    await selectSubtab('server_providers', 'Server providers')
     await waitForRow('active_server_providers')
     fireEvent.click(screen.getByRole('checkbox', { name: 'gemini' }))
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
@@ -2750,19 +2778,115 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2))
   })
 
-  it('renders the server providers card on the Analysis tab, and nowhere else', async () => {
+  it('renders the server providers card only when the Server providers sub-tab is active, and nowhere else', async () => {
     get.mockResolvedValue(baseSettings() as never)
     renderPage()
     await waitForRow('public_base_url')
     expect(screen.queryByTestId('server-providers-card')).toBeNull()
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Analysis' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'AI & Workflows' }))
+    await waitForSection('analysis')
+    // Default sub-tab is Analysis: ServerProvidersCard is hidden until Server providers is selected.
     await waitForRow('ai_provider')
-    expect(screen.getByTestId('server-providers-card')).toBeInTheDocument()
+    expect(screen.queryByTestId('server-providers-card')).toBeNull()
 
+    // Selecting Server providers renders the card inside that sub-tab panel.
+    await selectSubtab('server_providers', 'Server providers')
+    expect(within(section('server_providers')!).getByTestId('server-providers-card')).toBeInTheDocument()
+
+    // Switching back to Analysis hides the card.
+    await selectSubtab('analysis', 'Analysis')
+    expect(screen.queryByTestId('server-providers-card')).toBeNull()
+
+    // Switching to another primary tab hides the card.
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForSection('jenkins')
     expect(screen.queryByTestId('server-providers-card')).toBeNull()
+  })
+
+  it('renders Analysis, Server providers, and LLM-Assisted Fix sub-tabs in order with ServerProvidersCard inside Server providers', async () => {
+    get.mockResolvedValue([
+      mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
+      mk('ai_provider', 'AI & Workflows', 'gemini', ANALYSIS_SECTION),
+      mk('ai_model', 'AI & Workflows', 'gemini-2.5-pro', ANALYSIS_SECTION),
+      mk('ambient_auth_providers', 'AI & Workflows', '', {
+        options: null,
+        options_source: 'providers',
+        multiple: true,
+        ...SERVER_PROVIDERS_SECTION,
+      }),
+      mk('active_server_providers', 'AI & Workflows', '', {
+        options: ['gemini', 'openai'],
+        ...SERVER_PROVIDERS_SECTION,
+      }),
+      mk('enable_llm_assisted_fix', 'AI & Workflows', 'false', { type: 'boolean', label: 'Enable LLM-Assisted Fix', ...LLM_FIX_SECTION }),
+      mk('fix_target_repos', 'AI & Workflows', '', { label: 'Fix target repositories', ...LLM_FIX_SECTION }),
+    ] as never)
+    renderPage()
+    await waitForRow('public_base_url')
+
+    fireEvent.click(screen.getByRole('tab', { name: 'AI & Workflows' }))
+    await waitForSection('analysis')
+
+    // All three horizontal sub-tabs render in server declaration order.
+    const subtabList = screen.getByRole('tablist', { name: 'AI & Workflows sections' })
+    const subtabIds = within(subtabList)
+      .getAllByRole('tab')
+      .map((el) => el.getAttribute('data-subtab'))
+    expect(subtabIds).toEqual(['analysis', 'server_providers', 'llm_assisted_fix'])
+
+    expect(within(subtabList).getByRole('tab', { name: /^Analysis\b/i })).toHaveAttribute('aria-selected', 'true')
+    expect(within(subtabList).getByRole('tab', { name: /^Server providers\b/i })).toHaveAttribute('aria-selected', 'false')
+    expect(within(subtabList).getByRole('tab', { name: /^LLM-Assisted Fix\b/i })).toHaveAttribute('aria-selected', 'false')
+
+    // Analysis is active by default; ServerProvidersCard stays hidden.
+    expect(shown('ai_provider')).toBe(true)
+    expect(screen.queryByTestId('server-providers-card')).toBeNull()
+
+    await selectSubtab('server_providers', 'Server providers')
+    expect(shown('ambient_auth_providers')).toBe(true)
+    expect(shown('active_server_providers')).toBe(true)
+    expect(within(section('server_providers')!).getByTestId('server-providers-card')).toBeInTheDocument()
+
+    await selectSubtab('llm_assisted_fix', 'LLM-Assisted Fix')
+    expect(shown('enable_llm_assisted_fix')).toBe(true)
+    expect(shown('fix_target_repos')).toBe(true)
+    expect(screen.queryByTestId('server-providers-card')).toBeNull()
+  })
+
+  it.each([
+    { label: '?tab=Analysis', entry: '/admin/settings?tab=Analysis', stored: null },
+    { label: 'localStorage=Analysis', entry: '/admin/settings', stored: 'Analysis' },
+  ])('resolves legacy $label to AI & Workflows, selects only Analysis sub-tab, and allows switching sub-tabs', async ({ entry, stored }) => {
+    get.mockResolvedValue([
+      mk('public_base_url', 'Server', 'https://rootcoz.example.com'),
+      mk('ai_provider', 'AI & Workflows', 'gemini', ANALYSIS_SECTION),
+      mk('active_server_providers', 'AI & Workflows', '', { options: ['gemini'], ...SERVER_PROVIDERS_SECTION }),
+      mk('enable_llm_assisted_fix', 'AI & Workflows', 'false', { type: 'boolean', label: 'Enable LLM-Assisted Fix', ...LLM_FIX_SECTION }),
+    ] as never)
+    if (stored) localStorage.setItem('rootcoz_settings_tab', stored)
+    renderRouted(entry)
+    await waitForRow('ai_provider')
+
+    expect(screen.getByRole('tab', { name: 'AI & Workflows' })).toHaveAttribute('data-state', 'active')
+    const subtabList = screen.getByRole('tablist', { name: 'AI & Workflows sections' })
+    const analysisTab = within(subtabList).getByRole('tab', { name: /^Analysis\b/i })
+    const serverProvidersTab = within(subtabList).getByRole('tab', { name: /^Server providers\b/i })
+    const llmFixTab = within(subtabList).getByRole('tab', { name: /^LLM-Assisted Fix\b/i })
+    expect(analysisTab).toHaveAttribute('aria-selected', 'true')
+    expect(serverProvidersTab).toHaveAttribute('aria-selected', 'false')
+    expect(llmFixTab).toHaveAttribute('aria-selected', 'false')
+    expect(shown('ai_provider')).toBe(true)
+    expect(shown('active_server_providers')).toBe(false)
+    expect(screen.queryByTestId('server-providers-card')).toBeNull()
+    expect(shown('enable_llm_assisted_fix')).toBe(false)
+
+    await selectSubtab('server_providers', 'Server providers')
+    expect(serverProvidersTab).toHaveAttribute('aria-selected', 'true')
+    expect(analysisTab).toHaveAttribute('aria-selected', 'false')
+    expect(shown('ai_provider')).toBe(false)
+    expect(shown('active_server_providers')).toBe(true)
+    expect(within(section('server_providers')!).getByTestId('server-providers-card')).toBeInTheDocument()
   })
 
   // #591 — the stored AI default is judged against the catalog this server actually has.
@@ -2862,7 +2986,8 @@ describe('ServerSettingsPage active server providers & AI defaults', () => {
       setup()
       storedDefault(provider, model)
       renderPage()
-      fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+      fireEvent.click(await screen.findByRole('tab', { name: 'AI & Workflows' }))
+      await selectSubtab('analysis', 'Analysis')
       await waitForRow('ai_provider')
       const providerRow = row('ai_provider')!
 
@@ -2942,10 +3067,11 @@ describe('ServerSettingsPage enumerated setting pickers', () => {
         options_source: 'exporters',
         multiple: true,
       }),
-      mk('ambient_auth_providers', 'Analysis', '', {
+      mk('ambient_auth_providers', 'AI & Workflows', '', {
         options: null,
         options_source: 'providers',
         multiple: true,
+        ...SERVER_PROVIDERS_SECTION,
       }),
       mk('allowed_users', 'Auth & Security', '', {
         options: null,
@@ -3104,8 +3230,9 @@ describe('ServerSettingsPage enumerated setting pickers', () => {
     mockEnumSettings()
     renderPage()
 
-    // The ambient auth multiselect is admin-owned on the Analysis tab (#379)
-    fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+    // The ambient auth multiselect is admin-owned on the AI & Workflows tab (#379)
+    fireEvent.click(await screen.findByRole('tab', { name: 'AI & Workflows' }))
+    await selectSubtab('server_providers', 'Server providers')
     await waitForRow('ambient_auth_providers')
     openPicker('AMBIENT_AUTH_PROVIDERS')
     fireEvent.change(searchBox('AMBIENT_AUTH_PROVIDERS'), { target: { value: 'cla' } })
@@ -3290,7 +3417,7 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
 
   it('finds a row by its env var as well as by its label', async () => {
     get.mockResolvedValue([
-      mk('ai_call_timeout', 'Analysis', '600', { type: 'integer', label: 'AI call timeout' }),
+      mk('ai_call_timeout', 'AI & Workflows', '600', { type: 'integer', label: 'AI call timeout' }),
       mk('jenkins_url', 'CI Sources', 'https://jenkins.example.com', {
         label: 'Jenkins URL',
         section: 'jenkins',
@@ -3298,7 +3425,7 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
       }),
     ] as never)
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'AI & Workflows' }))
     const search = await screen.findByLabelText('Search settings')
 
     // The env var is no longer visible, so search must find it (any case).
@@ -3403,55 +3530,129 @@ describe('ServerSettingsPage labels, tooltips & visible traps', () => {
 // ---------------------------------------------------------------------------
 
 describe('ServerSettingsPage inline editors (E2E-F28..F30)', () => {
-  const structuredSettings = (extra: Partial<Record<'additional_repos' | 'peer_ai_configs', string>> = {}) => [
-    mk('additional_repos', 'Analysis', extra.additional_repos ?? '', { label: 'Additional repositories' }),
-    mk('peer_ai_configs', 'Analysis', extra.peer_ai_configs ?? '', { label: 'Peer AI configurations' }),
-    mk('peer_analysis_max_rounds', 'Analysis', '3', { type: 'integer', label: 'Peer analysis max rounds' }),
+  const structuredSettings = (
+    extra: Partial<Record<'analysis_repos' | 'fix_target_repos' | 'fix_target_include_analysis_repos' | 'peer_ai_configs', string>> = {},
+  ) => [
+    mk('analysis_repos', 'AI & Workflows', extra.analysis_repos ?? '', { label: 'Analysis repositories' }),
+    mk('fix_target_include_analysis_repos', 'AI & Workflows', extra.fix_target_include_analysis_repos ?? 'false', {
+      type: 'boolean',
+      label: 'Include analysis repos as fix target repos',
+    }),
+    mk('fix_target_repos', 'AI & Workflows', extra.fix_target_repos ?? '', { label: 'Fix target repositories' }),
+    mk('peer_ai_configs', 'AI & Workflows', extra.peer_ai_configs ?? '', { label: 'Peer AI configurations' }),
+    mk('peer_analysis_max_rounds', 'AI & Workflows', '3', { type: 'integer', label: 'Peer analysis max rounds' }),
   ]
 
   async function openAnalysisTab() {
     renderPage()
-    fireEvent.click(await screen.findByRole('tab', { name: 'Analysis' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'AI & Workflows' }))
   }
 
-  it('shows the repositories editor inline: first add reveals Save/Cancel, Cancel restores, Save round-trips the payload unchanged', async () => {
-    get.mockResolvedValue(
-      structuredSettings({ additional_repos: 'grafana:https://github.com/acme/grafana:main' }) as never,
-    )
+  it.each(['analysis_repos', 'fix_target_repos'] as const)(
+    'shows %s editor inline: first add reveals Save/Cancel, Cancel restores, Save round-trips the payload unchanged',
+    async (settingKey) => {
+      get.mockResolvedValue(
+        structuredSettings({ [settingKey]: 'grafana:https://github.com/acme/grafana:main' }) as never,
+      )
+      await openAnalysisTab()
+
+      const repos = (await waitFor(() => row(settingKey))) as HTMLElement
+      // A stored value is a clean state: inline editor, nothing to save.
+      expect(within(repos).queryByRole('button', { name: /Configure repositories/i })).toBeNull()
+      expect(within(repos).getByRole('button', { name: /Add Repository/i })).toBeInTheDocument()
+      expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull()
+      expect(within(repos).queryByRole('button', { name: 'Cancel' })).toBeNull()
+      // The stored repo row renders its own Name field.
+      const nameInputs = () => within(repos).queryAllByPlaceholderText('Name')
+      expect(nameInputs()).toHaveLength(1)
+
+      // First add reveals the editor controls
+      fireEvent.click(within(repos).getByRole('button', { name: /Add Repository/i }))
+      expect(nameInputs()).toHaveLength(2)
+      expect(within(repos).getByRole('button', { name: 'Save' })).toBeInTheDocument()
+      expect(within(repos).getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+
+      // Cancel returns to the clean stored state
+      fireEvent.click(within(repos).getByRole('button', { name: 'Cancel' }))
+      expect(nameInputs()).toHaveLength(1)
+      expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull()
+      expect(within(repos).getByRole('button', { name: /Add Repository/i })).toBeInTheDocument()
+
+      // Save posts the unchanged payload: the parser/serialiser round trip must
+      // not change a byte of what the server already holds.
+      fireEvent.click(within(repos).getByRole('button', { name: /Add Repository/i }))
+      fireEvent.click(within(repos).getByRole('button', { name: 'Save' }))
+      await waitFor(() =>
+        expect(put).toHaveBeenLastCalledWith('/api/admin/settings', {
+          settings: { [settingKey]: 'grafana:https://github.com/acme/grafana:main' },
+        }),
+      )
+      await waitFor(() => expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull())
+    },
+  )
+
+  it.each(['analysis_repos', 'fix_target_repos'] as const)(
+    'parses JSON-array %s values into clean repo rows and round-trips cleanly on save',
+    async (settingKey) => {
+      get.mockResolvedValue(
+        structuredSettings({
+          [settingKey]: JSON.stringify([
+            { name: 'grafana', url: 'https://github.com/acme/grafana', ref: 'main' },
+            { name: 'backend', url: 'https://github.com/acme/backend' },
+          ]),
+        }) as never,
+      )
+      await openAnalysisTab()
+
+      const repos = (await waitFor(() => row(settingKey))) as HTMLElement
+      expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull()
+      expect(within(repos).getAllByPlaceholderText('Name').map((el) => (el as HTMLInputElement).value)).toEqual([
+        'grafana',
+        'backend',
+      ])
+      expect(within(repos).getAllByPlaceholderText('URL').map((el) => (el as HTMLInputElement).value)).toEqual([
+        'https://github.com/acme/grafana',
+        'https://github.com/acme/backend',
+      ])
+      expect(within(repos).getAllByPlaceholderText('Ref').map((el) => (el as HTMLInputElement).value)).toEqual([
+        'main',
+        '',
+      ])
+
+      fireEvent.click(within(repos).getByRole('button', { name: /Add Repository/i }))
+      fireEvent.click(within(repos).getByRole('button', { name: 'Save' }))
+      await waitFor(() =>
+        expect(put).toHaveBeenLastCalledWith('/api/admin/settings', {
+          settings: {
+            [settingKey]: 'grafana:https://github.com/acme/grafana:main,backend:https://github.com/acme/backend',
+          },
+        }),
+      )
+      await waitFor(() => expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull())
+    },
+  )
+
+  it('renders fix_target_include_analysis_repos as a boolean switch right before fix_target_repos and saves toggled value', async () => {
+    get.mockResolvedValue(structuredSettings({ fix_target_include_analysis_repos: 'false' }) as never)
     await openAnalysisTab()
 
-    const repos = (await waitFor(() => row('additional_repos'))) as HTMLElement
-    // A stored value is a clean state: inline editor, nothing to save.
-    expect(within(repos).queryByRole('button', { name: /Configure repositories/i })).toBeNull()
-    expect(within(repos).getByRole('button', { name: /Add Repository/i })).toBeInTheDocument()
-    expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull()
-    expect(within(repos).queryByRole('button', { name: 'Cancel' })).toBeNull()
-    // The stored repo row renders its own Name field.
-    const nameInputs = () => within(repos).queryAllByPlaceholderText('Name')
-    expect(nameInputs()).toHaveLength(1)
+    const toggleRow = (await waitFor(() => row('fix_target_include_analysis_repos'))) as HTMLElement
+    const fixTargetReposRow = row('fix_target_repos') as HTMLElement
+    expect(
+      within(toggleRow).getByText('Include analysis repos as fix target repos'),
+    ).toBeInTheDocument()
+    expect(
+      toggleRow.compareDocumentPosition(fixTargetReposRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    const switchEl = within(toggleRow).getByRole('switch')
+    expect(switchEl).toHaveAttribute('aria-checked', 'false')
 
-    // First add reveals the editor controls
-    fireEvent.click(within(repos).getByRole('button', { name: /Add Repository/i }))
-    expect(nameInputs()).toHaveLength(2)
-    expect(within(repos).getByRole('button', { name: 'Save' })).toBeInTheDocument()
-    expect(within(repos).getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
-
-    // Cancel returns to the clean stored state
-    fireEvent.click(within(repos).getByRole('button', { name: 'Cancel' }))
-    expect(nameInputs()).toHaveLength(1)
-    expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull()
-    expect(within(repos).getByRole('button', { name: /Add Repository/i })).toBeInTheDocument()
-
-    // Save posts the unchanged payload: the parser/serialiser round trip must
-    // not change a byte of what the server already holds.
-    fireEvent.click(within(repos).getByRole('button', { name: /Add Repository/i }))
-    fireEvent.click(within(repos).getByRole('button', { name: 'Save' }))
+    fireEvent.click(switchEl)
     await waitFor(() =>
       expect(put).toHaveBeenLastCalledWith('/api/admin/settings', {
-        settings: { additional_repos: 'grafana:https://github.com/acme/grafana:main' },
+        settings: { fix_target_include_analysis_repos: 'true' },
       }),
     )
-    await waitFor(() => expect(within(repos).queryByRole('button', { name: 'Save' })).toBeNull())
   })
 
   it('shows the peer editor inline, Cancel restores the stored peers, and Save posts the peer configs alone (E2E-F33)', async () => {
@@ -3510,32 +3711,39 @@ describe('ServerSettingsPage inline editors (E2E-F28..F30)', () => {
   })
 
   it.each<{
-    key: 'peer_ai_configs' | 'additional_repos' | 'tag_facets' | 'active_server_providers'
+    key: 'peer_ai_configs' | 'analysis_repos' | 'fix_target_repos' | 'tag_facets' | 'active_server_providers'
     setting: ReturnType<typeof mk>
     dirtyRow: (container: HTMLElement) => void
   }>([
     {
       key: 'peer_ai_configs',
-      setting: mk('peer_ai_configs', 'Analysis', 'gemini:gemini-2.5-pro', {
+      setting: mk('peer_ai_configs', 'AI & Workflows', 'gemini:gemini-2.5-pro', {
         label: 'Peer AI configurations',
       }),
       dirtyRow: (c) => fireEvent.click(within(c).getByRole('button', { name: /Add peer configuration/i })),
     },
     {
-      key: 'additional_repos',
-      setting: mk('additional_repos', 'Analysis', 'grafana:https://github.com/acme/grafana:main', {
-        label: 'Additional repositories',
+      key: 'analysis_repos',
+      setting: mk('analysis_repos', 'AI & Workflows', 'grafana:https://github.com/acme/grafana:main', {
+        label: 'Analysis repositories',
+      }),
+      dirtyRow: (c) => fireEvent.click(within(c).getByRole('button', { name: /Add Repository/i })),
+    },
+    {
+      key: 'fix_target_repos',
+      setting: mk('fix_target_repos', 'AI & Workflows', 'grafana:https://github.com/acme/grafana:main', {
+        label: 'Fix target repositories',
       }),
       dirtyRow: (c) => fireEvent.click(within(c).getByRole('button', { name: /Add Repository/i })),
     },
     {
       key: 'tag_facets',
-      setting: mk('tag_facets', 'Analysis', '[]', { label: 'Tag facets' }),
+      setting: mk('tag_facets', 'AI & Workflows', '[]', { label: 'Tag facets' }),
       dirtyRow: (c) => fireEvent.click(within(c).getByRole('button', { name: /Add facet/i })),
     },
     {
       key: 'active_server_providers',
-      setting: mk('active_server_providers', 'Analysis', '', {
+      setting: mk('active_server_providers', 'AI & Workflows', '', {
         label: 'Active server providers',
         options: ['gemini', 'openai'],
       }),
@@ -3544,7 +3752,7 @@ describe('ServerSettingsPage inline editors (E2E-F28..F30)', () => {
   ])(
     'disables Save and blocks PUT for $key while a reset DELETE is pending',
     async ({ key, setting, dirtyRow }) => {
-      const sibling = mk('peer_analysis_max_rounds', 'Analysis', '3', {
+      const sibling = mk('peer_analysis_max_rounds', 'AI & Workflows', '3', {
         type: 'integer',
         source: 'db',
         label: 'Peer analysis max rounds',
@@ -5041,7 +5249,7 @@ describe('ServerSettingsPage tab taxonomy & backend-driven metadata', () => {
   // Exactly the tabs SETTINGS_CATEGORIES declares, in its order
   // (src/rootcoz/settings_registry.py) — the backend is authoritative, the page mirrors it.
   const SHIPPED_CATEGORIES = [
-    'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
+    'Server', 'Dashboard', 'CI Sources', 'AI & Workflows', 'Jira', 'Git providers',
     'Results exporters', 'Auth & Security', 'Notifications',
     'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
   ]
@@ -5407,8 +5615,8 @@ describe('ServerSettingsPage Support chat', () => {
     }
 
     const supportSettings = (enabled: boolean, provider = '', model = '') => [
-      mk('ai_provider', 'Analysis', 'openai'),
-      mk('ai_model', 'Analysis', 'gpt-4o'),
+      mk('ai_provider', 'AI & Workflows', 'openai', ANALYSIS_SECTION),
+      mk('ai_model', 'AI & Workflows', 'gpt-4o', ANALYSIS_SECTION),
       mk('enable_support_chat', 'Server', enabled ? 'true' : 'false', {
         type: 'boolean',
         label: 'Enable Support Chat',
@@ -6633,9 +6841,9 @@ describe('ServerSettingsPage audit polish & behavioral invariants', () => {
     {
       key: 'enable_github_issues',
       envVar: 'ENABLE_GITHUB_ISSUES',
-      category: 'GitHub issues',
-      section: undefined,
-      subtab: undefined,
+      category: GIT_PROVIDERS_CATEGORY,
+      section: GITHUB_SECTION,
+      subtab: ['git_github', 'GitHub'] as [string, string],
       defaultValue: '',
       initialChecked: true,
       initialLabel: 'Auto',
@@ -6738,4 +6946,184 @@ describe('ServerSettingsPage audit polish & behavioral invariants', () => {
       })
     },
   )
+})
+
+// ---------------------------------------------------------------------------
+// Consolidated Git providers horizontal sub-tabs (#824)
+// ---------------------------------------------------------------------------
+
+describe('ServerSettingsPage Git providers sub-tabs (#824)', () => {
+  const withGitHubSso = () => [
+    ...baseSettings(),
+    mk('sso_github_client_id', 'Auth & Security', 'hid', {
+      section: 'github',
+      section_label: 'GitHub',
+      section_collapsible: true,
+    }),
+  ]
+
+  it('renders GitHub and GitLab as horizontal sub-tabs, switches between them independently, and tests each provider', async () => {
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    const subtabList = screen.getByRole('tablist', { name: `${GIT_PROVIDERS_CATEGORY} sections` })
+    const githubTab = within(subtabList).getByRole('tab', { name: /^GitHub\b/i })
+    const gitlabTab = within(subtabList).getByRole('tab', { name: /^GitLab\b/i })
+    expect(githubTab).toHaveAttribute('aria-selected', 'true')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'false')
+
+    // Default active sub-tab is GitHub: only GitHub settings are shown.
+    expect(shown('github_token')).toBe(true)
+    expect(shown('gitlab_url')).toBe(false)
+    expect(shown('gitlab_token')).toBe(false)
+    expect(shown('gitlab_ssl_verify')).toBe(false)
+    expect(shown('enable_gitlab_issues')).toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (GitHub)' }))
+    await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith('github'))
+    expect(await within(section('git_github')!).findByRole('status')).toHaveTextContent('Connection successful')
+
+    // Switching to GitLab shows all 4 GitLab settings and hides GitHub settings.
+    await selectSubtab('git_gitlab', 'GitLab')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'true')
+    expect(githubTab).toHaveAttribute('aria-selected', 'false')
+    expect(shown('github_token')).toBe(false)
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('gitlab_token')).toBe(true)
+    expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (GitLab)' }))
+    await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith('gitlab'))
+    expect(await within(section('git_gitlab')!).findByRole('status')).toHaveTextContent('Connection successful')
+
+    // Switching back to GitHub hides GitLab settings again.
+    await selectSubtab('git_github', 'GitHub')
+    expect(githubTab).toHaveAttribute('aria-selected', 'true')
+    expect(shown('github_token')).toBe(true)
+    expect(shown('gitlab_url')).toBe(false)
+    expect(shown('enable_gitlab_issues')).toBe(false)
+  })
+
+  it.each([
+    { label: '?tab=GitHub+issues', entry: '/admin/settings?tab=GitHub+issues', stored: null },
+    { label: 'localStorage=GitHub issues', entry: '/admin/settings', stored: 'GitHub issues' },
+  ])('resolves legacy $label to Git providers, selects only GitHub sub-tab, and allows switching sub-tabs', async ({ entry, stored }) => {
+    if (stored) localStorage.setItem('rootcoz_settings_tab', stored)
+    renderRouted(entry)
+    await waitForRow('github_token')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    const subtabList = screen.getByRole('tablist', { name: `${GIT_PROVIDERS_CATEGORY} sections` })
+    const githubTab = within(subtabList).getByRole('tab', { name: /^GitHub\b/i })
+    const gitlabTab = within(subtabList).getByRole('tab', { name: /^GitLab\b/i })
+    expect(githubTab).toHaveAttribute('aria-selected', 'true')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'false')
+    expect(shown('github_token')).toBe(true)
+    expect(shown('gitlab_url')).toBe(false)
+
+    await selectSubtab('git_gitlab', 'GitLab')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'true')
+    expect(shown('github_token')).toBe(false)
+    expect(shown('gitlab_url')).toBe(true)
+  })
+
+  it('?highlight=gitlab_url activates Git providers, selects only GitLab sub-tab, and allows switching during the highlight window', async () => {
+    renderRouted('/admin/settings?highlight=gitlab_url')
+    await waitForRow('gitlab_url')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    const subtabList = screen.getByRole('tablist', { name: `${GIT_PROVIDERS_CATEGORY} sections` })
+    expect(within(subtabList).getByRole('tab', { name: /^GitLab\b/i })).toHaveAttribute('aria-selected', 'true')
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('gitlab_token')).toBe(true)
+    expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
+    expect(shown('github_token')).toBe(false)
+
+    await selectSubtab('git_github', 'GitHub')
+    expect(shown('gitlab_url')).toBe(false)
+    expect(shown('github_token')).toBe(true)
+  })
+
+  it('surfaces matching settings across both GitHub and GitLab when searching', async () => {
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'git' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+
+    expect(shown('github_token')).toBe(true)
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('gitlab_token')).toBe(true)
+    expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
+  })
+
+  it('does not render a Test connection button for Auth & Security -> GitHub SSO', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=Auth+%26+Security')
+    await waitForRow('admin_key')
+
+    await selectSubtab('github', 'GitHub')
+    await waitForRow('sso_github_client_id')
+    const githubSso = document.querySelector('[data-sso-provider="github"]') as HTMLElement
+    expect(githubSso).toBeInTheDocument()
+    expect(within(githubSso).queryByRole('button', { name: /Test connection/i })).toBeNull()
+  })
+
+  it('keeps Git providers GitHub (git_github) and Auth & Security GitHub SSO (github) sub-tab state independent', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    // Switch Git providers to GitLab and visit Auth & Security — Auth & Security stays on General.
+    await selectSubtab('git_gitlab', 'GitLab')
+    expect(shown('gitlab_url')).toBe(true)
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Auth & Security' }))
+    await waitForRow('admin_key')
+    expect(shown('sso_github_client_id')).toBe(false)
+
+    // Switch Auth & Security to GitHub SSO, then return to Git providers — GitLab stays selected.
+    await selectSubtab('github', 'GitHub')
+    await waitForRow('sso_github_client_id')
+
+    fireEvent.click(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY }))
+    await waitForSection('git_gitlab')
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('github_token')).toBe(false)
+  })
+
+  it('legacy ?tab=GitHub+issues selects git_github without selecting Auth & Security GitHub SSO', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=GitHub+issues')
+    await waitForRow('github_token')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    expect(section('git_github')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Auth & Security' }))
+    await waitForRow('admin_key')
+    expect(shown('sso_github_client_id')).toBe(false)
+  })
+
+  it('in search mode, renders Git providers GitHub (git_github) and Auth & Security GitHub SSO (github) in separate sections with distinct test affordances', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'github' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+
+    const gitHubSection = section('git_github')!
+    const ssoGitHubSection = section('github')!
+    expect(gitHubSection).toBeInTheDocument()
+    expect(ssoGitHubSection).toBeInTheDocument()
+    expect(shown('github_token')).toBe(true)
+    expect(shown('sso_github_client_id')).toBe(true)
+    expect(within(gitHubSection).getByRole('button', { name: 'Test connection (GitHub)' })).toBeInTheDocument()
+    expect(within(ssoGitHubSection).queryByRole('button', { name: /Test connection/i })).toBeNull()
+  })
 })

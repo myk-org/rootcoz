@@ -89,6 +89,9 @@ src/rootcoz/
                             # UUID session-id gate (traversal-safe), env bridge
                             # for RECORD_TRANSCRIPTS, read-only listing
   peer_analysis.py          # Multi-AI peer debate loop
+  gitlab.py                 # Shared GitLab helpers: token probe, repo URL parsing, issue operations
+  pr_creation.py            # Two-phase GitHub PR / GitLab MR engine: read-only prepare_* and
+                            # caller-token write create_*
   ...                       # Other modules (jira, github_issues, monitoring, etc.)
 ```
 
@@ -111,7 +114,7 @@ src/rootcoz/
 - **Reports API**: Analytics endpoints for aggregated metrics (requires admin **or** `can_view_reports`):
   - `GET /api/reports/totals?team=&tier=&version=&from=&to=` — total jobs, failures, reviewed with per-job detail list
   - `GET /api/reports/classification-overrides?...` — user classification overrides grouped by from→to transition
-  - `GET /api/reports/issues-created?...` — GitHub/Jira issues created from analysis results
+  - `GET /api/reports/issues-created?...` — GitHub/GitLab/Jira issues created from analysis results
 - **Sparse result fields**: `GET /results/{job_id}?fields=status,result.summary,...` returns only allowlisted paths (full values, never truncated). Omit `fields` for the full response. Discover paths via `GET /api/results/fields` (CLI: `rootcoz results fields`) or pass `--fields` to `rootcoz results show`. Allowlist and filter helper live in `result_fields.py`.
 
 ## Test Entries & Zero-Failure Fast Path

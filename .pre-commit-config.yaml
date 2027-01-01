@@ -58,7 +58,7 @@ repos:
     hooks:
       - id: mypy
         language_version: python3.14
-        exclude: (tests/)
+        exclude: (tests/|e2e/mock-servers/fixtures/)
         additional_dependencies:
           [types-requests, types-PyYAML, types-colorama, types-aiofiles, pydantic, pi-sidecar-client]
 

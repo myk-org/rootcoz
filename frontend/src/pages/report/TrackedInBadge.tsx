@@ -13,7 +13,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { isSafeHref } from '@/lib/autoLink'
-import { useReportDispatch } from '@/pages/report/reportState'
+import { useReportDispatch, useReportState } from '@/pages/report/reportState'
 import { putTrackedIn, getTrackedIn, trackedInUrlError } from './failureUpdates'
 import { detectTrackerType } from './trackerType'
 import { ExternalLink, Link2 } from 'lucide-react'
@@ -23,6 +23,13 @@ export function TrackerIcon({ type }: { type: string }) {
     return (
       <svg className="h-3 w-3" viewBox="0 0 16 16" fill="currentColor">
         <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
+      </svg>
+    )
+  }
+  if (type === 'gitlab') {
+    return (
+      <svg className="h-3 w-3" viewBox="0 0 24 24" fill="currentColor">
+        <path d="M23.955 13.587l-1.342-4.135-2.664-8.189a.455.455 0 0 0-.867 0L16.418 9.45H7.582L4.918 1.263a.455.455 0 0 0-.867 0L1.386 9.452.044 13.587a.924.924 0 0 0 .331 1.023L12 23.054l11.625-8.443a.92.92 0 0 0 .33-1.024" />
       </svg>
     )
   }
@@ -42,7 +49,7 @@ interface TrackedInBadgeProps {
 }
 
 export function TrackedInBadge({ url, type }: TrackedInBadgeProps) {
-  const label = type === 'jira' ? 'Jira' : type === 'github' ? 'GitHub' : 'Tracked'
+  const label = type === 'jira' ? 'Jira' : type === 'github' ? 'GitHub' : type === 'gitlab' ? 'GitLab' : 'Tracked'
   const safe = isSafeHref(url)
   const badgeClass = "inline-flex items-center gap-1 rounded-md bg-accent-blue/10 px-2 py-0.5 text-[10px] font-medium text-accent-blue transition-colors"
   const content = (
@@ -84,12 +91,12 @@ interface TrackInDialogProps {
 }
 
 export function TrackInDialog({ open, onOpenChange, jobId, testName, childJobName, childBuildNumber }: TrackInDialogProps) {
+  const { gitlabUrl } = useReportState()
   const dispatch = useReportDispatch()
   const [url, setUrl] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-
-  const detectType = detectTrackerType
+  const detectedType = detectTrackerType(url.trim(), gitlabUrl)
 
   async function handleSave() {
     const trimmed = url.trim()
@@ -102,7 +109,7 @@ export function TrackInDialog({ open, onOpenChange, jobId, testName, childJobNam
     setSaving(true)
     setError('')
     try {
-      await putTrackedIn(jobId, { testName, childJobName, childBuildNumber }, trimmed, detectType(url))
+      await putTrackedIn(jobId, { testName, childJobName, childBuildNumber }, trimmed, detectTrackerType(trimmed, gitlabUrl))
       // Refetch to get consistent state with real ids
       const tracked = await getTrackedIn(jobId)
       dispatch({ type: 'SET_TRACKED_IN', payload: tracked.tracked_in ?? {} })
@@ -127,7 +134,7 @@ export function TrackInDialog({ open, onOpenChange, jobId, testName, childJobNam
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>Track In</DialogTitle>
-          <DialogDescription>Link this failure to an existing Jira or GitHub issue.</DialogDescription>
+          <DialogDescription>Link this failure to an existing Jira, GitHub, or GitLab issue.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1.5">
@@ -145,8 +152,8 @@ export function TrackInDialog({ open, onOpenChange, jobId, testName, childJobNam
             <div className="flex items-center gap-2">
               <span className="text-xs text-text-tertiary">Detected:</span>
               <Badge variant="outline" className="text-[10px]">
-                <TrackerIcon type={detectType(url)} />
-                <span className="ml-1">{detectType(url) || 'unknown'}</span>
+                <TrackerIcon type={detectedType} />
+                <span className="ml-1">{detectedType || 'unknown'}</span>
               </Badge>
             </div>
           )}

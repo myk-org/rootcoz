@@ -79,7 +79,7 @@ function runOverrides(groups: SelectedGroup[], run: (group: SelectedGroup, rep: 
 
 /** Bulk-apply the existing per-failure edits to the selected failure groups. */
 export function BulkUpdateBar() {
-  const { result, selection, reviews } = useReportState()
+  const { result, selection, reviews, gitlabUrl } = useReportState()
   const dispatch = useReportDispatch()
   const { role } = useAuth()
   const [pendingRequest, setPendingRequest] = useState<BulkRequest | null>(null)
@@ -200,7 +200,7 @@ export function BulkUpdateBar() {
           confirmLabel: 'Link',
           covered: scopes,
           run: async () => {
-            const failed = await runBatched(scopes, (scope) => putTrackedIn(jobId, scope, request.url, detectTrackerType(request.url)), BULK_BATCH_SIZE)
+            const failed = await runBatched(scopes, (scope) => putTrackedIn(jobId, scope, request.url, detectTrackerType(request.url, gitlabUrl)), BULK_BATCH_SIZE)
             try {
               const tracked = await getTrackedIn(jobId)
               dispatch({ type: 'SET_TRACKED_IN', payload: tracked.tracked_in ?? {} })

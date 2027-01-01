@@ -24,8 +24,9 @@ import { PeerConfigList } from '@/components/shared/PeerConfigList'
 import type { PeerConfigWithId } from '@/components/shared/PeerConfigList'
 import { ThinkingLevelPicker } from '@/components/shared/ThinkingLevelPicker'
 import { toPeerApiPayload } from '@/lib/peerConfigs'
-import { AdditionalReposList } from '@/components/shared/AdditionalReposList'
+import { AdditionalReposList, FixTargetReposField } from '@/components/shared/AdditionalReposList'
 import type { RepoWithId } from '@/components/shared/AdditionalReposList'
+import { serializeRepoListPayload, toReposWithId } from '@/lib/repoOptions'
 import { RotateCw } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
 
@@ -65,12 +66,9 @@ function initFormState(p: AnalysisResult['request_params'], result: AnalysisResu
     maxRounds: p?.peer_analysis_max_rounds || 3,
     testsRepoUrl: p?.tests_repo_url || '',
     testsRepoRef: p?.tests_repo_ref || '',
-    additionalRepos: (p?.additional_repos || []).map((r) => ({
-      id: crypto.randomUUID(),
-      name: r.name,
-      url: r.url,
-      ref: r.ref || '',
-    })),
+    analysisRepos: toReposWithId(p?.analysis_repos ?? p?.additional_repos),
+    fixTargetRepos: toReposWithId(p?.fix_target_repos),
+    fixTargetIncludeAnalysisRepos: Boolean(p?.fix_target_include_analysis_repos),
     enableJira: p?.enable_jira != null ? (p.enable_jira as boolean) : undefined,
     jiraUrl: (p?.jira_url as string) || '',
     jiraProjectKey: (p?.jira_project_key as string) || '',
@@ -105,7 +103,9 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
 
   const [testsRepoUrl, setTestsRepoUrl] = useState(init.testsRepoUrl)
   const [testsRepoRef, setTestsRepoRef] = useState(init.testsRepoRef)
-  const [additionalRepos, setAdditionalRepos] = useState<RepoWithId[]>(init.additionalRepos)
+  const [analysisRepos, setAnalysisRepos] = useState<RepoWithId[]>(init.analysisRepos)
+  const [fixTargetRepos, setFixTargetRepos] = useState<RepoWithId[]>(init.fixTargetRepos)
+  const [fixTargetIncludeAnalysisRepos, setFixTargetIncludeAnalysisRepos] = useState<boolean>(init.fixTargetIncludeAnalysisRepos)
 
   const [enableJira, setEnableJira] = useState<boolean | undefined>(init.enableJira)
   const [jiraUrl, setJiraUrl] = useState(init.jiraUrl)
@@ -135,7 +135,9 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     setMaxRounds(s.maxRounds)
     setTestsRepoUrl(s.testsRepoUrl)
     setTestsRepoRef(s.testsRepoRef)
-    setAdditionalRepos(s.additionalRepos)
+    setAnalysisRepos(s.analysisRepos)
+    setFixTargetRepos(s.fixTargetRepos)
+    setFixTargetIncludeAnalysisRepos(s.fixTargetIncludeAnalysisRepos)
     setEnableJira(s.enableJira)
     setJiraUrl(s.jiraUrl)
     setJiraProjectKey(s.jiraProjectKey)
@@ -192,13 +194,9 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
         ...(testsRepoUrl && { tests_repo_url: testsRepoRef ? `${testsRepoUrl}:${testsRepoRef}` : testsRepoUrl }),
         peer_ai_configs: enablePeers ? toPeerApiPayload(activePeers) : [],
         peer_analysis_max_rounds: maxRounds,
-        additional_repos: additionalRepos
-          .filter((r) => r.name.trim() && r.url.trim())
-          .map((r) => ({
-            name: r.name.trim(),
-            url: r.url.trim(),
-            ...(r.ref.trim() && { ref: r.ref.trim() }),
-          })),
+        analysis_repos: serializeRepoListPayload(analysisRepos),
+        fix_target_repos: serializeRepoListPayload(fixTargetRepos),
+        fix_target_include_analysis_repos: fixTargetIncludeAnalysisRepos,
       }
       if (failureUuid) {
         await api.post(`/api/failures/${failureUuid}/re-analyze`, body)
@@ -231,7 +229,9 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
     maxRounds,
     testsRepoUrl,
     testsRepoRef,
-    additionalRepos,
+    analysisRepos,
+    fixTargetRepos,
+    fixTargetIncludeAnalysisRepos,
     enableJira,
     jiraUrl,
     jiraProjectKey,
@@ -399,10 +399,16 @@ export function ReAnalyzeDialog({ open, onOpenChange, result, jobId, failureUuid
                 />
               </div>
             </div>
-            <div className="space-y-2">
-              <FieldLabel>Additional Repositories</FieldLabel>
-              <AdditionalReposList repos={additionalRepos} setRepos={setAdditionalRepos} />
+            <div className="space-y-2" data-testid="analysis-repos-section">
+              <FieldLabel>Analysis Repos</FieldLabel>
+              <AdditionalReposList repos={analysisRepos} setRepos={setAnalysisRepos} />
             </div>
+            <FixTargetReposField
+              repos={fixTargetRepos}
+              setRepos={setFixTargetRepos}
+              includeAnalysisRepos={fixTargetIncludeAnalysisRepos}
+              setIncludeAnalysisRepos={setFixTargetIncludeAnalysisRepos}
+            />
           </Section>
 
           <hr className="border-border-muted" />

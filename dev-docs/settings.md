@@ -11,6 +11,11 @@ Exceptions (server-level only, no payload equivalent):
 - `ALLOWED_USERS` — comma-separated **write** allow-list, evaluated **after** authentication: when set, only the listed usernames may perform create/modify actions; when empty there is no username restriction and each user's role decides what they may do. Admins always bypass. It exists for deployments where a wide population can authenticate — self-registration, or a trusted proxy/SSO via `TRUST_PROXY_HEADERS` — and creation **and** writes must stay limited to a known team (added with that hardening in #33): it is enforced at registration, at the first SSO login, at proxy provisioning, and on the protected write routes, not only the last of those. It never grants a permission: a listed reviewer is still only a reviewer. **Admin-editable in Server Settings** (DB override beats the env default) — an admin bypasses it, so it cannot lock them out.
 - `DEBUG` — server reload toggle
 - `ENABLE_GITHUB_ISSUES` — server capability toggle for GitHub issue creation
+- `ENABLE_GITLAB_ISSUES` — server capability toggle for GitLab issue creation (when unset, auto-enables once `GITLAB_URL` is configured)
+- `GITLAB_URL` — server-only GitLab instance base URL (normalized; empty disables the GitLab integration)
+- `GITLAB_TOKEN` — server-only GitLab personal access token for server-scoped read-only API access (per-user writes always use the caller's saved token)
+- `GITLAB_SSL_VERIFY` — server-only TLS verification toggle for GitLab API calls (default: `true`)
+- `ENABLE_LLM_ASSISTED_FIX` — server capability toggle for PR/MR creation from reports and chat against effective `fix_target_repos` (default: `false`, never auto-enables; GitLab targets also require `GITLAB_URL`)
 - `ENABLE_REPORTPORTAL` — server capability toggle for Report Portal integration
 - `RP_PUSH_CLASSIFICATIONS` — server-only toggle for including classification (defect type mapping) in Report Portal pushes (default: True)
 - `RP_PUSH_ROOTCOZ_URL` — server-only toggle for including rootcoz analysis URL comment in Report Portal pushes (default: True)
@@ -31,13 +36,18 @@ Exceptions (server-level only, no payload equivalent):
 - `RECORD_TRANSCRIPTS` — server-only toggle for pi-sidecar session transcript recording (>= 4.12.0); applies immediately via the sidecar runtime toggle (>= 4.14.0, no restart). Registered in Server Settings → AI; rootcoz also persists the value to `/data/pi-sidecar/env` (sourced by the container entrypoint on boot) so restarts keep it. The entrypoint captures the pristine deployment value in `ROOTCOZ_DEPLOY_RECORD_TRANSCRIPTS` before sourcing the bridge, so resetting a DB override pushes the deployment value to the running sidecar instead of falling back to the bridged boot env. Admin-only retrieval: `GET /api/admin/transcripts`, `rootcoz admin transcripts list/show`
 - `VAPID_PRIVATE_KEY` — server-only VAPID private key for Web Push notifications; never expose via request payloads, CLI flags, or shared config files
 - `VAPID_PUBLIC_KEY` — server-only VAPID public key for Web Push notifications; auto-generated with `VAPID_PRIVATE_KEY` if not set
-- Security-sensitive credentials for preview/create-issue endpoints (`GITHUB_TOKEN`, `TESTS_REPO_URL`, Jira credentials, `REPORTPORTAL_URL`, `REPORTPORTAL_API_TOKEN`, `REPORTPORTAL_PROJECT`) — these use deployment config, not per-request overrides
+- Security-sensitive credentials for preview/create-issue endpoints (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `TESTS_REPO_URL`, Jira credentials, `REPORTPORTAL_URL`, `REPORTPORTAL_API_TOKEN`, `REPORTPORTAL_PROJECT`) — these use deployment config, not per-request overrides
 
 Request-tunable settings with full config parity (env, API payload, CLI, config.toml, Server Settings):
 - `prow_url` — Prow Deck base URL (server default; overridable per request via `UnifiedAnalyzeRequest`)
 - `gcs_bucket` — GCS bucket for Prow artifacts (server default; overridable per request)
+- `analysis_repos` — additional repositories cloned for analysis/chat context (env `ANALYSIS_REPOS`, Server Settings → `Repos & workspace`, `.rootcoz/settings.json`, request payload, CLI, `config.toml`; legacy `additional_repos` / `ADDITIONAL_REPOS` is accepted as a deprecated alias, canonical wins)
+- `fix_target_repos` — repositories allowed as LLM-Assisted Fix PR/MR targets (env `FIX_TARGET_REPOS`, Server Settings → `AI & Workflows` → `LLM-Assisted Fix`, `.rootcoz/settings.json`, request payload, CLI, `config.toml`)
+- `fix_target_include_analysis_repos` — include `analysis_repos` in the effective `fix_target_repos` allowlist alongside `tests_repo_url` (env `FIX_TARGET_INCLUDE_ANALYSIS_REPOS`, Server Settings → `AI & Workflows` → `LLM-Assisted Fix`, `.rootcoz/settings.json`, request payload, CLI, `config.toml`; default `false`)
 
 Request-only fields on `UnifiedAnalyzeRequest` (per-build, no server-level default):
+- `issue_repo_url` — optional repository URL hosting `.rootcoz/ROOTCOZ_ISSUE_PROMPT.md` (supported on `BaseAnalysisRequest`, `.rootcoz/settings.json`, CLI `--issue-repo-url`, and CLI `config.toml`; no server-level env/DB setting)
+- `pr_prompt` — optional custom PR/MR creation prompt overriding `.rootcoz/ROOTCOZ_PR_PROMPT.md` (supported on `BaseAnalysisRequest` and CLI `--pr-prompt`; no server-level env/DB setting)
 - `prow_job_name` — Prow job name for prow source analyses
 - `build_id` — Prow build ID (numeric string; may exceed JavaScript safe integer range)
 - `gcs_prefix` — GCS path prefix, unique per Prow build (e.g. `pr-logs/pull/org_repo/pr/job/build_id`). When empty, auto-resolves via prowjob.json or pr-logs/directory pointer.

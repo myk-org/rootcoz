@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import (
     BaseModel,
@@ -22,6 +23,7 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -44,8 +46,10 @@ from rootcoz.models import (
     AiConfigEntry,
     BaseAnalysisRequest,
     NormalizedAiProvider,
+    _apply_analysis_repos_alias,
     coerce_stored_additional_repos,
 )
+from rootcoz.url_utils import validate_https_repo_url
 
 logger = get_child_logger(__name__)
 
@@ -67,9 +71,14 @@ ROOTCOZ_SETTINGS_KEYS = frozenset(
         "max_concurrent_ai_calls",
         "peer_ai_configs",
         "peer_analysis_max_rounds",
-        "additional_repos",
+        "analysis_repos",
+        "fix_target_repos",
+        "fix_target_include_analysis_repos",
+        "issue_repo_url",
     }
 )
+# Deprecated top-level aliases still accepted and mapped to their canonical key.
+_ACCEPTED_ALIAS_KEYS = frozenset({"additional_repos"})
 
 RootcozThinkingLevel = Annotated[
     Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] | None,
@@ -104,9 +113,11 @@ class RootcozPeerConfig(BaseModel):
 
 
 class RootcozAdditionalRepo(BaseModel):
-    """Additional repo entry for ``.rootcoz/settings.json`` (no secrets)."""
+    """Analysis repo entry for ``.rootcoz/settings.json`` (no secrets, HTTPS only)."""
 
     model_config = ConfigDict(extra="forbid")
+    _allow_http_url: ClassVar[bool] = False
+    _url_field_name: ClassVar[str] = "analysis_repos"
 
     name: str = Field(min_length=1)
     url: str = Field(min_length=1)
@@ -125,29 +136,33 @@ class RootcozAdditionalRepo(BaseModel):
     @field_validator("url")
     @classmethod
     def _url_valid(cls, v: str) -> str:
-        if not v:
+        validated = validate_https_repo_url(
+            v, field_name=cls._url_field_name, allow_http=cls._allow_http_url
+        )
+        if validated is None:
             raise ValueError("url must not be blank")
         # Ensure the URL is acceptable to AdditionalRepo (HttpUrl)
         try:
-            AdditionalRepo.model_validate({"name": "x", "url": v})
+            AdditionalRepo.model_validate({"name": "x", "url": validated})
         except ValidationError as exc:
             # Never embed the raw URL — it may contain credentials in userinfo.
-            raise ValueError("invalid additional_repos url") from exc
-        # Match RepositoryManager.clone_into allowlist (https:// / git:// only).
-        try:
-            from rootcoz.repository import _validate_repo_url
+            raise ValueError(f"invalid {cls._url_field_name} url") from exc
+        return validated
 
-            _validate_repo_url(v)
-        except ValueError as exc:
-            raise ValueError("invalid additional_repos url") from exc
-        return v
+
+class RootcozFixTargetRepo(RootcozAdditionalRepo):
+    """PR/MR fix-target repo entry for ``.rootcoz/settings.json`` (no secrets; allows http://)."""
+
+    _allow_http_url: ClassVar[bool] = True
+    _url_field_name: ClassVar[str] = "fix_target_repos"
 
 
 class RootcozRepoSettings(BaseModel):
     """Schema for ``.rootcoz/settings.json``.
 
     All keys optional. Unknown keys and secret fields (e.g. ``token``) are
-    rejected via ``extra='forbid'``.
+    rejected via ``extra='forbid'``. Legacy ``additional_repos`` is accepted as
+    a deprecated alias for ``analysis_repos`` (canonical wins if both are set).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -159,7 +174,24 @@ class RootcozRepoSettings(BaseModel):
     max_concurrent_ai_calls: int | None = Field(default=None, gt=0)
     peer_ai_configs: list[RootcozPeerConfig] | None = None
     peer_analysis_max_rounds: int | None = Field(default=None, ge=1, le=10)
-    additional_repos: list[RootcozAdditionalRepo] | None = None
+    analysis_repos: list[RootcozAdditionalRepo] | None = None
+    fix_target_repos: list[RootcozFixTargetRepo] | None = None
+    fix_target_include_analysis_repos: bool | None = None
+    issue_repo_url: str | None = None
+
+    @property
+    def additional_repos(self) -> list[RootcozAdditionalRepo] | None:
+        """Deprecated compatibility alias for ``analysis_repos``."""
+        return self.analysis_repos
+
+    @field_validator("issue_repo_url")
+    @classmethod
+    def _validate_target_repo_url(
+        cls, v: str | None, info: ValidationInfo
+    ) -> str | None:
+        return validate_https_repo_url(
+            v, field_name=info.field_name or "repo_url", allow_http=True
+        )
 
     @field_validator("ai_model")
     @classmethod
@@ -171,18 +203,22 @@ class RootcozRepoSettings(BaseModel):
             raise ValueError("ai_model must not be blank when set")
         return stripped
 
-    @field_validator("additional_repos")
+    @field_validator("analysis_repos", "fix_target_repos")
     @classmethod
     def _unique_additional_repo_names(
         cls,
         v: list[RootcozAdditionalRepo] | None,
+        info: ValidationInfo,
     ) -> list[RootcozAdditionalRepo] | None:
         if v is None:
             return v
         names = [ar.name for ar in v]
         dupes = sorted(n for n, count in Counter(names).items() if count > 1)
         if dupes:
-            raise ValueError(f"Duplicate additional repo names: {', '.join(dupes)}")
+            label = (
+                "fix target" if info.field_name == "fix_target_repos" else "additional"
+            )
+            raise ValueError(f"Duplicate {label} repo names: {', '.join(dupes)}")
         return v
 
     @model_validator(mode="before")
@@ -190,12 +226,12 @@ class RootcozRepoSettings(BaseModel):
     def _reject_unknown_and_normalize(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        unknown = sorted(set(data) - ROOTCOZ_SETTINGS_KEYS)
+        unknown = sorted(set(data) - ROOTCOZ_SETTINGS_KEYS - _ACCEPTED_ALIAS_KEYS)
         if unknown:
             raise ValueError(
                 f"Unknown keys in .rootcoz/settings.json: {', '.join(unknown)}"
             )
-        return data
+        return _apply_analysis_repos_alias(data)
 
 
 _SETTINGS_ADAPTER: TypeAdapter[RootcozRepoSettings] = TypeAdapter(RootcozRepoSettings)
@@ -230,8 +266,18 @@ class EffectiveRepoAnalysisSettings:
     ai_provider: str
     ai_model: str
     peer_ai_configs: list[AiConfigEntry] | None
-    additional_repos: list[AdditionalRepo]
+    analysis_repos: list[AdditionalRepo]
+    fix_target_repos: list[AdditionalRepo] = field(default_factory=list)
+    fix_target_include_analysis_repos: bool = False
     ai_thinking_level: str = DEFAULT_THINKING_LEVEL
+    issue_repo_url: str | None = None
+    fix_target_repos_explicit: bool = False
+    fix_target_include_analysis_repos_explicit: bool = False
+
+    @property
+    def additional_repos(self) -> list[AdditionalRepo]:
+        """Deprecated compatibility alias for ``analysis_repos``."""
+        return self.analysis_repos
 
 
 def rootcoz_settings_json_schema() -> dict[str, Any]:
@@ -363,29 +409,55 @@ def _peer_configs_from_repo(repo: RootcozRepoSettings) -> list[AiConfigEntry] | 
     ]
 
 
-def _additional_repos_from_repo(
-    repo: RootcozRepoSettings,
+def _repos_from_repo_entries(
+    entries: Sequence[RootcozAdditionalRepo] | None,
+    field_name: str,
 ) -> list[AdditionalRepo] | None:
-    if repo.additional_repos is None:
+    if entries is None:
         return None
     try:
         return [
             AdditionalRepo.model_validate({"name": r.name, "url": r.url, "ref": r.ref})
-            for r in repo.additional_repos
+            for r in entries
         ]
     except ValidationError as exc:
         raise RootcozSettingsError(
-            "Invalid additional_repos in .rootcoz/settings.json"
+            f"Invalid {field_name} in .rootcoz/settings.json"
         ) from exc
+
+
+def _resolve_merged_repo_list(
+    body_repos: list[AdditionalRepo] | None,
+    repo_entries: Sequence[RootcozAdditionalRepo] | None,
+    fallback_repos: list[AdditionalRepo] | None,
+    setting_raw: str,
+    field_name: str,
+) -> list[AdditionalRepo]:
+    """Merge a repo list with priority: explicit request -> settings.json -> server."""
+    if body_repos is not None:
+        return list(body_repos)
+    if repo_entries is not None:
+        return _repos_from_repo_entries(repo_entries, field_name) or []
+    if fallback_repos is not None:
+        return list(fallback_repos)
+    # A stored setting written before the write path validated it must not
+    # crash the background task (Rule 2 of #562); a caller-supplied value is
+    # still a 422 at the boundary.
+    try:
+        parsed = parse_additional_repos(setting_raw)
+    except ValueError:
+        logger.warning("Ignoring malformed stored %s setting", field_name)
+        parsed = None
+    return coerce_stored_additional_repos(parsed) if parsed else []
 
 
 def assert_no_tests_repo_name_collision(
     tests_dir_name: str | None,
     additional_repos: list[AdditionalRepo],
 ) -> None:
-    """Fail when an additional repo name matches the tests clone directory.
+    """Fail when an analysis repo name matches the tests clone directory.
 
-    Called after ``settings.json`` may replace ``additional_repos``, so the
+    Called after ``settings.json`` may replace ``analysis_repos``, so the
     final list is checked against the already-cloned tests repo dirname.
     """
     if not tests_dir_name:
@@ -408,6 +480,8 @@ def apply_rootcoz_repo_settings(
     ai_thinking_level: str | None = None,
     peer_ai_configs: list[AiConfigEntry] | None = None,
     additional_repos: list[AdditionalRepo] | None = None,
+    analysis_repos: list[AdditionalRepo] | None = None,
+    fix_target_repos: list[AdditionalRepo] | None = None,
 ) -> EffectiveRepoAnalysisSettings:
     """Merge request → ``settings.json`` → server into effective analysis settings.
 
@@ -481,23 +555,52 @@ def apply_rootcoz_repo_settings(
     else:
         resolved_peers = None
 
-    # --- additional repos ---
-    if body.additional_repos is not None:
-        resolved_additional = list(body.additional_repos)
-    elif repo is not None and repo.additional_repos is not None:
-        resolved_additional = _additional_repos_from_repo(repo) or []
-    elif additional_repos is not None:
-        resolved_additional = list(additional_repos)
+    # --- analysis_repos & fix_target_repos: request → settings.json → server ---
+    effective_fallback_analysis = (
+        analysis_repos if analysis_repos is not None else additional_repos
+    )
+    resolved_analysis = _resolve_merged_repo_list(
+        body.analysis_repos,
+        repo.analysis_repos if repo is not None else None,
+        effective_fallback_analysis,
+        settings.analysis_repos,
+        "analysis_repos",
+    )
+    resolved_fix_target = _resolve_merged_repo_list(
+        body.fix_target_repos,
+        repo.fix_target_repos if repo is not None else None,
+        fix_target_repos,
+        settings.fix_target_repos,
+        "fix_target_repos",
+    )
+    fix_target_repos_explicit = (
+        body.fix_target_repos is not None
+        or (repo is not None and repo.fix_target_repos is not None)
+        or fix_target_repos is not None
+        or bool(resolved_fix_target)
+    )
+
+    # --- fix_target_include_analysis_repos: request → settings.json → server ---
+    if body.fix_target_include_analysis_repos is not None:
+        resolved_include_analysis = body.fix_target_include_analysis_repos
+        include_analysis_explicit = True
+    elif repo is not None and repo.fix_target_include_analysis_repos is not None:
+        resolved_include_analysis = repo.fix_target_include_analysis_repos
+        include_analysis_explicit = True
     else:
-        # A stored setting written before the write path validated it must not
-        # crash the background task (Rule 2 of #562); a caller-supplied value is
-        # still a 422 at the boundary.
-        try:
-            parsed = parse_additional_repos(settings.additional_repos)
-        except ValueError:
-            logger.warning("Ignoring malformed stored additional_repos setting")
-            parsed = None
-        resolved_additional = coerce_stored_additional_repos(parsed) if parsed else []
+        resolved_include_analysis = bool(
+            getattr(settings, "fix_target_include_analysis_repos", False)
+        )
+        include_analysis_explicit = False
+    if include_analysis_explicit:
+        overrides["fix_target_include_analysis_repos"] = resolved_include_analysis
+
+    # --- cross-forge issue target repo: request → settings.json → unset ---
+    resolved_issue_repo_url = (
+        body.issue_repo_url
+        if body.issue_repo_url is not None
+        else (repo.issue_repo_url if repo is not None else None)
+    )
 
     merged = settings
     if overrides:
@@ -509,8 +612,13 @@ def apply_rootcoz_repo_settings(
         ai_provider=resolved_provider,
         ai_model=resolved_model,
         peer_ai_configs=resolved_peers,
-        additional_repos=resolved_additional,
+        analysis_repos=resolved_analysis,
+        fix_target_repos=resolved_fix_target,
+        fix_target_include_analysis_repos=resolved_include_analysis,
         ai_thinking_level=resolved_thinking,
+        issue_repo_url=resolved_issue_repo_url,
+        fix_target_repos_explicit=fix_target_repos_explicit,
+        fix_target_include_analysis_repos_explicit=include_analysis_explicit,
     )
 
 
@@ -547,7 +655,7 @@ def effective_repo_settings_request_params_patch(
 ) -> dict[str, Any]:
     """Build ``request_params`` fields reflecting post-overlay effective values."""
     peers = effective.peer_ai_configs or []
-    return {
+    patch: dict[str, Any] = {
         "ai_provider": effective.ai_provider,
         "ai_model": effective.ai_model,
         "ai_thinking_level": effective.ai_thinking_level,
@@ -555,14 +663,26 @@ def effective_repo_settings_request_params_patch(
             c.model_dump(exclude_none=True) if hasattr(c, "model_dump") else c
             for c in peers
         ],
-        "additional_repos": [
+        "analysis_repos": [
             ar.model_dump(mode="json") if hasattr(ar, "model_dump") else ar
-            for ar in effective.additional_repos
+            for ar in effective.analysis_repos
         ],
         "ai_call_timeout": effective.settings.ai_call_timeout,
         "max_concurrent_ai_calls": effective.settings.max_concurrent_ai_calls,
         "peer_analysis_max_rounds": effective.settings.peer_analysis_max_rounds,
     }
+    if effective.fix_target_repos_explicit:
+        patch["fix_target_repos"] = [
+            ar.model_dump(mode="json") if hasattr(ar, "model_dump") else ar
+            for ar in effective.fix_target_repos
+        ]
+    if effective.fix_target_include_analysis_repos_explicit:
+        patch["fix_target_include_analysis_repos"] = (
+            effective.fix_target_include_analysis_repos
+        )
+    if effective.issue_repo_url is not None:
+        patch["issue_repo_url"] = effective.issue_repo_url
+    return patch
 
 
 async def persist_effective_repo_settings(
@@ -642,6 +762,8 @@ async def resolve_repo_analysis_settings(
     ai_thinking_level: str | None = None,
     peer_ai_configs: list[AiConfigEntry] | None = None,
     additional_repos: list[AdditionalRepo] | None = None,
+    analysis_repos: list[AdditionalRepo] | None = None,
+    fix_target_repos: list[AdditionalRepo] | None = None,
 ) -> EffectiveRepoAnalysisSettings:
     """Single entrypoint: load ``settings.json``, merge, propagate, persist.
 
@@ -671,6 +793,8 @@ async def resolve_repo_analysis_settings(
         ai_thinking_level=ai_thinking_level,
         peer_ai_configs=peer_ai_configs,
         additional_repos=additional_repos,
+        analysis_repos=analysis_repos,
+        fix_target_repos=fix_target_repos,
     )
     propagate_repo_settings_overlay(settings, effective.settings)
     if job_id and repo is not None:

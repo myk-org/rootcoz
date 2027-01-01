@@ -58,6 +58,7 @@ AUDIT_EXEMPT: dict[tuple[str, str], str] = {
     # refused lookup writes a row, and that is the shared approve-refusal row.
     ("POST", "/api/auth/sso/device/approve/lookup"): "reads a code, stores nothing",
     ("POST", "/results/{job_id}/preview-github-issue"): "read-only preview",
+    ("POST", "/results/{job_id}/preview-gitlab-issue"): "read-only preview",
     ("POST", "/results/{job_id}/preview-jira-bug"): "read-only preview",
     ("POST", "/api/feedback/preview"): "read-only preview",
     ("POST", "/api/jobs/metadata/rules/preview"): "read-only preview",
@@ -484,6 +485,8 @@ def test_exemptions_are_not_stale() -> None:
         # A filed issue, and (from #502) the credential-policy denial that
         # refuses one — same action, ``outcome: denied``, no issue content.
         "issue.create",
+        # GitHub PR / GitLab MR creation (#829).
+        "pr.create",
         "issue_attachment.download",
         "issue_attachment.delete",
         "provider.models_refresh",

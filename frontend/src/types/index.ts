@@ -13,6 +13,13 @@
 /** Shared status union matching the backend contract. */
 export type AnalysisStatus = 'waiting' | 'pending' | 'running' | 'completed' | 'failed' | 'aborted'
 
+/** Repository configuration entry used by analysis_repos, fix_target_repos, and legacy additional_repos. */
+export interface RepoEntry {
+  name?: string
+  url: string
+  ref?: string
+}
+
 // -- Auth -----------------------------------------------------------
 
 export interface AuthUser {
@@ -263,7 +270,12 @@ export interface AnalysisResult {
     peer_analysis_max_rounds?: number
     tests_repo_url?: string
     tests_repo_ref?: string
-    additional_repos?: Array<{ name: string; url: string; ref?: string }>
+    issue_repo_url?: string
+    pr_prompt?: string
+    analysis_repos?: RepoEntry[]
+    fix_target_repos?: RepoEntry[]
+    fix_target_include_analysis_repos?: boolean
+    additional_repos?: RepoEntry[]
     [key: string]: unknown
   }
   passed_count?: number
@@ -396,6 +408,7 @@ export interface IssueAttachmentsCapability {
   max_owner_bytes: number
   types: string[]
   report_github: IssueAttachmentSurfaceCapability
+  report_gitlab?: IssueAttachmentSurfaceCapability
   report_jira: IssueAttachmentSurfaceCapability
   feedback: IssueAttachmentSurfaceCapability
   chat_ui: IssueAttachmentSurfaceCapability
@@ -583,9 +596,13 @@ export interface ResultResponse {
   waiver?: WaiverConfig | null
   capabilities?: {
     github_issues_enabled: boolean
+    gitlab_issues_enabled?: boolean
+    llm_assisted_fix_enabled?: boolean
+    gitlab_url?: string
     jira_issues_enabled: boolean
     issue_attachments: IssueAttachmentsCapability
     server_github_token?: boolean
+    server_gitlab_token?: boolean
     server_jira_token?: boolean
     server_jira_email?: boolean
     server_jira_project_key?: string
@@ -1046,7 +1063,10 @@ export interface DefaultServerSettings {
   // Source repositories
   tests_repo_url: string
   tests_repo_ref: string
-  additional_repos: { name: string; url: string; ref?: string }[]
+  analysis_repos?: RepoEntry[]
+  fix_target_repos?: RepoEntry[]
+  fix_target_include_analysis_repos?: boolean
+  additional_repos?: RepoEntry[]
   // Peer analysis
   peer_ai_configs: { ai_provider: string; ai_model: string; thinking_level?: string }[]
   peer_analysis_max_rounds: number
