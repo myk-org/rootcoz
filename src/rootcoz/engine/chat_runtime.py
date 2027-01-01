@@ -1366,6 +1366,8 @@ class ChatRuntime:
     async def _call_discard_unsaved_ai_session(
         self, session_id: str, username: str, provider: str
     ) -> None:
+        # A rebuilt support session carries the tool token; no-op for other chats.
+        support_chat.revoke_support_session_token(session_id)
         if self.host.on_discard_unsaved_ai_session is not None:
             await self.host.on_discard_unsaved_ai_session(
                 session_id, username, provider
@@ -3595,6 +3597,10 @@ class ChatRuntime:
                                 return
 
                             if not success:
+                                if new_session_id and new_session_id != last_session_id:
+                                    await self._call_discard_unsaved_ai_session(
+                                        new_session_id, username, ai_provider
+                                    )
                                 logger.error(
                                     "%s AI call failed for %s (provider=%s, model=%s, elapsed=%.1fs): %s",
                                     label,

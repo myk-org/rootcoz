@@ -167,6 +167,9 @@ For every available command and flag, see [CLI Command Reference](cli-reference.
 - `A saved artifact link returns 404.`  
   You started a new session or ran `rootcoz admin-chat clear`, which deletes saved artifacts for your account.
 
+- The reply is `Error: The AI returned an empty answer.`  
+  The model ended its turn without any text. Send the question again, or start a new chat with another model. The tokens of the empty turn still count in the usage.
+
 - `The CLI did not show a final answer.`  
   `admin-chat send` waits up to about two minutes. Check the result later with `rootcoz admin-chat history --limit 20`. For the raw endpoints, see [API Endpoint Reference](api-reference.html) for details.
 
