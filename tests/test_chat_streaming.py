@@ -22,6 +22,7 @@ from rootcoz.ai_client import AIResult, AITokenUsage
 
 # Bound at import time: conftest replaces the module attribute with a denier.
 from rootcoz.ai_client import call_ai as call_ai_under_test
+from rootcoz.engine import support_chat
 from tests.conftest import principal_state
 
 # ---------------------------------------------------------------------------
@@ -1080,6 +1081,10 @@ async def test_failed_turn_discards_only_the_session_it_created(
     turn_session = "created-by-this-turn" if new_session else resumed
     discard = AsyncMock()
     monkeypatch.setattr(main, "_discard_unsaved_ai_session", discard)
+    token = support_chat.mint_support_session_token(
+        username="alice", allow_writes=False
+    )
+    support_chat.bind_support_session_token(token, turn_session)
 
     async def fake_chat(**_kwargs: Any) -> tuple[bool, str, str | None]:
         return False, ai_client.EMPTY_CHAT_ANSWER_ERROR, turn_session
@@ -1093,6 +1098,7 @@ async def test_failed_turn_discards_only_the_session_it_created(
     assert [call.args[0] for call in discard.await_args_list] == (
         [turn_session] if new_session else []
     )
+    assert support_chat.has_support_session_token(turn_session) is not new_session
 
 
 @pytest.mark.asyncio

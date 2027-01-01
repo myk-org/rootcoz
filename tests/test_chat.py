@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, call, patch
 import pytest
 from pi_sidecar_client import AIResult
 
-from rootcoz import storage
+from rootcoz import ai_client, storage
 
 # Import-time capture: conftest's autouse fixture rebinds
 # ``rootcoz.ai_client.call_ai`` to its deny mock, and these tests must drive the
@@ -3941,7 +3941,7 @@ async def _chat_turn(monkeypatch, tmp_path, handler, session_id=None):
         (
             {"text": ""},
             False,
-            "The AI returned an empty answer. Please try again, or start a new chat with another model.",
+            ai_client.EMPTY_CHAT_ANSWER_ERROR,
             "s-chat",
             [],
             ["POST", "POST"],
@@ -3949,7 +3949,7 @@ async def _chat_turn(monkeypatch, tmp_path, handler, session_id=None):
         (
             {"text": " \n", "stop_reason": "stop"},
             False,
-            "The AI returned an empty answer. Please try again, or start a new chat with another model.",
+            ai_client.EMPTY_CHAT_ANSWER_ERROR,
             "s-chat",
             [],
             ["POST", "POST"],
