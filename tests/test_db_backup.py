@@ -16,7 +16,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +28,7 @@ import pytest
 import uvicorn
 from starlette.requests import ClientDisconnect
 
-from rootcoz import db_backup, monitoring, storage
+from rootcoz import backups, db_backup, monitoring, storage
 from rootcoz.config import clear_db_settings_cache, get_settings
 from tests.conftest import (
     admin_login,
@@ -6763,6 +6763,32 @@ class TestAdminDbBackupEndpoint:
         )
 
 
+@contextlib.asynccontextmanager
+async def _running_app(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch, *, shutdown_budget: float
+) -> AsyncGenerator[list[int]]:
+    """Run the lifespan without its slow startup work; yields the codes of forced exits."""
+    from rootcoz import main
+
+    exited: list[int] = []
+
+    async def _nothing(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(main, "SHUTDOWN_DRAIN_SECONDS", shutdown_budget)
+    monkeypatch.setattr(main.os, "_exit", exited.append)
+    with (
+        patch.dict(os.environ, build_test_env(DB_PATH=str(db_path)), clear=True),
+        patch.object(storage, "DB_PATH", db_path),
+        patch.object(main, "_compress_stored_results", _nothing),
+        patch.object(main, "_reclaim_abandoned_workspaces", _nothing),
+        patch.object(main, "_safe_preload_sidecar_models", _nothing),
+    ):
+        clear_db_settings_cache()
+        async with main.lifespan(main.app):
+            yield exited
+
+
 class TestBackupLifespanShutdown:
     @pytest.mark.asyncio
     async def test_lifespan_shutdown_forces_exit_when_backup_thread_stalls(
@@ -6773,34 +6799,20 @@ class TestBackupLifespanShutdown:
         started = threading.Event()
         release = threading.Event()
         cancel_event = threading.Event()
-        exited: list[int] = []
 
         def _stalled_backup() -> None:
             started.set()
             release.wait(30)
 
-        async def _nothing(*_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        monkeypatch.setattr(main, "SHUTDOWN_DRAIN_SECONDS", 0.05)
-        monkeypatch.setattr(main.os, "_exit", exited.append)
-
         tracked_fut: asyncio.Future[None] | None = None
-        env = build_test_env(DB_PATH=str(temp_db_path))
         try:
-            with (
-                patch.dict(os.environ, env, clear=True),
-                patch.object(storage, "DB_PATH", temp_db_path),
-                patch.object(main, "_compress_stored_results", _nothing),
-                patch.object(main, "_reclaim_abandoned_workspaces", _nothing),
-                patch.object(main, "_safe_preload_sidecar_models", _nothing),
-            ):
-                clear_db_settings_cache()
-                async with main.lifespan(main.app):
-                    tracked_fut = main._start_tracked_backup_thread(
-                        _stalled_backup, cancel_event=cancel_event
-                    )
-                    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+            async with _running_app(
+                temp_db_path, monkeypatch, shutdown_budget=0.05
+            ) as exited:
+                tracked_fut = main._start_tracked_backup_thread(
+                    _stalled_backup, cancel_event=cancel_event
+                )
+                await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
         finally:
             release.set()
             if tracked_fut is not None:
@@ -6825,34 +6837,20 @@ class TestBackupLifespanShutdown:
 
         started = threading.Event()
         cancel_event = threading.Event()
-        exited: list[int] = []
 
         def _cooperative_backup() -> None:
             started.set()
             cancel_event.wait(30)
 
-        async def _nothing(*_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        monkeypatch.setattr(main, "SHUTDOWN_DRAIN_SECONDS", 5.0)
-        monkeypatch.setattr(main.os, "_exit", exited.append)
-
         tracked_fut: asyncio.Future[None] | None = None
-        env = build_test_env(DB_PATH=str(temp_db_path))
         try:
-            with (
-                patch.dict(os.environ, env, clear=True),
-                patch.object(storage, "DB_PATH", temp_db_path),
-                patch.object(main, "_compress_stored_results", _nothing),
-                patch.object(main, "_reclaim_abandoned_workspaces", _nothing),
-                patch.object(main, "_safe_preload_sidecar_models", _nothing),
-            ):
-                clear_db_settings_cache()
-                async with main.lifespan(main.app):
-                    tracked_fut = main._start_tracked_backup_thread(
-                        _cooperative_backup, cancel_event=cancel_event
-                    )
-                    await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+            async with _running_app(
+                temp_db_path, monkeypatch, shutdown_budget=5.0
+            ) as exited:
+                tracked_fut = main._start_tracked_backup_thread(
+                    _cooperative_backup, cancel_event=cancel_event
+                )
+                await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
         finally:
             cancel_event.set()
             if tracked_fut is not None:
@@ -6862,6 +6860,51 @@ class TestBackupLifespanShutdown:
         assert cancel_event.is_set()
         assert main._backup_threads_idle() is True
         assert exited == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("shutdown_budget", "finishes_after", "forced_exits"),
+        [
+            pytest.param(10.0, 0.5, [], id="finishes-within-budget"),
+            pytest.param(0.05, None, [0], id="wedged"),
+        ],
+    )
+    async def test_lifespan_shutdown_gives_destination_io_its_budget(
+        self,
+        temp_db_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        shutdown_budget: float,
+        finishes_after: float | None,
+        forced_exits: list[int],
+    ) -> None:
+        """A backup being written may finish; a wedged one ends with the budget (#914)."""
+        from rootcoz import main
+
+        started, release = threading.Event(), threading.Event()
+        stored: list[bool] = []
+
+        def _store() -> None:
+            started.set()
+            stored.append(release.wait(30))
+
+        try:
+            async with _running_app(
+                temp_db_path, monkeypatch, shutdown_budget=shutdown_budget
+            ) as exited:
+                main._spawn_background(
+                    backups.run_destination_io(_store, timeout=30, is_write=True)
+                )
+                await asyncio.wait_for(asyncio.to_thread(started.wait, 5), 5)
+                if finishes_after is not None:
+                    threading.Timer(finishes_after, release.set).start()
+            finished_before_shutdown_ended = bool(stored)
+        finally:
+            release.set()
+            await asyncio.wait_for(backups.wait_for_destination_io(), 5)
+            clear_db_settings_cache()
+
+        assert exited == forced_exits
+        assert finished_before_shutdown_ended is (finishes_after is not None)
 
     @pytest.mark.asyncio
     async def test_reclaim_abandoned_workspaces_tracks_backup_reclaim_thread(
