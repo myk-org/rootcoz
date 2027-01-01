@@ -3595,6 +3595,10 @@ class ChatRuntime:
                                 return
 
                             if not success:
+                                if new_session_id and new_session_id != last_session_id:
+                                    await self._call_discard_unsaved_ai_session(
+                                        new_session_id, username, ai_provider
+                                    )
                                 logger.error(
                                     "%s AI call failed for %s (provider=%s, model=%s, elapsed=%.1fs): %s",
                                     label,

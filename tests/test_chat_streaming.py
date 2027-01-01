@@ -1070,6 +1070,32 @@ async def test_streamed_turn_persists_final_content_and_publishes_deltas(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("new_session", [True, False])
+async def test_failed_turn_discards_only_the_session_it_created(
+    new_session: bool, chat_db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session without an answer is not left behind; a resumed one stays usable."""
+    job_id = f"empty-answer-{new_session}"
+    resumed = await _prepare_session(job_id)
+    turn_session = "created-by-this-turn" if new_session else resumed
+    discard = AsyncMock()
+    monkeypatch.setattr(main, "_discard_unsaved_ai_session", discard)
+
+    async def fake_chat(**_kwargs: Any) -> tuple[bool, str, str | None]:
+        return False, ai_client.EMPTY_CHAT_ANSWER_ERROR, turn_session
+
+    assistant_id, _ = await _run_chat_turn(
+        monkeypatch, fake_chat, job_id=job_id, username="alice"
+    )
+    stored = await _row(assistant_id)
+    assert stored["status"] == "failed"
+    assert stored["content"] == f"Error: {ai_client.EMPTY_CHAT_ANSWER_ERROR}"
+    assert [call.args[0] for call in discard.await_args_list] == (
+        [turn_session] if new_session else []
+    )
+
+
+@pytest.mark.asyncio
 async def test_streamed_reply_records_usage_once_with_real_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
