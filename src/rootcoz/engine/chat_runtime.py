@@ -3439,10 +3439,17 @@ class ChatRuntime:
                                     username=username,
                                     limit=max(msg_count, 1),
                                 )
+                                # The prompt adds the current question itself, and a
+                                # question queued behind it belongs to a later turn.
                                 history = [
                                     m
                                     for m in all_history
-                                    if m.get("status") != "pending" and m.get("content")
+                                    if m.get("status") != "pending"
+                                    and m.get("content")
+                                    and not (
+                                        m.get("role") == "user"
+                                        and m["id"] >= user_msg_id
+                                    )
                                 ]
 
                                 # Scan all_history (not filtered history) because the
