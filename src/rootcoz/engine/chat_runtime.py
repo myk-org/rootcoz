@@ -3439,10 +3439,15 @@ class ChatRuntime:
                                     username=username,
                                     limit=max(msg_count, 1),
                                 )
+                                # Ends at this turn: the prompt adds the question
+                                # itself, and every later row is another turn's.
                                 history = [
                                     m
                                     for m in all_history
-                                    if m.get("status") != "pending" and m.get("content")
+                                    if m.get("status") != "pending"
+                                    and m.get("content")
+                                    and m["id"] < assistant_msg_id
+                                    and m["id"] != user_msg_id
                                 ]
 
                                 # Scan all_history (not filtered history) because the
