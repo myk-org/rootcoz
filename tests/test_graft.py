@@ -1635,3 +1635,33 @@ def test_validator_accepts_real_output(tool: str, tmp_path: Path) -> None:
         )
         serialized = json.dumps(compact)
         assert "pendingIds" not in serialized and len(serialized.encode("utf-8")) < 512
+
+
+def test_index_repositories_only_locks_workspace_never_graph_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_trail
+) -> None:
+    """Only workspace paths are locked; never nest a flock on .rootcoz-graft (#917)."""
+    import contextlib
+
+    workspace = tmp_path / "workspace"
+    repo_a = _make_repo(workspace, "a", {"a.py": "def a():\n    return 1\n"})
+    repo_b = _make_repo(workspace, "b", {"b.py": "def b():\n    return 2\n"})
+    fake_trail()
+
+    locked: list[Path] = []
+    real_lock = graft.workspace_lock
+
+    @contextlib.contextmanager
+    def spy_lock(path: Path, *args, **kwargs):
+        locked.append(Path(path).resolve())
+        with real_lock(path, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(graft, "workspace_lock", spy_lock)
+
+    outcomes = graft.index_repositories(workspace, {"a": repo_a, "b": repo_b})
+
+    assert outcomes["a"]["status"] == "indexed"
+    assert outcomes["b"]["status"] == "indexed"
+    assert locked == [workspace.resolve()]
+    assert graft._root(workspace) not in locked
