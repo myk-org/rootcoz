@@ -5843,6 +5843,21 @@ class TestCreateIssueEndpoints:
             ("https://gitlab.example.com", "", False),
             ("not-a-url", "https://gitlab.example.com", False),
             ("https://gitlab.example.com", "ftp://gitlab.example.com", False),
+            ("https://bücher.example", "https://xn--bcher-kva.example", True),
+            ("https://XN--BCHER-KVA.EXAMPLE:443", "https://BÜCHER.EXAMPLE/", True),
+            ("https://straße.example", "https://xn--strae-oqa.example", True),
+            ("https://straße.example", "https://strasse.example", False),
+            ("https://[2001:0db8::1]", "https://[2001:db8::1]", True),
+            ("https://[0:0:0:0:0:0:0:1]", "https://[::1]", True),
+            ("https://gitlab_internal.local", "https://GITLAB_INTERNAL.LOCAL", True),
+            ("https://bücher.example", "https://bücher.example.", False),
+            ("https://bücher.example", "https://other.example", False),
+            ("https://a..b", "https://a..b", False),
+            (
+                f"https://{'a' * 64}.example",
+                f"https://{'a' * 64}.example",
+                False,
+            ),
         ],
     )
     def test_gitlab_token_matches_instance_canonical_comparison(
@@ -16581,6 +16596,41 @@ class TestIntegrationConnectionEndpoints:
                 ("http://gitlab.example.com", "group/project"),
             ),
             (
+                "git://gitlab.example.com:9418/group/project.git",
+                "https://gitlab.example.com",
+                ("https://gitlab.example.com", "group/project"),
+            ),
+            (
+                "git://gitlab.example.com:9418/group/project",
+                "https://gitlab.example.com:443",
+                ("https://gitlab.example.com:443", "group/project"),
+            ),
+            (
+                "https://bücher.example/group/project.git",
+                "https://xn--bcher-kva.example",
+                ("https://xn--bcher-kva.example", "group/project"),
+            ),
+            (
+                "https://straße.example/group/project.git",
+                "https://xn--strae-oqa.example",
+                ("https://xn--strae-oqa.example", "group/project"),
+            ),
+            (
+                "https://[2001:0db8::1]/group/project.git",
+                "https://[2001:db8::1]",
+                ("https://[2001:db8::1]", "group/project"),
+            ),
+            (
+                "https://gitlab_internal.local/group/project.git",
+                "https://gitlab_internal.local",
+                ("https://gitlab_internal.local", "group/project"),
+            ),
+            (
+                "https://xn--bcher-kva.example/group/project",
+                "https://BÜCHER.EXAMPLE",
+                ("https://BÜCHER.EXAMPLE", "group/project"),
+            ),
+            (
                 "https://GITLAB.EXAMPLE.COM/group/sub/deep/project/",
                 "https://gitlab.example.com/",
                 ("https://gitlab.example.com", "group/sub/deep/project"),
@@ -16755,6 +16805,46 @@ class TestIntegrationConnectionEndpoints:
             (
                 "https://gitlab.example.com/team/my%5Cproject",
                 "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "git://gitlab.example.com:9418/group/project",
+                "https://gitlab.example.com:8443",
+                "",
+            ),
+            (
+                "git://gitlab.example.com:2222/group/project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://gitlab.example.com:9418/group/project",
+                "https://gitlab.example.com",
+                "",
+            ),
+            (
+                "https://bücher.example/group/project",
+                "https://other.example",
+                "",
+            ),
+            (
+                "https://straße.example/group/project",
+                "https://strasse.example",
+                "",
+            ),
+            (
+                "https://bücher.example./group/project",
+                "https://bücher.example",
+                "",
+            ),
+            (
+                "https://a..b/group/project",
+                "https://a..b",
+                "",
+            ),
+            (
+                f"https://{'a' * 64}.example/group/project",
+                f"https://{'a' * 64}.example",
                 "",
             ),
         ],

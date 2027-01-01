@@ -16575,7 +16575,7 @@ _ISSUE_LINK_PREFIX_PATTERN = re.compile(
 )
 
 # URL path markers used only to disambiguate same-depth fallback candidates.
-_ISSUE_TRACKER_PATH_MARKERS = ("/issues/", "/browse/")
+_ISSUE_TRACKER_PATH_MARKERS = ("/issues/", "/-/work_items/", "/browse/")
 
 
 def _finish_issue_link(
@@ -16602,9 +16602,9 @@ def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
     trailing markdown links keeps its URL. A title may contain stray ``]`` and
     balanced bracket groups (e.g. parametrized pytest names). When no balanced
     outer link exists, fallback candidates are compared by bracket depth; a
-    tracker-looking URL (GitHub/GitLab ``/issues/`` or Jira ``/browse/``) wins
-    over a non-tracker URL at the same depth, and the earliest candidate wins
-    when neither looks like a tracker.
+    tracker-looking URL (GitHub/GitLab ``/issues/``, GitLab ``/-/work_items/``,
+    or Jira ``/browse/``) wins over a non-tracker URL at the same depth, and the
+    earliest candidate wins when neither looks like a tracker.
     """
     match = _ISSUE_LINK_PREFIX_PATTERN.search(comment)
     if not match:

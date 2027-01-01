@@ -19,6 +19,7 @@ from rootcoz.config import (
     normalize_gitlab_url,
 )
 from rootcoz.url_utils import (
+    canonicalize_hostname,
     has_whitespace_or_control,
     mask_stored_url,
     normalize_default_port,
@@ -28,6 +29,8 @@ from rootcoz.url_utils import (
 
 logger = get_child_logger(__name__)
 
+# Not in url_utils.DEFAULT_SCHEME_PORTS, which stays HTTP(S)-only for origin_of/bug_creation.
+_GIT_DEFAULT_PORT = 9418
 _PERCENT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _RFC3986_UNRESERVED = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-"
@@ -106,13 +109,16 @@ def _same_gitlab_origin(
         or not parsed_url.hostname
         or parsed_base.netloc.endswith(":")
         or parsed_url.netloc.endswith(":")
-        or parsed_url.hostname.lower() != parsed_base.hostname.lower()
     ):
+        return False
+    base_host = canonicalize_hostname(parsed_base.hostname)
+    url_host = canonicalize_hostname(parsed_url.hostname)
+    if base_host is None or url_host is None or url_host != base_host:
         return False
     try:
         base_port = normalize_default_port(base_scheme, parsed_base.port)
         url_port = (
-            parsed_url.port
+            (None if parsed_url.port in (None, _GIT_DEFAULT_PORT) else parsed_url.port)
             if url_scheme == "git"
             else normalize_default_port(url_scheme, parsed_url.port)
         )
@@ -126,8 +132,9 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
 
     Supports ``https://``, ``http://``, and ``git://`` schemes. Embedded
     credentials, query strings, and fragments are stripped before matching.
-    Host is matched case-insensitively and port must match *gitlab_url* (with
-    default ``http``/``https`` ports normalized). Any base subpath prefix on
+    Host is matched case-insensitively (with IDNA canonicalization) and port
+    must match *gitlab_url* (with default ``http``/``https``/``git`` ports
+    normalized). Any base subpath prefix on
     *gitlab_url* must match at a path-segment boundary. Supports nested GitLab
     groups (``group/subgroup/project``), strips ``.git`` and trailing ``/``,
     and requires at least two non-empty safe segments.

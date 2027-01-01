@@ -43,7 +43,13 @@ function splitRawUrl(rawUrl: string): { authority: string; path: string } {
 function hasUnsafeRawUrl(rawUrl: string): boolean {
   if (!/^[^/?#]+:\/\//.test(rawUrl)) return true
   const { authority, path } = splitRawUrl(rawUrl)
-  return authority.endsWith(':') || path.includes('\\') || RAW_DOT_SEGMENT_RE.test(path)
+  const hostPort = authority.slice(authority.lastIndexOf('@') + 1)
+  return (
+    authority.endsWith(':') ||
+    hostPort.includes('%') ||
+    path.includes('\\') ||
+    RAW_DOT_SEGMENT_RE.test(path)
+  )
 }
 
 function parseGitRepoUrl(url: string): URL | null {
@@ -74,8 +80,40 @@ function isSafeRepoSegment(seg: string): boolean {
   )
 }
 
+function effectiveGitPort(parsed: URL): string {
+  return parsed.protocol === 'git:' && parsed.port === '9418' ? '' : parsed.port
+}
+
+function canonicalGitHost(parsed: URL): string | null {
+  if (!parsed.hostname) return null
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    return parsed.hostname.toLowerCase()
+  }
+  if (parsed.protocol !== 'git:') return null
+  try {
+    const rawHost = parsed.hostname.startsWith('[')
+      ? parsed.hostname
+      : decodeURIComponent(parsed.hostname)
+    const normalized = new URL(`https://${rawHost}`)
+    if (
+      !normalized.hostname ||
+      normalized.username ||
+      normalized.password ||
+      normalized.port ||
+      normalized.pathname !== '/' ||
+      normalized.search ||
+      normalized.hash
+    ) {
+      return null
+    }
+    return normalized.hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
 function isGitHubHostname(parsed: URL): boolean {
-  return parsed.hostname.toLowerCase() === 'github.com'
+  return canonicalGitHost(parsed) === 'github.com'
 }
 
 function isGitHubHost(parsed: URL): boolean {
@@ -96,23 +134,24 @@ export function isGitHubRepoUrl(url: string): boolean {
 
 /**
  * Return true when `issueUrl` is an HTTP(S) URL targeting the same host, port
- * (when `repoUrl` is HTTP(S) or carries an explicit port), repository path
- * prefix, and compatible scheme as `repoUrl` (`https:` for `github.com` repos;
- * exact scheme for other HTTP(S) repos; `http:` or `https:` for non-GitHub
- * `git://` repos).
+ * (normalizing `git://` default port `:9418` to empty), repository path prefix,
+ * and compatible scheme as `repoUrl` (`https:` for `github.com` repos; exact
+ * scheme for other HTTP(S) repos; `http:` or `https:` for non-GitHub `git://`
+ * repos).
  */
 export function issueUrlMatchesRepoUrl(issueUrl: string, repoUrl: string): boolean {
   const issue = parseGitRepoUrl(issueUrl)
   const repo = parseGitRepoUrl(repoUrl)
   if (!issue || !repo || (issue.protocol !== 'http:' && issue.protocol !== 'https:')) return false
-  if (issue.hostname.toLowerCase() !== repo.hostname.toLowerCase()) return false
-  if (isGitHubHostname(repo)) {
+  const issueHost = canonicalGitHost(issue)
+  const repoHost = canonicalGitHost(repo)
+  if (!issueHost || !repoHost || issueHost !== repoHost) return false
+  if (repoHost === 'github.com') {
     if (issue.protocol !== 'https:') return false
   } else if (repo.protocol !== 'git:' && issue.protocol !== repo.protocol) {
     return false
   }
-  const requiresPortMatch = repo.protocol !== 'git:' || repo.port !== ''
-  if (requiresPortMatch && issue.port !== repo.port) return false
+  if (issue.port !== effectiveGitPort(repo)) return false
   const normalizedRepoPath = decodeUnreservedPercent(repo.pathname)
     .replace(/\/+$/, '')
     .replace(/\.git$/i, '')
@@ -146,7 +185,8 @@ function hasValidGitLabRepoSegments(relPath: string): boolean {
  */
 export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
   const parsed = parseGitRepoUrl(url)
-  if (!parsed) return false
+  const repoHost = parsed ? canonicalGitHost(parsed) : null
+  if (!parsed || !repoHost) return false
 
   const rawPath = splitRawUrl(url.trim()).path
   const rawBase = (gitlabUrl ?? '').trim()
@@ -159,9 +199,10 @@ export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
     } catch {
       return false
     }
+    const baseHost = canonicalGitHost(base)
     if (
       (base.protocol !== 'http:' && base.protocol !== 'https:') ||
-      !base.hostname ||
+      !baseHost ||
       base.username ||
       base.password ||
       base.search ||
@@ -172,8 +213,8 @@ export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
     if (
       ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
         parsed.protocol !== base.protocol) ||
-      parsed.hostname.toLowerCase() !== base.hostname.toLowerCase() ||
-      parsed.port !== base.port
+      repoHost !== baseHost ||
+      effectiveGitPort(parsed) !== base.port
     ) {
       return false
     }
@@ -185,7 +226,7 @@ export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
       relPath = rawPath
     }
   } else {
-    if (parsed.hostname.toLowerCase() !== 'gitlab.com' || parsed.port !== '') return false
+    if (repoHost !== 'gitlab.com' || effectiveGitPort(parsed) !== '') return false
     relPath = rawPath
   }
 

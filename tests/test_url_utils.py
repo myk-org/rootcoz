@@ -11,6 +11,7 @@ import pytest
 
 from rootcoz.url_utils import (
     _parse_valid_url,
+    canonicalize_hostname,
     is_public_ip,
     is_safe_navigation_url,
     mask_stored_url,
@@ -450,3 +451,59 @@ class TestStripTrailingDotGit:
     )
     def test_strip_trailing_dot_git(self, path: str, expected: str) -> None:
         assert strip_trailing_dot_git(path) == expected
+
+
+class TestCanonicalizeHostname:
+    @pytest.mark.parametrize(
+        ("hostname", "expected"),
+        [
+            ("GITLAB.EXAMPLE.COM", "gitlab.example.com"),
+            ("straße.example", "xn--strae-oqa.example"),
+            ("STRAßE.EXAMPLE", "xn--strae-oqa.example"),
+            ("xn--strae-oqa.example", "xn--strae-oqa.example"),
+            ("strasse.example", "strasse.example"),
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("BÜCHER.EXAMPLE", "xn--bcher-kva.example"),
+            ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+            ("XN--BCHER-KVA.EXAMPLE", "xn--bcher-kva.example"),
+            ("gitlab.example.com.", "gitlab.example.com."),
+            ("bücher.example.", "xn--bcher-kva.example."),
+            ("gitlab_internal.local", "gitlab_internal.local"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("0:0:0:0:0:0:0:1", "::1"),
+            ("2001:DB8::1", "2001:db8::1"),
+            ("2001:0db8::1", "2001:db8::1"),
+            (
+                f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 61}",
+                f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 61}",
+            ),
+            ("", None),
+            (" ", None),
+            (".", None),
+            ("..", None),
+            ("bad host", None),
+            ("gitlab\x00.example.com", None),
+            ("a..b", None),
+            (".example", None),
+            ("example..", None),
+            ("a" * 64 + ".example", None),
+            (f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}", None),
+            ("host%20name", None),
+            ("host/path", None),
+            ("host?query", None),
+            ("host#frag", None),
+            ("user@host", None),
+            ("host:443", None),
+            ("[::1]", None),
+            ("host\\name", None),
+            ("foo!bar.example", None),
+            ("-bad.example", None),
+            ("bad-.example", None),
+            ("\ud800.example", None),
+            ("💩.example", None),
+            ("host\x80.example", None),
+        ],
+    )
+    def test_canonicalize_hostname(self, hostname: str, expected: str | None) -> None:
+        assert canonicalize_hostname(hostname) == expected

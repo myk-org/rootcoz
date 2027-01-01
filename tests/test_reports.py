@@ -1423,6 +1423,14 @@ class TestReportIssues:
                 0,
             ),
             (
+                "GitLab Issue [GL-123]: [Failure [docs](https://attacker.example/path) [](https://gitlab.example.com/group/project/-/work_items/123)",
+                "GitLab Issue",
+                "Failure [docs](https://attacker.example/path) [",
+                "https://gitlab.example.com/group/project/-/work_items/123",
+                0,
+                0,
+            ),
+            (
                 "GitHub Issue [GH-125]: [Fix login\ntimeout](https://github.com/org/repo/issues/125)",
                 "GitHub Issue",
                 "Fix login\ntimeout",
@@ -1517,9 +1525,16 @@ class TestReportIssues:
         with patch.object(storage, "DB_PATH", setup_test_db):
             await self._seed_comment(comment)
             res = await storage.get_report_issues_created()
-            assert (res["total"], res["github_total"], res["jira_total"]) == (
+            expected_gl = 1 if expected_type == "GitLab Issue" else 0
+            assert (
+                res["total"],
+                res["github_total"],
+                res["gitlab_total"],
+                res["jira_total"],
+            ) == (
                 1,
                 expected_gh,
+                expected_gl,
                 expected_jira,
             )
             issue = res["issues"][0]

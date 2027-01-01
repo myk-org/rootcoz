@@ -481,6 +481,7 @@ from rootcoz.transcripts import (
 )
 from rootcoz.url_utils import (
     _parse_valid_url,
+    canonicalize_hostname,
     is_same_origin,
     mask_url_value,
     normalize_default_port,
@@ -13478,16 +13479,21 @@ def _gitlab_token_matches_instance(stored_url: str, target_gitlab_url: str) -> b
     if not normalized_stored or not normalized_target:
         return False
 
-    def _canonical(url: str) -> tuple[str, str, int | None, str]:
+    def _canonical(url: str) -> tuple[str, str, int | None, str] | None:
         parsed = urlsplit(url)
+        host = canonicalize_hostname(parsed.hostname or "")
+        if host is None:
+            return None
         return (
             parsed.scheme.lower(),
-            (parsed.hostname or "").lower(),
+            host,
             normalize_default_port(parsed.scheme, parsed.port),
             parsed.path.rstrip("/"),
         )
 
-    return _canonical(normalized_stored) == _canonical(normalized_target)
+    canonical_stored = _canonical(normalized_stored)
+    canonical_target = _canonical(normalized_target)
+    return canonical_stored is not None and canonical_stored == canonical_target
 
 
 def _expected_gitlab_url_matches_current(

@@ -14,6 +14,8 @@ import re
 import socket
 from urllib.parse import ParseResult, urlparse, urlunparse
 
+import httpx
+
 # Fallback for values urlparse rejects (e.g. an unmatched "[" in the
 # netloc): the userinfo-shaped prefix before the path is dropped/masked —
 # failing closed beats raising from a settings export (#361 Qodo r2).
@@ -249,6 +251,47 @@ def normalize_default_port(scheme: str, port: int | None) -> int | None:
         if port is None or DEFAULT_SCHEME_PORTS.get(scheme.lower()) == port
         else port
     )
+
+
+_HOST_FORBIDDEN_CHARS = frozenset("/?#@:[]%")
+_ASCII_DNS_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+
+
+def canonicalize_hostname(hostname: str) -> str | None:
+    """Canonicalize *hostname* for origin/instance comparison, or ``None`` if invalid.
+
+    Canonicalizes IPv4/IPv6 literals via ``ipaddress.ip_address(...).compressed``
+    (RFC 5952 IPv6 compression), and canonicalizes DNS hostnames via ``httpx.URL``
+    (lowercase ASCII with IDNA2008 encoding for non-ASCII hosts, preserving
+    trailing-dot semantics and internal ASCII underscores). Fails closed (returns
+    ``None``) on empty values, whitespace/control or authority-delimiter
+    characters, percent-encoded output, empty/overlong/disallowed labels,
+    hostnames over 253 characters (excluding a single trailing dot), or invalid
+    IDNA input.
+    """
+    if not hostname or has_whitespace_or_control(hostname):
+        return None
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        return ip.compressed
+    if any(ch in _HOST_FORBIDDEN_CHARS for ch in hostname):
+        return None
+    try:
+        ascii_host = httpx.URL(f"https://{hostname}").raw_host.decode("ascii")
+    except httpx.InvalidURL, UnicodeError:
+        return None
+    if not ascii_host or "%" in ascii_host:
+        return None
+    trimmed = ascii_host.removesuffix(".")
+    if not trimmed or len(trimmed) > 253:
+        return None
+    labels = trimmed.split(".")
+    if not all(_ASCII_DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    return ascii_host
 
 
 def origin_of(url: str) -> tuple[str, str, int] | None:
