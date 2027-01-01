@@ -3539,6 +3539,13 @@ class TestGitLabChatIssues:
                 id="job-chat-additional-repo",
             ),
             pytest.param(
+                "reviewer",
+                True,
+                "Team/Sub/Tests",
+                "https://gitlab.example.com/team/sub/tests",
+                id="job-chat-case-insensitive-canonical-repo",
+            ),
+            pytest.param(
                 "admin",
                 False,
                 "other/nested/project",
@@ -3820,8 +3827,9 @@ class TestGitLabChatIssues:
         assert resp.status_code == 400, resp.text
         assert "GitLab project path" in resp.json()["detail"]
 
+    @pytest.mark.parametrize("repo", ["server/default", "Team/Other"])
     async def test_job_chat_refuses_unapproved_gitlab_repo(
-        self, test_client, temp_db_path: Path
+        self, test_client, temp_db_path: Path, repo: str
     ):
         job_id = await self._save_run(temp_db_path, "job-gl-allow")
         headers = await self._user("gl-allow-user")
@@ -3834,7 +3842,7 @@ class TestGitLabChatIssues:
                     "target": "gitlab",
                     "title": "t",
                     "body": "b",
-                    "repo": "server/default",
+                    "repo": repo,
                     "job_id": job_id,
                 },
                 headers=headers,

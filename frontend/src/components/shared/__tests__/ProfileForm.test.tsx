@@ -633,6 +633,42 @@ describe('ProfileForm tracker tokens', () => {
       expected_gitlab_url: '',
     })
   })
+
+  it('drops an in-flight GitLab connection test when clearing an unreadable token', async () => {
+    role.value = 'reviewer'
+    apiMock.get.mockImplementation(async (path: string) =>
+      path === '/api/user/tokens'
+        ? {
+            github_token: '',
+            gitlab_token: '',
+            gitlab_token_unreadable: true,
+            jira_email: '',
+            jira_token: '',
+            jira_sa_token: '',
+          }
+        : {},
+    )
+    let resolveTest: (value: { ok: boolean; message: string }) => void = () => {}
+    apiMock.testUserTokens.mockReturnValueOnce(
+      new Promise((resolve) => { resolveTest = resolve }),
+    )
+    apiMock.put.mockResolvedValueOnce({})
+
+    renderForm()
+    const alert = await screen.findByRole('alert')
+    const testBtn = screen.getByRole('button', { name: /test gitlab connection/i })
+
+    await userEvent.click(testBtn)
+    await waitFor(() => expect(apiMock.testUserTokens).toHaveBeenCalledWith('gitlab'))
+    expect(testBtn).toBeDisabled()
+
+    await userEvent.click(within(alert).getByRole('button', { name: /clear unreadable token/i }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+
+    resolveTest({ ok: false, message: 'Stored GitLab token could not be decrypted' })
+    await waitFor(() => expect(testBtn).toBeEnabled())
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
 })
 
 describe('ProfileForm saved-token connection test (#537)', () => {

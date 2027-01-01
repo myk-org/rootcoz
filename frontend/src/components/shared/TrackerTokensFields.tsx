@@ -241,7 +241,7 @@ export function TrackerTokensFields({
                   variant="outline"
                   size="sm"
                   disabled={clearingUnreadableGitlab}
-                  onClick={onClearUnreadableGitlabToken}
+                  onClick={() => { dropResult('gitlab'); onClearUnreadableGitlabToken() }}
                 >
                   {clearingUnreadableGitlab ? 'Clearing...' : 'Clear unreadable token'}
                 </Button>

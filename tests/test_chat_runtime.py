@@ -705,3 +705,58 @@ async def test_chat_session_and_messages_persist_thinking_level(
         "high",
         "xhigh",
     )
+
+
+def test_gitlab_repo_fingerprint_invalidates_session_and_preserves_graph_tolerance() -> (
+    None
+):
+    """Changing gitlab_issue_repos invalidates resumed sessions while keeping graph tolerance."""
+    runtime = ChatRuntime()
+    graph_tools = [{"name": "graft_search"}]
+
+    assert runtime.chat_tool_fingerprint(
+        ("github",), [], gitlab_issue_repos=("team/app",)
+    ) == ("github",)
+
+    fp_with_graph = runtime.chat_tool_fingerprint(
+        ("gitlab",),
+        graph_tools,
+        gitlab_issue_repos=("team/sub/tests", "team/app"),
+    )
+    fp_reordered_no_graph = runtime.chat_tool_fingerprint(
+        ("gitlab",),
+        [],
+        gitlab_issue_repos=("team/app", "team/sub/tests"),
+    )
+    fp_changed_repos = runtime.chat_tool_fingerprint(
+        ("gitlab",),
+        graph_tools,
+        gitlab_issue_repos=("team/other",),
+    )
+    fp_changed_repos_no_graph = runtime.chat_tool_fingerprint(
+        ("gitlab",),
+        [],
+        gitlab_issue_repos=("team/other",),
+    )
+
+    assert fp_with_graph == (
+        "gitlab",
+        "gitlab-repo:team/app",
+        "gitlab-repo:team/sub/tests",
+        "code-graph",
+    )
+    assert fp_reordered_no_graph == (
+        "gitlab",
+        "gitlab-repo:team/app",
+        "gitlab-repo:team/sub/tests",
+    )
+    assert fp_changed_repos != fp_with_graph
+
+    runtime.remember_chat_session_tools("sess-gl", fp_with_graph)
+    assert runtime.enable_tools_for_session("sess-gl", fp_reordered_no_graph) == (
+        "sess-gl"
+    )
+    assert runtime.enable_tools_for_session("sess-gl", fp_changed_repos) is None
+    assert (
+        runtime.enable_tools_for_session("sess-gl", fp_changed_repos_no_graph) is None
+    )

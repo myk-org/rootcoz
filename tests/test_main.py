@@ -6028,7 +6028,7 @@ class TestCreateIssueEndpoints:
             return httpx.Response(
                 201,
                 json={
-                    "web_url": "https://gitlab.example.com/group/project/-/issues/7",
+                    "web_url": f"{expected}/-/issues/7",
                     "iid": 7,
                     "title": json["title"],
                 },
@@ -17104,7 +17104,7 @@ class TestIntegrationConnectionEndpoints:
             ),
             pytest.param(
                 {
-                    "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                    "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
                     "iid": True,
                     "title": "t",
                 },
@@ -17112,7 +17112,7 @@ class TestIntegrationConnectionEndpoints:
             ),
             pytest.param(
                 {
-                    "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                    "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
                     "iid": "1",
                     "title": "t",
                 },
@@ -17120,7 +17120,7 @@ class TestIntegrationConnectionEndpoints:
             ),
             pytest.param(
                 {
-                    "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                    "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
                     "iid": 1,
                     "title": 123,
                 },
@@ -17155,6 +17155,116 @@ class TestIntegrationConnectionEndpoints:
                 gitlab_url="https://gitlab.example.com",
                 gitlab_token="$$GLTOKEN_invalid2xx$$",  # pragma: allowlist secret  # gitleaks:allow
             )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("web_url", "expected_valid"),
+        [
+            pytest.param(
+                "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/42",
+                True,
+                id="valid-subpath-issues",
+            ),
+            pytest.param(
+                "https://GITLAB.EXAMPLE.COM:443/GitLab/Group/Sub/Proj/-/work_items/42/",
+                True,
+                id="valid-subpath-work-items-mixed-case-default-port",
+            ),
+            pytest.param(
+                "https://evil.example.com/gitlab/group/sub/proj/-/issues/42",
+                False,
+                id="wrong-host",
+            ),
+            pytest.param(
+                "http://gitlab.example.com/gitlab/group/sub/proj/-/issues/42",
+                False,
+                id="wrong-scheme",
+            ),
+            pytest.param(
+                "https://gitlab.example.com:8443/gitlab/group/sub/proj/-/issues/42",
+                False,
+                id="wrong-port",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/gitlab/other/proj/-/issues/42",
+                False,
+                id="wrong-project-path",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/99",
+                False,
+                id="wrong-issue-number",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/gitlab/group/sub/proj/-/ISSUES/42",
+                False,
+                id="wrong-suffix-case",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/42?note=1",
+                False,
+                id="has-query",
+            ),
+            pytest.param(
+                "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/42#note_1",
+                False,
+                id="has-fragment",
+            ),
+            pytest.param(
+                "https://user:pass@gitlab.example.com/gitlab/group/sub/proj/-/issues/42",  # pragma: allowlist secret
+                False,
+                id="has-userinfo",
+            ),
+        ],
+    )
+    async def test_gitlab_issue_web_url_validation(
+        self, web_url: str, expected_valid: bool
+    ) -> None:
+        from rootcoz.gitlab import (
+            GitLabUnreadableResponseError,
+            create_gitlab_issue,
+            search_gitlab_duplicates,
+        )
+
+        gitlab_url = "https://gitlab.example.com/gitlab"
+        repo_url = "https://gitlab.example.com/gitlab/group/sub/proj"
+        issues_api = "https://gitlab.example.com/gitlab/api/v4/projects/group%2Fsub%2Fproj/issues"
+        payload = {"iid": 42, "title": "Bug", "web_url": web_url, "state": "opened"}
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(
+            200, json=[payload], request=httpx.Request("GET", issues_api)
+        )
+        fake_client.post.return_value = httpx.Response(
+            201, json=payload, request=httpx.Request("POST", issues_api)
+        )
+
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            duplicates = await search_gitlab_duplicates("Bug", repo_url, gitlab_url)
+            if expected_valid:
+                assert duplicates == [
+                    {"number": 42, "title": "Bug", "url": web_url, "status": "opened"}
+                ]
+                created = await create_gitlab_issue(
+                    title="Bug",
+                    body="Details",
+                    repo_url=repo_url,
+                    gitlab_url=gitlab_url,
+                    gitlab_token="$$GLTOKEN_weburl_check$$",  # pragma: allowlist secret  # gitleaks:allow
+                )
+                assert created == {"url": web_url, "number": 42, "title": "Bug"}
+            else:
+                assert duplicates == []
+                with pytest.raises(GitLabUnreadableResponseError):
+                    await create_gitlab_issue(
+                        title="Bug",
+                        body="Details",
+                        repo_url=repo_url,
+                        gitlab_url=gitlab_url,
+                        gitlab_token="$$GLTOKEN_weburl_check$$",  # pragma: allowlist secret  # gitleaks:allow
+                    )
 
     @pytest.mark.parametrize(
         "exc_kind",

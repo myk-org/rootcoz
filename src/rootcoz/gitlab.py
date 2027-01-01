@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import ssl
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import SplitResult, quote, urlsplit
 
 import httpx
 
@@ -91,6 +91,40 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
         )
 
 
+def _same_gitlab_origin(
+    parsed_base: SplitResult,
+    parsed_url: SplitResult,
+    *,
+    allow_git_scheme: bool = False,
+) -> bool:
+    """Return True when *parsed_url* targets the same GitLab origin as *parsed_base*."""
+    base_scheme = parsed_base.scheme.lower()
+    url_scheme = parsed_url.scheme.lower()
+    if base_scheme not in ("http", "https"):
+        return False
+    allowed_schemes = (base_scheme, "git") if allow_git_scheme else (base_scheme,)
+    if url_scheme not in allowed_schemes:
+        return False
+    if (
+        not parsed_base.hostname
+        or not parsed_url.hostname
+        or parsed_base.netloc.endswith(":")
+        or parsed_url.netloc.endswith(":")
+        or parsed_url.hostname.lower() != parsed_base.hostname.lower()
+    ):
+        return False
+    try:
+        base_port = normalize_default_port(base_scheme, parsed_base.port)
+        url_port = (
+            parsed_url.port
+            if url_scheme == "git"
+            else normalize_default_port(url_scheme, parsed_url.port)
+        )
+    except ValueError:
+        return False
+    return url_port == base_port
+
+
 def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
     """Validate *repo_url* against *gitlab_url* and return ``(base_url, project_path)``.
 
@@ -123,23 +157,14 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
     try:
         base_parsed = urlsplit(base_url)
         repo_parsed = urlsplit(cleaned)
-        base_scheme = base_parsed.scheme.lower()
-        base_port = normalize_default_port(base_scheme, base_parsed.port)
-        repo_scheme = repo_parsed.scheme.lower()
-        repo_port = normalize_default_port(repo_scheme, repo_parsed.port)
     except ValueError as exc:
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}") from exc
 
     if (
-        repo_scheme not in ("https", "http", "git")
-        or (repo_scheme in ("http", "https") and repo_scheme != base_scheme)
-        or not repo_parsed.hostname
-        or not base_parsed.hostname
+        not _same_gitlab_origin(base_parsed, repo_parsed, allow_git_scheme=True)
         or repo_parsed.username is not None
         or repo_parsed.password is not None
         or "@" in repo_parsed.netloc
-        or repo_parsed.hostname.lower() != base_parsed.hostname.lower()
-        or repo_port != base_port
     ):
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}")
 
@@ -197,7 +222,9 @@ def _gitlab_http_client(*, verify: bool, timeout: float) -> httpx.AsyncClient:
     )
 
 
-def _parse_gitlab_issue_fields(item: Any) -> tuple[str, int, str]:
+def _parse_gitlab_issue_fields(
+    item: Any, *, base_url: str, project_path: str
+) -> tuple[str, int, str]:
     """Validate and extract ``(web_url, iid, title)`` from a GitLab issue JSON object."""
     if not isinstance(item, dict):
         raise TypeError("Expected JSON object in GitLab issue response")
@@ -217,6 +244,41 @@ def _parse_gitlab_issue_fields(item: Any) -> tuple[str, int, str]:
     issue_title = item["title"]
     if not isinstance(issue_title, str):
         raise TypeError("Expected string title in GitLab issue response")
+
+    parsed_base = urlsplit(base_url)
+    parsed_url = urlsplit(validated_url)
+    if (
+        not _same_gitlab_origin(parsed_base, parsed_url)
+        or parsed_url.query
+        or parsed_url.fragment
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or "@" in parsed_url.netloc
+    ):
+        raise ValueError(
+            "GitLab issue web_url does not match configured GitLab instance"
+        )
+
+    base_path = parsed_base.path.rstrip("/")
+    expected_prefix = f"{base_path}/{project_path}"
+    actual_path = parsed_url.path.rstrip("/")
+    matched_suffix = next(
+        (
+            suffix
+            for suffix in (
+                f"/-/issues/{issue_number}",
+                f"/-/work_items/{issue_number}",
+            )
+            if actual_path.endswith(suffix)
+        ),
+        None,
+    )
+    if (
+        matched_suffix is None
+        or actual_path[: -len(matched_suffix)].lower() != expected_prefix.lower()
+    ):
+        raise ValueError("GitLab issue web_url does not match expected project or iid")
+
     return validated_url, issue_number, issue_title
 
 
@@ -293,8 +355,15 @@ async def search_gitlab_duplicates(
     results: list[dict[str, Any]] = []
     for item in data[:5]:
         try:
-            validated_url, iid, item_title = _parse_gitlab_issue_fields(item)
-        except ValueError, KeyError, TypeError:
+            validated_url, iid, item_title = _parse_gitlab_issue_fields(
+                item, base_url=base_url, project_path=project_path
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            logger.debug(
+                "Skipping malformed GitLab duplicate issue entry for %s: %s",
+                project_path,
+                exc,
+            )
             continue
         raw_state = item.get("state")
         results.append(
@@ -393,7 +462,7 @@ async def create_gitlab_issue(
     resp.raise_for_status()
     try:
         validated_url, issue_number, issue_title = _parse_gitlab_issue_fields(
-            resp.json()
+            resp.json(), base_url=base_url, project_path=project_path
         )
     except (ValueError, KeyError, TypeError) as exc:
         logger.warning(

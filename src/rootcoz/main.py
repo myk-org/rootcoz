@@ -35,6 +35,9 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import (
+    Set as AbstractSet,
+)
 from compression import zstd
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -13823,10 +13826,15 @@ def _chat_tracker_state(
 
 
 def _chat_tool_fingerprint(
-    targets: tuple[str, ...], tools: list[dict[str, Any]]
+    targets: tuple[str, ...],
+    tools: list[dict[str, Any]],
+    *,
+    gitlab_issue_repos: Sequence[str] | AbstractSet[str] = (),
 ) -> tuple[str, ...]:
     """The creation-time tool set a resumed chat session has to match."""
-    return _chat_runtime.chat_tool_fingerprint(targets, tools)
+    return _chat_runtime.chat_tool_fingerprint(
+        targets, tools, gitlab_issue_repos=gitlab_issue_repos
+    )
 
 
 def _enable_tools_for_session(
@@ -14080,7 +14088,12 @@ async def _chat_issue_git_repo(
                 f"this run's test repo and additional repos: {names}."
             ),
         )
-    if repo not in allowed:
+    # Both GitHub and GitLab repo paths are case-insensitive; return the run's canonical slug.
+    matched = next(
+        (slug for slug in sorted(allowed) if slug.lower() == repo.lower()),
+        None,
+    )
+    if matched is None:
         names = ", ".join(sorted(allowed)) or f"none (this run has no {label} repo)"
         raise HTTPException(
             status_code=400,
@@ -14090,7 +14103,7 @@ async def _chat_issue_git_repo(
                 f"additional repos: {names}."
             ),
         )
-    return f"{base_url}/{repo}"
+    return f"{base_url}/{matched}"
 
 
 # Pending chat issue drafts, keyed by their single-use confirmation id.
