@@ -475,13 +475,27 @@ async def test_rejected_personal_key_fallback_and_no_secret_leak(
 
 
 @pytest.mark.asyncio
-async def test_key_scoped_catalog_falls_back_to_live_reasoning_when_stored_null(
-    keyed_db, discovery
+@pytest.mark.parametrize(
+    ("stored", "live", "expected"),
+    [
+        (None, False, False),
+        (False, True, True),
+        (True, False, False),
+        (True, None, True),
+        (False, None, False),
+    ],
+)
+async def test_live_reasoning_outranks_the_stored_listing(
+    keyed_db, discovery, stored, live, expected
 ):
-    """Pre-upgrade key-scoped rows with reasoning=NULL backfill from live catalog."""
-    await storage.set_server_provider_key_models(
-        "openai", [{"id": "gpt-4o", "name": "GPT-4o"}]
-    )
-    discovery(catalog=[_m("openai", "gpt-4o", name="GPT-4o", reasoning=False)])
+    """A session follows the live catalog; the stored flag only fills its gaps (#902)."""
+    listed = {"id": "gpt-4o", "name": "GPT-4o"}
+    if stored is not None:
+        listed["reasoning"] = stored
+    await storage.set_server_provider_key_models("openai", [listed])
+    known = "gpt-4o" if live is not None else "another-model"
+    discovery(catalog=[_m("openai", known, name=known, reasoning=live)])
     scoped = await ai_catalog.load_scoped_catalog("")
-    assert scoped.providers["openai"][0]["reasoning"] is False
+    assert [(m["id"], m["reasoning"]) for m in scoped.providers["openai"]] == [
+        ("gpt-4o", expected)
+    ]
