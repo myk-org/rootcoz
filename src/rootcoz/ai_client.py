@@ -1609,31 +1609,46 @@ def sidecar_declared_provider_ids(manifest: Any = _UNREAD_MANIFEST) -> set[str]:
     return _manifest_credential_provider_ids(providers or {})
 
 
-def _manifest_session_models() -> dict[str, dict[str, bool | None]]:
-    """Declared models per flagged provider: ``{lowercase provider: {id: reasoning}}``.
+def _declared_models(config: object) -> list[dict[str, Any]]:
+    """The usable ``models[]`` entries of one manifest provider."""
+    models = config.get("models") if isinstance(config, dict) else None
+    return [
+        entry
+        for entry in (models if isinstance(models, list) else ())
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+    ]
 
-    ``reasoning`` is ``None`` when the entry does not declare it. Nothing else of
-    a manifest entry (its ``apiKey``, ``baseUrl`` or limits) leaves this function, and
+
+def _manifest_reasoning() -> dict[tuple[str, str], bool]:
+    """Declared ``reasoning`` flags: ``{(provider, model id): flag}``.
+
+    Every declared provider counts, flagged or not, under its exact ID: the
+    runtime resolves a provider by it. Nothing else of an entry leaves here.
+    """
+    return {
+        (provider, entry["id"]): entry["reasoning"]
+        for provider, config in (_agent_manifest() or {}).items()
+        for entry in _declared_models(config)
+        if isinstance(entry.get("reasoning"), bool)
+    }
+
+
+def _manifest_session_models() -> dict[str, set[str]]:
+    """Declared model ids per flagged provider: ``{lowercase provider: {ids}}``.
+
+    Membership-only input: the value is the set of ids, so no manifest entry
+    (its ``apiKey``, ``baseUrl`` or limits) ever leaves this function, and
     nothing here is logged. A flagged provider declaring no ``models[]``
     contributes no map at all — with no declared id there is nothing to
     discriminate, and one flag is never a blanket block.
     """
-    declared: dict[str, dict[str, bool | None]] = {}
+    declared: dict[str, set[str]] = {}
     for provider, config in (_agent_manifest() or {}).items():
         if not isinstance(provider, str) or not _is_key_scoped_provider(config):
             continue
-        models = config.get("models")
-        session_models = {
-            entry["id"]: entry["reasoning"]
-            if isinstance(entry.get("reasoning"), bool)
-            else None
-            for entry in (models if isinstance(models, list) else ())
-            if isinstance(entry, dict)
-            and isinstance(entry.get("id"), str)
-            and entry["id"]
-        }
-        if session_models:
-            declared[provider.lower()] = session_models
+        ids = {entry["id"] for entry in _declared_models(config)}
+        if ids:
+            declared[provider.lower()] = ids
     return declared
 
 
@@ -1656,7 +1671,7 @@ def _entry_limits(entry: Mapping[str, Any]) -> tuple[int, int] | None:
 def _mark_session_support(
     provider: str,
     entry: dict[str, Any],
-    declared: Mapping[str, Mapping[str, bool | None]],
+    declared: Mapping[str, set[str]],
     *,
     mark_on: dict[str, Any] | None = None,
 ) -> None:
