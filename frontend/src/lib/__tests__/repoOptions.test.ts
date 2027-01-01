@@ -13,6 +13,8 @@ describe('isGitHubRepoUrl', () => {
     ['nested path segments rejected', 'https://github.com/org/team/repo', false],
     ['deeper tree path rejected', 'https://github.com/org/repo/tree/main', false],
     ['custom port rejected', 'https://github.com:8443/org/repo', false],
+    ['empty explicit port rejected', 'https://github.com:/org/repo', false],
+    ['explicit default https port accepted', 'https://github.com:443/org/repo', true],
     ['host mismatch gitlab.com', 'https://gitlab.com/kubevirt/cdi', false],
     ['host suffix spoof rejected', 'https://evil-github.com/kubevirt/cdi', false],
     ['missing repo segment', 'https://github.com/kubevirt', false],
@@ -68,6 +70,7 @@ describe('isGitLabRepoUrl', () => {
     ['fallback git scheme with whitespace gitlabUrl', 'git://gitlab.com/group/project/', '   ', true],
     ['fallback embedded credentials stripped', 'https://oauth2:secret@gitlab.com/group/project.git', undefined, true], // pragma: allowlist secret
     ['fallback rejects custom port on gitlab.com', 'https://gitlab.com:8443/group/project', undefined, false],
+    ['fallback rejects empty explicit port on gitlab.com', 'https://gitlab.com:/group/project', undefined, false],
     ['fallback rejects non-gitlab host', 'https://github.com/org/repo', undefined, false],
     // Configured GitLab instance
     ['configured host https', 'https://gitlab.example.com/group/project', 'https://gitlab.example.com', true],
@@ -76,6 +79,10 @@ describe('isGitLabRepoUrl', () => {
     ['configured host embedded credentials stripped', 'https://user:token@gitlab.example.com/group/project', 'https://gitlab.example.com', true], // pragma: allowlist secret
     ['configured host custom port match', 'https://gitlab.example.com:8443/group/project', 'https://gitlab.example.com:8443', true],
     ['configured host custom port mismatch', 'https://gitlab.example.com/group/project', 'https://gitlab.example.com:8443', false],
+    ['configured host empty explicit port rejected', 'https://gitlab.example.com:/group/project', 'https://gitlab.example.com', false],
+    ['configured IPv6 host empty explicit port rejected', 'https://[::1]:/group/project', 'https://[::1]', false],
+    ['configured IPv6 host explicit numeric port accepted', 'https://[::1]:8443/group/project', 'https://[::1]:8443', true],
+    ['invalid gitlabUrl with empty explicit port rejected', 'https://gitlab.example.com/group/project', 'https://gitlab.example.com:', false],
     ['configured host explicit https default port matches', 'https://gitlab.example:443/g/r', 'https://gitlab.example', true],
     ['configured host explicit http default port matches', 'http://gitlab.example:80/g/r', 'http://gitlab.example', true],
     ['configured host git scheme matches https base', 'git://gitlab.example/g/r', 'https://gitlab.example', true],

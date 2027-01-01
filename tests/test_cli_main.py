@@ -2706,13 +2706,19 @@ class TestCoreResources:
             ).output
         )
         mock_client.validate_token.assert_called_once_with(
-            token_type="jira", token=_FAKE_JIRA_CLI_TOKEN, email="user@example.com"
+            token_type="jira",
+            token=_FAKE_JIRA_CLI_TOKEN,
+            email="user@example.com",
+            expected_gitlab_url=None,
         )
         mock_client.validate_token.reset_mock()
         gl_ok = _invoke("validate-token GITLAB --token gitlab-cli-tok")
         assert gl_ok.exit_code == 0 and "Valid" in gl_ok.output
         mock_client.validate_token.assert_called_once_with(
-            token_type="gitlab", token="gitlab-cli-tok", email=""
+            token_type="gitlab",
+            token="gitlab-cli-tok",
+            email="",
+            expected_gitlab_url=None,
         )
         bad_type = _invoke("validate-token bitbucket --token tok")
         assert bad_type.exit_code == 1 and "gitlab" in bad_type.output
@@ -2732,6 +2738,56 @@ class TestCoreResources:
         assert "Internal" in _invoke("jira-security-levels PROJ").output
         mock_client.jira_security_levels.return_value = []
         assert "No security levels found" in _invoke("jira-security-levels PROJ").output
+
+    @pytest.mark.parametrize(
+        ("args", "expected_exit", "expected_call_url"),
+        [
+            (
+                "validate-token gitlab --token tok --expected-gitlab-url https://gitlab.example.com",
+                0,
+                "https://gitlab.example.com",
+            ),
+            (
+                "validate-token gitlab --token tok",
+                0,
+                None,
+            ),
+            (
+                "validate-token github --token tok --expected-gitlab-url https://gitlab.example.com",
+                1,
+                None,
+            ),
+            (
+                "validate-token jira --token tok --expected-gitlab-url https://gitlab.example.com",
+                1,
+                None,
+            ),
+        ],
+    )
+    def test_validate_token_expected_gitlab_url(
+        self,
+        mock_client,
+        args: str,
+        expected_exit: int,
+        expected_call_url: str | None,
+    ):
+        mock_client.validate_token.return_value = {
+            "valid": True,
+            "username": "u",
+            "message": "ok",
+        }
+        res = _invoke(args)
+        assert res.exit_code == expected_exit
+        if expected_exit != 0:
+            mock_client.validate_token.assert_not_called()
+            assert "--expected-gitlab-url" in res.output
+        else:
+            mock_client.validate_token.assert_called_once_with(
+                token_type="gitlab",
+                token="tok",
+                email="",
+                expected_gitlab_url=expected_call_url,
+            )
 
     def test_re_analyze_abort_failures_and_exporters(self, mock_client):
         mock_client.re_analyze.return_value = {"status": "queued", "job_id": "new-1"}

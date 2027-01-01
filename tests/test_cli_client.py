@@ -983,6 +983,38 @@ _ENDPOINT_CONTRACTS: list[tuple[Any, ...]] = [
         "validate_token",
         "POST",
         "/api/validate-token",
+        ("gitlab", "tok"),
+        kw={"expected_gitlab_url": "https://gitlab.example.com"},
+        body={
+            "token_type": "gitlab",
+            "token": "tok",
+            "expected_gitlab_url": "https://gitlab.example.com",
+        },
+    ),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
+        ("gitlab", "tok"),
+        kw={"expected_gitlab_url": ""},
+        body={
+            "token_type": "gitlab",
+            "token": "tok",
+            "expected_gitlab_url": "",
+        },
+    ),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
+        ("gitlab", "tok"),
+        kw={"expected_gitlab_url": None},
+        body={"token_type": "gitlab", "token": "tok"},
+    ),
+    _c(
+        "validate_token",
+        "POST",
+        "/api/validate-token",
         ("jira", "tok", "u@e.com"),
         body={"token_type": "jira", "token": "tok", "email": "u@e.com"},
     ),
@@ -1553,6 +1585,39 @@ _OPTIONAL_FIELD_CONTRACTS: list[tuple[Any, ...]] = [
         "save_user_tokens",
         "/api/user/tokens",
         {"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
+        body={"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {
+            "gitlab_token": "glpat-tok",  # pragma: allowlist secret
+            "expected_gitlab_url": "https://gitlab.example.com",
+        },
+        body={
+            "gitlab_token": "glpat-tok",  # pragma: allowlist secret
+            "expected_gitlab_url": "https://gitlab.example.com",
+        },
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {
+            "gitlab_token": "glpat-tok",  # pragma: allowlist secret
+            "expected_gitlab_url": "",
+        },
+        body={
+            "gitlab_token": "glpat-tok",  # pragma: allowlist secret
+            "expected_gitlab_url": "",
+        },
+    ),
+    _opt(
+        "save_user_tokens",
+        "/api/user/tokens",
+        {
+            "gitlab_token": "glpat-tok",  # pragma: allowlist secret
+            "expected_gitlab_url": None,
+        },
         body={"gitlab_token": "glpat-tok"},  # pragma: allowlist secret
     ),
     # Reports filter forwarding & omission (tags/exclude_tags CSV, test_name_mode, test_result)

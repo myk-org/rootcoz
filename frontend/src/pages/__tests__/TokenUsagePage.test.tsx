@@ -354,6 +354,42 @@ describe('TokenUsagePage (admin mode)', () => {
     })
   })
 
+  it('renders readable call-type label for gitlab_preview', async () => {
+    mockApiGet.mockImplementation((url: string) => {
+      if (url.includes('group_by=call_type')) {
+        return Promise.resolve(
+          makeUsageResponse({
+            breakdown: [
+              {
+                group_key: 'gitlab_preview',
+                call_count: 1,
+                priced_calls: 1,
+                cost_partial: false,
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cache_hit_pct: 0,
+                share_pct: 100,
+                cost_usd: 0.1,
+                avg_duration_ms: 500,
+              },
+            ],
+          }),
+        )
+      }
+      return defaultMockRouter(url)
+    })
+
+    render(
+      <MemoryRouter>
+        <TokenUsagePage />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('GitLab Issue')).toBeDefined())
+  })
+
   it('shows empty-period recovery actions when filtered result has 0 calls', async () => {
     mockApiGet.mockImplementation(() =>
       Promise.resolve(

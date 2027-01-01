@@ -1538,6 +1538,24 @@ describe('BugCreationDialog repository picker', () => {
       additionalRepo: { name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' },
       expectedSubmittedUrl: undefined,
     },
+    {
+      label: 'empty explicit port in GitLab tests_repo_url falls back to GitHub Issue with Default (server / job) and omits github_repo_url',
+      target: 'github' as const,
+      buttonLabel: 'GitHub Issue',
+      payloadKey: 'github_repo_url',
+      testsRepoUrl: 'https://gitlab.example:/demo-group/tests-repo',
+      additionalRepo: { name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' },
+      expectedSubmittedUrl: undefined,
+    },
+    {
+      label: 'empty explicit port in GitHub tests_repo_url falls back to Default (server / job) and omits github_repo_url',
+      target: 'github' as const,
+      buttonLabel: 'GitHub Issue',
+      payloadKey: 'github_repo_url',
+      testsRepoUrl: 'https://github.com:/org/repo',
+      additionalRepo: { name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' },
+      expectedSubmittedUrl: undefined,
+    },
   ])('$label', async ({ target, buttonLabel, payloadKey, testsRepoUrl, additionalRepo, expectedSubmittedUrl }) => {
     const user = userEvent.setup()
     sessionStorage.clear()

@@ -28,24 +28,27 @@ const RAW_DOT_SEGMENT_RE = /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i
 const PERCENT_HEX_RE = /%([0-9A-Fa-f]{2})/g
 const RFC3986_UNRESERVED_RE = /^[A-Za-z0-9._~-]$/
 
-function extractRawUrlPath(rawUrl: string): string {
+function splitRawUrl(rawUrl: string): { authority: string; path: string } {
   const headEnd = rawUrl.search(/[?#]/)
   const head = headEnd === -1 ? rawUrl : rawUrl.slice(0, headEnd)
   const schemeEnd = head.indexOf('://')
-  if (schemeEnd === -1) return ''
-  const pathOffset = head.slice(schemeEnd + 3).search(/[/\\]/)
-  return pathOffset === -1 ? '' : head.slice(schemeEnd + 3 + pathOffset)
+  if (schemeEnd === -1) return { authority: '', path: '' }
+  const rest = head.slice(schemeEnd + 3)
+  const pathOffset = rest.search(/[/\\]/)
+  return pathOffset === -1
+    ? { authority: rest, path: '' }
+    : { authority: rest.slice(0, pathOffset), path: rest.slice(pathOffset) }
 }
 
-function hasUnsafeRawPath(rawUrl: string): boolean {
+function hasUnsafeRawUrl(rawUrl: string): boolean {
   if (!/^[^/?#]+:\/\//.test(rawUrl)) return true
-  const rawPath = extractRawUrlPath(rawUrl)
-  return rawPath.includes('\\') || RAW_DOT_SEGMENT_RE.test(rawPath)
+  const { authority, path } = splitRawUrl(rawUrl)
+  return authority.endsWith(':') || path.includes('\\') || RAW_DOT_SEGMENT_RE.test(path)
 }
 
 function parseGitRepoUrl(url: string): URL | null {
   const trimmed = url.trim()
-  if (!trimmed || hasWhitespaceOrControl(trimmed) || hasUnsafeRawPath(trimmed)) return null
+  if (!trimmed || hasWhitespaceOrControl(trimmed) || hasUnsafeRawUrl(trimmed)) return null
   try {
     const parsed = new URL(trimmed)
     if (!SUPPORTED_GIT_SCHEMES.has(parsed.protocol) || !parsed.hostname) return null
@@ -145,11 +148,11 @@ export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
   const parsed = parseGitRepoUrl(url)
   if (!parsed) return false
 
-  const rawPath = extractRawUrlPath(url.trim())
+  const rawPath = splitRawUrl(url.trim()).path
   const rawBase = (gitlabUrl ?? '').trim()
   let relPath: string
   if (rawBase) {
-    if (hasWhitespaceOrControl(rawBase) || hasUnsafeRawPath(rawBase)) return false
+    if (hasWhitespaceOrControl(rawBase) || hasUnsafeRawUrl(rawBase)) return false
     let base: URL
     try {
       base = new URL(rawBase)
@@ -174,7 +177,7 @@ export function isGitLabRepoUrl(url: string, gitlabUrl?: string): boolean {
     ) {
       return false
     }
-    const rawBasePath = extractRawUrlPath(rawBase).replace(/\/+$/, '')
+    const rawBasePath = splitRawUrl(rawBase).path.replace(/\/+$/, '')
     if (rawBasePath) {
       if (!rawPath.startsWith(`${rawBasePath}/`)) return false
       relPath = rawPath.slice(rawBasePath.length)

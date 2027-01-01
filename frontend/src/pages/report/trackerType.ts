@@ -24,11 +24,8 @@ export function detectTrackerType(url: string, gitlabUrl?: string): string {
     return 'github'
   }
 
-  if (
-    parsed !== null
-      ? parsed.pathname.toLowerCase().includes('/-/issues/')
-      : lower.includes('/-/issues/')
-  ) {
+  const gitlabPathTarget = parsed !== null ? parsed.pathname.toLowerCase() : lower
+  if (gitlabPathTarget.includes('/-/issues/') || gitlabPathTarget.includes('/-/work_items/')) {
     return 'gitlab'
   }
   if (gitlabUrl) {

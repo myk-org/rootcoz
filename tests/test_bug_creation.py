@@ -141,6 +141,46 @@ class TestGenerateGithubIssueContent:
             assert "Suggested Fix" in result["body"]
             assert _GITHUB_FOOTER_MARKER in result["body"]
 
+    @pytest.mark.parametrize(
+        ("provider", "expected_call_type", "expected_tracker_label"),
+        [
+            ("github", "github_preview", "GitHub"),
+            ("gitlab", "gitlab_preview", "GitLab"),
+        ],
+    )
+    async def test_provider_sets_call_type_and_prompt_tracker(
+        self,
+        product_bug_failure,
+        provider: str,
+        expected_call_type: str,
+        expected_tracker_label: str,
+    ):
+        from rootcoz.bug_creation import generate_github_issue_content
+
+        with (
+            patch(
+                "rootcoz.bug_creation.make_once_usage_recorder", return_value=None
+            ) as mock_recorder,
+            patch("rootcoz.bug_creation.call_ai_once") as mock_ai,
+        ):
+            mock_ai.return_value = AIResult(
+                success=True,
+                text="Fix: failure title\n\n## Summary\n\nDetails",
+            )
+            result = await generate_github_issue_content(
+                failure=product_bug_failure,
+                report_url="https://rootcoz.example.com/results/job-123",
+                ai_provider="claude",
+                ai_model="sonnet",
+                job_id="job-123",
+                provider=provider,
+            )
+
+        assert result["title"] == "Fix: failure title"
+        assert mock_recorder.call_args.kwargs["call_type"] == expected_call_type
+        sent_prompt = mock_ai.call_args.args[0]
+        assert f"generating a {expected_tracker_label} issue" in sent_prompt
+
 
 class TestGenerateJiraBugContent:
     async def test_generates_summary_and_description(self, product_bug_failure):

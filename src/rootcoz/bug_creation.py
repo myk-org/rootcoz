@@ -4,7 +4,7 @@ Generates GitHub issue / Jira bug content using AI, searches for
 duplicates, and creates issues via the respective REST APIs.
 """
 
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 from urllib.parse import urlsplit
 
 import httpx
@@ -379,8 +379,9 @@ async def generate_github_issue_content(
     include_links: bool = False,
     job_id: str = "",
     issue_prompt: str = "",
+    provider: Literal["github", "gitlab"] = "github",
 ) -> dict[str, Any]:
-    """Generate GitHub issue title and body from a failure analysis using AI.
+    """Generate GitHub or GitLab issue title and body from a failure analysis using AI.
 
     Falls back to template-based content if AI fails.
 
@@ -395,9 +396,14 @@ async def generate_github_issue_content(
             When False, include plain-text references only.
         job_id: Job identifier for token usage tracking.
         issue_prompt: Additional AI instructions prepended to the prompt.
+        provider: Git tracker provider (``"github"`` or ``"gitlab"``).
 
     Returns dict with "title" and "body" keys.
     """
+    is_gitlab = provider == "gitlab"
+    issue_type = "GitLab" if is_gitlab else "GitHub"
+    call_type = "gitlab_preview" if is_gitlab else "github_preview"
+
     ctx = _build_failure_context(failure)
 
     code_fix_section = ""
@@ -446,7 +452,7 @@ async def generate_github_issue_content(
         )
     else:
         framing = (
-            f"You are generating a GitHub issue for a test failure classified as {classification}. "
+            f"You are generating a {issue_type} issue for a test failure classified as {classification}. "
             "Describe the problem found during testing and what needs to be addressed."
         )
 
@@ -482,15 +488,16 @@ Do not wrap in code blocks or JSON. Just the title on the first line, then the b
         ai_model=ai_model,
         ai_call_timeout=ai_call_timeout,
         job_id=job_id,
-        call_type="github_preview",
+        call_type=call_type,
         footer=GITHUB_AI_FOOTER,
-        issue_type="GitHub",
+        issue_type=issue_type,
     )
     if parsed:
         return parsed
 
     logger.warning(
-        "AI content generation failed for GitHub issue, using fallback template"
+        "AI content generation failed for %s issue, using fallback template",
+        issue_type,
     )
     content = _build_fallback_github_content(
         ctx, jenkins_url, report_url, include_links

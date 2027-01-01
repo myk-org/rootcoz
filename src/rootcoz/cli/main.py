@@ -4265,13 +4265,27 @@ def validate_token_cmd(
         ..., help="Token value to validate", prompt=True, hide_input=True
     ),
     email: str = typer.Option("", help="Email for Jira Cloud auth"),
+    expected_gitlab_url: str = typer.Option(
+        "", help="Expected GitLab instance URL to pin validation against"
+    ),
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Validate a GitHub, GitLab, or Jira token."""
     token_type = _validate_issue_type(token_type, option="token_type")
+    if expected_gitlab_url and token_type != "gitlab":
+        typer.echo(
+            "Error: --expected-gitlab-url is only valid when token_type is 'gitlab'.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     data = _run_client_command(
         json_output,
-        lambda c: c.validate_token(token_type=token_type, token=token, email=email),
+        lambda c: c.validate_token(
+            token_type=token_type,
+            token=token,
+            email=email,
+            expected_gitlab_url=expected_gitlab_url or None,
+        ),
         emit_output=False,
     )
     if data.get("valid"):

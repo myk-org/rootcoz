@@ -3982,6 +3982,68 @@ class TestPreviewIssueEndpoints:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("endpoint", "feature", "dup_fn", "expected_call_type"),
+        [
+            (
+                "preview-github-issue",
+                "github_issues_enabled",
+                "rootcoz.main.search_github_duplicates",
+                "github_preview",
+            ),
+            (
+                "preview-gitlab-issue",
+                "gitlab_issues_enabled",
+                "rootcoz.main.search_gitlab_duplicates",
+                "gitlab_preview",
+            ),
+        ],
+    )
+    async def test_preview_records_distinct_usage_call_type(
+        self,
+        test_client,
+        endpoint: str,
+        feature: str,
+        dup_fn: str,
+        expected_call_type: str,
+    ):
+        """GitHub and GitLab issue previews record distinct token-usage call types."""
+        from pi_sidecar_client import AIResult, AITokenUsage
+
+        job_id = f"job-usage-{endpoint}"
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result("test_login_success", "CODE ISSUE", details="x"),
+        )
+        ai_result = AIResult(
+            success=True,
+            text="Fix: title\n\nBody details",
+            usage=AITokenUsage(input_tokens=12, output_tokens=6, cost_usd=0.01),
+        )
+        with (
+            _enable_feature(feature),
+            patch(
+                "rootcoz.bug_creation.call_ai_once",
+                new_callable=AsyncMock,
+                return_value=ai_result,
+            ),
+            patch(dup_fn, return_value=[]),
+        ):
+            response = test_client.post(
+                f"/results/{job_id}/{endpoint}",
+                json={
+                    "test_name": "test_login_success",
+                    "ai_provider": "claude",
+                    "ai_model": "opus",
+                },
+            )
+        assert response.status_code == 200
+        rows = await storage.get_token_usage_for_job(job_id)
+        assert [row["call_type"] for row in rows] == [expected_call_type]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("endpoint", "env"),
         [
             (
@@ -17533,6 +17595,16 @@ class TestIntegrationConnectionEndpoints:
                 "gitlab",
             ),
             ("git://code.example.com/group/repo", "https://code.example.com", "gitlab"),
+            (
+                "https://code.example.com/group/proj/-/work_items/42",
+                "",
+                "gitlab",
+            ),
+            (
+                "https://code.example.com/ticket?next=/-/work_items/42",
+                "",
+                "",
+            ),
         ],
     )
     def test_detect_tracker_type_precedence(

@@ -12493,6 +12493,7 @@ async def _preview_git_issue(
                 include_links=effective_include_links,
                 job_id=job_id,
                 issue_prompt=issue_prompt,
+                provider=tracker,
             )
         finally:
             ai_username.reset(token)
@@ -16385,9 +16386,9 @@ def _detect_tracker_type(url: str, gitlab_url: str = "") -> str:
         return "github"
     if parsed is not None:
         path_lower = (parsed.path or "").lower()
-        if "/-/issues/" in path_lower:
+        if "/-/issues/" in path_lower or "/-/work_items/" in path_lower:
             return "gitlab"
-    elif "/-/issues/" in url_lower:
+    elif "/-/issues/" in url_lower or "/-/work_items/" in url_lower:
         return "gitlab"
     if gitlab_url:
         gitlab_candidate = (

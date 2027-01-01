@@ -2532,6 +2532,7 @@ class RootCozClient:
         jira_token: str = "",
         jira_sa_token: str | None = None,
         gitlab_token: str | None = None,
+        expected_gitlab_url: str | None = None,
     ) -> dict[str, Any]:
         """Save user tokens. PUT /api/user/tokens
 
@@ -2541,7 +2542,10 @@ class RootCozClient:
         When a stored ``gitlab_token`` is unreadable, clearing it requires
         calling ``save_user_tokens(gitlab_token="")`` separately with no other
         tracker arguments (a combined call preserves an unreadable GitLab
-        token).
+        token). ``expected_gitlab_url`` also uses ``None`` as the omission
+        sentinel (omitted when ``None``; sent verbatim when provided, including
+        ``""``) to guard GitLab token binding against concurrent server URL
+        changes.
         """
         body: dict[str, Any] = {}
         if github_token:
@@ -2554,6 +2558,8 @@ class RootCozClient:
             body["jira_sa_token"] = jira_sa_token
         if gitlab_token is not None:
             body["gitlab_token"] = gitlab_token
+        if expected_gitlab_url is not None:
+            body["expected_gitlab_url"] = expected_gitlab_url
         return self._request("PUT", "/api/user/tokens", json=body)
 
     def test_user_token(self, integration: str) -> dict[str, Any]:
@@ -2571,11 +2577,18 @@ class RootCozClient:
         token_type: str,
         token: str,
         email: str = "",
+        expected_gitlab_url: str | None = None,
     ) -> dict[str, Any]:
-        """Validate a GitHub, GitLab, or Jira token. POST /api/validate-token"""
+        """Validate a GitHub, GitLab, or Jira token. POST /api/validate-token
+
+        ``expected_gitlab_url`` uses ``None`` as the omission sentinel
+        (omitted when ``None``; sent verbatim when provided, including ``""``).
+        """
         body: dict[str, Any] = {"token_type": token_type, "token": token}
         if email:
             body["email"] = email
+        if expected_gitlab_url is not None:
+            body["expected_gitlab_url"] = expected_gitlab_url
         return self._request("POST", "/api/validate-token", json=body)
 
     # -- Report Portal --------------------------------------------------------
