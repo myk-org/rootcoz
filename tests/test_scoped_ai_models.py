@@ -476,26 +476,39 @@ async def test_rejected_personal_key_fallback_and_no_secret_leak(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stored", "live", "expected"),
+    ("live", "declared", "stored", "expected"),
     [
-        (None, False, False),
-        (False, True, True),
-        (True, False, False),
-        (True, None, True),
-        (False, None, False),
+        (False, None, None, False),
+        (True, False, False, True),
+        (False, True, True, False),
+        (None, True, False, True),
+        (None, False, True, False),
+        (None, None, True, True),
+        (None, None, False, False),
     ],
 )
-async def test_live_reasoning_outranks_the_stored_listing(
-    keyed_db, discovery, stored, live, expected
+async def test_reasoning_follows_what_a_session_runs_with(
+    keyed_db, monkeypatch, tmp_path, discovery, live, declared, stored, expected
 ):
-    """A session follows the live catalog; the stored flag only fills its gaps (#902)."""
-    listed = {"id": "gpt-4o", "name": "GPT-4o"}
-    if stored is not None:
-        listed["reasoning"] = stored
-    await storage.set_server_provider_key_models("openai", [listed])
-    known = "gpt-4o" if live is not None else "another-model"
-    discovery(catalog=[_m("openai", known, name=known, reasoning=live)])
+    """Live catalog, then models.json, then the stored listing (#902).
+
+    The live catalog leaves out a provider whose only key is stored in RootCoz.
+    """
+    entry = {"id": DECLARED}
+    _use_manifest(
+        monkeypatch,
+        tmp_path,
+        [entry if declared is None else {**entry, "reasoning": declared}],
+    )
+    await storage.set_server_provider_key_models(
+        FLAGGED, [entry if stored is None else {**entry, "reasoning": stored}]
+    )
+    discovery(
+        catalog=[_m("openai", "other")]
+        if live is None
+        else [_m(FLAGGED, DECLARED, reasoning=live)]
+    )
     scoped = await ai_catalog.load_scoped_catalog("")
-    assert [(m["id"], m["reasoning"]) for m in scoped.providers["openai"]] == [
-        ("gpt-4o", expected)
+    assert [(m["id"], m["reasoning"]) for m in scoped.providers[FLAGGED]] == [
+        (DECLARED, expected)
     ]

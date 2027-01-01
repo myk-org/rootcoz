@@ -194,11 +194,15 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
         for model, row in sorted(scoped_rows.items()):
             if not (model and ai_client._listing_entry_usable(row)):
                 continue
-            # A session follows the live catalog. The stored flag can be older than
-            # the model's declaration, and "unknown" was stored as false.
-            reasoning = live_reasoning.get(
-                (provider.lower(), model), row.get("reasoning")
-            )
+            # What a session runs with: the live catalog, or the declaration when
+            # the live catalog leaves the provider out because its only key is
+            # stored here. The stored flag can be older than both, and "unknown"
+            # was stored as false.
+            reasoning = live_reasoning.get((provider.lower(), model))
+            if reasoning is None:
+                reasoning = declared_session_models.get(provider.lower(), {}).get(model)
+            if reasoning is None:
+                reasoning = row.get("reasoning")
             entries.append(
                 {
                     "id": model,

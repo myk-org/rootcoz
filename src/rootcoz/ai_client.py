@@ -1609,29 +1609,31 @@ def sidecar_declared_provider_ids(manifest: Any = _UNREAD_MANIFEST) -> set[str]:
     return _manifest_credential_provider_ids(providers or {})
 
 
-def _manifest_session_models() -> dict[str, set[str]]:
-    """Declared model ids per flagged provider: ``{lowercase provider: {ids}}``.
+def _manifest_session_models() -> dict[str, dict[str, bool | None]]:
+    """Declared models per flagged provider: ``{lowercase provider: {id: reasoning}}``.
 
-    Membership-only input: the value is the set of ids, so no manifest entry
-    (its ``apiKey``, ``baseUrl`` or limits) ever leaves this function, and
+    ``reasoning`` is ``None`` when the entry does not declare it. Nothing else of
+    a manifest entry (its ``apiKey``, ``baseUrl`` or limits) leaves this function, and
     nothing here is logged. A flagged provider declaring no ``models[]``
     contributes no map at all — with no declared id there is nothing to
     discriminate, and one flag is never a blanket block.
     """
-    declared: dict[str, set[str]] = {}
+    declared: dict[str, dict[str, bool | None]] = {}
     for provider, config in (_agent_manifest() or {}).items():
         if not isinstance(provider, str) or not _is_key_scoped_provider(config):
             continue
         models = config.get("models")
-        ids = {
-            entry["id"]
+        session_models = {
+            entry["id"]: entry["reasoning"]
+            if isinstance(entry.get("reasoning"), bool)
+            else None
             for entry in (models if isinstance(models, list) else ())
             if isinstance(entry, dict)
             and isinstance(entry.get("id"), str)
             and entry["id"]
         }
-        if ids:
-            declared[provider.lower()] = ids
+        if session_models:
+            declared[provider.lower()] = session_models
     return declared
 
 
@@ -1654,7 +1656,7 @@ def _entry_limits(entry: Mapping[str, Any]) -> tuple[int, int] | None:
 def _mark_session_support(
     provider: str,
     entry: dict[str, Any],
-    declared: Mapping[str, set[str]],
+    declared: Mapping[str, Mapping[str, bool | None]],
     *,
     mark_on: dict[str, Any] | None = None,
 ) -> None:
