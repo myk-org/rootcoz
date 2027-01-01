@@ -1106,25 +1106,29 @@ async def test_failed_turn_discards_only_the_session_it_created(
 async def test_history_for_the_model_ends_before_the_current_question(
     admin: bool, chat_db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The prompt adds the question itself; one queued behind it is a later turn."""
+    """The prompt adds the question itself; rows after this turn are a later turn's."""
     job_id = main.ADMIN_CHAT_JOB_ID if admin else "history-once"
     session_id = await _prepare_session(job_id, admin=admin)
-    _, earlier = await storage.add_chat_message_pair(
-        job_id, "earlier question", username="alice"
-    )
-    await storage.update_chat_message_content(earlier, "earlier answer")
-    await storage.update_chat_message_status(earlier, "completed")
-    add_pair = storage.add_chat_message_pair
 
-    async def add_pair_and_queue_another(*args: Any, **kwargs: Any) -> tuple[int, int]:
+    async def answered_turn(question: str, answer: str, notice: str) -> None:
+        _, answer_id = await add_pair(job_id, question, username="alice")
+        await storage.update_chat_message_content(answer_id, answer)
+        await storage.update_chat_message_status(answer_id, "completed")
+        await storage.add_chat_message(job_id, "system", notice, username="alice")
+
+    add_pair = storage.add_chat_message_pair
+    await answered_turn("earlier question", "earlier answer", "earlier notice")
+
+    async def add_pair_and_finish_a_later_one(
+        *args: Any, **kwargs: Any
+    ) -> tuple[int, int]:
         pair = await add_pair(*args, **kwargs)
-        await add_pair(job_id, "queued behind it", username="alice")
-        await storage.add_chat_message(
-            job_id, "system", "a server notice", username="alice"
-        )
+        await answered_turn("later question", "later answer", "later notice")
         return pair
 
-    monkeypatch.setattr(storage, "add_chat_message_pair", add_pair_and_queue_another)
+    monkeypatch.setattr(
+        storage, "add_chat_message_pair", add_pair_and_finish_a_later_one
+    )
     seen: list[str] = []
 
     async def fake_chat(**kwargs: Any) -> tuple[bool, str, str | None]:
@@ -1134,7 +1138,7 @@ async def test_history_for_the_model_ends_before_the_current_question(
     await _run_chat_turn(
         monkeypatch, fake_chat, job_id=job_id, username="alice", admin=admin
     )
-    assert seen == ["earlier question", "earlier answer", "a server notice"]
+    assert seen == ["earlier question", "earlier answer", "earlier notice"]
 
 
 @pytest.mark.asyncio
