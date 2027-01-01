@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, BinaryIO, TypeGuard
 
@@ -838,6 +838,7 @@ def _index_one(
     reserve: Callable[..., str | None] | None = None,
     release: Callable[[Path], None] | None = None,
     deadline: float | None = None,
+    budget_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     repo = Path(repo_value)
     if not _valid_repo(workspace, name, repo):
@@ -946,22 +947,25 @@ def _index_one(
             # retries only after the backoff. The check runs even when the clock
             # fired during the build: an over-budget graph left in place is rejected
             # by every query and its manifest still reads as current, so it would
-            # never be rebuilt.
-            with workspace_lock(_root(repo.parent)):
-                workspace_used = _workspace_graph_size(_root(repo.parent))
-            budget = max_workspace_graph_bytes()
-            if workspace_used > budget:
-                repo_used = _disk_size(destination, limit=0, reject_symlinks=False)
-                shutil.rmtree(destination, ignore_errors=True)
-                _write_budget_marker(
-                    destination,
-                    workspace_used,
-                    "workspace graph budget",
-                    guard_size=False,
-                    head=head,
-                    long_backoff=repo_used > budget,
-                )
-                return {"status": "skipped", "reason": "workspace graph budget"}
+            # never be rebuilt. ``index_repositories`` already holds
+            # ``workspace_lock(workspace)`` across the entire run, so only the
+            # in-process ``budget_lock`` (``gate``) is needed to serialize sibling
+            # workers without nesting a second flock on ``.rootcoz-graft`` (#917).
+            with budget_lock if budget_lock is not None else nullcontext():
+                workspace_used = _workspace_graph_size(root)
+                budget = max_workspace_graph_bytes()
+                if workspace_used > budget:
+                    repo_used = _disk_size(destination, limit=0, reject_symlinks=False)
+                    shutil.rmtree(destination, ignore_errors=True)
+                    _write_budget_marker(
+                        destination,
+                        workspace_used,
+                        "workspace graph budget",
+                        guard_size=False,
+                        head=head,
+                        long_backoff=repo_used > budget,
+                    )
+                    return {"status": "skipped", "reason": "workspace graph budget"}
             return {"status": "indexed", "files": len(manifest), "bytes": total}
     except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
         if _deadline_fired(deadline):
@@ -1135,6 +1139,7 @@ def index_repositories(
                     reserve,
                     release,
                     deadline,
+                    gate,
                 )
                 for name in cloned_repos
             }

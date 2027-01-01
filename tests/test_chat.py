@@ -1651,6 +1651,197 @@ class TestChatCleanup:
             async with chat.chat_workspace_lock("job-eacces"):
                 pass
 
+    def test_cleanup_workspace_and_index_repositories_do_not_deadlock(
+        self, tmp_path, monkeypatch
+    ):
+        """Concurrent graph indexing on <job>/<user> and job cleanup must not AB-BA deadlock (#917)."""
+        import contextlib
+        import subprocess
+        import threading
+
+        from rootcoz.engine import chat, graft, graft_http
+
+        job_dir = tmp_path / "rootcoz-chat-job-abba"
+        user_ws = job_dir / ("a" * 64)
+        repo = user_ws / "repo"
+        repo.mkdir(parents=True)
+        (repo / "main.py").write_text("def hello():\n    return 1\n")
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "main.py"], cwd=repo, check=True)
+        # Pre-create sibling graph dir so _chat_lock_targets sees it alongside <user_hash>.
+        graph_root = graft._root(user_ws)
+        graph_root.mkdir(parents=True)
+
+        fake_trail_bin = tmp_path / "trail"
+        fake_trail_bin.write_text("#!/bin/sh\n")
+        fake_trail_bin.chmod(0o755)
+        monkeypatch.setattr(graft, "TRAIL", str(fake_trail_bin))
+
+        build_entered = threading.Event()
+        allow_post_build = threading.Event()
+        cleanup_entered_lock = threading.Event()
+        unregistered: list[Path] = []
+        outcomes: dict[str, object] = {}
+
+        def fake_run(args, cwd, **_kwargs):
+            # Pause mid-build after index_repositories acquired workspace_lock(user_ws)
+            # and right before _index_one's post-build workspace size check.
+            out_dir = Path(args[args.index("--dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "graph.json").write_text("{}")
+            build_entered.set()
+            cleanup_entered_lock.wait(timeout=2.0)
+            allow_post_build.wait(timeout=2.0)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        real_workspace_lock = chat.workspace_lock
+
+        @contextlib.contextmanager
+        def spy_chat_lock(target, *args, **kwargs):
+            # Signal once cleanup begins acquiring locks so both threads overlap.
+            cleanup_entered_lock.set()
+            with real_workspace_lock(target, *args, **kwargs):
+                yield
+
+        monkeypatch.setattr(graft, "_run", fake_run)
+        monkeypatch.setattr(graft, "_repo_head", lambda _r, **_k: "deadbeef")
+        monkeypatch.setattr(chat, "get_chat_workspace", lambda *a, **k: job_dir)
+        monkeypatch.setattr(chat, "workspace_lock", spy_chat_lock)
+        monkeypatch.setattr(
+            graft_http,
+            "unregister_workspace",
+            lambda ws: unregistered.append(Path(ws).resolve()),
+        )
+
+        errors: list[BaseException] = []
+
+        def run_builder():
+            try:
+                outcomes.update(graft.index_repositories(user_ws, {"repo": repo}))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def run_cleanup():
+            try:
+                chat.cleanup_chat_workspace("job-abba")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        builder = threading.Thread(target=run_builder, daemon=True)
+        cleaner = threading.Thread(target=run_cleanup, daemon=True)
+        builder.start()
+        assert build_entered.wait(timeout=3.0), "builder never started"
+        cleaner.start()
+        assert cleanup_entered_lock.wait(timeout=3.0), "cleanup never reached locking"
+        allow_post_build.set()
+
+        builder.join(timeout=3.0)
+        cleaner.join(timeout=3.0)
+        assert not builder.is_alive(), "index_repositories deadlocked"
+        assert not cleaner.is_alive(), "cleanup_chat_workspace deadlocked"
+        assert errors == []
+        assert outcomes["repo"]["status"] == "indexed"
+        assert not job_dir.exists()
+        assert user_ws.resolve() in unregistered
+
+    @pytest.mark.asyncio
+    async def test_cleanup_workspace_abandons_bounded_on_busy_nested_user_lock(
+        self, tmp_path, monkeypatch
+    ):
+        """A busy nested user lock must make cleanup abandon bounded and keep reaper free (#917)."""
+        import asyncio
+        import threading
+        import time
+        from functools import partial
+
+        from rootcoz.engine import chat, graft
+        from rootcoz.temp_paths import (
+            CleanupOutcome,
+            cleanup_off_loop,
+            cleanup_path_off_loop,
+            delete_marker,
+            workspace_lock,
+        )
+
+        job_dir = tmp_path / "rootcoz-chat-job-busy"
+        user_ws = job_dir / ("b" * 64)
+        user_ws.mkdir(parents=True)
+        (user_ws / "data.txt").write_text("active")
+        graft._root(user_ws).mkdir(parents=True)
+
+        monkeypatch.setattr(chat, "get_chat_workspace", lambda *a, **k: job_dir)
+        monkeypatch.setattr(graft, "graph_lock_seconds", lambda: 0.05)
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def hold_nested():
+            with workspace_lock(user_ws):
+                started.set()
+                release.wait(timeout=5.0)
+
+        holder = threading.Thread(target=hold_nested, daemon=True)
+        holder.start()
+        assert started.wait(timeout=3.0)
+        try:
+            t0 = time.monotonic()
+            outcome = await asyncio.wait_for(
+                cleanup_path_off_loop(
+                    "job-busy",
+                    job_dir,
+                    partial(chat.cleanup_chat_workspace, "job-busy"),
+                ),
+                timeout=1.5,
+            )
+            elapsed = time.monotonic() - t0
+            assert outcome is CleanupOutcome.INCOMPLETE
+            assert elapsed < 1.0, f"expected bounded abandon, waited {elapsed:.2f}s"
+            assert user_ws.exists(), "busy nested workspace must not be deleted"
+            assert delete_marker(job_dir).exists()
+
+            # Prove rootcoz-reaper_0 is not wedged while the nested lock is still held.
+            other_dir = tmp_path / "other-attachment-dir"
+            other_dir.mkdir()
+            (other_dir / "a.txt").write_text("bye")
+            followup = await asyncio.wait_for(
+                cleanup_off_loop("other-user-cleanup", lambda: (0, 0)),
+                timeout=1.0,
+            )
+            assert followup is CleanupOutcome.CLEAN
+        finally:
+            release.set()
+            holder.join(timeout=3.0)
+
+        # Once the builder releases the lock, retry deletes everything cleanly.
+        retry = await cleanup_path_off_loop(
+            "job-busy",
+            job_dir,
+            partial(chat.cleanup_chat_workspace, "job-busy"),
+        )
+        assert retry is CleanupOutcome.CLEAN
+        assert not job_dir.exists()
+        assert not delete_marker(job_dir).exists()
+
+    def test_chat_lock_targets_excludes_hidden_dirs_and_respects_include_children(
+        self, tmp_path
+    ):
+        """Graph roots and hidden dirs must never be locked independently (#917)."""
+        from rootcoz.engine.chat import _chat_lock_targets
+
+        job_dir = tmp_path / "rootcoz-chat-job-targets"
+        user_dir = job_dir / ("c" * 64)
+        user_dir.mkdir(parents=True)
+        (job_dir / f".{'c' * 64}.rootcoz-graft").mkdir()
+        (job_dir / ".pi").mkdir()
+        (job_dir / ".staging").mkdir()
+        (user_dir / "cloned-repo").mkdir()
+
+        job_targets = _chat_lock_targets(job_dir)
+        assert job_targets == [job_dir.resolve(), user_dir.resolve()]
+
+        user_targets = _chat_lock_targets(user_dir, include_children=False)
+        assert user_targets == [user_dir.resolve()]
+
 
 @pytest.mark.asyncio
 async def test_cleanup_deleted_job_offloads_blocking_cleanup(monkeypatch):
