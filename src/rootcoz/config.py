@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from typing import Any, NamedTuple
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 from pydantic import (
     Field,
@@ -767,10 +767,15 @@ def normalize_gitlab_url(value: object) -> str:
         allowed_schemes=("http", "https"),
         reject_userinfo=True,
     )
-    if parsed is None:
+    if parsed is None or parsed.netloc.endswith(":"):
         raise ValueError("gitlab_url must be a valid http:// or https:// URL")
     if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
         raise ValueError("gitlab_url must not contain a query string or fragment")
+    lower_cleaned = cleaned.lower()
+    if "\\" in cleaned or "%2f" in lower_cleaned or "%5c" in lower_cleaned:
+        raise ValueError("gitlab_url must be a valid http:// or https:// URL")
+    if any(unquote(seg) in {".", ".."} for seg in parsed.path.split("/") if seg):
+        raise ValueError("gitlab_url must not contain dot path segments")
     return cleaned
 
 

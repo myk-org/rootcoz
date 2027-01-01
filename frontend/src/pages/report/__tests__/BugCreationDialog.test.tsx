@@ -1447,17 +1447,24 @@ describe('BugCreationDialog repository picker', () => {
   it.each([
     {
       label: 'does not adopt a newly-inserted tracked-in link from a different project on ambiguous GitLab 502',
+      repoUrl: 'https://gitlab.example.com/group/tests-repo',
       newIssueUrl: 'https://gitlab.example.com/group/other-repo/-/issues/19',
       expectAdopted: false,
     },
     {
       label: 'adopts a newly-inserted tracked-in link from the same project on ambiguous GitLab 502',
+      repoUrl: 'https://gitlab.example.com/group/tests-repo',
       newIssueUrl: 'https://gitlab.example.com/group/tests-repo/-/issues/20',
       expectAdopted: true,
     },
-  ])('$label', async ({ newIssueUrl, expectAdopted }) => {
+    {
+      label: 'adopts a newly-inserted tracked-in link on ambiguous GitLab 502 when the selected repo URL ends in %2Egit',
+      repoUrl: 'https://gitlab.example.com/group/tests-repo%2Egit',
+      newIssueUrl: 'https://gitlab.example.com/group/tests-repo/-/issues/21',
+      expectAdopted: true,
+    },
+  ])('$label', async ({ repoUrl, newIssueUrl, expectAdopted }) => {
     const user = userEvent.setup()
-    const repoUrl = 'https://gitlab.example.com/group/tests-repo'
     mockCreateFlow('gitlab', new ApiError(502, 'Bad Gateway', { detail: 'GitLab did not answer.' }))
     mockTrackedInAppearance('gitlab', newIssueUrl)
 

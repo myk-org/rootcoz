@@ -134,9 +134,11 @@ export function issueUrlMatchesRepoUrl(issueUrl: string, repoUrl: string): boole
   }
   const requiresPortMatch = repo.protocol !== 'git:' || repo.port !== ''
   if (requiresPortMatch && issue.port !== repo.port) return false
-  const normalizedRepoPath = decodeUnreservedPercent(
-    repo.pathname.replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, ''),
-  ).toLowerCase()
+  const normalizedRepoPath = decodeUnreservedPercent(repo.pathname)
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase()
   if (!normalizedRepoPath) return false
   return decodeUnreservedPercent(issue.pathname).toLowerCase().startsWith(`${normalizedRepoPath}/`)
 }

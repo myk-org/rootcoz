@@ -61,6 +61,7 @@ describe('issueUrlMatchesRepoUrl', () => {
   it.each([
     ['GitHub issue matches repo with .git and mixed case', 'https://github.com/Org/Repo/issues/42', 'https://GitHub.com/org/repo.git/', true],
     ['GitLab issue matches nested group repo with custom port', 'https://gitlab.example.com:8443/group/sub/proj/-/issues/7', 'https://gitlab.example.com:8443/group/sub/proj.git', true],
+    ['GitLab issue matches repo with percent-encoded .git suffix', 'https://gitlab.example.com/group/sub/repo/-/issues/42', 'https://gitlab.example.com/group/sub/repo%2Egit', true],
     ['git:// repo matches HTTPS issue URL', 'https://github.com/org/repo/issues/1', 'git://github.com/org/repo.git', true],
     ['HTTP GitHub issue rejected against git:// GitHub repo', 'http://github.com/org/repo/issues/1', 'git://github.com/org/repo.git', false],
     ['HTTPS GitHub issue accepted against HTTP GitHub repo', 'https://github.com/org/repo/issues/1', 'http://github.com/org/repo.git', true],

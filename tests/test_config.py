@@ -786,6 +786,10 @@ class TestGitLabSettings:
             ("  https://gitlab.example.com/  ", "https://gitlab.example.com"),
             ("http://gitlab.internal:8080///", "http://gitlab.internal:8080"),
             (
+                "https://gitlab.example.com/gitlab",
+                "https://gitlab.example.com/gitlab",
+            ),
+            (
                 "https://gitlab.example.com/sub/path/",
                 "https://gitlab.example.com/sub/path",
             ),
@@ -800,6 +804,7 @@ class TestGitLabSettings:
         ],
     )
     def test_gitlab_url_normalization(self, raw: str, expected: str) -> None:
+        assert normalize_gitlab_url(raw) == expected
         assert _settings_from_env({"GITLAB_URL": raw}).gitlab_url == expected
 
     @pytest.mark.parametrize(
@@ -832,6 +837,15 @@ class TestGitLabSettings:
             ),
             ("https://gitlab.example.com?", "gitlab.example.com", False),
             ("https://gitlab.example.com#", "gitlab.example.com", False),
+            ("https://gitlab.example.com:", "gitlab.example.com", False),
+            ("https://gitlab.example.com:/gitlab", "gitlab.example.com", False),
+            ("https://gitlab.example.com/a/../b", "gitlab.example.com", False),
+            ("https://gitlab.example.com/./gitlab", "gitlab.example.com", False),
+            ("https://gitlab.example.com/%2e%2e/gitlab", "gitlab.example.com", False),
+            ("https://gitlab.example.com/..%2fadmin", "gitlab.example.com", False),
+            ("https://gitlab.example.com%2fadmin", "gitlab.example.com", False),
+            ("https://gitlab.example.com/a%5c..%5cb", "gitlab.example.com", False),
+            (r"https://gitlab.example.com/a\..\b", "gitlab.example.com", False),
             (
                 "https://user:secret_sentinel@gitlab.example.com/\npath",  # pragma: allowlist secret
                 "secret_sentinel",
