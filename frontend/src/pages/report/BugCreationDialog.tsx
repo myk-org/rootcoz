@@ -139,6 +139,7 @@ export function BugCreationDialog({
   const [title, setTitle] = useState('')
   const [body, setBody] = useState('')
   const [similar, setSimilar] = useState<SimilarIssue[]>([])
+  const [duplicatesUnchecked, setDuplicatesUnchecked] = useState(false)
   const [createdUrl, setCreatedUrl] = useState('')
   const [attachments, setAttachments] = useState<File[]>([])
   const [attachmentSummary, setAttachmentSummary] = useState<IssueAttachmentSummary | null>(null)
@@ -217,6 +218,7 @@ export function BugCreationDialog({
     if (!open) return
     return () => {
       setSelectedRepoKey('')
+      setDuplicatesUnchecked(false)
     }
   }, [open, target])
 
@@ -288,6 +290,7 @@ export function BugCreationDialog({
     const requestId = previewRequestIdRef.current
     const controller = new AbortController()
     previewAbortRef.current = controller
+    setDuplicatesUnchecked(false)
     setPhase('loading')
     api
       .post<PreviewIssueResponse>(`/results/${jobId}/${previewPath}`, {
@@ -306,6 +309,7 @@ export function BugCreationDialog({
         setTitle(res.title)
         setBody(res.body)
         setSimilar(res.similar_issues ?? [])
+        setDuplicatesUnchecked(false)
         setPhase('preview')
       })
       .catch((err) => {
@@ -425,6 +429,7 @@ export function BugCreationDialog({
     setTitle('')
     setBody('')
     setSimilar([])
+    setDuplicatesUnchecked(false)
     setCreatedUrl('')
     setAttachments([])
     setAttachmentSummary(null)
@@ -462,6 +467,7 @@ export function BugCreationDialog({
     setSelectedRepoKey(value === DEFAULT_REPO_SENTINEL ? '' : value)
     if (promptPhase === 'preview') {
       setSimilar([])
+      setDuplicatesUnchecked(true)
       setCreateError('')
     }
   }
@@ -674,6 +680,17 @@ export function BugCreationDialog({
                     status: s.status,
                   }))}
                 />              </div>
+            )}
+            {isGitTarget && duplicatesUnchecked && (
+              <div
+                data-testid="duplicates-unchecked-notice"
+                className="flex items-start gap-2 rounded-md border border-signal-orange/30 bg-glow-orange p-3 text-xs text-text-secondary"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-signal-orange" />
+                <span>
+                  Similar-issue results are not shown after changing repositories. Cancel and re-run preview if you want a duplicate check before creating.
+                </span>
+              </div>
             )}
             <div className="space-y-2">
               <label htmlFor="bug-title" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Title</label>

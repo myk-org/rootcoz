@@ -3,7 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { useClipboard } from '@/lib/useClipboard'
 import type { GroupedFailure, PreviousAnalysis } from '@/types'
 import { buildFileUrl, buildRepoUrls, isSafeHref, matchRepo, type RepoUrl } from '@/lib/autoLink'
-import { isGitHubRepoUrl, isGitLabRepoUrl, isNonGitHubRepoUrl } from '@/lib/repoOptions'
+import { isGitHubRepoUrl, isGitLabRepoUrl } from '@/lib/repoOptions'
 import { isCommentInScope } from '@/lib/grouping'
 import { expandKey } from '@/lib/childJobHash'
 import { api, extractApiDetail } from '@/lib/api'
@@ -257,17 +257,8 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
     [repoUrls, gitlabUrl],
   )
   const testsRepoUrl = result?.request_params?.tests_repo_url ?? ''
-  const showGitLabButton = isNonGitHubRepoUrl(testsRepoUrl)
+  const showGitLabButton = Boolean(gitlabUrl) && isGitLabRepoUrl(testsRepoUrl, gitlabUrl)
   const showGitHubButton = !showGitLabButton
-  const gitlabDisabledReason = !gitlabIssuesEnabled
-    ? (!gitlabUrl ? 'gitlab_url_unset' : 'gitlab_issues_disabled')
-    : undefined
-  const gitlabDisabledTooltip =
-    gitlabDisabledReason === 'gitlab_url_unset'
-      ? 'GitLab URL is not configured on this server'
-      : gitlabDisabledReason === 'gitlab_issues_disabled'
-        ? 'GitLab issues are disabled on this server'
-        : undefined
   const dialogRepos =
     bugTarget === 'gitlab'
       ? gitlabRepos
@@ -724,8 +715,8 @@ export function FailureCard({ group, jobId, childJobName, childBuildNumber, inde
               {showGitLabButton && (
                 <IssueButton
                   disabled={!gitlabIssuesEnabled}
-                  disabledReason={gitlabDisabledReason}
-                  tooltip={gitlabDisabledTooltip}
+                  disabledReason={!gitlabIssuesEnabled ? 'gitlab_issues_disabled' : undefined}
+                  tooltip={!gitlabIssuesEnabled ? 'GitLab issues are disabled on this server' : undefined}
                   label="GitLab Issue"
                   onClick={() => setBugTarget('gitlab')}
                 />

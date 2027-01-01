@@ -1487,7 +1487,11 @@ class Settings(BaseSettings):
     )
     gitlab_token: SecretStr | None = Field(
         default=None,
-        description="Server GitLab token for server-scoped API access.",
+        description=(
+            "Server GitLab personal access token used for the Server Settings "
+            "connection test, server_gitlab_token capability flag, and refusing "
+            "reuse of the server token as a personal user token."
+        ),
     )
     gitlab_ssl_verify: bool = Field(
         default=True,

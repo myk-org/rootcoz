@@ -57,26 +57,18 @@ function parseGitRepoUrl(url: string): URL | null {
   }
 }
 
-function isSafeRepoSegment(seg: string, forbidPercent = false): boolean {
+function isSafeRepoSegment(seg: string): boolean {
   return (
     seg.length > 0 &&
     seg !== '.' &&
     seg !== '..' &&
     !seg.includes('..') &&
-    (!forbidPercent || !seg.includes('%')) &&
+    !seg.includes('%') &&
     !seg.includes('/') &&
     !seg.includes('\\') &&
     !seg.includes('@') &&
     !hasWhitespaceOrControl(seg)
   )
-}
-
-function hasValidRepoSegments(relPath: string): boolean {
-  if (!relPath.startsWith('/')) return false
-  const stripped = relPath.slice(1).replace(/\/+$/, '').replace(/\.git$/i, '')
-  const segments = stripped.split('/')
-  if (segments.length < 2) return false
-  return segments.every((seg) => isSafeRepoSegment(seg))
 }
 
 function isGitHubHostname(parsed: URL): boolean {
@@ -85,11 +77,6 @@ function isGitHubHostname(parsed: URL): boolean {
 
 function isGitHubHost(parsed: URL): boolean {
   return isGitHubHostname(parsed) && parsed.port === ''
-}
-
-function parseValidRepoUrl(url: string): URL | null {
-  const parsed = parseGitRepoUrl(url)
-  return parsed && hasValidRepoSegments(parsed.pathname) ? parsed : null
 }
 
 /** Return true when `url` points to a repository hosted on github.com (`owner/repo`). */
@@ -102,17 +89,6 @@ export function isGitHubRepoUrl(url: string): boolean {
   if (!owner || !rawRepo) return false
   const repo = rawRepo.replace(/\.git$/i, '')
   return GITHUB_REPO_URL_SLUG_RE.test(`${owner}/${repo}`)
-}
-
-/**
- * Return true for a valid Git repository URL that is not hosted on github.com.
- *
- * Issue-button selection is driven by `tests_repo_url` (the tests repository),
- * not by any additional repository attached to the job.
- */
-export function isNonGitHubRepoUrl(url: string): boolean {
-  const parsed = parseValidRepoUrl(url)
-  return !!parsed && !isGitHubHostname(parsed)
 }
 
 /**
@@ -155,9 +131,9 @@ function hasValidGitLabRepoSegments(relPath: string): boolean {
   const rawSegments = relPath.slice(1).replace(/\/+$/, '').split('/')
   if (rawSegments.length < 2) return false
   const normalizedSegments = rawSegments.map(decodeUnreservedPercent)
-  if (!normalizedSegments.every((seg) => isSafeRepoSegment(seg, true))) return false
+  if (!normalizedSegments.every((seg) => isSafeRepoSegment(seg))) return false
   const lastSeg = normalizedSegments[normalizedSegments.length - 1].replace(/\.git$/i, '')
-  return isSafeRepoSegment(lastSeg, true)
+  return isSafeRepoSegment(lastSeg)
 }
 
 /**

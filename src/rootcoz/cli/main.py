@@ -4115,9 +4115,7 @@ def propose_chat_issue(
     reread files before filing.
     """
     _set_json(json_output)
-    normalized_target = _validate_choice(
-        target, ("github", "gitlab", "jira"), "--target"
-    )
+    normalized_target = _validate_issue_type(target, option="--target")
     try:
         client = _get_client()
         data = client.propose_chat_issue(
@@ -4232,9 +4230,7 @@ def create_chat_issue(
     approved local files, and any byte or order change requires a new proposal.
     """
     _set_json(json_output)
-    normalized_target = _validate_choice(
-        target, ("github", "gitlab", "jira"), "--target"
-    )
+    normalized_target = _validate_issue_type(target, option="--target")
     try:
         client = _get_client()
         data = client.create_chat_issue(
@@ -4272,9 +4268,7 @@ def validate_token_cmd(
     json_output: bool = _JSON_OPTION,
 ) -> None:
     """Validate a GitHub, GitLab, or Jira token."""
-    token_type = _validate_choice(
-        token_type, ("github", "gitlab", "jira"), "token_type"
-    )
+    token_type = _validate_issue_type(token_type, option="token_type")
     data = _run_client_command(
         json_output,
         lambda c: c.validate_token(token_type=token_type, token=token, email=email),

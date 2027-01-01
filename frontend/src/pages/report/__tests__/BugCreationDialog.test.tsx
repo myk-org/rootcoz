@@ -1246,7 +1246,7 @@ describe('BugCreationDialog repository picker', () => {
       secondUrl: 'https://gitlab.example.com/group/product-repo',
     },
   ])(
-    'changing Repository in the $target preview step clears stale similar issues and create errors while preserving edited title and body',
+    'changing Repository in the $target preview step clears stale similar issues, shows unchecked-duplicates notice, and resets after re-running preview',
     async ({ target, firstUrl, secondUrl }) => {
       const user = userEvent.setup()
       post.mockImplementation(async (path: string) => {
@@ -1271,6 +1271,7 @@ describe('BugCreationDialog repository picker', () => {
       ])
 
       expect(screen.getByTestId('similar-issues')).toBeInTheDocument()
+      expect(screen.queryByTestId('duplicates-unchecked-notice')).not.toBeInTheDocument()
 
       fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Edited issue title' } })
       fireEvent.change(screen.getByLabelText('Body'), { target: { value: 'Edited issue body' } })
@@ -1284,11 +1285,26 @@ describe('BugCreationDialog repository picker', () => {
       await user.click(await screen.findByRole('option', { name: 'product-repo' }))
 
       expect(screen.queryByTestId('similar-issues')).not.toBeInTheDocument()
+      expect(screen.getByTestId('duplicates-unchecked-notice')).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(screen.queryByRole('status')).not.toBeInTheDocument()
       expect(screen.getByRole('button', { name: createButtonNameFor(target) })).toBeInTheDocument()
       expect(screen.getByLabelText('Title')).toHaveValue('Edited issue title')
       expect(screen.getByLabelText('Body')).toHaveValue('Edited issue body')
+
+      // Switching back to the originally previewed repo keeps the notice because similar issues were already cleared.
+      await user.click(screen.getByRole('combobox', { name: 'Repository' }))
+      await user.click(await screen.findByRole('option', { name: 'tests-repo' }))
+      expect(screen.queryByTestId('similar-issues')).not.toBeInTheDocument()
+      expect(screen.getByTestId('duplicates-unchecked-notice')).toBeInTheDocument()
+
+      // Resetting and generating a fresh preview clears the notice and shows fresh duplicate results.
+      await user.click(screen.getByRole('button', { name: 'Cancel' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).toBeEnabled())
+      await user.click(screen.getByRole('button', { name: /continue/i }))
+      await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument())
+      expect(screen.getByTestId('similar-issues')).toBeInTheDocument()
+      expect(screen.queryByTestId('duplicates-unchecked-notice')).not.toBeInTheDocument()
     },
   )
 
@@ -1487,12 +1503,12 @@ describe('BugCreationDialog repository picker', () => {
 
   it.each([
     {
-      label: 'encoded slash in GitLab tests_repo_url falls back to Default (server / job) and omits gitlab_repo_url',
-      target: 'gitlab' as const,
-      buttonLabel: 'GitLab Issue',
-      payloadKey: 'gitlab_repo_url',
+      label: 'encoded slash in GitLab tests_repo_url falls back to GitHub Issue with Default (server / job) and omits github_repo_url',
+      target: 'github' as const,
+      buttonLabel: 'GitHub Issue',
+      payloadKey: 'github_repo_url',
       testsRepoUrl: 'https://gitlab.example/demo-group/sub%2Frepo',
-      additionalRepo: { name: 'app-repo', url: 'https://gitlab.example/demo-group/app-repo', ref: 'main' },
+      additionalRepo: { name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' },
       expectedSubmittedUrl: undefined,
     },
     {

@@ -781,6 +781,26 @@ class TestExtractBtsFields:
                 "org/repo",
                 "42",
             ),
+            (
+                "https://gitlab.example.com/team/a/-/issues/42",
+                "team/a",
+                "42",
+            ),
+            (
+                "https://gitlab.example.com/team/b/-/issues/42",
+                "team/b",
+                "42",
+            ),
+            (
+                "https://git.corp.example/group/sub/proj/-/work_items/99",
+                "group/sub/proj",
+                "99",
+            ),
+            (
+                "https://gitlab.example.com/gitlab/team/a/-/issues/7#note_1",
+                "gitlab/team/a",
+                "7",
+            ),
         ],
     )
     def test_extract_bts_fields(self, url, expected_project, expected_ticket):

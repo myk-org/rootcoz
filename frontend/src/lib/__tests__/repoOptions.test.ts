@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildRepoOptions, formatRepoRef, isGitHubRepoUrl, isGitLabRepoUrl, isNonGitHubRepoUrl, issueUrlMatchesRepoUrl, normalizeRepoUrl } from '../repoOptions'
+import { buildRepoOptions, formatRepoRef, isGitHubRepoUrl, isGitLabRepoUrl, issueUrlMatchesRepoUrl, normalizeRepoUrl } from '../repoOptions'
 
 describe('isGitHubRepoUrl', () => {
   it.each([
@@ -34,26 +34,6 @@ describe('isGitHubRepoUrl', () => {
     ['zero-width format char rejected', 'https://github.com/group/\u200bproj', false],
   ])('%s (%j) -> %s', (_label, url, expected) => {
     expect(isGitHubRepoUrl(url)).toBe(expected)
-  })
-})
-
-describe('isNonGitHubRepoUrl', () => {
-  it.each([
-    ['gitlab.com', 'https://gitlab.com/group/project', true],
-    ['self-hosted GitLab', 'https://gitlab.example.com/group/project', true],
-    ['self-hosted GitLab nested group', 'https://gitlab.example.com/g/sub/proj', true],
-    ['self-hosted GitLab with base subpath', 'https://git.example.com/gitlab/group/project', true],
-    ['self-hosted GitLab with custom port and subgroup', 'https://gitlab.example.com:8443/group/subgroup/project', true],
-    ['github.com', 'https://github.com/org/repo', false],
-    ['github.com with .git suffix', 'https://github.com/org/repo.git', false],
-    ['github.com with non-default port', 'https://github.com:8443/org/repo', false],
-    ['github.com deeper tree path', 'https://github.com/org/repo/tree/main', false],
-    ['empty string', '', false],
-    ['single path segment', 'https://gitlab.example.com/group', false],
-    ['ssh scheme', 'ssh://gitlab.example.com/group/project', false],
-    ['traversal segment', 'https://gitlab.example.com/group/../other/project', false],
-  ])('%s (%j) -> %s', (_label, url, expected) => {
-    expect(isNonGitHubRepoUrl(url)).toBe(expected)
   })
 })
 

@@ -16960,6 +16960,17 @@ class TestIntegrationConnectionEndpoints:
             ),
             pytest.param(
                 [
+                    "not-a-dict",
+                    {
+                        "title": "Missing iid",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                        "state": "opened",
+                    },
+                    {
+                        "iid": 1,
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/1",
+                        "state": "opened",
+                    },
                     {
                         "iid": True,
                         "title": "Bool iid",
@@ -16984,18 +16995,18 @@ class TestIntegrationConnectionEndpoints:
                         "web_url": "https://gitlab.example.com/g/p/-/issues/4",
                         "state": "opened",
                     },
+                ],
+                [],
+                id="malformed-non-dict-iid-and-title-dropped",
+            ),
+            pytest.param(
+                [
                     {
                         "iid": 5,
                         "title": "Bad scheme url",
                         "web_url": "javascript:alert(1)",
                         "state": "opened",
                     },
-                ],
-                [],
-                id="malformed-iid-title-and-web-url-dropped",
-            ),
-            pytest.param(
-                [
                     {
                         "iid": 6,
                         "title": "Empty url",
@@ -17017,13 +17028,31 @@ class TestIntegrationConnectionEndpoints:
                 ],
                 [
                     {
+                        "number": 5,
+                        "title": "Bad scheme url",
+                        "url": "https://gitlab.example.com/g/p/-/issues/5",
+                        "status": "opened",
+                    },
+                    {
+                        "number": 6,
+                        "title": "Empty url",
+                        "url": "https://gitlab.example.com/g/p/-/issues/6",
+                        "status": "opened",
+                    },
+                    {
+                        "number": 7,
+                        "title": "Non-str url",
+                        "url": "https://gitlab.example.com/g/p/-/issues/7",
+                        "status": "opened",
+                    },
+                    {
                         "number": 8,
                         "title": "Valid entry",
                         "url": "https://gitlab.example.com/g/p/-/issues/8",
                         "status": "opened",
                     },
                 ],
-                id="empty-or-non-str-web-url-dropped-while-valid-kept",
+                id="untrusted-empty-or-non-str-web-url-rewritten-to-canonical",
             ),
         ],
     )
@@ -17090,17 +17119,29 @@ class TestIntegrationConnectionEndpoints:
     @pytest.mark.parametrize(
         "payload",
         [
+            pytest.param("not-a-dict", id="non-dict"),
             pytest.param(
-                {"web_url": "not-a-url", "iid": 1, "title": "t"},
-                id="invalid-web-url",
+                {
+                    "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
+                    "title": "t",
+                },
+                id="missing-iid",
             ),
             pytest.param(
-                {"web_url": {"href": "https://x"}, "iid": 1, "title": "t"},
-                id="non-string-web-url",
+                {
+                    "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
+                    "iid": 0,
+                    "title": "t",
+                },
+                id="zero-iid",
             ),
             pytest.param(
-                {"web_url": "", "iid": 1, "title": "t"},
-                id="empty-web-url",
+                {
+                    "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
+                    "iid": -5,
+                    "title": "t",
+                },
+                id="negative-iid",
             ),
             pytest.param(
                 {
@@ -17122,6 +17163,13 @@ class TestIntegrationConnectionEndpoints:
                 {
                     "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
                     "iid": 1,
+                },
+                id="missing-title",
+            ),
+            pytest.param(
+                {
+                    "web_url": "https://gitlab.example.com/group/proj/-/issues/1",
+                    "iid": 1,
                     "title": 123,
                 },
                 id="non-string-title",
@@ -17129,7 +17177,7 @@ class TestIntegrationConnectionEndpoints:
         ],
     )
     async def test_create_gitlab_issue_invalid_2xx_fields_raise_unreadable(
-        self, payload: dict[str, Any]
+        self, payload: Any
     ) -> None:
         from rootcoz.gitlab import (
             GitLabUnreadableResponseError,
@@ -17158,70 +17206,84 @@ class TestIntegrationConnectionEndpoints:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("web_url", "expected_valid"),
+        ("web_url", "expected_kind"),
         [
             pytest.param(
                 "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/42",
-                True,
-                id="valid-subpath-issues",
+                "issues",
+                id="canonical-subpath-issues",
             ),
             pytest.param(
                 "https://GITLAB.EXAMPLE.COM:443/GitLab/Group/Sub/Proj/-/work_items/42/",
-                True,
-                id="valid-subpath-work-items-mixed-case-default-port",
+                "work_items",
+                id="canonical-subpath-work-items-mixed-case-default-port",
+            ),
+            pytest.param(
+                "http://internal-gitlab.svc:8080/group/sub/proj/-/work_items/42?note=1#top",
+                "work_items",
+                id="reverse-proxy-work-items-rewritten",
             ),
             pytest.param(
                 "https://evil.example.com/gitlab/group/sub/proj/-/issues/42",
-                False,
-                id="wrong-host",
+                "issues",
+                id="wrong-host-rewritten",
             ),
             pytest.param(
                 "http://gitlab.example.com/gitlab/group/sub/proj/-/issues/42",
-                False,
-                id="wrong-scheme",
+                "issues",
+                id="wrong-scheme-rewritten",
             ),
             pytest.param(
                 "https://gitlab.example.com:8443/gitlab/group/sub/proj/-/issues/42",
-                False,
-                id="wrong-port",
+                "issues",
+                id="wrong-port-rewritten",
             ),
             pytest.param(
                 "https://gitlab.example.com/gitlab/other/proj/-/issues/42",
-                False,
-                id="wrong-project-path",
+                "issues",
+                id="wrong-project-path-rewritten",
             ),
             pytest.param(
-                "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/99",
-                False,
-                id="wrong-issue-number",
+                "https://gitlab.example.com/gitlab/group/sub/proj/-/work_items/99",
+                "issues",
+                id="wrong-work-item-iid-falls-back-to-issues",
             ),
             pytest.param(
                 "https://gitlab.example.com/gitlab/group/sub/proj/-/ISSUES/42",
-                False,
-                id="wrong-suffix-case",
+                "issues",
+                id="wrong-suffix-case-rewritten",
             ),
             pytest.param(
                 "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/42?note=1",
-                False,
-                id="has-query",
+                "issues",
+                id="has-query-rewritten",
             ),
             pytest.param(
                 "https://gitlab.example.com/gitlab/group/sub/proj/-/issues/42#note_1",
-                False,
-                id="has-fragment",
+                "issues",
+                id="has-fragment-rewritten",
             ),
             pytest.param(
                 "https://user:pass@gitlab.example.com/gitlab/group/sub/proj/-/issues/42",  # pragma: allowlist secret
-                False,
-                id="has-userinfo",
+                "issues",
+                id="has-userinfo-rewritten",
+            ),
+            pytest.param(
+                "http://[::1/bad",
+                "issues",
+                id="unparseable-web-url-rewritten",
+            ),
+            pytest.param(
+                None,
+                "issues",
+                id="missing-web-url-rewritten",
             ),
         ],
     )
-    async def test_gitlab_issue_web_url_validation(
-        self, web_url: str, expected_valid: bool
+    async def test_gitlab_issue_url_canonicalization(
+        self, web_url: str | None, expected_kind: str
     ) -> None:
         from rootcoz.gitlab import (
-            GitLabUnreadableResponseError,
             create_gitlab_issue,
             search_gitlab_duplicates,
         )
@@ -17229,7 +17291,12 @@ class TestIntegrationConnectionEndpoints:
         gitlab_url = "https://gitlab.example.com/gitlab"
         repo_url = "https://gitlab.example.com/gitlab/group/sub/proj"
         issues_api = "https://gitlab.example.com/gitlab/api/v4/projects/group%2Fsub%2Fproj/issues"
-        payload = {"iid": 42, "title": "Bug", "web_url": web_url, "state": "opened"}
+        expected_url = (
+            f"https://gitlab.example.com/gitlab/group/sub/proj/-/{expected_kind}/42"
+        )
+        payload: dict[str, Any] = {"iid": 42, "title": "Bug", "state": "opened"}
+        if web_url is not None:
+            payload["web_url"] = web_url
 
         fake_client = AsyncMock()
         fake_client.__aenter__.return_value = fake_client
@@ -17243,28 +17310,17 @@ class TestIntegrationConnectionEndpoints:
 
         with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
             duplicates = await search_gitlab_duplicates("Bug", repo_url, gitlab_url)
-            if expected_valid:
-                assert duplicates == [
-                    {"number": 42, "title": "Bug", "url": web_url, "status": "opened"}
-                ]
-                created = await create_gitlab_issue(
-                    title="Bug",
-                    body="Details",
-                    repo_url=repo_url,
-                    gitlab_url=gitlab_url,
-                    gitlab_token="$$GLTOKEN_weburl_check$$",  # pragma: allowlist secret  # gitleaks:allow
-                )
-                assert created == {"url": web_url, "number": 42, "title": "Bug"}
-            else:
-                assert duplicates == []
-                with pytest.raises(GitLabUnreadableResponseError):
-                    await create_gitlab_issue(
-                        title="Bug",
-                        body="Details",
-                        repo_url=repo_url,
-                        gitlab_url=gitlab_url,
-                        gitlab_token="$$GLTOKEN_weburl_check$$",  # pragma: allowlist secret  # gitleaks:allow
-                    )
+            assert duplicates == [
+                {"number": 42, "title": "Bug", "url": expected_url, "status": "opened"}
+            ]
+            created = await create_gitlab_issue(
+                title="Bug",
+                body="Details",
+                repo_url=repo_url,
+                gitlab_url=gitlab_url,
+                gitlab_token="$$GLTOKEN_weburl_check$$",  # pragma: allowlist secret  # gitleaks:allow
+            )
+            assert created == {"url": expected_url, "number": 42, "title": "Bug"}
 
     @pytest.mark.parametrize(
         "exc_kind",

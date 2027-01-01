@@ -3185,14 +3185,26 @@ async def persist_setting(
                 status_code=400, detail=f"Invalid env value for '{key}': {detail}"
             )
         value_to_save = str(updates[key] or "")
+        gitlab_token_url_override: str | None = None
+        if key == "gitlab_token":
+            env_gitlab_url = Settings().gitlab_url
+            if not env_gitlab_url:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Cannot persist env GITLAB_TOKEN without an env GITLAB_URL "
+                        "binding. Enter the token directly in Server Settings to bind "
+                        "it to the configured GitLab URL, or set GITLAB_URL alongside "
+                        "GITLAB_TOKEN in the environment."
+                    ),
+                )
+            gitlab_token_url_override = env_gitlab_url
         await save_settings_to_db(
             {key: value_to_save},
             username,
             hooks=hooks,
             # Intentionally preserve the env pair's original gitlab_url binding.
-            gitlab_token_url_override=(
-                Settings().gitlab_url if key == "gitlab_token" else None
-            ),
+            gitlab_token_url_override=gitlab_token_url_override,
         )
 
     async with settings_mutation_lock():

@@ -570,6 +570,47 @@ async def test_persist_setting_validates_and_rejects_server_only_and_derived(
 
 
 @pytest.mark.asyncio
+async def test_persist_gitlab_token_requires_env_gitlab_url_binding(
+    registry_db, monkeypatch
+) -> None:
+    """Persisting env GITLAB_TOKEN fails with 400 unless env GITLAB_URL is also set."""
+    hooks, _ = _recording_hooks()
+    monkeypatch.delenv("GITLAB_URL", raising=False)
+    monkeypatch.setenv(
+        "GITLAB_TOKEN",
+        "$$GLTOKEN_env_persist_check$$",  # pragma: allowlist secret  # gitleaks:allow
+    )
+    clear_settings_cache()
+
+    await settings_registry.update_settings(
+        {"gitlab_url": "https://gitlab-db.example.com"}, "alice", hooks=hooks
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await settings_registry.persist_setting("gitlab_token", "alice", hooks=hooks)
+    assert exc.value.status_code == 400
+    assert "GITLAB_URL" in str(exc.value.detail)
+
+    stored_after_refusal = await storage.get_server_settings()
+    assert "gitlab_token" not in stored_after_refusal
+    assert "gitlab_token_url" not in stored_after_refusal
+
+    # With an env GITLAB_URL pair present, persist succeeds and preserves the env URL binding.
+    monkeypatch.setenv("GITLAB_URL", "https://gitlab-env.example.com")
+    clear_settings_cache()
+    persisted = await settings_registry.persist_setting(
+        "gitlab_token", "alice", hooks=hooks
+    )
+    assert persisted.key == "gitlab_token"
+    stored_after_persist = await storage.get_server_settings()
+    assert "gitlab_token" in stored_after_persist
+    assert (
+        stored_after_persist["gitlab_token_url"]["value"]
+        == "https://gitlab-env.example.com"
+    )
+
+
+@pytest.mark.asyncio
 async def test_default_server_settings_excludes_sensitive_and_hidden() -> None:
     payload = settings_registry.get_default_server_settings_payload(
         Settings(

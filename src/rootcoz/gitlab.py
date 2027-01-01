@@ -24,7 +24,6 @@ from rootcoz.url_utils import (
     normalize_default_port,
     strip_trailing_dot_git,
     strip_url_credentials,
-    validate_http_url,
 )
 
 logger = get_child_logger(__name__)
@@ -94,16 +93,13 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
 def _same_gitlab_origin(
     parsed_base: SplitResult,
     parsed_url: SplitResult,
-    *,
-    allow_git_scheme: bool = False,
 ) -> bool:
     """Return True when *parsed_url* targets the same GitLab origin as *parsed_base*."""
     base_scheme = parsed_base.scheme.lower()
     url_scheme = parsed_url.scheme.lower()
     if base_scheme not in ("http", "https"):
         return False
-    allowed_schemes = (base_scheme, "git") if allow_git_scheme else (base_scheme,)
-    if url_scheme not in allowed_schemes:
+    if url_scheme not in (base_scheme, "git"):
         return False
     if (
         not parsed_base.hostname
@@ -161,7 +157,7 @@ def parse_gitlab_repo_url(repo_url: str, gitlab_url: str) -> tuple[str, str]:
         raise ValueError(f"Cannot parse GitLab repo URL: {masked}") from exc
 
     if (
-        not _same_gitlab_origin(base_parsed, repo_parsed, allow_git_scheme=True)
+        not _same_gitlab_origin(base_parsed, repo_parsed)
         or repo_parsed.username is not None
         or repo_parsed.password is not None
         or "@" in repo_parsed.netloc
@@ -225,15 +221,9 @@ def _gitlab_http_client(*, verify: bool, timeout: float) -> httpx.AsyncClient:
 def _parse_gitlab_issue_fields(
     item: Any, *, base_url: str, project_path: str
 ) -> tuple[str, int, str]:
-    """Validate and extract ``(web_url, iid, title)`` from a GitLab issue JSON object."""
+    """Validate and extract ``(canonical_url, iid, title)`` from a GitLab issue JSON object."""
     if not isinstance(item, dict):
         raise TypeError("Expected JSON object in GitLab issue response")
-    issue_url = item["web_url"]
-    if not isinstance(issue_url, str):
-        raise TypeError("Expected string web_url in GitLab issue response")
-    validated_url = validate_http_url(issue_url, field_name="GitLab issue web_url")
-    if not validated_url:
-        raise ValueError("Empty GitLab issue web_url")
     issue_number = item["iid"]
     if (
         not isinstance(issue_number, int)
@@ -245,41 +235,18 @@ def _parse_gitlab_issue_fields(
     if not isinstance(issue_title, str):
         raise TypeError("Expected string title in GitLab issue response")
 
-    parsed_base = urlsplit(base_url)
-    parsed_url = urlsplit(validated_url)
-    if (
-        not _same_gitlab_origin(parsed_base, parsed_url)
-        or parsed_url.query
-        or parsed_url.fragment
-        or parsed_url.username is not None
-        or parsed_url.password is not None
-        or "@" in parsed_url.netloc
-    ):
-        raise ValueError(
-            "GitLab issue web_url does not match configured GitLab instance"
-        )
+    issue_kind = "issues"
+    raw_web_url = item.get("web_url")
+    if isinstance(raw_web_url, str):
+        try:
+            raw_path = urlsplit(raw_web_url).path.rstrip("/")
+        except ValueError:
+            raw_path = ""
+        if raw_path.endswith(f"/-/work_items/{issue_number}"):
+            issue_kind = "work_items"
 
-    base_path = parsed_base.path.rstrip("/")
-    expected_prefix = f"{base_path}/{project_path}"
-    actual_path = parsed_url.path.rstrip("/")
-    matched_suffix = next(
-        (
-            suffix
-            for suffix in (
-                f"/-/issues/{issue_number}",
-                f"/-/work_items/{issue_number}",
-            )
-            if actual_path.endswith(suffix)
-        ),
-        None,
-    )
-    if (
-        matched_suffix is None
-        or actual_path[: -len(matched_suffix)].lower() != expected_prefix.lower()
-    ):
-        raise ValueError("GitLab issue web_url does not match expected project or iid")
-
-    return validated_url, issue_number, issue_title
+    canonical_url = f"{base_url}/{project_path}/-/{issue_kind}/{issue_number}"
+    return canonical_url, issue_number, issue_title
 
 
 async def search_gitlab_duplicates(

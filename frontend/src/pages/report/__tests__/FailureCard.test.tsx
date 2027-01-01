@@ -308,7 +308,7 @@ describe('FailureCard issue buttons and GitLab routing', () => {
 
   it.each([
     {
-      label: 'GitLab-only configured instance hides GitHub Issue and shows GitLab Issue',
+      label: 'GitLab tests_repo_url matching configured gitlabUrl hides GitHub Issue and shows GitLab Issue',
       opts: {
         gitlabUrl: 'https://gitlab.example.com',
         gitlabIssuesEnabled: true,
@@ -318,36 +318,11 @@ describe('FailureCard issue buttons and GitLab routing', () => {
       expectGitLab: true,
     },
     {
-      label: 'GitLab-only gitlab.com fallback hides GitHub Issue and shows GitLab Issue',
+      label: 'GitLab tests_repo_url matching configured gitlabUrl still shows GitLab Issue when disabled',
       opts: {
-        gitlabUrl: '',
-        gitlabIssuesEnabled: false,
-        requestParams: { tests_repo_url: 'https://gitlab.com/group/tests-repo' },
-      },
-      expectGitHub: false,
-      expectGitLab: true,
-    },
-    {
-      label: 'non-GitHub tests_repo_url with unset gitlabUrl shows only GitLab Issue',
-      opts: {
-        githubIssuesEnabled: true,
-        gitlabIssuesEnabled: false,
-        gitlabUrl: '',
-        requestParams: { tests_repo_url: 'https://gitlab-selfhosted.example.com/group/tests-repo' },
-      },
-      expectGitHub: false,
-      expectGitLab: true,
-    },
-    {
-      label: 'non-GitHub tests_repo_url with GitHub additional_repos shows only GitLab Issue',
-      opts: {
-        githubIssuesEnabled: true,
-        gitlabIssuesEnabled: true,
         gitlabUrl: 'https://gitlab.example.com',
-        requestParams: {
-          tests_repo_url: 'https://gitlab-other.example.com/group/tests-repo',
-          additional_repos: [{ name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' }],
-        },
+        gitlabIssuesEnabled: false,
+        requestParams: { tests_repo_url: 'https://gitlab.example.com/group/tests-repo' },
       },
       expectGitHub: false,
       expectGitLab: true,
@@ -365,6 +340,108 @@ describe('FailureCard issue buttons and GitLab routing', () => {
       },
       expectGitHub: false,
       expectGitLab: true,
+    },
+    {
+      label: 'gitlab.com tests_repo_url when gitlabUrl is unset shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabUrl: '',
+        gitlabIssuesEnabled: false,
+        requestParams: { tests_repo_url: 'https://gitlab.com/group/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'self-hosted GitLab tests_repo_url when gitlabUrl is unset shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: false,
+        gitlabUrl: '',
+        requestParams: { tests_repo_url: 'https://gitlab-selfhosted.example.com/group/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'unmatched GitLab host tests_repo_url shows GitHub Issue even when gitlabUrl is set',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: {
+          tests_repo_url: 'https://gitlab-other.example.com/group/tests-repo',
+          additional_repos: [{ name: 'app-repo', url: 'https://github.com/org/app-repo', ref: 'main' }],
+        },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'Bitbucket tests_repo_url with gitlabUrl configured shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://bitbucket.org/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'Bitbucket tests_repo_url with gitlabUrl unset shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: false,
+        gitlabUrl: '',
+        requestParams: { tests_repo_url: 'https://bitbucket.org/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'Gitea tests_repo_url with gitlabUrl configured shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://gitea.example.com/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'Gitea tests_repo_url with gitlabUrl unset shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: false,
+        gitlabUrl: '',
+        requestParams: { tests_repo_url: 'https://gitea.example.com/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'GitHub Enterprise tests_repo_url with gitlabUrl configured shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: true,
+        gitlabUrl: 'https://gitlab.example.com',
+        requestParams: { tests_repo_url: 'https://ghe.example.com/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
+    },
+    {
+      label: 'GitHub Enterprise tests_repo_url with gitlabUrl unset shows GitHub Issue',
+      opts: {
+        githubIssuesEnabled: true,
+        gitlabIssuesEnabled: false,
+        gitlabUrl: '',
+        requestParams: { tests_repo_url: 'https://ghe.example.com/org/tests-repo' },
+      },
+      expectGitHub: true,
+      expectGitLab: false,
     },
     {
       label: 'GitHub tests_repo_url with GitLab additional_repos shows only GitHub Issue',
@@ -438,26 +515,6 @@ describe('FailureCard issue buttons and GitLab routing', () => {
   })
 
   it.each([
-    {
-      label: 'unset gitlabUrl',
-      buttonLabel: 'GitLab Issue',
-      opts: {
-        gitlabIssuesEnabled: false,
-        gitlabUrl: '',
-        requestParams: { tests_repo_url: 'https://gitlab.com/group/tests-repo' },
-      },
-      expectedReason: 'gitlab_url_unset',
-    },
-    {
-      label: 'unset gitlabUrl for non-GitHub tests_repo_url',
-      buttonLabel: 'GitLab Issue',
-      opts: {
-        gitlabIssuesEnabled: false,
-        gitlabUrl: '',
-        requestParams: { tests_repo_url: 'https://gitlab-selfhosted.example.com/group/tests-repo' },
-      },
-      expectedReason: 'gitlab_url_unset',
-    },
     {
       label: 'configured gitlabUrl with disabled feature',
       buttonLabel: 'GitLab Issue',
@@ -578,15 +635,15 @@ describe('FailureCard issue buttons and GitLab routing', () => {
       defaultRepoMatched: false,
     },
     {
-      label: 'different-host GitLab tests_repo_url with compatible GitLab additional_repos passes compatible repos with defaultRepoMatched=false',
-      buttonLabel: 'GitLab Issue',
-      target: 'gitlab',
+      label: 'different-host GitLab tests_repo_url falls back to GitHub Issue with compatible GitHub additional_repos and defaultRepoMatched=false',
+      buttonLabel: 'GitHub Issue',
+      target: 'github',
       testsRepoUrl: 'https://gitlab-other.example.com/group/tests-repo',
       additionalRepos: [
         { name: 'gl-app', url: 'https://gitlab.example.com/group/app-repo', ref: 'main' },
         { name: 'gh-app', url: 'https://github.com/org/app-repo', ref: 'main' },
       ],
-      expectedUrls: ['https://gitlab.example.com/group/app-repo'],
+      expectedUrls: ['https://github.com/org/app-repo'],
       defaultRepoMatched: false,
     },
   ])('passes filtered availableRepos and defaultRepoMatched to BugCreationDialog when $label', async ({

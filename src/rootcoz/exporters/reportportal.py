@@ -144,6 +144,8 @@ def _extract_bts_fields(url: str) -> tuple[str, str]:
     """Extract btsProject and ticketId from a tracked-in URL.
 
     - GitHub: btsProject = "org/repo", ticketId = issue/PR number
+    - GitLab: btsProject = "<namespace>/<project>" (segments before "/-/"),
+      ticketId = issue/work-item iid
     - Jira: btsProject = project key, ticketId = issue key
     - Other: btsProject = hostname, ticketId = last path segment
     """
@@ -161,6 +163,15 @@ def _extract_bts_fields(url: str) -> tuple[str, str]:
         and segments[2] in {"issues", "pull"}
     ):
         return f"{segments[0]}/{segments[1]}", segments[3]
+
+    # GitLab: /<group>[/<sub...>]/<project>/-/(issues|work_items)/<iid>[/...]
+    for idx in range(1, len(segments) - 2):
+        if (
+            segments[idx] == "-"
+            and segments[idx + 1] in {"issues", "work_items"}
+            and segments[idx + 2].isdigit()
+        ):
+            return "/".join(segments[:idx]), segments[idx + 2]
 
     # Jira: ticketId like PROJ-123, btsProject = PROJ
     if ("jira" in hostname or "atlassian" in hostname) and "-" in ticket_id:
