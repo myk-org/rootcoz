@@ -180,11 +180,17 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
         ai_client.logger.warning("Unable to load key-scoped server provider models")
 
     friendly_catalog = ai_client.build_friendly_catalog(catalog)
-    live_reasoning: dict[tuple[str, str], bool] = {
-        (prov.lower(), entry["id"]): entry["reasoning"]
-        for prov, entries in friendly_catalog.items()
-        for entry in entries
-        if isinstance(entry.get("reasoning"), bool)
+    # What a session runs with: the live catalog, or the declaration when the live
+    # catalog leaves the provider out because its only key is stored here. Keyed by
+    # the exact provider ID: two providers may differ only in case.
+    session_reasoning = {
+        **ai_client._manifest_reasoning(),
+        **{
+            (prov, entry["id"]): entry["reasoning"]
+            for prov, entries in friendly_catalog.items()
+            for entry in entries
+            if isinstance(entry.get("reasoning"), bool)
+        },
     }
 
     def _key_scoped_entries(
@@ -194,11 +200,9 @@ async def load_scoped_catalog(username: str = "") -> ScopedCatalog:
         for model, row in sorted(scoped_rows.items()):
             if not (model and ai_client._listing_entry_usable(row)):
                 continue
-            reasoning = (
-                row["reasoning"]
-                if isinstance(row.get("reasoning"), bool)
-                else live_reasoning.get((provider.lower(), model))
-            )
+            # The stored flag can be older than both, and "unknown" was stored as
+            # false, so it only fills the gap.
+            reasoning = session_reasoning.get((provider, model), row.get("reasoning"))
             entries.append(
                 {
                     "id": model,

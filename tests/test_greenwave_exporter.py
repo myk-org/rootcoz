@@ -1524,7 +1524,7 @@ class TestGreenwaveExporterPush:
             (403, None, "403"),
             (422, None, "422"),
             (500, None, "500"),
-            (204, None, "unexpected HTTP 204"),
+            (204, None, "WaiverDB returned HTTP 204"),
             (
                 201,
                 httpx.ConnectError(
@@ -1556,6 +1556,109 @@ class TestGreenwaveExporterPush:
         assert result.details["details"]["testcase"] == DEFAULT_TESTCASE
         assert any(fragment in e for e in result.details["errors"])
         assert "user:secret" not in json.dumps(result.details)
+
+    @pytest.mark.parametrize("path", ["push", "status"])
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            pytest.param(
+                {"json": {"message": "user svc is not authorized\nfor suite.tc-1"}},
+                "WaiverDB returned HTTP 403: user svc is not authorized for suite.tc-1",
+                id="message",
+            ),
+            pytest.param(
+                {
+                    "json": {
+                        "validation_error": [
+                            {"loc": ["testcase"], "msg": "field required"},
+                            {"loc": ["subject", 0], "msg": "bad", "input": "raw-in"},
+                            "junk",
+                        ]
+                    }
+                },
+                "WaiverDB returned HTTP 403: testcase: field required; subject.0: bad",
+                id="validation-error",
+            ),
+            pytest.param(
+                {
+                    "json": {
+                        "message": "Bearer gw-secret-token refused, see "  # pragma: allowlist secret
+                        "https://user:pw@docs.example.com/waive?sig=abc /secret/ca.pem"  # pragma: allowlist secret
+                    }
+                },
+                "WaiverDB returned HTTP 403: Bearer [REDACTED] refused, see "
+                "https://docs.example.com/waive <ca-bundle>",
+                id="secrets-are-removed",
+            ),
+            *[
+                pytest.param(body, "WaiverDB returned HTTP 403", id=name)
+                for name, body in {
+                    "empty": {"content": b""},
+                    "html": {"text": "<html>proxy trace</html>"},
+                    "not-an-object": {"json": ["trace"]},
+                    "other-json": {"json": {"trace": "internal"}},
+                    "message-not-text": {"json": {"message": {"a": 1}}},
+                    "blank-message": {"json": {"message": " \n "}},
+                    "malformed-errors": {"json": {"validation_error": "x"}},
+                    "oversized": {"json": {"message": "x" * (64 * 1024)}},
+                }.items()
+            ],
+        ],
+    )
+    def test_refusal_shows_the_reason_waiverdb_gave(
+        self,
+        path: str,
+        body: dict[str, Any],
+        expected: str,
+    ):
+        exporter = self._make_exporter(
+            GREENWAVE_API_TOKEN="gw-secret-token",  # pragma: allowlist secret
+            GREENWAVE_CA_BUNDLE="/secret/ca.pem",
+        )
+        with (
+            patch(
+                "rootcoz.exporters.greenwave_auth._build_greenwave_ssl_context",
+                return_value=True,
+            ),
+            _mock_waiver_http(handler=lambda _req: httpx.Response(403, **body)),
+        ):
+            if path == "status":
+                with pytest.raises(RuntimeError) as exc_info:
+                    asyncio.run(exporter.fetch_waiver_status(_make_waiver()))
+                assert str(exc_info.value) == expected
+                return
+            result = _run_push(
+                exporter,
+                _make_context(
+                    [_failure("test_a", "INFRASTRUCTURE")],
+                    reviewed_by={"test_a": "alice"},
+                ),
+            )
+        assert result.success is False
+        assert result.details["errors"] == [expected]
+
+    @pytest.mark.parametrize(
+        ("password", "message", "expected"),
+        [
+            ("long-enough-pw", "bad long-enough-pw", ": bad [REDACTED]"),
+            ("short", "bad short", ": [REDACTED]"),
+            ("short", "", ""),
+        ],
+    )
+    def test_refusal_never_shows_the_basic_password(
+        self, password: str, message: str, expected: str
+    ):
+        exporter = self._make_exporter(
+            "basic",
+            GREENWAVE_BASIC_USER="svc",
+            GREENWAVE_BASIC_PASSWORD=password,
+        )
+        with (
+            _mock_waiver_http(status_code=401, response_json={"message": message}),
+            pytest.raises(RuntimeError) as exc_info,
+        ):
+            asyncio.run(exporter.fetch_waiver_status(_make_waiver()))
+        assert str(exc_info.value) == f"WaiverDB returned HTTP 401{expected}"
 
     @pytest.mark.parametrize("error_cls", [FileNotFoundError, OSError])
     def test_push_unreadable_mtls_file_fails_closed_and_scrubs_the_path(

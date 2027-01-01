@@ -40,21 +40,21 @@ export function GreenwavePushResultView({ result, error }: {
         {state.title}
       </p>
       {error ? (
-        <p className="text-signal-red" role="alert">{error}</p>
+        <p className="break-words text-signal-red" role="alert">{error}</p>
       ) : result && (
         <>
+          {hasResultErrors && (
+            <ul className="list-disc pl-4 space-y-1 text-signal-orange" role="alert">
+              {result.errors!.map((e, i) => (
+                <li key={i} className="break-words">{e}</li>
+              ))}
+            </ul>
+          )}
           <div className="flex flex-wrap gap-x-4 gap-y-0.5">
             <span>Waived: {waived}</span>
             {waiverIds.length > 0 && <span>Waiver IDs: {waiverIds.join(', ')}</span>}
           </div>
           {result.message && <p>{result.message}</p>}
-          {hasResultErrors && (
-            <ul className="list-disc pl-4 space-y-1 text-signal-orange" role="alert">
-              {result.errors!.map((e, i) => (
-                <li key={i}>{e}</li>
-              ))}
-            </ul>
-          )}
         </>
       )}
     </div>

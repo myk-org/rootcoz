@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import re
@@ -47,7 +46,12 @@ from pi_sidecar_client import list_models as _list_models_raw
 
 from rootcoz import ai_catalog, get_child_logger
 from rootcoz.url_utils import redact_urls_in_text
-from rootcoz.utils import _ANSI_SEQUENCE_RE, single_line_diagnostic
+from rootcoz.utils import (
+    _ANSI_SEQUENCE_RE,
+    MIN_SAFE_REDACT_KEY,
+    redact_key_echo,
+    single_line_diagnostic,
+)
 
 logger = get_child_logger(__name__)
 
@@ -60,9 +64,6 @@ _NORMAL_STOP_REASONS = frozenset({"stop", "end_turn"})
 # is scrubbed or logged so one remote-controlled string cannot forge log lines.
 _LINE_BREAK_RE = re.compile(r"\r\n|[\r\x85\u2028\u2029]")
 
-# Below this length a key cannot be safely replaced inside model output, so a
-# fragment could leak it: such a turn never streams (see `_redact_key_echo`).
-_MIN_SAFE_REDACT_KEY = 8
 # Marks "the caller did not supply a generation" in `create_session_safely`,
 # where a real `None` (no stored key) must never trigger a re-read.
 _GENERATION_UNREAD: Any = object()
@@ -502,8 +503,8 @@ def is_server_provider_active(provider: str) -> bool:
 
 
 # The two variable sentences rootcoz raises for a deactivated provider and a
-# deselected model, as templates: the chat mapper matches them whole (see
-# ``_is_rootcoz_actionable_error``), so the wording has exactly one source.
+# deselected model, as templates, so the wording has exactly one source; the chat
+# mapper knows them by registration (see ``_is_rootcoz_actionable_error``).
 _INACTIVE_PROVIDER_TEMPLATE = Template(
     "Server credentials for provider '$provider' are deactivated "
     "by the administrator (active_server_providers)"
@@ -516,12 +517,11 @@ _EXCLUDED_MODEL_TEMPLATE = Template(
 
 # Sentences rootcoz built in this process, oldest first. A sidecar body can copy
 # our wording but cannot have been built here, so registration — not shape — is
-# what makes a sentence ours: any catalog id keeps its guidance, and three rounds
-# of narrowing the shape matcher cannot be forged. Shape matching survives only
-# as the fallback for a sentence reconstructed from a stored report in another
-# process (or after eviction here). Entries are one short sentence each, so the
-# count bound bounds the memory; the lock covers the eviction, which is the only
-# non-atomic step, while membership reads stay lock-free.
+# what makes a sentence ours: any catalog id keeps its guidance and no body can
+# forge one. A stored report is shown as stored and never matched again. Entries
+# are one short sentence each, so the count bound bounds the memory; the lock
+# covers the eviction, which is the only non-atomic step, while membership reads
+# stay lock-free.
 _OWN_SENTENCE_REGISTRY_MAX = 256
 _own_sentences: OrderedDict[str, None] = OrderedDict()
 _own_sentences_lock = threading.Lock()
@@ -941,9 +941,8 @@ SESSION_UNSUPPORTED_REASON = (
     " or pick a model that is declared or lists both limits."
 )
 
-# The two variable sentences ``_session_refusal`` builds, as templates. They are
-# the only source of the wording: the validator below turns each into a pattern,
-# so a sidecar body that merely starts with the marker can never pass as ours.
+# The variable refusal sentences rootcoz builds, as templates: the only source of
+# the wording. Whoever fills one registers it with ``_register_own_sentence``.
 _REFUSAL_TEMPLATES = (
     Template(
         f"{SESSION_REFUSAL_MARKER}: the provider rejected the AI credential for"
@@ -955,6 +954,11 @@ _REFUSAL_TEMPLATES = (
         " (sidecar HTTP $status). Ask an administrator to check the server log for"
         " the sidecar's reason."
     ),
+    Template(
+        f"{SESSION_REFUSAL_MARKER}: $pair needs thinking level '$level' or higher,"
+        " but free models are limited to '$cap'. Pick another model, or ask an"
+        " administrator to raise free_models_max_thinking_level in Server Settings."
+    ),
 )
 # Fixed sentences rootcoz builds whole: the whitelisted sidecar literals and
 # the picker reason.
@@ -962,32 +966,6 @@ _OWN_REFUSAL_SENTENCES = (
     *(f"{SESSION_REFUSAL_MARKER}: {literal}" for literal in _SIDECAR_REFUSAL_LITERALS),
     SESSION_UNSUPPORTED_REASON,
 )
-# Each variable bounded to the shape ``_session_refusal`` can put there, so a
-# body cannot park free text in a variable slot and pass as our sentence.
-# ``$status`` renders ``None`` when the body carried no status.
-# shortcut: ``$pair`` is bounded to no-whitespace, upgrade only if a catalog
-# provider or model id ever contains a space.
-_REFUSAL_VARIABLES: dict[str, str] = {
-    "pair": r"\S+/\S*",
-    "status": r"(?:None|\d{3})",
-    # A provider or model id: no whitespace, no quote — the delimiters the
-    # templates wrap them in. Free text cannot fit the slot.
-    "provider": r"[^'\s]+",
-    "model": r"[^'\s]+",
-}
-
-
-def _refusal_pattern(template: Template) -> re.Pattern[str]:
-    """Compile a refusal template, bounding every variable to its real shape."""
-    parts = re.split(r"\$(\w+)", template.template)
-    pattern = "".join(
-        _REFUSAL_VARIABLES[part] if index % 2 else re.escape(part)
-        for index, part in enumerate(parts)
-    )
-    return re.compile(f"^{pattern}$")
-
-
-_OWN_REFUSAL_PATTERNS = tuple(_refusal_pattern(t) for t in _REFUSAL_TEMPLATES)
 
 
 def _is_own_refusal_sentence(text: str) -> bool:
@@ -995,15 +973,11 @@ def _is_own_refusal_sentence(text: str) -> bool:
 
     The prefix alone is not evidence: a non-200 body lands in ``AIResult.text``
     verbatim, so a body beginning with the marker must not be forwarded to a
-    user or skip keyed redaction. Matching the whole sentence is what makes it
-    ours.
+    user or skip keyed redaction. Neither is the full wording, whose slots a body
+    could fill with anything: only a sentence built here counts.
     """
     sentence = (text or "").strip()
-    return (
-        sentence in _OWN_REFUSAL_SENTENCES
-        or sentence in _own_sentences
-        or any(pattern.match(sentence) for pattern in _OWN_REFUSAL_PATTERNS)
-    )
+    return sentence in _OWN_REFUSAL_SENTENCES or sentence in _own_sentences
 
 
 # Builtin tools for AI sessions — no bash access (MANDATORY per project rules)
@@ -1635,6 +1609,30 @@ def sidecar_declared_provider_ids(manifest: Any = _UNREAD_MANIFEST) -> set[str]:
     return _manifest_credential_provider_ids(providers or {})
 
 
+def _declared_models(config: object) -> list[dict[str, Any]]:
+    """The usable ``models[]`` entries of one manifest provider."""
+    models = config.get("models") if isinstance(config, dict) else None
+    return [
+        entry
+        for entry in (models if isinstance(models, list) else ())
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+    ]
+
+
+def _manifest_reasoning() -> dict[tuple[str, str], bool]:
+    """Declared ``reasoning`` flags: ``{(provider, model id): flag}``.
+
+    Every declared provider counts, flagged or not, under its exact ID: the
+    runtime resolves a provider by it. Nothing else of an entry leaves here.
+    """
+    return {
+        (provider, entry["id"]): entry["reasoning"]
+        for provider, config in (_agent_manifest() or {}).items()
+        for entry in _declared_models(config)
+        if isinstance(entry.get("reasoning"), bool)
+    }
+
+
 def _manifest_session_models() -> dict[str, set[str]]:
     """Declared model ids per flagged provider: ``{lowercase provider: {ids}}``.
 
@@ -1648,14 +1646,7 @@ def _manifest_session_models() -> dict[str, set[str]]:
     for provider, config in (_agent_manifest() or {}).items():
         if not isinstance(provider, str) or not _is_key_scoped_provider(config):
             continue
-        models = config.get("models")
-        ids = {
-            entry["id"]
-            for entry in (models if isinstance(models, list) else ())
-            if isinstance(entry, dict)
-            and isinstance(entry.get("id"), str)
-            and entry["id"]
-        }
+        ids = {entry["id"] for entry in _declared_models(config)}
         if ids:
             declared[provider.lower()] = ids
     return declared
@@ -1919,9 +1910,9 @@ def _session_refusal(status: int | None, body: str, provider: str, model: str) -
         sentence = _REFUSAL_TEMPLATES[0].substitute(pair=f"{provider}/{model}")
     else:
         sentence = _REFUSAL_TEMPLATES[1].substitute(
-            pair=f"{provider}/{model}", status=status
+            pair=f"{provider}/{model}", status=status or "error"
         )
-    # Registered at the one place a refusal sentence is built, so the matcher can
+    # Registered where the refusal sentence is built, so the matcher can
     # trust this process's own wording instead of a shape a body could copy.
     return _register_own_sentence(sentence)
 
@@ -1968,29 +1959,15 @@ _ROOTCOZ_ACTIONABLE_ERRORS = (
     _CHAT_THINKING_CAP_EXCEEDED_ERROR,
     "Server provider access requires an administrator grant",
 )
-# The two variable sentences, matched whole with every slot bounded: a sidecar
-# body that merely *starts* like one of them is not ours, so it is replaced
-# instead of being forwarded to a chat user.
-_ROOTCOZ_ACTIONABLE_PATTERNS = (
-    _refusal_pattern(_INACTIVE_PROVIDER_TEMPLATE),
-    _refusal_pattern(_EXCLUDED_MODEL_TEMPLATE),
-)
 
 
 def _is_rootcoz_actionable_error(text: str) -> bool:
     """Whether a status-free failure is one of rootcoz's own recovery messages.
 
     Only a whole sentence counts, and a sentence this process built is admitted
-    by the registry — a body can copy the wording but was never built here, so
-    an identifier that outgrows a bounded slot still keeps its guidance, and a
-    copied body still matches nothing. The bounded-slot patterns remain for a
-    sentence reconstructed from a stored report (another process, or evicted).
+    by the registry — a body can copy the wording but was never built here.
     """
-    return (
-        text in _ROOTCOZ_ACTIONABLE_ERRORS
-        or text in _own_sentences
-        or any(pattern.match(text) for pattern in _ROOTCOZ_ACTIONABLE_PATTERNS)
-    )
+    return text in _ROOTCOZ_ACTIONABLE_ERRORS or text in _own_sentences
 
 
 _PROVIDER_AUTH_ERROR_MARKERS: tuple[str, ...] = (
@@ -2136,33 +2113,10 @@ def _is_lost_session_error(lower_detail: str) -> bool:
     )
 
 
-def _redact_key_echo(text: str | None, key: str | None) -> str | None:
-    """Remove predictable renderings of a key from successful AI output."""
-    if text is None or not key:
-        return text
-    # Legacy short keys are not safe for global replacement; never expose their output.
-    if len(key) < _MIN_SAFE_REDACT_KEY:
-        return "[REDACTED]"
-    encoded = key.encode()
-    variants = {
-        key,
-        quote(key, safe=""),
-        quote(key, safe="").lower(),
-        json.dumps(key, ensure_ascii=True)[1:-1],
-        base64.b64encode(encoded).decode(),
-        base64.urlsafe_b64encode(encoded).decode(),
-    }
-    variants |= {v.rstrip("=") for v in variants if v.endswith("=")}
-    variants |= {v.replace("/", "\\/") for v in variants if "/" in v}
-    for value in sorted(variants, key=len, reverse=True):
-        text = text.replace(value, "[REDACTED]")
-    return text
-
-
 def _redact_key_echoes(text: str | None, keys: Sequence[str]) -> str | None:
-    """Apply :func:`_redact_key_echo` for every candidate key."""
+    """Apply :func:`redact_key_echo` for every candidate key."""
     for key in keys:
-        text = _redact_key_echo(text, key)
+        text = redact_key_echo(text, key)
     return text
 
 
@@ -2298,8 +2252,7 @@ async def _call_with_safe_error(
     try:
         result = await sidecar_call(*args, **kwargs)
         # Already our sentence (a refusal raised inside the call): re-deriving its
-        # cause here would drop the status a 401 sentence no longer carries and
-        # answer "sidecar HTTP None".
+        # cause here would drop what the sentence already names.
         if not result.success and _is_own_refusal_sentence(result.text or ""):
             return result
         # A session refusal keeps its sentence: checked before the source
@@ -2322,7 +2275,7 @@ async def _call_with_safe_error(
         if result.success:
             if effective_source == "user":
                 # Never echo an untrusted user-key provider error body.
-                text = _redact_key_echo(result.text, redact_key)
+                text = redact_key_echo(result.text, redact_key)
                 error = (
                     "Transient AI provider error during completed turn"
                     if result.error
@@ -2453,11 +2406,13 @@ async def _create_sidecar_session_raw(
                     await delete_ai_session(client, sid)
                 except httpx.HTTPError, OSError, RuntimeError, ValueError:
                     logger.warning("Unable to clean up over-cap AI session %s", sid)
-                raise SessionCreationRefused(
-                    f"{SESSION_REFUSAL_MARKER} model {provider}/{model} requires "
-                    f"minimum thinking_level '{applied}', which exceeds "
-                    f"free_models_max_thinking_level '{cap}'"
+                sentence = _register_own_sentence(
+                    _REFUSAL_TEMPLATES[2].substitute(
+                        pair=f"{provider}/{model}", level=applied, cap=cap
+                    )
                 )
+                logger.warning("%s", sentence)
+                raise SessionCreationRefused(sentence)
         _remember_session_thinking_level(sid, applied, backup_locked=backup_locked)
         return sid
 
@@ -2826,7 +2781,9 @@ async def _stream_prompt_safely(
     caller's chat lock, but the *previous* turn's terminal can still be on the wire
     when this turn opens the feed, so an earlier frame is dropped.
     """
-    if redact_key and len(redact_key) < _MIN_SAFE_REDACT_KEY:
+    # Below this length a key cannot be safely replaced inside model output, so a
+    # fragment could leak it: such a turn never streams (see `redact_key_echo`).
+    if redact_key and len(redact_key) < MIN_SAFE_REDACT_KEY:
         # Every fragment would be "[REDACTED]": do not stream this turn at all.
         return await _prompt_safely(
             client,
@@ -2929,7 +2886,7 @@ async def _stream_prompt_safely(
                 if frame.get("turnId") != turn_id:
                     continue  # a previous turn's frame
                 if event_type == "text_delta":
-                    on_delta(_redact_key_echo(frame.get("delta"), redact_key) or "")
+                    on_delta(redact_key_echo(frame.get("delta"), redact_key) or "")
                 elif event_type in _STREAM_TERMINAL_EVENTS:
                     if not prompt_task.done():
                         # Pre-verdict terminal: hold it for our prompt and drop it when

@@ -102,6 +102,13 @@ describe('GreenwavePushResultView', () => {
 
     expect(screen.getByText('Failed to submit waiver to Greenwave.')).toBeDefined()
     expect(screen.getByRole('alert')).toHaveTextContent('invalid subject_identifier')
+    // The box around the result is short, so the reason must come before the summary.
+    const reason = screen.getByRole('alert')
+    for (const summary of ['Waived: 0', 'WaiverDB rejected request']) {
+      expect(
+        reason.compareDocumentPosition(screen.getByText(summary)) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy()
+    }
   })
 
   it('renders plural title on multi-waiver success', () => {

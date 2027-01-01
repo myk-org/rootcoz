@@ -4290,6 +4290,30 @@ def validate_token_cmd(
     raise typer.Exit(code=1)
 
 
+def _finish_push(data: dict[str, Any]) -> None:
+    """Print the errors of a push and exit with code 1 when it has any.
+
+    ``success`` is not the test: Datadog answers ``false`` without an error for a
+    job with no failures, and a script that pushes after every run must not fail on it.
+    """
+    errors = data.get("errors") or []
+    if errors and not _state.get("json", False):
+        typer.echo(f"Errors: {len(errors)}")
+        for err in errors:
+            typer.echo(f"  - {err}")
+    # Datadog reports a failed metrics request apart from the per-event errors, and
+    # repeats it as the message only when nothing else is there to say.
+    series_error = data.get("series_error")
+    if (
+        series_error
+        and series_error != data.get("message")
+        and not _state.get("json", False)
+    ):
+        typer.echo(f"Metrics: {series_error}")
+    if errors or series_error:
+        raise typer.Exit(1)
+
+
 @app.command("push-reportportal")
 @app.command("push-rp", hidden=True)
 def push_rp_cmd(
@@ -4316,7 +4340,6 @@ def push_rp_cmd(
     )
     if not _state.get("json", False):
         pushed = data.get("pushed", 0)
-        errors = data.get("errors", [])
         unmatched = data.get("unmatched", [])
         defaulted = data.get("defaulted", [])
         launch_id = data.get("launch_id")
@@ -4327,10 +4350,7 @@ def push_rp_cmd(
             typer.echo(f"Pushed as TO INVESTIGATE: {', '.join(defaulted)}")
         if unmatched:
             typer.echo(f"Unmatched: {', '.join(unmatched)}")
-        if errors:
-            typer.echo(f"Errors: {len(errors)}")
-            for err in errors:
-                typer.echo(f"  - {err}")
+    _finish_push(data)
 
 
 @app.command("push")
@@ -4407,11 +4427,7 @@ def push_cmd(
         defaulted = data.get("defaulted", [])
         if defaulted:
             typer.echo(f"Pushed as TO INVESTIGATE: {', '.join(defaulted)}")
-        errors = data.get("errors", [])
-        if errors:
-            typer.echo(f"Errors: {len(errors)}")
-            for err in errors:
-                typer.echo(f"  - {err}")
+    _finish_push(data)
 
 
 @app.command("release")
