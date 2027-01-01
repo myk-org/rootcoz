@@ -22,6 +22,7 @@ from rootcoz.ai_client import AIResult, AITokenUsage
 
 # Bound at import time: conftest replaces the module attribute with a denier.
 from rootcoz.ai_client import call_ai as call_ai_under_test
+from rootcoz.engine import support_chat
 from tests.conftest import principal_state
 
 # ---------------------------------------------------------------------------
@@ -1067,6 +1068,77 @@ async def test_streamed_turn_persists_final_content_and_publishes_deltas(
         assert stored["status"] == "failed"
         assert stored["content"] == "Error: AI call failed. Please try again."
         assert job_id in notified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_session", [True, False])
+async def test_failed_turn_discards_only_the_session_it_created(
+    new_session: bool, chat_db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session without an answer is not left behind; a resumed one stays usable."""
+    job_id = f"empty-answer-{new_session}"
+    resumed = await _prepare_session(job_id)
+    turn_session = "created-by-this-turn" if new_session else resumed
+    discard = AsyncMock()
+    monkeypatch.setattr(main, "_discard_unsaved_ai_session", discard)
+    token = support_chat.mint_support_session_token(
+        username="alice", allow_writes=False
+    )
+    support_chat.bind_support_session_token(token, turn_session)
+
+    async def fake_chat(**_kwargs: Any) -> tuple[bool, str, str | None]:
+        return False, ai_client.EMPTY_CHAT_ANSWER_ERROR, turn_session
+
+    assistant_id, _ = await _run_chat_turn(
+        monkeypatch, fake_chat, job_id=job_id, username="alice"
+    )
+    stored = await _row(assistant_id)
+    assert stored["status"] == "failed"
+    assert stored["content"] == f"Error: {ai_client.EMPTY_CHAT_ANSWER_ERROR}"
+    assert [call.args[0] for call in discard.await_args_list] == (
+        [turn_session] if new_session else []
+    )
+    assert support_chat.has_support_session_token(turn_session) is not new_session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_history_for_the_model_ends_before_the_current_question(
+    admin: bool, chat_db: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prompt adds the question itself; rows after this turn are a later turn's."""
+    job_id = main.ADMIN_CHAT_JOB_ID if admin else "history-once"
+    session_id = await _prepare_session(job_id, admin=admin)
+
+    async def answered_turn(question: str, answer: str, notice: str) -> None:
+        _, answer_id = await add_pair(job_id, question, username="alice")
+        await storage.update_chat_message_content(answer_id, answer)
+        await storage.update_chat_message_status(answer_id, "completed")
+        await storage.add_chat_message(job_id, "system", notice, username="alice")
+
+    add_pair = storage.add_chat_message_pair
+    await answered_turn("earlier question", "earlier answer", "earlier notice")
+
+    async def add_pair_and_finish_a_later_one(
+        *args: Any, **kwargs: Any
+    ) -> tuple[int, int]:
+        pair = await add_pair(*args, **kwargs)
+        await answered_turn("later question", "later answer", "later notice")
+        return pair
+
+    monkeypatch.setattr(
+        storage, "add_chat_message_pair", add_pair_and_finish_a_later_one
+    )
+    seen: list[str] = []
+
+    async def fake_chat(**kwargs: Any) -> tuple[bool, str, str | None]:
+        seen.extend(message["content"] for message in kwargs["history"])
+        return True, "answer", session_id
+
+    await _run_chat_turn(
+        monkeypatch, fake_chat, job_id=job_id, username="alice", admin=admin
+    )
+    assert seen == ["earlier question", "earlier answer", "earlier notice"]
 
 
 @pytest.mark.asyncio

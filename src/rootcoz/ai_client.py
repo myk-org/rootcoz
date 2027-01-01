@@ -1950,6 +1950,11 @@ _CHAT_THINKING_CAP_EXCEEDED_ERROR = (
     "Chat session thinking level exceeds current limit; Start a new chat"
 )
 
+EMPTY_CHAT_ANSWER_ERROR = (
+    "The AI returned an empty answer. Please try again, or start a new chat "
+    "with another model."
+)
+
 # Status-free failures rootcoz writes itself. Each sentence *is* the recovery
 # step, so the chat mapper forwards it verbatim; anything else without a status
 # is a provider/library text and is replaced instead of echoed.
@@ -1957,6 +1962,7 @@ _ROOTCOZ_ACTIONABLE_ERRORS = (
     "AI session unavailable",
     "Chat credential unavailable; Start a new chat",
     _CHAT_THINKING_CAP_EXCEEDED_ERROR,
+    EMPTY_CHAT_ANSWER_ERROR,
     "Server provider access requires an administrator grant",
 )
 

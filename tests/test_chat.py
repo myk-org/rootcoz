@@ -14,7 +14,7 @@ import httpx
 import pytest
 from pi_sidecar_client import AIResult
 
-from rootcoz import storage
+from rootcoz import ai_client, storage
 
 # Import-time capture: conftest's autouse fixture rebinds
 # ``rootcoz.ai_client.call_ai`` to its deny mock, and these tests must drive the
@@ -4719,6 +4719,22 @@ async def _chat_turn(monkeypatch, tmp_path, handler, session_id=None):
             ["Transient AI provider error during completed turn"],
             ["POST", "POST"],
         ),
+        (
+            {"text": ""},
+            False,
+            ai_client.EMPTY_CHAT_ANSWER_ERROR,
+            "s-chat",
+            [],
+            ["POST", "POST"],
+        ),
+        (
+            {"text": " \n", "stop_reason": "stop"},
+            False,
+            ai_client.EMPTY_CHAT_ANSWER_ERROR,
+            "s-chat",
+            [],
+            ["POST", "POST"],
+        ),
     ],
 )
 async def test_chat_turn_error_bearing_and_stop_reason_outcomes(
@@ -4732,7 +4748,7 @@ async def test_chat_turn_error_bearing_and_stop_reason_outcomes(
     expected_warnings,
     expected_methods,
 ):
-    """Error-bearing turns warn when text exists, drop empty failures, and accept stop_reason=stop."""
+    """A turn is an answer only with text: errors then warn, and an empty turn fails."""
     from rootcoz import ai_client
 
     def handle(request):

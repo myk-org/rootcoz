@@ -5597,6 +5597,50 @@ class TestChatCommands:
             and "Note: This reply may be incomplete" in r2.output
         )
 
+    @pytest.mark.parametrize(
+        ("command", "hist_m", "send_m"),
+        [
+            (["chat", "send", "job-1", "q"], "get_chat_history", "send_chat_message"),
+            (
+                ["admin-chat", "send", "q"],
+                "get_admin_chat_history",
+                "send_admin_chat_message",
+            ),
+            (
+                ["admin", "support-chat", "send", "q"],
+                "get_support_chat_history",
+                "send_support_chat_message",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("status", "content", "exit_code", "shown"),
+        [
+            ("completed", "the answer", 0, "the answer"),
+            ("failed", "Error: no answer", 1, "Error: no answer"),
+            ("failed", "Aborted by user.", 1, "Error: Aborted by user."),
+            ("pending", "", 1, "Timed out"),
+        ],
+    )
+    def test_chat_send_exit_code_tells_whether_an_answer_arrived(
+        self, mock_client, command, hist_m, send_m, status, content, exit_code, shown
+    ):
+        getattr(mock_client, send_m).return_value = {
+            "user_message": {"id": 1},
+            "assistant_message_id": 2,
+        }
+        getattr(mock_client, hist_m).return_value = {
+            "messages": [
+                {"id": 2, "role": "assistant", "content": content, "status": status}
+            ],
+            "total": 1,
+        }
+        with patch("time.sleep"):
+            result = _invoke(command)
+        assert result.exit_code == exit_code
+        assert shown in result.output
+        assert "Error: Error:" not in result.output
+
     def test_chat_send_resilience_and_600s_wait_cap(self, mock_client):
         from rootcoz.cli import main as cli_main
 

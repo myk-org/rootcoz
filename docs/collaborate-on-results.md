@@ -93,7 +93,7 @@ rootcoz comments add JOB_ID --test "tests.test_auth.test_login" -m "Fixed in PRO
 rootcoz comments delete JOB_ID 42
 ```
 
-`chat send` waits for the assistant reply and prints it; when the server accepted the turn with a recorded error it also prints the whole answer followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, so a partial reply never reads as a finished one (the same notice is a `[SYSTEM]` row in `rootcoz chat history`). `chat close` tells the server you left the page, while `chat clear` removes the conversation.
+`chat send` waits for the assistant reply and prints it; when the server accepted the turn with a recorded error it also prints the whole answer followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, so a partial reply never reads as a finished one (the same notice is a `[SYSTEM]` row in `rootcoz chat history`). It exits with `1` when the answer failed, was aborted or did not arrive in time, so a script can rely on the exit code. `chat close` tells the server you left the page, while `chat clear` removes the conversation.
 
 ## Advanced Usage
 
@@ -138,6 +138,9 @@ Use `--json` on any of these commands when you want machine-readable output. For
 
 - The assistant says Jira or GitHub search is not available.  
   Those tools need BOTH halves: your own credential (add it on your profile settings page, then start a new chat session so the new tool list is picked up) AND a Jira/GitHub configuration on the server. For GitHub, a job chat additionally needs the run itself to name a repository — a token cannot add one. If saving your credential does not enable it, the cause is one of those two: a run that names no repository (analyse a different run) or a server configuration an administrator has to fix in Server Settings. See [Managing Your Account and Notifications](manage-account-and-notifications.html) for details.
+
+- The assistant's reply is `Error: The AI returned an empty answer.`  
+  The model ended its turn without any text. Send the question again, or start a new chat with another model. The tokens of the empty turn still count in the usage.
 
 - The assistant refuses to answer your question.  
   Job chat is scoped to that one analysis. Off-topic questions are rejected by design. For cross-job or server-wide questions, use [Use Server Chat for Cross-Job Analysis](use-server-chat-for-cross-job-analysis.html) for details.

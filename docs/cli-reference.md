@@ -238,13 +238,13 @@ Repeatable `--attach PATH` reads regular non-symlink local files up to 3 files, 
 | Command | Flags | Purpose |
 | --- | --- | --- |
 | `rootcoz chat init JOB_ID` | `--provider`/`-p`, `--model`/`-m` (both required), `--thinking-level`, `--server-credentials` | Start a job-scoped chat and wait up to ten minutes for its workspace and session to be ready. |
-| `rootcoz chat send JOB_ID MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Send a message and wait up to ten minutes for the reply; a message sent while the workspace is being prepared answers `425` naming the phase. A turn the server accepted with a recorded error prints its reply followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, the same notice `rootcoz chat history` shows as a `[SYSTEM]` row. |
+| `rootcoz chat send JOB_ID MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Send a message and wait up to ten minutes for the reply; a message sent while the workspace is being prepared answers `425` naming the phase. A turn the server accepted with a recorded error prints its reply followed by a `Note: This reply may be incomplete — the AI provider reported: …` line, the same notice `rootcoz chat history` shows as a `[SYSTEM]` row. Exits with `1` when the answer failed, was aborted or did not arrive in time; with `--json` it returns the queued message without waiting. |
 | `rootcoz chat history JOB_ID` | `--limit`/`-l` (200) | Full transcript. |
 | `rootcoz chat abort JOB_ID` | — | Stop the message being processed. |
 | `rootcoz chat clear JOB_ID` | — | Delete job chat history; refused with `425` while the workspace is being prepared. |
 | `rootcoz chat close JOB_ID` | — | Signal you left the chat view. |
 | `rootcoz admin-chat init` | `--provider`/`-p`, `--model`/`-m` (both required), `--thinking-level`, `--server-credentials` | Start a server-wide admin chat. |
-| `rootcoz admin-chat send MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Ask a cross-job question; a warned turn prints the same `Note:` line as `chat send`. |
+| `rootcoz admin-chat send MESSAGE` | `--provider`/`-p`, `--model`/`-m`, `--server-credentials` | Ask a cross-job question; waits up to two minutes. A warned turn prints the same `Note:` line as `chat send`, and the exit codes are the same. |
 | `rootcoz admin-chat history` | `--limit`/`-l` (200) | Admin transcript. |
 | `rootcoz admin-chat clear` | — | Clear admin history and saved artifacts. |
 | `rootcoz admin-chat save-artifact HTML_FILE` | `--filename`/`-f` | Upload a local HTML report. |
@@ -316,7 +316,7 @@ See [Use Server Chat for Cross-Job Analysis](use-server-chat-for-cross-job-analy
 | `settings import` | `--input`/`-i` (required), `--dry-run` | Apply an export document. Validated and atomic (single transaction); prints a per-setting diff with credentials masked. `--dry-run` validates and shows the diff without applying. |
 | `support-chat config` | — | Support Chat availability: enabled state, provider, model, and write mode. Admin only. |
 | `support-chat init` | — | Start the Support Chat session. Admin only. |
-| `support-chat send MESSAGE` | — | Send a message and wait for the reply. Admin only. |
+| `support-chat send MESSAGE` | — | Send a message and wait up to two minutes for the reply. Same exit codes as `chat send`. Admin only. |
 | `support-chat history` | `--limit`/`-l` (200) | Support Chat transcript. Admin only. |
 | `support-chat abort` | — | Stop the in-flight Support Chat turn. Admin only. |
 | `support-chat clear` | — | Clear the Support Chat history and its pending proposals (mirrors `admin-chat clear`). Admin only. |

@@ -18,6 +18,7 @@ from rootcoz import ai_catalog, get_child_logger
 from rootcoz.ai_client import (
     CHAT_BUILTIN_TOOLS,
     DEFAULT_THINKING_LEVEL,
+    EMPTY_CHAT_ANSWER_ERROR,
     SessionCreationRefused,
     _sanitize_diagnostic,
     call_ai,
@@ -2369,6 +2370,18 @@ async def _chat_with_ai_impl(
             single_line_diagnostic(format_ai_diagnostic(result)),
         )
         return False, result.text, None
+    if not _chat_turn_usable(result.text):
+        # The sidecar reports no error for such a turn, and history hides a
+        # completed row without text, so a success here would show nothing at all.
+        # The session goes back to the caller, which owns discarding a new one.
+        logger.error(
+            "%s: AI returned an empty answer (provider=%s, model=%s, elapsed=%.1fs)",
+            log_prefix,
+            ai_provider,
+            ai_model,
+            elapsed_s,
+        )
+        return False, EMPTY_CHAT_ANSWER_ERROR, result.session_id
     if result.error:
         # One log line for the operator, one warning for the user: the turn was
         # accepted without a normal stop reason, so it may be incomplete.
