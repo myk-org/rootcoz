@@ -17749,6 +17749,21 @@ class TestIntegrationConnectionEndpoints:
                 "text\n\n    /close",
                 id="true-indented-code-block-after-blank-line-untouched",
             ),
+            pytest.param(
+                "## Repro\n    /usr/local/bin/run-test\n",
+                "## Repro\n    /usr/local/bin/run-test\n",
+                id="indented-code-after-atx-heading-untouched",
+            ),
+            pytest.param(
+                "Run this:\n    /close\n",
+                "Run this:\n    \\/close\n",
+                id="paragraph-continuation-after-prose-escaped",
+            ),
+            pytest.param(
+                "#not-a-heading\n    /close\n",
+                "#not-a-heading\n    \\/close\n",
+                id="paragraph-starting-with-hashtag-still-escapes",
+            ),
         ],
     )
     def test_escape_gitlab_quick_actions(self, body: str, expected: str) -> None:

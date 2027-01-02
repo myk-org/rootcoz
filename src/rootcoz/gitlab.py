@@ -81,6 +81,7 @@ _GITLAB_SEARCH_STOPWORDS = frozenset(
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _LEADING_SLASH_LINE_RE = re.compile(r"^([ \t]*)/")
 _INDENTED_CODE_LINE_RE = re.compile(r"^(?:[ ]{4}|[ ]{0,3}\t)")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 _HTML_COMMENT_OPEN_RE = re.compile(r"^[ ]{0,3}<!--")
 _HTML_COMMENT_END_RE = re.compile(r"-->")
 _HTML_RAW_BLOCK_OPEN_RE = re.compile(
@@ -467,7 +468,7 @@ def escape_gitlab_quick_actions(body: str) -> str:
             continue
 
         out.append(_escape_leading_slash(line))
-        prev_line_is_paragraph = True
+        prev_line_is_paragraph = not bool(_ATX_HEADING_RE.match(line))
 
     if fence_buf:
         # Fail closed on unclosed fences.

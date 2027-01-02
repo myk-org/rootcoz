@@ -459,6 +459,10 @@ class TestScrubSensitiveData:
                 f"https://github.com/org/repo/compare/{'3' * 64}...{'4' * 64}",
                 id="git-sha256-compare-range",
             ),
+            pytest.param(
+                f"{'x' * 100}\ncommit {'a' * 40}",
+                id="commit-sha-after-newline-within-bounded-window",
+            ),
         ],
     )
     def test_scrub_issue_text_preserves_git_shas_and_digests(self, text: str) -> None:
@@ -591,6 +595,12 @@ class TestScrubSensitiveData:
                 "b" * 40,
                 id="broad-git-keyword-40-hex-redacted",
             ),
+            pytest.param(
+                f"commit \n{'a' * 40}",
+                "[REDACTED_HEX_TOKEN]",
+                "a" * 40,
+                id="commit-keyword-across-newline-boundary-redacted",
+            ),
         ],
     )
     def test_scrub_issue_text_still_redacts_secrets(
@@ -618,6 +628,20 @@ class TestScrubSensitiveData:
             assert large < small * 8 + 0.05, (
                 f"{unit!r} scaled {large / max(small, 1e-9):.1f}x for 4x input"
             )
+
+    def test_scrub_issue_text_is_linear_on_long_single_line_hex_tokens(self) -> None:
+        """Bounded prefix scanning handles long single-line hex runs and newline-bounded hashes."""
+        token = "a" * 40
+        preserved_sha = "b" * 40
+        cross_line_token = "c" * 40
+        chunk = f"{'x' * 60} {token} "
+        text = f"{chunk * 800}commit {preserved_sha}\ncommit \n{cross_line_token}"
+
+        scrubbed = scrub_issue_text(text)
+
+        assert scrubbed.count("[REDACTED_HEX_TOKEN]") == 801
+        assert preserved_sha in scrubbed
+        assert cross_line_token not in scrubbed
 
 
 class TestFeedbackFormattingAndFallback:

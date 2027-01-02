@@ -265,8 +265,8 @@ def _redact_hex_unless_hash(match: re.Match[str], text: str) -> str:
     """Redact a long hex match unless it is a contextual git SHA or exact ``sha*:`` digest."""
     val = match.group(0)
     start, end = match.start(), match.end()
-    line_start = text.rfind("\n", 0, start) + 1
-    line_prefix = text[max(line_start, start - 64) : start]
+    window = text[max(0, start - 64) : start]
+    line_prefix = window[window.rfind("\n") + 1 :]
 
     digest_match = _HASH_DIGEST_PREFIX_RE.search(line_prefix)
     if digest_match:
