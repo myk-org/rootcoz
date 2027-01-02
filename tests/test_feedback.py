@@ -25,6 +25,7 @@ from rootcoz.feedback import (
     format_feedback_with_ai,
     generate_feedback_preview,
     prepare_feedback_issue,
+    scrub_issue_text,
     scrub_sensitive_data,
 )
 from rootcoz.models import (
@@ -226,6 +227,43 @@ class TestScrubSensitiveData:
             )
 
     @pytest.mark.parametrize(
+        ("suffix", "template", "expected"),
+        [
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0",
+                "Saw {secret} in failure log.",
+                "Saw [REDACTED_GITLAB_TOKEN] in failure log.",
+                id="classic-standalone-glpat",
+            ),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0.01.170abcd12",
+                "Leaked {secret}. Next step: rotate.",
+                "Leaked [REDACTED_GITLAB_TOKEN]. Next step: rotate.",
+                id="routable-standalone-glpat",
+            ),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j-",
+                "token {secret} failed",
+                "token [REDACTED_GITLAB_TOKEN] failed",
+                id="classic-glpat-trailing-hyphen",
+            ),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0.01.1234567-",
+                "token {secret}.",
+                "token [REDACTED_GITLAB_TOKEN].",
+                id="routable-glpat-trailing-hyphen",
+            ),
+        ],
+    )
+    def test_redacts_standalone_gitlab_pats(
+        self, suffix: str, template: str, expected: str
+    ) -> None:
+        candidate = "glpat-" + suffix
+        result = scrub_sensitive_data(template.format(secret=candidate))
+        assert candidate not in result
+        assert result == expected
+
+    @pytest.mark.parametrize(
         ("text", "expected", "forbidden"),
         [
             (
@@ -362,6 +400,236 @@ class TestScrubSensitiveData:
         digest = "docker pull registry.example.com/app:v4.18@sha256:" + "f" * 64
         assert "app:v4.18@sha256:" in scrub_sensitive_data(digest)
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param(
+                f"Regression at commit {'a' * 40}",
+                id="commit-prose-40-hex",
+            ),
+            pytest.param(
+                f"commit: {'a' * 40} and revision {'b' * 40}",
+                id="commit-colon-and-revision-40-hex",
+            ),
+            pytest.param(
+                f"commit `{'0123456789abcdef' * 2}deadbeef`",
+                id="commit-backticked-sha",
+            ),
+            pytest.param(
+                f"SHA: `{'a' * 40}`",
+                id="sha-colon-backticked-sha",
+            ),
+            pytest.param(
+                f"commit [{'a' * 40}](https://github.com/org/repo/commit/{'a' * 40})",
+                id="commit-markdown-link-sha",
+            ),
+            pytest.param(
+                f"https://github.com/org/repo/commit/{'a' * 40}",
+                id="github-commit-url",
+            ),
+            pytest.param(
+                f"Range {'a' * 40}..{'b' * 40}",
+                id="dot-dot-range-40-hex",
+            ),
+            pytest.param(
+                f"actions/checkout@{'a' * 40} and ?sha={'b' * 40}",
+                id="at-and-query-sha-40-hex",
+            ),
+            pytest.param(
+                f"https://github.com/org/repo/blob/{'a' * 40}/src/app.py",
+                id="github-blob-permalink",
+            ),
+            pytest.param(
+                f"https://gitlab.example.com/group/proj/-/commit/{'b' * 40}",
+                id="gitlab-commit-url",
+            ),
+            pytest.param(
+                f"quay.io/org/img@sha256:{'c' * 64}",
+                id="oci-sha256-digest",
+            ),
+            pytest.param(
+                f"digest SHA256:{'d' * 64} and sha384:{'c' * 96} and sha512:{'e' * 128} and sha1:{'f' * 40}",
+                id="sha-prefix-digests-case-insensitive",
+            ),
+            pytest.param(
+                f"sha256: {'c' * 64}",
+                id="sha256-digest-with-space-after-colon",
+            ),
+            pytest.param(
+                f"https://github.com/org/repo/commit/{'1' * 64}",
+                id="git-sha256-commit-url",
+            ),
+            pytest.param(
+                f"https://github.com/org/repo/blob/{'2' * 64}/f.py",
+                id="git-sha256-blob-url",
+            ),
+            pytest.param(
+                f"https://github.com/org/repo/compare/{'3' * 64}...{'4' * 64}",
+                id="git-sha256-compare-range",
+            ),
+            pytest.param(
+                f"{'x' * 100}\ncommit {'a' * 40}",
+                id="commit-sha-after-newline-within-bounded-window",
+            ),
+        ],
+    )
+    def test_scrub_issue_text_preserves_git_shas_and_digests(self, text: str) -> None:
+        assert scrub_issue_text(text) == text
+        assert scrub_sensitive_data(text, preserve_hashes=True) == text
+        # Default scrub_sensitive_data keeps backward-compatible hex redaction.
+        assert "[REDACTED_HEX_TOKEN]" in scrub_sensitive_data(text)
+
+    @pytest.mark.parametrize(
+        ("text", "expected_marker", "forbidden"),
+        [
+            pytest.param(
+                "leaked glpat-" + "a1b2c3d4e5f6g7h8i9j0",
+                "[REDACTED_GITLAB_TOKEN]",
+                "a1b2c3d4e5f6g7h8i9j0",
+                id="gitlab-pat",
+            ),
+            pytest.param(
+                "leaked ghp_"
+                + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",  # pragma: allowlist secret
+                "[REDACTED_GITHUB_TOKEN]",
+                "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",  # pragma: allowlist secret
+                id="github-pat",
+            ),
+            pytest.param(
+                f"token={'a' * 40}",
+                "token=[REDACTED]",
+                "a" * 40,
+                id="token-assignment-40-hex",
+            ),
+            pytest.param(
+                f"api_key={'b' * 40}",
+                "api_key=[REDACTED]",
+                "b" * 40,
+                id="api-key-assignment-40-hex",
+            ),
+            pytest.param(
+                f"api-key={'b' * 40}",
+                "api-key=[REDACTED]",
+                "b" * 40,
+                id="hyphen-api-key-assignment-40-hex",
+            ),
+            pytest.param(
+                f"X-API-Key: {'b' * 40}",
+                "X-API-Key: [REDACTED]",
+                "b" * 40,
+                id="x-api-key-header-40-hex",
+            ),
+            pytest.param(
+                f"PRIVATE-TOKEN: {'b' * 40}",
+                "PRIVATE-TOKEN: [REDACTED]",
+                "b" * 40,
+                id="private-token-header-40-hex",
+            ),
+            pytest.param(
+                f"X-GitLab-Token: {'b' * 40}",
+                "X-GitLab-Token: [REDACTED]",
+                "b" * 40,
+                id="x-gitlab-token-header-40-hex",
+            ),
+            pytest.param(
+                f"Authorization: Bearer {'c' * 40}",
+                "[REDACTED]",
+                "c" * 40,
+                id="bearer-40-hex",
+            ),
+            pytest.param(
+                f"Authorization: Token {'c' * 40}",
+                "Authorization: [REDACTED]",
+                "c" * 40,
+                id="authorization-token-scheme-40-hex",
+            ),
+            pytest.param(
+                f"Authorization: ApiKey {'c' * 40}",
+                "Authorization: [REDACTED]",
+                "c" * 40,
+                id="authorization-apikey-scheme-40-hex",
+            ),
+            pytest.param(
+                "a" * 40,
+                "[REDACTED_HEX_TOKEN]",
+                "a" * 40,
+                id="bare-unlabeled-40-hex",
+            ),
+            pytest.param(
+                f"leaked secret {'a' * 40}",
+                "[REDACTED_HEX_TOKEN]",
+                "a" * 40,
+                id="unlabeled-prose-40-hex",
+            ),
+            pytest.param(
+                f"sha256:{'a' * 40}",
+                "[REDACTED_HEX_TOKEN]",
+                "a" * 40,
+                id="sha256-wrong-length-40-hex",
+            ),
+            pytest.param(
+                f"sha1:{'a' * 64}",
+                "[REDACTED_HEX_TOKEN]",
+                "a" * 64,
+                id="sha1-wrong-length-64-hex",
+            ),
+            pytest.param(
+                f"opaque secret {'d' * 48}",
+                "[REDACTED_HEX_TOKEN]",
+                "d" * 48,
+                id="bare-48-hex-token",
+            ),
+            pytest.param(
+                f"bare 64-hex {'e' * 64}",
+                "[REDACTED_HEX_TOKEN]",
+                "e" * 64,
+                id="bare-64-hex-without-prefix",
+            ),
+            pytest.param(
+                f"not_a_prefix_sha256:{'f' * 64}",
+                "[REDACTED_HEX_TOKEN]",
+                "f" * 64,
+                id="sha256-without-word-boundary",
+            ),
+            pytest.param(
+                f"deploy ref: {'a' * 40}",
+                "[REDACTED_HEX_TOKEN]",
+                "a" * 40,
+                id="broad-ref-keyword-40-hex-redacted",
+            ),
+            pytest.param(
+                f"git: {'b' * 40}",
+                "[REDACTED_HEX_TOKEN]",
+                "b" * 40,
+                id="broad-git-keyword-40-hex-redacted",
+            ),
+            pytest.param(
+                f"commit \n{'a' * 40}",
+                "[REDACTED_HEX_TOKEN]",
+                "a" * 40,
+                id="commit-keyword-across-newline-boundary-redacted",
+            ),
+            pytest.param(
+                f"`{'a' * 40}`",
+                "`[REDACTED_HEX_TOKEN]`",
+                "a" * 40,
+                id="bare-backticked-40-hex-redacted",
+            ),
+            pytest.param(
+                f"[{'a' * 40}](https://example.com)",
+                "[[REDACTED_HEX_TOKEN]](https://example.com)",
+                "a" * 40,
+                id="bare-markdown-link-40-hex-redacted",
+            ),
+        ],
+    )
+    def test_scrub_issue_text_still_redacts_secrets(
+        self, text: str, expected_marker: str, forbidden: str
+    ) -> None:
+        scrubbed = scrub_issue_text(text)
+        assert expected_marker in scrubbed
+        assert forbidden not in scrubbed
+
     def test_scrubbing_is_linear_on_adversarial_userinfo(self) -> None:
         """All pathological runs must stay linear (no catastrophic backtracking)."""
 
@@ -373,13 +641,27 @@ class TestScrubSensitiveData:
                 best = min(best, time.perf_counter() - start)
             return best
 
-        for unit in ("a:", "a.", "a-", "token_"):
+        for unit in ("a:", "a.", "a-", "token_", "token-"):
             small = elapsed((unit * 4000)[:8000])
             large = elapsed((unit * 16000)[:32000])
             assert large < 0.5, f"{unit!r} 32 000-char input took {large:.2f}s"
             assert large < small * 8 + 0.05, (
                 f"{unit!r} scaled {large / max(small, 1e-9):.1f}x for 4x input"
             )
+
+    def test_scrub_issue_text_is_linear_on_long_single_line_hex_tokens(self) -> None:
+        """Bounded prefix scanning handles long single-line hex runs and newline-bounded hashes."""
+        token = "a" * 40
+        preserved_sha = "b" * 40
+        cross_line_token = "c" * 40
+        chunk = f"{'x' * 60} {token} "
+        text = f"{chunk * 800}commit {preserved_sha}\ncommit \n{cross_line_token}"
+
+        scrubbed = scrub_issue_text(text)
+
+        assert scrubbed.count("[REDACTED_HEX_TOKEN]") == 801
+        assert preserved_sha in scrubbed
+        assert cross_line_token not in scrubbed
 
 
 class TestFeedbackFormattingAndFallback:
@@ -1380,6 +1662,7 @@ class TestAiAttributionAndProvenance:
     ) -> None:
         from rootcoz.config import update_db_settings_cache
 
+        caller_token = "test-personal-github-token"
         with _feedback_client(
             temp_db_path,
             github_token=_TEST_GITHUB_TOKEN,
@@ -1391,7 +1674,7 @@ class TestAiAttributionAndProvenance:
                 patch.object(
                     storage,
                     "get_user_tokens",
-                    return_value={"github_token": _TEST_GITHUB_TOKEN},
+                    return_value={"github_token": caller_token},
                 ),
                 patch(
                     "rootcoz.main.create_github_issue",
@@ -1423,7 +1706,7 @@ class TestAiAttributionAndProvenance:
                 patch.object(
                     storage,
                     "get_user_tokens",
-                    return_value={"github_token": _TEST_GITHUB_TOKEN},
+                    return_value={"github_token": caller_token},
                 ),
                 patch(
                     "rootcoz.main.create_github_issue",

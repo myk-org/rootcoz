@@ -50,7 +50,6 @@ from rootcoz.backups import (
     SCHEDULE_WEEKDAYS,
     BackupConfigError,
     BackupDestination,
-    backup_destination_sensitive_settings,
     backup_destination_settings,
     get_destination,
     normalize_backup_destination,
@@ -76,6 +75,8 @@ from rootcoz.config import (
     jira_site_url_error,
     normalize_domain_list,
     normalize_feedback_repo_url,
+    normalize_gitlab_url,
+    normalize_gitlab_url_or_empty,
     normalize_greenwave_auth_mode,
     parse_additional_repos,
     parse_peer_configs,
@@ -90,6 +91,7 @@ from rootcoz.encryption import (
     SENSITIVE_KEYS,
     decrypt_value,
     decrypt_value_or_none,
+    decrypt_value_with_status,
     encrypt_value,
     strip_sensitive_from_response,
 )
@@ -142,22 +144,6 @@ SSO_GENERIC_SETTINGS: tuple[str, ...] = (
     "sso_state_ttl_seconds",
     "sso_device_code_ttl_seconds",
     "sso_device_poll_interval_seconds",
-)
-
-# Optional string fields coerced from None -> "" in /api/default-server-settings
-# while preserving None for booleans and non-string fields.
-_DEFAULT_SETTINGS_OPTIONAL_STRINGS: frozenset[str] = frozenset(
-    {
-        "tests_repo_url",
-        "jira_cloud_url",
-        "jira_server_url",
-        "jira_project_key",
-        "jenkins_url",
-        "prow_url",
-        "gcs_bucket",
-        "reportportal_url",
-        "reportportal_project",
-    }
 )
 
 # Serializes validate+write+diff operations on ``tag_facets`` so concurrent
@@ -217,6 +203,7 @@ _LABEL_ACRONYMS: frozenset[str] = frozenset(
 # Brand casing for acronym words that are not written all-caps.
 _LABEL_PROPER_CASE: dict[str, str] = {
     "GITHUB": "GitHub",
+    "GITLAB": "GitLab",
     "REPORTPORTAL": "ReportPortal",
     "ROOTCOZ": "RootCoz",
     "DATADOG": "Datadog",
@@ -272,18 +259,6 @@ def sso_provider_settings(
     )
 
 
-def sso_sensitive_settings(
-    providers: Sequence[type[SSOProvider]] | None = None,
-) -> frozenset[str]:
-    """Return declared secret fields across all registered SSO providers."""
-    classes = auth_sso.PROVIDER_CLASSES if providers is None else providers
-    return frozenset(
-        name
-        for provider in classes
-        for name in getattr(provider, "sensitive_settings", ())
-    )
-
-
 def sso_restart_required_settings(
     providers: Sequence[type[SSOProvider]] | None = None,
 ) -> frozenset[str]:
@@ -319,6 +294,20 @@ def sso_url_field_rules(
     return rules
 
 
+def _strip_settings_field(settings_obj: Any, field_name: str) -> None:
+    """Strip whitespace from a string or SecretStr field on a Settings-like object."""
+    value = getattr(settings_obj, field_name)
+    if isinstance(value, SecretStr):
+        stripped = value.get_secret_value().strip()
+        object.__setattr__(
+            settings_obj,
+            field_name,
+            SecretStr(stripped) if stripped else None,
+        )
+    elif isinstance(value, str):
+        object.__setattr__(settings_obj, field_name, value.strip())
+
+
 def validate_and_strip_sso_fields(
     settings_obj: Settings,
     providers: Sequence[type[SSOProvider]] | None = None,
@@ -329,23 +318,11 @@ def validate_and_strip_sso_fields(
     ``auth/sso/`` requires no edits to hardcoded field/secret/URL tuples in
     ``config.py``.
     """
-    sensitive = sso_sensitive_settings(providers)
     url_rules = sso_url_field_rules(providers)
 
     for field_name in sso_provider_settings(providers):
-        if not hasattr(settings_obj, field_name):
-            continue
-        value = getattr(settings_obj, field_name)
-        if field_name in sensitive or isinstance(value, SecretStr):
-            if isinstance(value, SecretStr):
-                stripped = value.get_secret_value().strip()
-                object.__setattr__(
-                    settings_obj,
-                    field_name,
-                    SecretStr(stripped) if stripped else None,
-                )
-        elif isinstance(value, str):
-            object.__setattr__(settings_obj, field_name, value.strip())
+        if hasattr(settings_obj, field_name):
+            _strip_settings_field(settings_obj, field_name)
 
     error_details: list[InitErrorDetails] = []
     for field_name, (noun, allow_path) in url_rules.items():
@@ -404,6 +381,7 @@ class SettingSpec:
     server_only: bool = False
     derived: bool = False
     defaults_hidden: bool = False
+    optional_string_default: bool = False
     restart_required: bool = False
     empty_override_forbidden: bool = False
     db_only: bool = False
@@ -421,6 +399,8 @@ class SettingSpec:
     multiline: bool = False
     value_traps: dict[str, str] | None = None
     pre_validate_model: bool = False
+    strict_normalizer: Callable[[Any], Any] | None = None
+    override_normalizer: Callable[[str], str] | None = None
     sidecar_bridge: bool = False
     log_file_hook: bool = False
     jira_verified_invalidating: bool = False
@@ -431,6 +411,11 @@ class SettingSpec:
             raise ValueError(
                 f"SettingSpec({self.key!r}) cannot set both "
                 "sensitive=True and multiline=True"
+            )
+        if self.strict_normalizer is not None and not self.pre_validate_model:
+            raise ValueError(
+                f"SettingSpec({self.key!r}) with strict_normalizer "
+                "must set pre_validate_model=True"
             )
 
     @property
@@ -471,21 +456,18 @@ def validate_and_strip_backup_destination_fields(
     destinations: Sequence[type[BackupDestination]] | None = None,
 ) -> None:
     """Strip whitespace for all registered backup destination Settings fields."""
-    sensitive = backup_destination_sensitive_settings(destinations)
     for field_name in backup_destination_settings(destinations):
-        if not hasattr(settings_obj, field_name):
-            continue
-        value = getattr(settings_obj, field_name)
-        if field_name in sensitive or isinstance(value, SecretStr):
-            if isinstance(value, SecretStr):
-                stripped = value.get_secret_value().strip()
-                object.__setattr__(
-                    settings_obj,
-                    field_name,
-                    SecretStr(stripped) if stripped else None,
-                )
-        elif isinstance(value, str):
-            object.__setattr__(settings_obj, field_name, value.strip())
+        if hasattr(settings_obj, field_name):
+            _strip_settings_field(settings_obj, field_name)
+
+
+def strip_git_provider_fields(settings_obj: Any) -> None:
+    """Strip whitespace for all registered Git provider (GitHub/GitLab) Settings fields."""
+    for spec in SETTINGS_SPECS:
+        if spec.section in ("git_github", "git_gitlab") and hasattr(
+            settings_obj, spec.key
+        ):
+            _strip_settings_field(settings_obj, spec.key)
 
 
 def _build_backup_destination_specs(
@@ -546,12 +528,19 @@ def _mode_visible(key: str, modes: list[str]) -> dict[str, Any]:
     return {"key": key, "in": modes}
 
 
-def _exporter_section(
-    section_id: str, label: str, specs: tuple[SettingSpec, ...]
+def _section(
+    section_id: str,
+    label: str,
+    specs: tuple[SettingSpec, ...],
 ) -> tuple[SettingSpec, ...]:
-    """Stamp one exporter's specs into its own sub-tab section (#183)."""
+    """Stamp a group of specs into a named sub-tab section (#183)."""
     return tuple(
-        replace(spec, section=section_id, section_label=label, section_collapsible=True)
+        replace(
+            spec,
+            section=section_id,
+            section_label=label,
+            section_collapsible=True,
+        )
         for spec in specs
     )
 
@@ -637,6 +626,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             # Jenkins sub-tab section (rendered as a horizontal sub-tab in Server Settings)
             SettingSpec(
                 "jenkins_url",
+                optional_string_default=True,
                 section="jenkins",
                 section_label="Jenkins",
                 section_collapsible=True,
@@ -701,14 +691,17 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "prow_url",
                 label_override="Prow Deck URL",
+                optional_string_default=True,
                 section="prow",
                 section_label="Prow",
                 section_collapsible=True,
                 pre_validate_model=True,
+                strict_normalizer=normalize_prow_url,
             ),
             SettingSpec(
                 "gcs_bucket",
                 label_override="GCS bucket",
+                optional_string_default=True,
                 section="prow",
                 section_label="Prow",
                 section_collapsible=True,
@@ -792,7 +785,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                 jira_verified_invalidating=True,
             ),
             SettingSpec("enable_jira_issues"),
-            SettingSpec("jira_project_key"),
+            SettingSpec("jira_project_key", optional_string_default=True),
             SettingSpec("jira_site_url"),
             SettingSpec("jira_max_results"),
             # basic (Jira Cloud email + API token)
@@ -810,6 +803,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             ),
             SettingSpec(
                 "jira_cloud_url",
+                optional_string_default=True,
                 visible_when=_mode_visible("jira_auth_mode", ["basic"]),
                 jira_verified_invalidating=True,
             ),
@@ -828,6 +822,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             ),
             SettingSpec(
                 "jira_server_url",
+                optional_string_default=True,
                 visible_when=_mode_visible("jira_auth_mode", ["pat"]),
                 jira_verified_invalidating=True,
             ),
@@ -871,20 +866,43 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
         ),
     ),
     (
-        "GitHub issues",
+        "Git providers",
         (
-            SettingSpec("enable_github_issues", defaults_hidden=True),
-            SettingSpec("github_token", sensitive=True),
-            SettingSpec(
-                "feedback_repo_url",
-                label_override="Feedback repository URL",
+            *_section(
+                "git_github",
+                "GitHub",
+                (
+                    SettingSpec("enable_github_issues", defaults_hidden=True),
+                    SettingSpec("github_token", sensitive=True),
+                    SettingSpec(
+                        "feedback_repo_url",
+                        label_override="Feedback repository URL",
+                        override_normalizer=normalize_feedback_repo_url,
+                    ),
+                ),
+            ),
+            *_section(
+                "git_gitlab",
+                "GitLab",
+                (
+                    SettingSpec("enable_gitlab_issues", defaults_hidden=True),
+                    SettingSpec(
+                        "gitlab_url",
+                        optional_string_default=True,
+                        pre_validate_model=True,
+                        strict_normalizer=normalize_gitlab_url,
+                        override_normalizer=normalize_gitlab_url_or_empty,
+                    ),
+                    SettingSpec("gitlab_token", sensitive=True),
+                    SettingSpec("gitlab_ssl_verify"),
+                ),
             ),
         ),
     ),
     (
         "Results exporters",
         (
-            *_exporter_section(
+            *_section(
                 "datadog",
                 "Datadog",
                 (
@@ -904,7 +922,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     SettingSpec("dd_allow_unreviewed_push", defaults_hidden=True),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "greenwave",
                 "Greenwave",
                 (
@@ -984,14 +1002,14 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
                     ),
                 ),
             ),
-            *_exporter_section(
+            *_section(
                 "reportportal",
                 "Report Portal",
                 (
                     SettingSpec("enable_reportportal", defaults_hidden=True),
-                    SettingSpec("reportportal_url"),
+                    SettingSpec("reportportal_url", optional_string_default=True),
                     SettingSpec("reportportal_api_token", sensitive=True),
-                    SettingSpec("reportportal_project"),
+                    SettingSpec("reportportal_project", optional_string_default=True),
                     SettingSpec("reportportal_verify_ssl"),
                     SettingSpec("rp_push_classifications", defaults_hidden=True),
                     SettingSpec("rp_push_rootcoz_url", defaults_hidden=True),
@@ -1251,6 +1269,7 @@ _RAW_CATEGORY_LAYOUT: tuple[tuple[str, tuple[SettingSpec, ...]], ...] = (
             SettingSpec(
                 "tests_repo_url",
                 label_override="Tests repository URL",
+                optional_string_default=True,
             ),
             SettingSpec("tests_repo_token", sensitive=True),
             SettingSpec("additional_repos"),
@@ -1447,6 +1466,11 @@ def is_support_chat_setting_blocked(key: str) -> bool:
 
 DEFAULTS_HIDDEN_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.defaults_hidden
+)
+# Optional string fields coerced from None -> "" in /api/default-server-settings
+# while preserving None for booleans and non-string fields.
+_DEFAULT_SETTINGS_OPTIONAL_STRINGS: frozenset[str] = frozenset(
+    spec.key for spec in SETTINGS_SPECS if spec.optional_string_default
 )
 RESTART_REQUIRED_SETTINGS: frozenset[str] = frozenset(
     spec.key for spec in SETTINGS_SPECS if spec.restart_required
@@ -1940,6 +1964,7 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
 
     dotenv = settings_dotenv_values()
 
+    unreadable_keys: set[str] = set()
     for item in metadata:
         key = item["key"]
         if key in db_overrides:
@@ -1947,12 +1972,19 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
             item["source"] = "db"
             db_value = override["value"]
             if item["sensitive"] and db_value:
-                try:
-                    db_value = decrypt_value(db_value)
-                except (RuntimeError, TypeError, ValueError, UnicodeError) as exc:
-                    logger.debug(
-                        "Failed to decrypt settings value for %s: %s", key, exc
-                    )
+                # shortcut: only gitlab_token tracks unreadable state here; generalize across all SENSITIVE_SETTINGS in a follow-up
+                if key == "gitlab_token":
+                    db_value, is_unreadable = decrypt_value_with_status(db_value)
+                    if is_unreadable:
+                        unreadable_keys.add(key)
+                        item["is_set"] = True
+                else:
+                    try:
+                        db_value = decrypt_value(db_value)
+                    except (RuntimeError, TypeError, ValueError, UnicodeError) as exc:
+                        logger.debug(
+                            "Failed to decrypt settings value for %s: %s", key, exc
+                        )
             item["value"] = normalize_setting_override(key, db_value)
             item["updated_by"] = override.get("updated_by", "")
             item["updated_at"] = override.get("updated_at", "")
@@ -1960,9 +1992,14 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
             if env_val is not None:
                 item["has_env_var"] = True
                 if not item["sensitive"]:
-                    item["env_var_value"] = (
-                        strip_url_userinfo(env_val) if "://" in env_val else env_val
-                    )
+                    if key == "gitlab_url":
+                        normalized_env = normalize_gitlab_url_or_empty(env_val)
+                        if normalized_env or not env_val.strip():
+                            item["env_var_value"] = normalized_env
+                    else:
+                        item["env_var_value"] = (
+                            strip_url_userinfo(env_val) if "://" in env_val else env_val
+                        )
         elif settings_env_value(key, dotenv) is not None:
             item["source"] = "env"
         else:
@@ -1972,7 +2009,7 @@ async def list_admin_settings(reveal_key: str = "") -> list[dict[str, Any]]:
     for item in metadata:
         if (
             item["sensitive"]
-            and item["value"]
+            and (item["value"] or item["key"] in unreadable_keys)
             and not reveal_all
             and item["key"] != reveal_key
         ):
@@ -2433,8 +2470,9 @@ def empty_override_error(key: str) -> str | None:
 
 def normalize_setting_override(key: str, value: str) -> str:
     """Normalize persisted setting overrides before saving or reading back."""
-    if key == "feedback_repo_url":
-        return normalize_feedback_repo_url(value)
+    spec = REGISTRY.get(key)
+    if spec is not None and spec.override_normalizer is not None:
+        return spec.override_normalizer(value)
     if key == "greenwave_default_waiver_comment":
         return sanitize_gating_free_text(value) or ""
     if (
@@ -2559,8 +2597,9 @@ async def validate_settings_updates(
         if value is None or value == "":
             continue
         try:
-            if key == "prow_url":
-                settings_updates[key] = normalize_prow_url(value)
+            spec = REGISTRY.get(key)
+            if spec is not None and spec.strict_normalizer is not None:
+                settings_updates[key] = spec.strict_normalizer(value)
             else:
                 validated = validate_effective_setting({key: value})
                 settings_updates[key] = getattr(validated, key)
@@ -2620,8 +2659,8 @@ async def validate_settings_updates(
                 errors.append(enum_error)
             else:
                 settings_updates[key] = canonical
-        if key in (
-            "prow_url",
+        spec = REGISTRY.get(key)
+        if (spec is not None and spec.strict_normalizer is not None) or key in (
             "gcs_bucket",
             "default_user_role",
             # greenwave_url is NOT skipped: its STRUCTURAL problems
@@ -2894,11 +2933,20 @@ class ImportSettingsResult:
     audit_details: dict[str, Any]
 
 
+async def _clear_internal_setting(key: str, *, deleted_by: str) -> None:
+    try:
+        await storage.delete_server_setting(key, deleted_by=deleted_by)
+        remove_from_db_settings_cache([key])
+    except Exception:
+        logger.warning("Failed to clear %s", key, exc_info=True)
+
+
 async def save_settings_to_db(
     settings_updates: dict[str, Any],
     username: str,
     *,
     hooks: SettingsRuntimeHooks | None = None,
+    gitlab_token_url_override: str | None = None,
 ) -> list[str]:
     """Persist validated settings updates atomically and run post-write hooks."""
     active_hooks = hooks or default_runtime_hooks()
@@ -2921,16 +2969,27 @@ async def save_settings_to_db(
         else:
             db_values[key] = str_value
 
+    if "gitlab_token" in normalized_updates:
+        if normalized_updates["gitlab_token"].strip():
+            effective_gitlab_url = (
+                gitlab_token_url_override
+                if gitlab_token_url_override is not None
+                else (
+                    normalized_updates["gitlab_url"]
+                    if "gitlab_url" in normalized_updates
+                    else get_settings().gitlab_url
+                )
+            )
+            bound_gitlab_url = normalize_gitlab_url_or_empty(effective_gitlab_url)
+        else:
+            bound_gitlab_url = ""
+        db_values["gitlab_token_url"] = bound_gitlab_url
+        normalized_updates["gitlab_token_url"] = bound_gitlab_url
+
     await storage.set_server_settings_batch(db_values, updated_by=username)
 
     if settings_updates.keys() & JIRA_VERIFIED_INVALIDATING_KEYS:
-        try:
-            await storage.delete_server_setting(
-                "jira_verified_method", deleted_by=username
-            )
-            remove_from_db_settings_cache(["jira_verified_method"])
-        except Exception:
-            logger.warning("Failed to clear jira_verified_method", exc_info=True)
+        await _clear_internal_setting("jira_verified_method", deleted_by=username)
 
     update_db_settings_cache(normalized_updates)
 
@@ -3126,7 +3185,27 @@ async def persist_setting(
                 status_code=400, detail=f"Invalid env value for '{key}': {detail}"
             )
         value_to_save = str(updates[key] or "")
-        await save_settings_to_db({key: value_to_save}, username, hooks=hooks)
+        gitlab_token_url_override: str | None = None
+        if key == "gitlab_token":
+            env_gitlab_url = Settings().gitlab_url
+            if not env_gitlab_url:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Cannot persist env GITLAB_TOKEN without an env GITLAB_URL "
+                        "binding. Enter the token directly in Server Settings to bind "
+                        "it to the configured GitLab URL, or set GITLAB_URL alongside "
+                        "GITLAB_TOKEN in the environment."
+                    ),
+                )
+            gitlab_token_url_override = env_gitlab_url
+        await save_settings_to_db(
+            {key: value_to_save},
+            username,
+            hooks=hooks,
+            # Intentionally preserve the env pair's original gitlab_url binding.
+            gitlab_token_url_override=gitlab_token_url_override,
+        )
 
     async with settings_mutation_lock():
         _, facet_changes = await _run_with_tag_facets_lock(
@@ -3214,6 +3293,8 @@ async def reset_setting(
                 status_code=404, detail=f"Setting '{key}' has no DB override"
             )
         remove_from_db_settings_cache(deleted_keys)
+        if key == "gitlab_token":
+            await _clear_internal_setting("gitlab_token_url", deleted_by=username)
         if key in LOG_FILE_SETTINGS:
             active_hooks.apply_log_file()
         content: dict[str, Any] = {"reset": key}
@@ -3347,9 +3428,10 @@ def diff_import_updates(
 
 async def export_settings(*, include_sensitive: bool = False) -> ExportSettingsResult:
     """Export DB-stored server settings as a versioned JSON document."""
+    stored_rows = await storage.get_server_settings()
     settings: dict[str, str] = {}
     sensitive_included = False
-    for key, row in sorted((await storage.get_server_settings()).items()):
+    for key, row in sorted(stored_rows.items()):
         if (
             key not in FIELD_TO_CATEGORY
             or key in SERVER_ONLY_SETTINGS
@@ -3385,6 +3467,12 @@ async def export_settings(*, include_sensitive: bool = False) -> ExportSettingsR
         "exported_at": datetime.now(UTC).isoformat(),
         "settings": settings,
     }
+    if include_sensitive and settings.get("gitlab_token", "").strip():
+        bound_url = normalize_gitlab_url_or_empty(
+            (stored_rows.get("gitlab_token_url") or {}).get("value", "")
+        )
+        if bound_url:
+            content["metadata"] = {"gitlab_token_url": bound_url}
     if sensitive_included:
         content["warning"] = SETTINGS_EXPORT_SECRETS_WARNING
     return ExportSettingsResult(content=content, key_count=len(settings))
@@ -3409,18 +3497,42 @@ async def import_settings(
     raw_settings = body.get("settings")
     if not isinstance(raw_settings, dict) or not raw_settings:
         raise HTTPException(status_code=422, detail="No settings in export document")
-    updates = {
-        str(k): normalize_setting_override(str(k), "" if v is None else str(v))
-        for k, v in raw_settings.items()
+    raw_metadata = body.get("metadata")
+    if raw_metadata is not None and not isinstance(raw_metadata, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid settings: metadata must be an object",
+        )
+    meta_gitlab_token_url = (
+        raw_metadata.get("gitlab_token_url") if isinstance(raw_metadata, dict) else None
+    )
+    gitlab_token_url_override: str | None = None
+    if meta_gitlab_token_url is not None:
+        normalized_meta_url = normalize_gitlab_url_or_empty(meta_gitlab_token_url)
+        if not normalized_meta_url:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Invalid settings: metadata.gitlab_token_url must be a valid "
+                    "http(s) URL"
+                ),
+            )
+        gitlab_token_url_override = normalized_meta_url
+    raw_updates: dict[str, Any] = {
+        str(k): "" if v is None else str(v) for k, v in raw_settings.items()
     }
 
     async with settings_mutation_lock():
         errors = await validate_settings_updates(
-            updates,
+            raw_updates,
             allow_missing_facet_tags=True,
             hooks=hooks,
             check_support_chat_pair=False,
         )
+        updates: dict[str, str] = {
+            key: normalize_setting_override(key, "" if value is None else str(value))
+            for key, value in raw_updates.items()
+        }
         for key, value in updates.items():
             if key in DERIVED_SETTINGS:
                 errors.append(
@@ -3435,9 +3547,16 @@ async def import_settings(
 
         if pair_error := _support_chat_pair_validation_error(updates):
             raise HTTPException(status_code=400, detail=pair_error)
-        applied, unchanged, restart_required = diff_import_updates(
-            updates, await storage.get_server_settings()
-        )
+        db_settings = await storage.get_server_settings()
+        applied, unchanged, restart_required = diff_import_updates(updates, db_settings)
+        if (updates.get("gitlab_token") or "").strip() and "gitlab_token" in unchanged:
+            desired_binding = gitlab_token_url_override or ""
+            stored_binding = normalize_gitlab_url_or_empty(
+                (db_settings.get("gitlab_token_url") or {}).get("value", "")
+            )
+            if desired_binding != stored_binding:
+                unchanged.remove("gitlab_token")
+                applied["gitlab_token"] = {"from": "***", "to": "***"}
         content: dict[str, Any] = {
             "applied": applied,
             "unchanged": unchanged,
@@ -3458,6 +3577,12 @@ async def import_settings(
         applied_updates = {
             key: value for key, value in updates.items() if key in applied
         }
+        if (
+            "gitlab_token" in applied_updates
+            and applied_updates["gitlab_token"].strip()
+            and gitlab_token_url_override is None
+        ):
+            gitlab_token_url_override = ""
         # Read the previous Greenwave auth mode BEFORE the save:
         # save_settings_to_db refreshes the settings cache synchronously, so
         # afterwards get_settings() already returns the NEW mode and the audit row
@@ -3465,7 +3590,12 @@ async def import_settings(
         audit_details = _greenwave_auth_mode_audit_detail(applied_updates)
         warnings, facet_changes = await _run_with_tag_facets_lock(
             "tag_facets" in applied,
-            lambda: save_settings_to_db(applied_updates, username, hooks=hooks),
+            lambda: save_settings_to_db(
+                applied_updates,
+                username,
+                hooks=hooks,
+                gitlab_token_url_override=gitlab_token_url_override,
+            ),
             on_tag_facet_changes=on_tag_facet_changes,
         )
 

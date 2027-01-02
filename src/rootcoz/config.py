@@ -1,5 +1,6 @@
 """Configuration settings from environment variables."""
 
+import hmac
 import ipaddress
 import json
 import os
@@ -8,9 +9,16 @@ import sys
 import threading
 import time
 from typing import Any, NamedTuple
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
-from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -32,6 +40,7 @@ from rootcoz.url_utils import (
     has_whitespace_or_control,
     is_safe_navigation_url,
     mask_stored_url,
+    strip_url_userinfo,
     validate_http_url,
 )
 from rootcoz.utils import sanitize_gating_free_text, strip_gating_text
@@ -377,6 +386,11 @@ def invalid_bearer_token_error(key: str, value: str) -> str | None:
         f"Invalid {key.upper()}: cannot be sent in an HTTP header "
         "(contains whitespace, control characters, or non-ASCII)"
     )
+
+
+def invalid_token_result(message: str) -> dict[str, Any]:
+    """Build a standardized invalid-token validation response."""
+    return {"valid": False, "username": "", "message": message}
 
 
 def greenwave_token_shape_error(settings: Settings, mode: str) -> str | None:
@@ -727,6 +741,71 @@ def normalize_feedback_repo_url(value: str | None) -> str:
     return (value or "").strip() or DEFAULT_FEEDBACK_REPO_URL
 
 
+def normalize_gitlab_url(value: object) -> str:
+    """Validate and normalize a GitLab base URL (empty allowed when unconfigured).
+
+    Strips surrounding whitespace, rejects control characters and malformed
+    ``http(s)://`` URLs without echoing the input, strips embedded userinfo,
+    and trims trailing slashes.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(  # noqa: TRY004
+            "gitlab_url must be a valid http:// or https:// URL"
+        )
+    if any(not ch.isprintable() for ch in value):
+        raise ValueError("gitlab_url must be a valid http:// or https:// URL")
+    validated = validate_http_url(
+        value, field_name="gitlab_url", allowed_schemes=("http", "https")
+    )
+    if not validated:
+        return ""
+    cleaned = strip_url_userinfo(validated).rstrip("/")
+    parsed = _parse_valid_url(
+        cleaned,
+        allowed_schemes=("http", "https"),
+        reject_userinfo=True,
+    )
+    if parsed is None or parsed.netloc.endswith(":"):
+        raise ValueError("gitlab_url must be a valid http:// or https:// URL")
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError("gitlab_url must not contain a query string or fragment")
+    lower_cleaned = cleaned.lower()
+    if "\\" in cleaned or "%2f" in lower_cleaned or "%5c" in lower_cleaned:
+        raise ValueError("gitlab_url must be a valid http:// or https:// URL")
+    if any(unquote(seg) in {".", ".."} for seg in parsed.path.split("/") if seg):
+        raise ValueError("gitlab_url must not contain dot path segments")
+    return cleaned
+
+
+def normalize_gitlab_url_or_empty(value: object) -> str:
+    """Return normalized GitLab base URL, or ``""`` when empty or malformed."""
+    try:
+        return normalize_gitlab_url(value)
+    except ValueError:
+        return ""
+
+
+def matches_deployment_secret(
+    caller_token: str, server_secret: SecretStr | None
+) -> bool:
+    """Return True when *caller_token* matches a configured deployment secret.
+
+    Uses constant-time UTF-8 comparison after stripping surrounding whitespace.
+    Blank caller or server values never match.
+    """
+    clean_caller = (caller_token or "").strip()
+    if not clean_caller or server_secret is None:
+        return False
+    clean_server = server_secret.get_secret_value().strip()
+    if not clean_server:
+        return False
+    return hmac.compare_digest(
+        clean_caller.encode("utf-8"), clean_server.encode("utf-8")
+    )
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -884,6 +963,15 @@ class Settings(BaseSettings):
             "Enable GitHub issue creation (TESTS_REPO_URL/job repo, user token), "
             "feedback (feedback_repo_url, user token), and duplicate search "
             "(tests/additional repos, GITHUB_TOKEN); on unless false."
+        ),
+    )
+
+    # Explicit GitLab issue creation toggle (optional)
+    enable_gitlab_issues: bool | None = Field(
+        default=None,
+        description=(
+            "Enable GitLab issue creation (job repo, user token) and duplicate "
+            "search; on when GITLAB_URL is set unless false."
         ),
     )
 
@@ -1391,6 +1479,57 @@ class Settings(BaseSettings):
         default=None,
         description="GitHub token for PR enrichment and issue lookups.",
     )
+
+    # GitLab (optional) -- base URL, server token, and TLS verification
+    gitlab_url: str = Field(
+        default="",
+        description="GitLab base URL (e.g. https://gitlab.com). Empty disables GitLab integration.",
+    )
+    gitlab_token: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Server GitLab personal access token used for the Server Settings "
+            "connection test, server_gitlab_token capability flag, and refusing "
+            "reuse of the server token as a personal user token."
+        ),
+    )
+    gitlab_ssl_verify: bool = Field(
+        default=True,
+        description="Verify TLS certificates for GitLab API connections; off for self-signed certs.",
+    )
+    _gitlab_token_url: str = PrivateAttr(default="")
+    _gitlab_token_unreadable: bool = PrivateAttr(default=False)
+
+    def model_post_init(self, context: Any, /) -> None:
+        self._gitlab_token_url = (
+            self.gitlab_url
+            if (self.gitlab_token and self.gitlab_token.get_secret_value().strip())
+            else ""
+        )
+
+    @property
+    def gitlab_token_bound_url(self) -> str:
+        """GitLab base URL that the active ``gitlab_token`` was configured for."""
+        return self._gitlab_token_url
+
+    @property
+    def gitlab_token_unreadable(self) -> bool:
+        """True when the DB-backed ``gitlab_token`` could not be decrypted."""
+        return self._gitlab_token_unreadable
+
+    @field_validator("gitlab_url", mode="before")
+    @classmethod
+    def _validate_gitlab_url(cls, v: object) -> str:
+        try:
+            return normalize_gitlab_url(v)
+        except ValueError, TypeError:
+            # Rule 2 of #562: a stored value degrades (one credential-free
+            # line) instead of invalidating startup, settings import, or every
+            # ``get_settings()`` refresh.
+            logger.warning(
+                "Ignoring malformed stored GITLAB_URL: %s", mask_stored_url(str(v))
+            )
+            return ""
 
     # Report Portal integration (optional)
     # Flat fields for env var + settings UI compatibility; use `rp` property for typed access.
@@ -2132,7 +2271,6 @@ class Settings(BaseSettings):
             )
         # Strip whitespace from secret fields; blank becomes None
         for field_name in (
-            "github_token",
             "tests_repo_token",
             "jira_api_token",
             "jira_pat",
@@ -2157,12 +2295,14 @@ class Settings(BaseSettings):
         # derived from auth.sso.PROVIDER_CLASSES via settings_registry so
         # adding a provider requires no edits to hardcoded tuples here.
         from rootcoz.settings_registry import (
+            strip_git_provider_fields,
             validate_and_strip_backup_destination_fields,
             validate_and_strip_sso_fields,
         )
 
         validate_and_strip_sso_fields(self)
         validate_and_strip_backup_destination_fields(self)
+        strip_git_provider_fields(self)
         # Auto-push depends on auto-review: failures are only pushed once
         # auto-review has marked them reviewed.  A deployment configuring
         # AUTO_PUSH_EXPORTERS with auto-review disabled is inert — warn,
@@ -2238,6 +2378,17 @@ class Settings(BaseSettings):
                     "enable_github_issues is True but GITHUB_TOKEN is not configured"
                 )
         return bool(tests_repo_url and github_token)
+
+    @property
+    def gitlab_issues_enabled(self) -> bool:
+        """Check if GitLab issue creation is enabled and configured."""
+        if self.enable_gitlab_issues is False:
+            return False
+        if self.enable_gitlab_issues is True and not self.gitlab_url:
+            logger.warning(
+                "enable_gitlab_issues is True but GITLAB_URL is not configured"
+            )
+        return bool(self.gitlab_url)
 
     @property
     def feedback_enabled(self) -> bool:
@@ -2966,6 +3117,7 @@ def greenwave_method_missing_fields(settings: Settings) -> list[str]:
 # In-memory cache for DB settings overrides.
 # Populated at startup by load_db_settings() and updated by admin settings endpoints.
 _db_settings_cache: dict[str, str] = {}
+_unreadable_db_settings: set[str] = set()
 
 # Memoised Settings. A plain lru_cache cannot express this: its insert is
 # automatic, so a build that began before a clear would store its pre-clear
@@ -3004,25 +3156,40 @@ async def load_db_settings() -> None:
     try:
         # Late import to avoid circular dependency
         from rootcoz import storage
-        from rootcoz.encryption import decrypt_value
+        from rootcoz.encryption import decrypt_value, decrypt_value_with_status
 
         db_settings = await storage.get_server_settings()
         if not db_settings:
+            _unreadable_db_settings.clear()
             return
 
         _db_settings_cache.clear()
+        _unreadable_db_settings.clear()
         for key, entry in db_settings.items():
             value = entry["value"]
-            # Decrypt if encrypted (sensitive values are stored encrypted)
-            try:
-                value = decrypt_value(value)
-            except (RuntimeError, OSError, UnicodeDecodeError, ValueError) as exc:
-                # Not encrypted or decryption failed — use as-is
-                logger.debug(
-                    "Failed to decrypt setting %s; using raw value: %s",
-                    key,
-                    exc,
-                )
+            # shortcut: only gitlab_token tracks unreadable state here; generalize across all SENSITIVE_SETTINGS in a follow-up
+            if key == "gitlab_token" and value:
+                decrypted, is_unreadable = decrypt_value_with_status(value)
+                if is_unreadable:
+                    _unreadable_db_settings.add("gitlab_token")
+                    _db_settings_cache["gitlab_token"] = ""
+                    logger.debug(
+                        "Setting %s could not be decrypted; suppressing fallback",
+                        key,
+                    )
+                    continue
+                value = decrypted
+            else:
+                # Decrypt if encrypted (sensitive values are stored encrypted)
+                try:
+                    value = decrypt_value(value)
+                except (RuntimeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                    # Not encrypted or decryption failed — use as-is
+                    logger.debug(
+                        "Failed to decrypt setting %s; using raw value: %s",
+                        key,
+                        exc,
+                    )
             _db_settings_cache[key] = value
 
         if _db_settings_cache:
@@ -3053,6 +3220,8 @@ def get_db_setting(key: str) -> str:
 def update_db_settings_cache(updates: dict[str, str]) -> None:
     """Update in-memory cache when admin changes settings via the API."""
     _db_settings_cache.update(updates)
+    for key in updates:
+        _unreadable_db_settings.discard(key)
     clear_settings_cache()
 
 
@@ -3060,12 +3229,14 @@ def remove_from_db_settings_cache(keys: list[str]) -> None:
     """Remove keys from cache when admin deletes settings via the API."""
     for key in keys:
         _db_settings_cache.pop(key, None)
+        _unreadable_db_settings.discard(key)
     clear_settings_cache()
 
 
 def clear_db_settings_cache() -> None:
     """Clear the entire DB settings cache. Used by tests for isolation."""
     _db_settings_cache.clear()
+    _unreadable_db_settings.clear()
     clear_settings_cache()
 
 
@@ -3076,13 +3247,25 @@ def _build_settings() -> Settings:
     merged_data = base.model_dump()
     merged_data.update(_db_settings_cache)
     try:
-        return Settings(**merged_data)
+        merged = Settings(**merged_data)
     except Exception:
         logger.warning(
             "Failed to validate merged settings with DB overrides",
             exc_info=True,
         )
         return base
+    if "gitlab_token" in _unreadable_db_settings:
+        merged._gitlab_token_unreadable = True
+        merged._gitlab_token_url = ""
+    elif "gitlab_token" in _db_settings_cache:
+        merged._gitlab_token_url = (
+            _db_settings_cache.get("gitlab_token_url", "")
+            if (merged.gitlab_token and merged.gitlab_token.get_secret_value().strip())
+            else ""
+        )
+    else:
+        merged._gitlab_token_url = base._gitlab_token_url
+    return merged
 
 
 # Test seam, not a setting: hold a build between build and publish so a

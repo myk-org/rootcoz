@@ -35,6 +35,9 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import (
+    Set as AbstractSet,
+)
 from compression import zstd
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -43,7 +46,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Literal, NoReturn, Self
 from urllib.parse import quote as _urlquote
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import aiosqlite
 import anyio
@@ -130,11 +133,13 @@ from rootcoz.auth.sso import flows as auth_sso_flows
 from rootcoz.auth.sso import state as auth_sso_state
 from rootcoz.auth.sso import tokens as auth_sso_tokens
 from rootcoz.bug_creation import (
+    GitHubDeploymentCredentialRefused,
     create_github_issue,
     create_jira_bug,
     generate_github_issue_content,
     generate_jira_bug_content,
     parse_github_repo_url,
+    require_caller_github_token,
     search_github_duplicates,
     search_jira_duplicates,
 )
@@ -155,8 +160,11 @@ from rootcoz.config import (
     get_settings,
     greenwave_method_missing_fields,
     greenwave_scheme_error,
+    invalid_token_result,
     jira_availability,
     jira_unavailable_reason,
+    normalize_gitlab_url,
+    normalize_gitlab_url_or_empty,
     normalize_greenwave_auth_mode,
     normalize_jira_auth_mode,
     parse_peer_configs,
@@ -212,6 +220,9 @@ from rootcoz.engine.core import (
     tests_repo_target,
 )
 from rootcoz.error_messages import (
+    GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE,
+    GITLAB_TOKEN_UNREADABLE_MESSAGE,
+    TRACKER_LABELS,
     jira_api_base_unresolved_message,
     make_user_friendly_error,
     tracker_credential_message,
@@ -249,6 +260,7 @@ from rootcoz.exporters.reportportal import (
 from rootcoz.feedback import (
     generate_feedback_preview,
     prepare_feedback_issue,
+    scrub_issue_text,
     scrub_sensitive_data,
 )
 from rootcoz.github_issues import (
@@ -260,6 +272,17 @@ from rootcoz.github_issues import (
     github_search_run_scope,
     is_github_rate_limited,
     run_repo_urls,
+)
+from rootcoz.gitlab import (
+    GitLabDeploymentCredentialRefused,
+    GitLabUnreadableResponseError,
+    create_gitlab_issue,
+    is_ssl_error,
+    parse_gitlab_repo_url,
+    prepare_gitlab_issue_target,
+    probe_gitlab_token,
+    require_caller_gitlab_token,
+    search_gitlab_duplicates,
 )
 from rootcoz.health_monitor import run_health_monitor
 from rootcoz.issue_matching import TrackerSearch
@@ -345,7 +368,9 @@ from rootcoz.models import (
     UnifiedAnalyzeRequest,
     UnsubscribeRequest,
     UpdateFilterPresetRequest,
+    _is_valid_gitlab_repo_slug,
     _JenkinsParamsMixin,
+    _validate_gitlab_repo_slug,
     _validate_repo_slug,
     coerce_stored_additional_repos,
     is_failed_analysis,
@@ -458,8 +483,10 @@ from rootcoz.transcripts import (
 )
 from rootcoz.url_utils import (
     _parse_valid_url,
+    canonicalize_hostname,
     is_same_origin,
     mask_url_value,
+    normalize_default_port,
     redact_urls_in_text,
     sanitize_http_href,
     strip_nonprintable,
@@ -659,7 +686,13 @@ _chat_runtime = ChatRuntime(
         settings_github_repo_available=lambda settings: _settings_github_repo_available(
             settings
         ),
+        settings_gitlab_repo_available=lambda settings: _settings_gitlab_repo_available(
+            settings
+        ),
         job_issue_repo_slugs=lambda params: _job_issue_repo_slugs(params),
+        job_gitlab_issue_repo_slugs=lambda params, gitlab_url: (
+            _job_gitlab_issue_repo_slugs(params, gitlab_url)
+        ),
         issue_blocked_notice=lambda **kwargs: _issue_blocked_notice(**kwargs),
         post_server_notice=lambda **kwargs: _post_server_notice(**kwargs),
         validate_catalog_selection=lambda provider, model, *, username=None: (
@@ -4427,7 +4460,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
 
 _REPORT_CREATE_ISSUE_PATH_RE = re.compile(
-    r"\A/results/([^/]+)/create-(github-issue|jira-bug)\Z"
+    r"\A/results/([^/]+)/create-(github-issue|gitlab-issue|jira-bug)\Z"
 )
 _ATTACHMENT_ENVELOPE_EXACT_PATHS = frozenset(
     {
@@ -4490,7 +4523,11 @@ async def _audit_envelope_refusal(
     match = _REPORT_CREATE_ISSUE_PATH_RE.fullmatch(normalized_path)
     if match:
         raw_job_id, suffix = match.groups()
-        tracker = "github" if suffix == "github-issue" else "jira"
+        tracker = {
+            "github-issue": "github",
+            "gitlab-issue": "gitlab",
+            "jira-bug": "jira",
+        }[suffix]
         safe_job = raw_job_id if _is_audit_safe_job_id(raw_job_id) else ""
         msg = (
             f"User '{username}' created {tracker} issue for job {safe_job}"
@@ -12100,19 +12137,88 @@ def _resolve_analyzed_repo(
     return url, ref, token
 
 
-def _resolve_github_repo_url(settings: Settings) -> str:
-    """Resolve GitHub repo URL from server config only.
+def _resolve_git_repo_url(
+    settings: Settings,
+    *,
+    result_data: dict[str, Any] | None = None,
+    override_url: str = "",
+    validator: Callable[[str], Any],
+) -> str:
+    """Resolve target Git repo URL: explicit override -> job repo -> server default.
 
-    Only the deployment-level ``TESTS_REPO_URL`` setting is used.
-    Stored analysis ``request_params`` are intentionally **not** consulted
-    so that callers cannot retarget issue creation or duplicate search away
-    from the deployment-configured repository while using server credentials.
-
-    Returns:
-        The resolved repo URL, or an empty string when unavailable.
+    An explicit *override_url* is returned verbatim so malformed or wrong-host
+    overrides fail validation rather than silently retargeting another repo.
+    Implicit candidates are validated with *validator* so repos on another host
+    fall through cleanly. Reference repos in ``additional_repos`` are not
+    auto-picked for issue filing.
     """
-    url, _ref = safe_parse_repo_ref(str(getattr(settings, "tests_repo_url", "") or ""))
-    return url
+    explicit = (override_url or "").strip()
+    if explicit:
+        return explicit
+    request_params = (result_data or {}).get("request_params") or {}
+    if not isinstance(request_params, Mapping):
+        request_params = {}
+    candidates = (
+        str(request_params.get("tests_repo_url", "") or ""),
+        str(getattr(settings, "tests_repo_url", "") or ""),
+    )
+    for raw in candidates:
+        url, _ref = safe_parse_repo_ref(raw)
+        if not url:
+            continue
+        try:
+            validator(url)
+        except ValueError:
+            continue
+        return url
+    return ""
+
+
+def _resolve_github_repo_url(
+    settings: Settings,
+    result_data: dict[str, Any] | None = None,
+    override_url: str = "",
+) -> str:
+    """Resolve target GitHub repo URL: explicit override -> job repo -> server default."""
+    return _resolve_git_repo_url(
+        settings,
+        result_data=result_data,
+        override_url=override_url,
+        validator=parse_github_repo_url,
+    )
+
+
+def _resolve_gitlab_repo_url(
+    settings: Settings,
+    result_data: dict[str, Any] | None = None,
+    override_url: str = "",
+    *,
+    gitlab_url: str = "",
+) -> str:
+    """Resolve target GitLab repo URL: explicit override -> job repo -> server default."""
+    explicit = (override_url or "").strip()
+    if explicit:
+        return explicit
+    effective_gitlab_url = gitlab_url or str(getattr(settings, "gitlab_url", "") or "")
+    if not effective_gitlab_url:
+        return ""
+    return _resolve_git_repo_url(
+        settings,
+        result_data=result_data,
+        validator=lambda url: parse_gitlab_repo_url(url, effective_gitlab_url),
+    )
+
+
+def _gitlab_repo_slug(url: Any, gitlab_url: str) -> str:
+    """Return GitLab project path for *url* against *gitlab_url*, or ``""``."""
+    if not url or not gitlab_url:
+        return ""
+    try:
+        clean_url, _ref = parse_repo_ref(str(url))
+        _base, project_path = parse_gitlab_repo_url(clean_url, gitlab_url)
+    except ValueError:
+        return ""
+    return project_path
 
 
 async def _load_effective_failure(
@@ -12330,26 +12436,36 @@ async def _run_until_disconnect[T](
             await disconnect_task
 
 
-# NOTE: Preview/create bug endpoints intentionally bypass _merge_settings().
-# These are server-level operations (GITHUB_TOKEN, TESTS_REPO_URL, Jira config)
-# that act on behalf of the server, not per-request analysis overrides. The
-# credentials and repo targets are fixed at deployment, not caller-supplied.
-@app.post("/results/{job_id}/preview-github-issue", operation_id="previewGithubIssue")
-async def preview_github_issue(
+async def _preview_git_issue(
+    tracker: Literal["github", "gitlab"],
     job_id: str,
     body: PreviewIssueRequest,
     request: Request,
-    settings: Settings = _SETTINGS_DEP,
-    _: None = Depends(_bind_job_id),
+    settings: Settings,
+    *,
+    authorize: Callable[[], None],
 ) -> dict[str, Any]:
-    """Generate preview content for a GitHub issue from a failure analysis."""
-    _require_reviewer(request)
-    _check_allow_list(request)
+    """Shared preview handler for GitHub and GitLab issue drafts."""
+    authorize()
     logger.debug(
-        f"POST /results/{job_id}/preview-github-issue: test_name={body.test_name}"
+        "POST /results/%s/preview-%s-issue: test_name=%s",
+        job_id,
+        tracker,
+        body.test_name,
     )
-    if settings.enable_github_issues is False:
-        raise _tracker_refusal("github", "server_disabled")
+    _require_tracker_enabled(tracker, settings)
+    if tracker == "gitlab" and not settings.gitlab_url:
+        raise _tracker_refusal("gitlab", "server_unconfigured")
+    if tracker == "github" and body.github_repo_url:
+        try:
+            parse_github_repo_url(body.github_repo_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif tracker == "gitlab" and body.gitlab_repo_url:
+        try:
+            parse_gitlab_repo_url(body.gitlab_repo_url, settings.gitlab_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     failure, result_data, matched_child = await _load_effective_failure(
         job_id, body.test_name, body.child_job_name, body.child_build_number
     )
@@ -12384,41 +12500,119 @@ async def preview_github_issue(
                 include_links=effective_include_links,
                 job_id=job_id,
                 issue_prompt=issue_prompt,
+                provider=tracker,
             )
         finally:
             ai_username.reset(token)
+
+        title = scrub_issue_text(content["title"])
+        issue_body = scrub_issue_text(content["body"])
 
         _raise_if_disconnected(request)
 
         # Duplicate detection (best-effort: failures must not break preview)
         # Uses the caller's stored token — no body token, no server token.
-        # If no stored token, skip duplicate detection (preview still works).
-        tests_repo_url = _resolve_github_repo_url(settings)
-        user_tokens = await _read_user_tokens_for_preview(username, job_id)
-        github_token = (user_tokens.get("github_token", "") or "").strip()
-        _debug_credential_source("github", bool(github_token))
+        # If no stored token (or GitLab token is bound to another instance),
+        # skip duplicate detection (preview still works).
         similar: list[dict[str, Any]] = []
-        if tests_repo_url and github_token:
+        repo_url = (
+            _resolve_github_repo_url(settings, result_data, body.github_repo_url)
+            if tracker == "github"
+            else _resolve_gitlab_repo_url(settings, result_data, body.gitlab_repo_url)
+        )
+        if tracker == "github":
+            user_tokens = await _read_user_tokens_for_preview(username, job_id)
+            caller_token = (user_tokens.get("github_token", "") or "").strip()
+        else:
             try:
-                similar = await search_github_duplicates(
-                    title=content["title"],
-                    repo_url=tests_repo_url,
-                    github_token=github_token,
+                gl_status, caller_token = await _resolve_user_gitlab_token(
+                    username, settings.gitlab_url
                 )
             except Exception:
                 logger.warning(
-                    "GitHub duplicate search failed for job_id=%s",
+                    "Could not read stored tracker tokens for job_id=%s — "
+                    "previewing without duplicate detection",
+                    job_id,
+                    exc_info=True,
+                )
+                gl_status, caller_token = "missing", ""
+            if gl_status != "ok":
+                caller_token = ""
+        _debug_credential_source(tracker, bool(caller_token))
+        if repo_url and caller_token:
+            try:
+                if tracker == "github":
+                    similar = await search_github_duplicates(
+                        title=title,
+                        repo_url=repo_url,
+                        github_token=caller_token,
+                    )
+                else:
+                    similar = await search_gitlab_duplicates(
+                        title=title,
+                        repo_url=repo_url,
+                        gitlab_url=settings.gitlab_url,
+                        gitlab_token=caller_token,
+                        verify_ssl=settings.gitlab_ssl_verify,
+                    )
+            except Exception:
+                logger.warning(
+                    "%s duplicate search failed for job_id=%s",
+                    TRACKER_LABELS[tracker],
                     job_id,
                     exc_info=True,
                 )
 
         return {
-            "title": content["title"],
-            "body": content["body"],
+            "title": title,
+            "body": issue_body,
             "similar_issues": similar,
         }
 
     return await _run_until_disconnect(request, _generate_and_search())
+
+
+# NOTE: Preview/create bug endpoints intentionally bypass _merge_settings().
+# Tracker enablement and deployment defaults (TESTS_REPO_URL, GITLAB_URL, Jira
+# server config) come from server settings, while credentials come from the
+# caller's stored user tokens and repo targets resolve from explicit body
+# overrides -> job repo -> server default.
+@app.post("/results/{job_id}/preview-github-issue", operation_id="previewGithubIssue")
+async def preview_github_issue(
+    job_id: str,
+    body: PreviewIssueRequest,
+    request: Request,
+    settings: Settings = _SETTINGS_DEP,
+    _: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Generate preview content for a GitHub issue from a failure analysis."""
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _preview_git_issue(
+        "github", job_id, body, request, settings, authorize=_authorize
+    )
+
+
+@app.post("/results/{job_id}/preview-gitlab-issue", operation_id="previewGitlabIssue")
+async def preview_gitlab_issue(
+    job_id: str,
+    body: PreviewIssueRequest,
+    request: Request,
+    settings: Settings = _SETTINGS_DEP,
+    _: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Generate preview content for a GitLab issue from a failure analysis."""
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _preview_git_issue(
+        "gitlab", job_id, body, request, settings, authorize=_authorize
+    )
 
 
 @app.post("/results/{job_id}/preview-jira-bug", operation_id="previewJiraBug")
@@ -12500,6 +12694,9 @@ async def preview_jira_bug(
         finally:
             ai_username.reset(token)
 
+        title = scrub_issue_text(content["title"])
+        issue_body = scrub_issue_text(content["body"])
+
         _raise_if_disconnected(request)
 
         # Duplicate detection (best-effort: failures must not break preview)
@@ -12515,7 +12712,7 @@ async def preview_jira_bug(
             candidates: list[dict[str, Any]] = []
             try:
                 candidates = await search_jira_duplicates(
-                    title=content["title"],
+                    title=title,
                     settings=effective_jira_settings,
                 )
             except Exception:
@@ -12531,8 +12728,8 @@ async def preview_jira_bug(
                     token = ai_username.set(username)
                     try:
                         matches = await filter_matches_with_ai(
-                            bug_title=content["title"],
-                            bug_description=content["body"],
+                            bug_title=title,
+                            bug_description=issue_body,
                             candidates=candidates,
                             ai_provider=ai_provider,
                             ai_model=ai_model,
@@ -12571,8 +12768,8 @@ async def preview_jira_bug(
                 similar = candidates
 
         return {
-            "title": content["title"],
-            "body": content["body"],
+            "title": title,
+            "body": issue_body,
             "similar_issues": similar,
         }
 
@@ -12720,14 +12917,20 @@ def _attachment_capability_entry(
 def _build_capabilities(settings: Settings) -> dict[str, Any]:
     """Build the capabilities dict for API responses."""
     github_on = settings.enable_github_issues is not False
+    gitlab_on = settings.gitlab_issues_enabled
     jira_on = _jira_issue_creation_enabled(settings)
     public_base_url = _attachment_public_base_url(settings)
     has_base_url = public_base_url is not None
     return {
         "github_issues_enabled": github_on,
+        "gitlab_issues_enabled": gitlab_on,
+        "gitlab_url": settings.gitlab_url or "",
         "jira_issues_enabled": jira_on,
         "server_github_token": bool(
             settings.github_token and settings.github_token.get_secret_value()
+        ),
+        "server_gitlab_token": bool(
+            settings.gitlab_token and settings.gitlab_token.get_secret_value()
         ),
         "server_jira_token": bool(
             (settings.jira_api_token and settings.jira_api_token.get_secret_value())
@@ -12769,13 +12972,14 @@ def _build_capabilities(settings: Settings) -> dict[str, Any]:
                 "image/webp",
             ],
             "report_github": _attachment_capability_entry(github_on, has_base_url),
+            "report_gitlab": _attachment_capability_entry(gitlab_on, has_base_url),
             "report_jira": _attachment_capability_entry(jira_on, has_base_url),
             "feedback": _attachment_capability_entry(
                 settings.feedback_enabled, has_base_url
             ),
             "chat_ui": {"available": False, "reason": "browser_chat_unsupported"},
             "direct_chat": _attachment_capability_entry(
-                github_on or jira_on, has_base_url
+                github_on or gitlab_on or jira_on, has_base_url
             ),
         },
     }
@@ -12965,7 +13169,7 @@ def _require_tracker_url(result: dict[str, Any], tracker_name: str) -> str:
     Raises:
         HTTPException: 502 when the response does not contain a ``url`` field.
     """
-    issue_url = str(result.get("url", ""))
+    issue_url = str(result.get("url") or "")
     if not issue_url:
         exc = HTTPException(
             status_code=502,
@@ -12986,11 +13190,12 @@ async def _add_tracker_comment(
     username: str,
     *,
     tracked_type: str = "",
+    title: str | None = None,
 ) -> int:
     """Best-effort auto-add a comment linking to the created tracker issue.
 
     Also sets the tracked-in URL on the failure_history row when
-    *tracked_type* is provided (``"github"`` or ``"jira"``).
+    *tracked_type* is provided (``"github"``, ``"gitlab"``, or ``"jira"``).
 
     Args:
         tracker_label: Human-readable tracker name (e.g. "GitHub Issue", "Jira Bug").
@@ -12998,7 +13203,8 @@ async def _add_tracker_comment(
         body: The create-issue request (carries test_name, child_job_name, etc.).
         result: The tracker API response (must contain ``url`` and optionally ``key``).
         username: Username from the request cookie.
-        tracked_type: Tracker type for failure_history (``"github"`` or ``"jira"``).
+        tracked_type: Tracker type for failure_history (``"github"``, ``"gitlab"``, or ``"jira"``).
+        title: Optional scrubbed title override for the comment (defaults to ``body.title``).
 
     Returns:
         The comment ID on success, or ``0`` on failure.
@@ -13010,7 +13216,8 @@ async def _add_tracker_comment(
             raise ValueError("Tracker response missing url")
         key = result.get("key", "")
         key_suffix = f" [{key}]" if key else ""
-        comment_text = f"{tracker_label}{key_suffix}: [{body.title}]({issue_url})"
+        comment_title = body.title if title is None else title
+        comment_text = f"{tracker_label}{key_suffix}: [{comment_title}]({issue_url})"
         error_signature, error_signature_v2 = await _get_failure_signatures(
             job_id, body.test_name, body.child_job_name, body.child_build_number
         )
@@ -13094,6 +13301,7 @@ async def _require_user_tracker_credential(username: str, kind: str) -> str:
 #: else is a real bug and stays a 500.
 _ISSUE_CREATE_REFUSALS: tuple[type[Exception], ...] = (
     JiraOAuthMintError,
+    GitLabUnreadableResponseError,
     ValueError,
     httpx.HTTPStatusError,
     httpx.RequestError,
@@ -13121,7 +13329,7 @@ def _dropped_connection_refusal(label: str, what: str) -> HTTPException:
 
 
 def _map_create_refusal(
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     exc: Exception,
     *,
     subject: str = "bug report",
@@ -13130,8 +13338,9 @@ def _map_create_refusal(
 ) -> HTTPException:
     """The refusal a failed tracker create answers with."""
     github = target == "github"
-    label = "GitHub" if github else "Jira"
-    if isinstance(exc, JiraOAuthMintError):
+    gitlab = target == "gitlab"
+    label = TRACKER_LABELS[target]
+    if isinstance(exc, (JiraOAuthMintError, GitHubDeploymentCredentialRefused)):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, (json.JSONDecodeError, TypeError, KeyError)):
         # The tracker answered and its answer could not be read, so it may have
@@ -13159,7 +13368,12 @@ def _map_create_refusal(
         )
     if github and isinstance(exc, (httpx.HTTPStatusError, httpx.RequestError)):
         return _github_issue_refusal(exc, subject=subject, repo=repo)
-    if not github and isinstance(exc, httpx.HTTPStatusError):
+    if gitlab and isinstance(
+        exc,
+        (GitLabUnreadableResponseError, httpx.HTTPStatusError, httpx.RequestError),
+    ):
+        return _gitlab_issue_refusal(exc, subject=subject, repo=repo)
+    if target == "jira" and isinstance(exc, httpx.HTTPStatusError):
         return _jira_bug_refusal(exc)
     if isinstance(exc, httpx.RequestError):
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
@@ -13174,7 +13388,7 @@ def _map_create_refusal(
 
 
 def _require_tracker_enabled(
-    target: Literal["github", "jira"], settings: Settings
+    target: Literal["github", "gitlab", "jira"], settings: Settings
 ) -> None:
     """Refuse a tracker the deployment disabled, before any credential is read.
 
@@ -13185,11 +13399,17 @@ def _require_tracker_enabled(
         if settings.enable_github_issues is False:
             raise _tracker_refusal(target, "server_disabled")
         return
+    if target == "gitlab":
+        if settings.enable_gitlab_issues is False:
+            raise _tracker_refusal(target, "server_disabled")
+        return
     if not _jira_issue_creation_enabled(settings):
         raise _tracker_refusal(target, "server_disabled")
 
 
-def _tracker_refusal(target: Literal["github", "jira"], reason: str) -> HTTPException:
+def _tracker_refusal(
+    target: Literal["github", "gitlab", "jira"], reason: str
+) -> HTTPException:
     """The refusal a reason code answers with: 403 for a disabled tracker, else 400.
 
     One constructor for the ``(reason, refusal)`` pair the gate and the Jira
@@ -13244,13 +13464,107 @@ def _jira_unavailable(
     return "unusable_credential", _tracker_refusal("jira", "unusable_credential")
 
 
+def _gitlab_instance_mismatch_refusal() -> tuple[str, HTTPException]:
+    return (
+        "gitlab_instance_mismatch",
+        HTTPException(status_code=400, detail=GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE),
+    )
+
+
+def _gitlab_token_unreadable_refusal() -> tuple[str, HTTPException]:
+    return (
+        "gitlab_token_unreadable",
+        HTTPException(status_code=400, detail=GITLAB_TOKEN_UNREADABLE_MESSAGE),
+    )
+
+
+def _gitlab_token_matches_instance(stored_url: str, target_gitlab_url: str) -> bool:
+    """Return True iff *stored_url* and *target_gitlab_url* name the same GitLab instance.
+
+    Fails closed whenever either URL is empty or unparseable, or when they
+    normalize to different instances — never auto-binds an unassociated token.
+    """
+    if not (stored_url or "").strip() or not (target_gitlab_url or "").strip():
+        return False
+    try:
+        normalized_stored = normalize_gitlab_url(stored_url)
+        normalized_target = normalize_gitlab_url(target_gitlab_url)
+    except ValueError:
+        return False
+    if not normalized_stored or not normalized_target:
+        return False
+
+    def _canonical(url: str) -> tuple[str, str, int | None, str] | None:
+        parsed = urlsplit(url)
+        host = canonicalize_hostname(parsed.hostname or "")
+        if host is None:
+            return None
+        return (
+            parsed.scheme.lower(),
+            host,
+            normalize_default_port(parsed.scheme, parsed.port),
+            parsed.path.rstrip("/"),
+        )
+
+    canonical_stored = _canonical(normalized_stored)
+    canonical_target = _canonical(normalized_target)
+    return canonical_stored is not None and canonical_stored == canonical_target
+
+
+def _expected_gitlab_url_matches_current(
+    expected_gitlab_url: str, current_gitlab_url: str
+) -> bool:
+    """Return True iff *expected_gitlab_url* agrees with normalized *current_gitlab_url*."""
+    expected = expected_gitlab_url.strip()
+    if not expected and not current_gitlab_url:
+        return True
+    return _gitlab_token_matches_instance(expected, current_gitlab_url)
+
+
+def _resolve_gitlab_token_binding(
+    raw_token: str,
+    stored_url: str,
+    target_gitlab_url: str,
+    *,
+    unreadable: bool = False,
+) -> tuple[Literal["ok", "missing", "instance_mismatch", "unreadable"], str]:
+    """Validate a stored GitLab token and its binding URL against *target_gitlab_url*."""
+    if unreadable:
+        return "unreadable", ""
+    token = (raw_token or "").strip()
+    if not token:
+        return "missing", ""
+    if not _gitlab_token_matches_instance(stored_url, target_gitlab_url):
+        return "instance_mismatch", ""
+    return "ok", token
+
+
+async def _resolve_user_gitlab_token(
+    username: str, target_gitlab_url: str
+) -> tuple[Literal["ok", "missing", "instance_mismatch", "unreadable"], str]:
+    """Resolve a user's stored GitLab token bound to *target_gitlab_url*."""
+    raw_token, stored_url, unreadable = await storage.get_user_gitlab_token_state(
+        username
+    )
+    return _resolve_gitlab_token_binding(
+        raw_token, stored_url, target_gitlab_url, unreadable=unreadable
+    )
+
+
 def _chat_tracker_gate(
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     settings: Settings,
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool = True,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
+    gitlab_token_unreadable: bool = False,
+    target_gitlab_url: str = "",
 ) -> tuple[str, HTTPException | None]:
     """``(reason, refusal)``: why chat cannot file in ``target``, else ``('', None)``.
 
@@ -13258,12 +13572,12 @@ def _chat_tracker_gate(
     the create endpoints (:func:`_require_tracker_can_file`) both read it, so a
     tool is advertised exactly when the endpoint would file.
 
-    A GitHub ``no_token`` is corrected here: the credential is read before the
-    destination, so the pair (no token, no repository) says nothing about the
-    token — the blocker is the deployment's repository set (or the run's own),
-    which no token can add. Jira never needs that correction: its answer comes
-    from :func:`_jira_unavailable`, which asks what the deployment can serve
-    before it asks what this caller supplied.
+    A GitHub or GitLab ``no_token`` is corrected here: the credential is read
+    before the destination, so the pair (no token, no repository) says nothing
+    about the token — the blocker is the deployment's repository set (or the
+    run's own), which no token can add. Jira never needs that correction: its
+    answer comes from :func:`_jira_unavailable`, which asks what the deployment
+    can serve before it asks what this caller supplied.
 
     Never silent: a reason from here always has a server-authored sentence.
     """
@@ -13272,52 +13586,122 @@ def _chat_tracker_gate(
         settings,
         user_tokens,
         github_repo_available=github_repo_available,
+        gitlab_repo_available=gitlab_repo_available,
         job_chat=job_chat,
+        gitlab_token_url=gitlab_token_url,
+        gitlab_token_status=gitlab_token_status,
+        gitlab_token_unreadable=gitlab_token_unreadable,
+        target_gitlab_url=target_gitlab_url,
     )
-    if target == "github" and reason == "no_token" and not github_repo_available:
+    repo_missing = (target == "github" and not github_repo_available) or (
+        target == "gitlab" and not gitlab_repo_available
+    )
+    if reason == "no_token" and repo_missing:
         reason = "no_run_repository" if job_chat else "no_repository"
         return reason, _tracker_refusal(target, reason)
     return reason, refusal
 
 
+def _check_git_deployment_token(
+    target: Literal["github", "gitlab"], caller_token: str
+) -> tuple[str, HTTPException] | None:
+    """Return a gate refusal tuple if *caller_token* matches the deployment token.
+
+    Passes ``warn=False`` to the write-path guards so ordinary chat
+    tool-listing does not emit a refused-create warning.
+    """
+    guard = (
+        require_caller_github_token
+        if target == "github"
+        else require_caller_gitlab_token
+    )
+    try:
+        guard(caller_token, warn=False)
+    except (
+        GitHubDeploymentCredentialRefused,
+        GitLabDeploymentCredentialRefused,
+    ) as exc:
+        err = HTTPException(status_code=400, detail=str(exc))
+        err.__cause__ = exc
+        return "deployment_credential_refused", err
+    return None
+
+
 def _chat_tracker_gate_uncorrected(
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     settings: Settings,
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool = True,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
+    gitlab_token_unreadable: bool = False,
+    target_gitlab_url: str = "",
 ) -> tuple[str, HTTPException | None]:
     """The endpoint's own order, without :func:`_chat_tracker_gate`'s correction.
 
-    Two different orders, because the two trackers ask different questions:
-
     - GitHub: the deployment switch, then the caller's own token, then the
-      destination. That is why :func:`_chat_tracker_gate` corrects the pair
-      (no token, no repository) — nothing in it is the token's fault.
+      destination.
+    - GitLab: the deployment switch, then server ``GITLAB_URL``, then the
+      caller's own token, then the destination.
     - Jira: the deployment switch, then the legacy service-account refusal,
       then :func:`_jira_unavailable`, which asks what the DEPLOYMENT can serve
-      before it asks what this caller supplied. A Jira ``no_token`` therefore
-      already means a credential this account could save would file, so
-      :func:`_chat_tracker_gate` never re-classifies one.
+      before it asks what this caller supplied.
 
-    ``github_repo_available`` answers "is there a repository this caller may
-    file in?". The tool list knows its run's repos and says so; a create request
-    keeps the default, because it resolves its destination itself and its own
-    refusal names the run, the allow-list or ``TESTS_REPO_URL``. ``job_chat``
-    says the caller is a run's chat, whose empty repo set has its own reason: a
-    job chat never files in ``TESTS_REPO_URL``, so no setting can fix it.
+    ``github_repo_available`` / ``gitlab_repo_available`` answer "is there a
+    repository this caller may file in?". The tool list knows its run's repos
+    and says so; a create request keeps the default, because it resolves its
+    destination itself and its own refusal names the run, the allow-list or
+    ``TESTS_REPO_URL``. ``job_chat`` says the caller is a run's chat, whose
+    empty repo set has its own reason: a job chat never files in
+    ``TESTS_REPO_URL``, so no setting can fix it.
     """
     try:
         _require_tracker_enabled(target, settings)
     except HTTPException as exc:
         return "server_disabled", exc
     if target == "github":
-        if not user_tokens.get("github_token"):
+        caller_token = (user_tokens.get("github_token") or "").strip()
+        if not caller_token:
             return "no_token", None
+        if refused := _check_git_deployment_token("github", caller_token):
+            return refused
         if not github_repo_available:
             reason = "no_run_repository" if job_chat else "no_repository"
             return reason, _tracker_refusal("github", reason)
+        return "", None
+    if target == "gitlab":
+        effective_gitlab_url = target_gitlab_url or settings.gitlab_url
+        if not effective_gitlab_url:
+            return "server_unconfigured", _tracker_refusal(
+                "gitlab", "server_unconfigured"
+            )
+        if gitlab_token_status is not None:
+            if gitlab_token_status == "unreadable":
+                return _gitlab_token_unreadable_refusal()
+            if gitlab_token_status == "missing":
+                return "no_token", None
+            if gitlab_token_status == "instance_mismatch":
+                return _gitlab_instance_mismatch_refusal()
+        else:
+            if gitlab_token_unreadable:
+                return _gitlab_token_unreadable_refusal()
+            if not (user_tokens.get("gitlab_token") or "").strip():
+                return "no_token", None
+            if gitlab_token_url is not None and not _gitlab_token_matches_instance(
+                gitlab_token_url, effective_gitlab_url
+            ):
+                return _gitlab_instance_mismatch_refusal()
+        caller_token = (user_tokens.get("gitlab_token") or "").strip()
+        if refused := _check_git_deployment_token("gitlab", caller_token):
+            return refused
+        if not gitlab_repo_available:
+            reason = "no_run_repository" if job_chat else "no_repository"
+            return reason, _tracker_refusal("gitlab", reason)
         return "", None
     jira_token = user_tokens.get("jira_token", "")
     jira_sa_token = user_tokens.get("jira_sa_token", "")
@@ -13397,13 +13781,20 @@ def _jira_server_can_serve_a_credential(settings: Settings) -> bool:
 
 
 async def _require_tracker_can_file(
-    tracker: Literal["github", "jira"],
+    tracker: Literal["github", "gitlab", "jira"],
     settings: Settings,
     user_tokens: dict[str, str],
     *,
     username: str = "",
     github_repo_available: bool = True,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
+    gitlab_token_unreadable: bool = False,
+    target_gitlab_url: str = "",
 ) -> dict[str, str]:
     """Raise the refusal ``tracker`` cannot file with, else return *user_tokens*.
 
@@ -13418,13 +13809,18 @@ async def _require_tracker_can_file(
         settings,
         user_tokens,
         github_repo_available=github_repo_available,
+        gitlab_repo_available=gitlab_repo_available,
         job_chat=job_chat,
+        gitlab_token_url=gitlab_token_url,
+        gitlab_token_status=gitlab_token_status,
+        gitlab_token_unreadable=gitlab_token_unreadable,
+        target_gitlab_url=target_gitlab_url,
     )
     if reason == "no_token":
         raise HTTPException(
             status_code=400,
             detail=await _require_user_tracker_credential(
-                username, "GitHub" if tracker == "github" else "Jira"
+                username, TRACKER_LABELS[tracker]
             ),
         )
     if refusal is not None:
@@ -13437,13 +13833,16 @@ def _chat_tracker_state(
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool,
+    gitlab_repo_available: bool = True,
     has_profile: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_unreadable: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """``(trackers chat may offer this user, why each other tracker is absent)``.
 
-    Reads :func:`_chat_tracker_gate` for both trackers, so a chat tool is
-    advertised only when ``POST /api/chat-issue`` would actually file.
+    Reads :func:`_chat_tracker_gate` for GitHub, GitLab, and Jira, so a chat
+    tool is advertised only when ``POST /api/chat-issue`` would actually file.
     ``user_tokens`` is the caller's own ``storage.get_user_tokens`` row — never
     a deployment credential.
 
@@ -13457,13 +13856,16 @@ def _chat_tracker_state(
     """
     targets: list[str] = []
     unavailable: dict[str, str] = {}
-    for target in ("github", "jira"):
+    for target in ("github", "gitlab", "jira"):
         reason, _refusal = _chat_tracker_gate(
             target,
             settings,
             user_tokens,
             github_repo_available=github_repo_available,
+            gitlab_repo_available=gitlab_repo_available,
             job_chat=job_chat,
+            gitlab_token_url=gitlab_token_url,
+            gitlab_token_unreadable=gitlab_token_unreadable,
         )
         if reason:
             unavailable[target] = (
@@ -13476,23 +13878,16 @@ def _chat_tracker_state(
     return tuple(targets), unavailable
 
 
-def _chat_tracker_targets(
-    settings: Settings,
-    user_tokens: dict[str, str],
-    *,
-    github_repo_available: bool,
-) -> tuple[str, ...]:
-    """Only the trackers chat may offer this user (see :func:`_chat_tracker_state`)."""
-    return _chat_tracker_state(
-        settings, user_tokens, github_repo_available=github_repo_available
-    )[0]
-
-
 def _chat_tool_fingerprint(
-    targets: tuple[str, ...], tools: list[dict[str, Any]]
+    targets: tuple[str, ...],
+    tools: list[dict[str, Any]],
+    *,
+    gitlab_issue_repos: Sequence[str] | AbstractSet[str] = (),
 ) -> tuple[str, ...]:
     """The creation-time tool set a resumed chat session has to match."""
-    return _chat_runtime.chat_tool_fingerprint(targets, tools)
+    return _chat_runtime.chat_tool_fingerprint(
+        targets, tools, gitlab_issue_repos=gitlab_issue_repos
+    )
 
 
 def _enable_tools_for_session(
@@ -13535,6 +13930,12 @@ def _settings_github_repo_available(settings: Settings) -> bool:
     return bool(_github_repo_slug(_resolve_github_repo_url(settings)))
 
 
+def _settings_gitlab_repo_available(settings: Settings) -> bool:
+    """True when the deployment's own repo is one GitLab chat can file in."""
+    gitlab_url = str(getattr(settings, "gitlab_url", "") or "")
+    return bool(_gitlab_repo_slug(_resolve_gitlab_repo_url(settings), gitlab_url))
+
+
 def _replay_shortfall(exc: Exception) -> str:
     """``field: message`` for each validation error — never the input value.
 
@@ -13555,21 +13956,13 @@ def _replay_shortfall(exc: Exception) -> str:
     return "; ".join(parts) or str(exc)
 
 
-def _job_issue_repo_slugs(
-    params: dict[str, Any], *, refuse_invalid_repos: bool = False
+def _extract_job_issue_repo_slugs(
+    params: dict[str, Any],
+    *,
+    refuse_invalid_repos: bool = False,
+    slugger: Callable[[Any], str],
 ) -> tuple[str, frozenset[str]]:
-    """``(the run's test repo slug, every slug a job chat may file into)``.
-
-    Only the run's stored ``tests_repo_url`` and ``additional_repos``, resolved
-    by the same helpers the analysis itself used, so the allow-list cannot
-    drift from the repos the run actually had. The deployment's own
-    ``TESTS_REPO_URL`` is deliberately absent: a job chat is bounded by its
-    run, and a default changed after the analysis must not widen that set.
-
-    A run whose stored params cannot be replayed yields ``('', frozenset())``
-    (logged with the field that stopped it), so such a chat cannot choose a
-    repository.
-    """
+    """Shared replay + additional_repos slug extractor for job chat allow-lists."""
     try:
         body, merged = _reconstruct_from_params(
             {
@@ -13584,7 +13977,7 @@ def _job_issue_repo_slugs(
             _replay_shortfall(exc),
         )
         return "", frozenset()
-    default = _github_repo_slug(resolve_tests_repo_url(body, merged))
+    default = slugger(resolve_tests_repo_url(body, merged))
     slugs: set[str] = set()
     if default:
         slugs.add(default)
@@ -13601,16 +13994,61 @@ def _job_issue_repo_slugs(
         )
         return default, frozenset(slugs)
     for repo in resolved:
-        slug = _github_repo_slug(repo.url)
+        slug = slugger(repo.url)
         if slug:
             slugs.add(slug)
     return default, frozenset(slugs)
 
 
-async def _chat_issue_repo_slugs(job_id: str) -> tuple[str, frozenset[str]]:
+def _job_issue_repo_slugs(
+    params: dict[str, Any],
+    *,
+    refuse_invalid_repos: bool = False,
+) -> tuple[str, frozenset[str]]:
+    """``(the run's test repo slug, every slug a job chat may file into)``.
+
+    Only the run's stored ``tests_repo_url`` and ``additional_repos``, resolved
+    by the same helpers the analysis itself used, so the allow-list cannot
+    drift from the repos the run actually had. The deployment's own
+    ``TESTS_REPO_URL`` is deliberately absent: a job chat is bounded by its
+    run, and a default changed after the analysis must not widen that set.
+
+    A run whose stored params cannot be replayed yields ``('', frozenset())``
+    (logged with the field that stopped it), so such a chat cannot choose a
+    repository.
+    """
+    return _extract_job_issue_repo_slugs(
+        params,
+        refuse_invalid_repos=refuse_invalid_repos,
+        slugger=_github_repo_slug,
+    )
+
+
+def _job_gitlab_issue_repo_slugs(
+    params: dict[str, Any],
+    gitlab_url: str,
+    *,
+    refuse_invalid_repos: bool = False,
+) -> tuple[str, frozenset[str]]:
+    """GitLab run repo allow-list sharing :func:`_extract_job_issue_repo_slugs`."""
+    if not gitlab_url:
+        return "", frozenset()
+    return _extract_job_issue_repo_slugs(
+        params,
+        refuse_invalid_repos=refuse_invalid_repos,
+        slugger=lambda url: _gitlab_repo_slug(url, gitlab_url),
+    )
+
+
+async def _chat_issue_repo_slugs(
+    job_id: str,
+    *,
+    tracker: Literal["github", "gitlab"] = "github",
+    gitlab_url: str = "",
+) -> tuple[str, frozenset[str]]:
     """The allow-list of the run a chat issue names (see _job_issue_repo_slugs)."""
     # The raw stored value: an API response masks credentials inside a repo URL,
-    # and a masked URL no longer parses back to an ``owner/name`` slug.
+    # and a masked URL no longer parses back to a repo slug.
     stored = await storage.get_result(job_id, strip_sensitive=False)
     params = ((stored or {}).get("result") or {}).get("request_params") or {}
     if not params:
@@ -13620,6 +14058,10 @@ async def _chat_issue_repo_slugs(job_id: str) -> tuple[str, frozenset[str]]:
                 f"No issue was filed: job '{job_id}' has no stored run to take "
                 "repositories from."
             ),
+        )
+    if tracker == "gitlab":
+        return _job_gitlab_issue_repo_slugs(
+            params, gitlab_url, refuse_invalid_repos=True
         )
     return _job_issue_repo_slugs(params, refuse_invalid_repos=True)
 
@@ -13641,18 +14083,38 @@ def _require_repo_slug(repo: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-async def _chat_issue_github_repo(
+def _require_gitlab_repo_slug(repo: str) -> str:
+    """The validated ``group[/subgroup...]/project`` GitLab path, or a 400."""
+    try:
+        return _validate_gitlab_repo_slug(_sanitize_sidecar_placeholder(repo))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _chat_issue_git_repo(
+    tracker: Literal["github", "gitlab"],
     request: Request,
     body: ChatIssueRequest | ChatIssueProposeRequest,
+    settings: Settings,
 ) -> str:
     """The repo URL this chat issue files into (``''`` = the server's own).
 
     A job chat is bounded by that run: its test repo plus its additional repos.
-    An admin is not — an administrator may name any GitHub repo.
+    An admin is not — an administrator may name any GitHub or GitLab repo.
     """
-    repo = _require_repo_slug(body.repo)
+    label = TRACKER_LABELS[tracker]
+    if tracker == "github":
+        repo = _require_repo_slug(body.repo)
+        base_url = "https://github.com"
+        gitlab_url = ""
+    else:
+        repo = _require_gitlab_repo_slug(body.repo)
+        gitlab_url = str(getattr(settings, "gitlab_url", "") or "")
+        base_url = normalize_gitlab_url(gitlab_url)
+        if not base_url:
+            raise _tracker_refusal("gitlab", "server_unconfigured")
     if _chat_issue_is_admin(request):
-        return f"https://github.com/{repo}" if repo else ""
+        return f"{base_url}/{repo}" if repo else ""
     if not body.job_id:
         raise HTTPException(
             status_code=400,
@@ -13662,23 +14124,30 @@ async def _chat_issue_github_repo(
                 "chat from a job analysis and ask again."
             ),
         )
-    default, allowed = await _chat_issue_repo_slugs(body.job_id)
+    default, allowed = await _chat_issue_repo_slugs(
+        body.job_id, tracker=tracker, gitlab_url=gitlab_url
+    )
     if not repo:
         # An empty repo is the run's test repo — never the deployment default,
         # which is not part of this run and would escape the allow-list.
         if default:
-            return f"https://github.com/{default}"
-        names = ", ".join(sorted(allowed)) or "none (this run has no GitHub repo)"
+            return f"{base_url}/{default}"
+        names = ", ".join(sorted(allowed)) or f"none (this run has no {label} repo)"
         raise HTTPException(
             status_code=400,
             detail=(
-                "No issue was filed: this run has no GitHub test repository to "
+                f"No issue was filed: this run has no {label} test repository to "
                 "file in by default, and an issue from job chat may only go to "
                 f"this run's test repo and additional repos: {names}."
             ),
         )
-    if repo not in allowed:
-        names = ", ".join(sorted(allowed)) or "none (this run has no GitHub repo)"
+    # Both GitHub and GitLab repo paths are case-insensitive; return the run's canonical slug.
+    matched = next(
+        (slug for slug in sorted(allowed) if slug.lower() == repo.lower()),
+        None,
+    )
+    if matched is None:
+        names = ", ".join(sorted(allowed)) or f"none (this run has no {label} repo)"
         raise HTTPException(
             status_code=400,
             detail=(
@@ -13687,7 +14156,7 @@ async def _chat_issue_github_repo(
                 f"additional repos: {names}."
             ),
         )
-    return f"https://github.com/{repo}"
+    return f"{base_url}/{matched}"
 
 
 # Pending chat issue drafts, keyed by their single-use confirmation id.
@@ -13734,13 +14203,19 @@ def _release_issue_draft(confirmation_id: str, draft: dict[str, Any]) -> None:
 def _create_may_have_filed(exc: BaseException) -> bool:
     """True when a failed create cannot prove the tracker filed nothing.
 
-    Only a failure that provably happened BEFORE the request reached the
-    tracker hands the draft back: a connect error never sent it, and a refusal
-    (an ``HTTPStatusError``, or a gate raised before the create call) is its own
-    "nothing filed". Everything after the POST — a timeout, a connection dropped
-    while reading the answer, an answer that could not be parsed — may have
-    filed the issue, and spending the draft is what stops the same confirmation
-    from filing it a second time.
+    Exceptions marked with ``issue_may_exist = True`` (such as a GitLab 5xx
+    response, a tracker answer carrying no issue URL, or a post-create
+    bookkeeping failure) short-circuit to ``True`` even when their
+    ``__cause__`` is an ``HTTPStatusError``.
+
+    Otherwise, only a failure that provably happened BEFORE the request reached
+    the tracker — or was unambiguously refused — returns ``False`` and hands
+    the draft back: a connect error never sent it, an ``HTTPStatusError``
+    without ``issue_may_exist`` refused it, and pre-call gates or configuration
+    errors raise before the POST. Everything else after the POST (a timeout, a
+    dropped connection while reading the answer, an unparseable response) may
+    have filed the issue, so returning ``True`` spends the draft and prevents a
+    duplicate filing.
     """
     if getattr(exc, "issue_may_exist", False):
         return True
@@ -13771,9 +14246,10 @@ def _prune_issue_drafts(now: float) -> None:
 
 def _issue_destination(
     *,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     repo: str = "",
     job_id: str = "",
+    gitlab_url: str = "",
     jira_project_key: str = "",
     jira_security_level: str = "",
     jira_issue_type: str = "",
@@ -13783,12 +14259,14 @@ def _issue_destination(
     Bound into the draft at propose time and compared at create time, so a
     confirmation id approves "this text in this destination" and can never be
     reused to file the same text somewhere else (another run's repo, another
-    Jira project or visibility). ``repo`` must already be a slug, and every
-    value here is already resolved: an omitted field is shown and bound as the
-    default it falls back to, never as "".
+    GitLab instance, another Jira project or visibility). ``repo`` must already
+    be a slug, and every value here is already resolved: an omitted field is
+    shown and bound as the default it falls back to, never as "".
     """
     if target == "github":
         return {"repo": repo, "job_id": job_id}
+    if target == "gitlab":
+        return {"repo": repo, "job_id": job_id, "gitlab_url": gitlab_url}
     return {
         "jira_project_key": jira_project_key,
         "jira_security_level": jira_security_level,
@@ -13877,6 +14355,7 @@ async def _issue_blocked_notice(
     username: str,
     settings: Settings,
     github_repo_available: bool,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
 ) -> str:
     """Why the issue this message asks for cannot be filed, ``""`` when it can.
@@ -13903,12 +14382,20 @@ async def _issue_blocked_notice(
         tracker = asked_issue_tracker(message)
         if not tracker:
             return ""
+        (
+            user_tokens,
+            gitlab_token_url,
+            gitlab_token_unreadable,
+        ) = await storage.get_user_tokens_with_gitlab_state(username)
         _targets, unavailable = _chat_tracker_state(
             settings,
-            await storage.get_user_tokens(username),
+            user_tokens,
             github_repo_available=github_repo_available,
+            gitlab_repo_available=gitlab_repo_available,
             has_profile=await _account_has_profile(username),
             job_chat=job_chat,
+            gitlab_token_url=gitlab_token_url,
+            gitlab_token_unreadable=gitlab_token_unreadable,
         )
         reason = unavailable.get(tracker, "")
         notice = credential_blocked_issue_notice(tracker, reason)
@@ -14016,7 +14503,7 @@ async def _user_replied_with_code(
 async def _store_issue_draft(
     *,
     username: str,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     title: str,
     body: str,
     destination: dict[str, str],
@@ -14084,9 +14571,16 @@ async def _store_issue_draft(
         "expires_at": now + _ISSUE_DRAFT_TTL_SECONDS,
     }
     _chat_issue_drafts[draft_id] = draft
-    kind = "GitHub" if target == "github" else "Jira"
+    kind = TRACKER_LABELS[target]
     if target == "github":
-        where = f"Destination: GitHub repository {destination['repo']}"
+        where = f"Destination: {kind} repository {destination['repo']}"
+    elif target == "gitlab":
+        gitlab_instance = destination.get("gitlab_url", "")
+        where = (
+            f"Destination: {kind} repository {destination['repo']} ({gitlab_instance})"
+            if gitlab_instance
+            else f"Destination: {kind} repository {destination['repo']}"
+        )
     else:
         where = (
             f"Destination: Jira project {destination['jira_project_key']}, "
@@ -14171,7 +14665,7 @@ async def _consume_issue_draft(
     *,
     code: str,
     username: str,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     title: str,
     body: str,
     destination: dict[str, str],
@@ -14263,7 +14757,7 @@ def _require_draft_matches(
     *,
     code: str,
     username: str,
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     title: str,
     body: str,
     destination: dict[str, str],
@@ -14407,13 +14901,14 @@ _JIRA_ATTACHMENTS_TOTAL_TIMEOUT_SECONDS = 65.0
 
 
 async def _create_issue_from_text(
-    target: Literal["github", "jira"],
+    target: Literal["github", "gitlab", "jira"],
     title: str,
     body: str,
     *,
     username: str,
     settings: Settings,
     github_token: str = "",
+    gitlab_token: str = "",
     jira_token: str = "",
     jira_email: str = "",
     jira_sa_token: str = "",
@@ -14421,6 +14916,12 @@ async def _create_issue_from_text(
     jira_security_level: str = "",
     jira_issue_type: str = "Bug",
     github_repo_url: str = "",
+    gitlab_repo_url: str = "",
+    gitlab_url: str = "",
+    gitlab_token_status: (
+        Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+    ) = None,
+    repo_resolver: Callable[[], str] | None = None,
     via: str = "rootcoz",
     subject: str = "bug report",
     pre_check: Callable[[], Awaitable[Any]] | None = None,
@@ -14447,7 +14948,10 @@ async def _create_issue_from_text(
         username: The caller, for the attribution footer.
         settings: Effective settings, used to resolve the repo / project key.
         github_repo_url: The GitHub repo the caller is allowed to file in;
-            ``""`` means the deployment's own ``TESTS_REPO_URL``.
+            ``""`` means resolve via ``repo_resolver`` or ``TESTS_REPO_URL``.
+        gitlab_repo_url: Explicit GitLab repo URL to file in.
+        repo_resolver: Lazy callback resolving the GitHub/GitLab repo URL after
+            ``pre_check`` runs (e.g. from the job's stored ``tests_repo_url``).
         via: How the issue was produced (``rootcoz``, ``rootcoz chat``).
         subject: What the caller submitted, for the refusal wording.
         pre_check: Runs after the gates and before the create call — the report
@@ -14455,11 +14959,13 @@ async def _create_issue_from_text(
             issue.
 
     Returns:
-        The created issue payload (``url``/``title`` plus ``number`` for GitHub
-        or ``key`` for Jira).
+        The created issue payload (``url``/``title`` plus ``number`` for
+        GitHub/GitLab or ``key`` for Jira).
     """
     github = target == "github"
-    label = "GitHub" if github else "Jira"
+    gitlab = target == "gitlab"
+    is_markdown = github or gitlab
+    label = TRACKER_LABELS[target]
     # The shared gate answers: the enable 403, the administrator sentence for a
     # server-side cause, the re-save sentence for this caller's rejected
     # credential, and the account-side 400 only for a genuine missing token.
@@ -14470,6 +14976,7 @@ async def _create_issue_from_text(
         settings,
         {
             "github_token": github_token,
+            "gitlab_token": gitlab_token,
             "jira_token": jira_token,
             # The email must be carried: it is what pins ``basic`` for a Cloud
             # caller, and without it that caller's credential would be answered
@@ -14478,8 +14985,10 @@ async def _create_issue_from_text(
             "jira_sa_token": jira_sa_token,
         },
         username=username,
+        gitlab_token_status=gitlab_token_status,
+        target_gitlab_url=gitlab_url,
     )
-    if not github:
+    if target == "jira":
         # Effective settings first: the user's credential pins the auth method,
         # so the connection and the project key are resolved against the
         # EFFECTIVE settings — a user credential can satisfy a method the
@@ -14499,16 +15008,37 @@ async def _create_issue_from_text(
         attribution if attribution is not None else AiProvenance(ai_used=True)
     )
 
+    effective_gitlab_url = gitlab_url or settings.gitlab_url
     tests_repo_url = ""
     if github:
-        tests_repo_url = github_repo_url or _resolve_github_repo_url(settings)
+        tests_repo_url = github_repo_url or (
+            repo_resolver()
+            if repo_resolver is not None
+            else _resolve_github_repo_url(settings)
+        )
         if not tests_repo_url:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "No test repository URL available: this server has no "
-                    "TESTS_REPO_URL configured and the job was analyzed without "
-                    "tests_repo_url, so there is nowhere to file the issue."
+                    "No GitHub repository URL available. Provide "
+                    "github_repo_url, analyze the job with a GitHub-hosted "
+                    "tests_repo_url, or configure TESTS_REPO_URL."
+                ),
+            )
+    elif gitlab:
+        tests_repo_url = gitlab_repo_url or (
+            repo_resolver()
+            if repo_resolver is not None
+            else _resolve_gitlab_repo_url(settings, gitlab_url=effective_gitlab_url)
+        )
+        if not tests_repo_url:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "No GitLab repository URL available for the configured "
+                    "GitLab instance. Provide gitlab_repo_url, analyze the job "
+                    "with a GitLab-hosted tests_repo_url, or configure "
+                    "TESTS_REPO_URL."
                 ),
             )
     else:
@@ -14520,29 +15050,43 @@ async def _create_issue_from_text(
                     " request or configure JIRA_PROJECT_KEY on the server."
                 ),
             )
-    named_repo = _github_repo_slug(github_repo_url)
+    default_gh = _resolve_github_repo_url(settings) if github else ""
+    from_non_default_gh = github and (
+        bool(github_repo_url) or (bool(tests_repo_url) and tests_repo_url != default_gh)
+    )
+    named_repo = (
+        (_github_repo_slug(tests_repo_url) if from_non_default_gh else "")
+        if github
+        else (_gitlab_repo_slug(tests_repo_url, effective_gitlab_url) if gitlab else "")
+    )
+    effective_repo_setting = (
+        ("github_repo_url" if github_repo_url else "GitHub repository URL")
+        if (from_non_default_gh and repo_setting == "TESTS_REPO_URL")
+        else repo_setting
+    )
 
     def _build_body(attachment_rows: list[dict[str, Any]], base_url: str = "") -> str:
         text = body
         if username:
             text += (
                 f"\n\n---\n_Reported by: {username} via {via}_"
-                if github
+                if is_markdown
                 else f"\n\n----\nReported by: {username} via {via}"
             )
         if attachment_rows:
             text += issue_attachments.attachments_section(
                 attachment_rows, base_url, tracker=target
             )
-        if github:
+        if is_markdown:
             text = apply_ai_attribution(text, effective_attribution)
         return text
 
-    if not attachments:
-        issue_body = _build_body([])
+    async def _dispatch_create(
+        issue_body: str, resolved_jira_conn: JiraConnection | None = None
+    ) -> tuple[dict[str, Any], str]:
         try:
             if github:
-                result = await create_github_issue(
+                created = await create_github_issue(
                     title=title,
                     body=issue_body,
                     repo_url=tests_repo_url,
@@ -14550,11 +15094,27 @@ async def _create_issue_from_text(
                     labels=labels,
                     attribution=effective_attribution,
                 )
-            else:
-                result = await create_jira_bug(
+            elif gitlab:
+                created = await create_gitlab_issue(
                     title=title,
                     body=issue_body,
-                    connection=resolve_jira_connection(effective_jira_settings),
+                    repo_url=tests_repo_url,
+                    gitlab_url=effective_gitlab_url,
+                    gitlab_token=gitlab_token.strip(),
+                    labels=labels,
+                    verify_ssl=settings.gitlab_ssl_verify,
+                    attribution=effective_attribution,
+                )
+            else:
+                conn = (
+                    resolved_jira_conn
+                    if resolved_jira_conn is not None
+                    else resolve_jira_connection(effective_jira_settings)
+                )
+                created = await create_jira_bug(
+                    title=title,
+                    body=issue_body,
+                    connection=conn,
                     project_key=jira_project_key
                     or effective_jira_settings.jira_project_key
                     or "",
@@ -14567,25 +15127,43 @@ async def _create_issue_from_text(
                 exc,
                 subject=subject,
                 repo=named_repo,
-                repo_setting=repo_setting,
+                repo_setting=effective_repo_setting,
             ) from exc
+        return created, _require_tracker_url(created, label)
 
-        issue_url = _require_tracker_url(result, label)
-        if github:
-            return {
+    def _format_created(
+        created: dict[str, Any],
+        issue_url: str,
+        summary: IssueAttachmentSummary | None = None,
+    ) -> dict[str, Any]:
+        if is_markdown:
+            payload: dict[str, Any] = {
                 "url": issue_url,
-                "number": result.get("number", 0),
+                "number": created.get("number", 0),
                 "key": "",
-                "repo": _github_repo_slug(tests_repo_url),
+                "repo": (
+                    _github_repo_slug(tests_repo_url)
+                    if github
+                    else _gitlab_repo_slug(tests_repo_url, effective_gitlab_url)
+                ),
                 "title": title,
             }
-        return {
-            "url": issue_url,
-            "key": result.get("key", ""),
-            "jira_project": jira_project_key
-            or effective_jira_settings.jira_project_key,
-            "title": title,
-        }
+        else:
+            payload = {
+                "url": issue_url,
+                "key": created.get("key", ""),
+                "jira_project": jira_project_key
+                or effective_jira_settings.jira_project_key,
+                "title": title,
+            }
+        if summary is not None:
+            payload["attachments"] = summary.model_dump(mode="json")
+        return payload
+
+    if not attachments:
+        issue_body = _build_body([])
+        result, issue_url = await _dispatch_create(issue_body)
+        return _format_created(result, issue_url)
 
     # File-bearing create orchestration (shared across report, chat, feedback).
     base_url = _require_attachment_base_url(settings)
@@ -14604,7 +15182,12 @@ async def _create_issue_from_text(
     jira_conn: JiraConnection | None = None
     try:
         if github:
+            require_caller_github_token(github_token)
             parse_github_repo_url(tests_repo_url)
+        elif gitlab:
+            prepare_gitlab_issue_target(
+                tests_repo_url, effective_gitlab_url, gitlab_token
+            )
         else:
             jira_conn = resolve_jira_connection(effective_jira_settings)
             require_caller_connection(jira_conn)
@@ -14614,7 +15197,7 @@ async def _create_issue_from_text(
             exc,
             subject=subject,
             repo=named_repo,
-            repo_setting=repo_setting,
+            repo_setting=effective_repo_setting,
         ) from exc
 
     scope_keys = [f"owner:{owner_id}", *([f"job:{job_id}"] if job_id else [])]
@@ -14648,40 +15231,10 @@ async def _create_issue_from_text(
         issue_body = _build_body(reserved_rows, base_url)
 
     # Release attachment scope locks before calling the external tracker so a slow
-    # GitHub/Jira response cannot block job deletion, retention chunks, user
+    # GitHub/GitLab/Jira response cannot block job deletion, retention chunks, user
     # deletion, or other file-bearing creates on the same scope.
     try:
-        try:
-            if github:
-                result = await create_github_issue(
-                    title=title,
-                    body=issue_body,
-                    repo_url=tests_repo_url,
-                    github_token=github_token.strip(),
-                    labels=labels,
-                    attribution=effective_attribution,
-                )
-            else:
-                assert jira_conn is not None
-                result = await create_jira_bug(
-                    title=title,
-                    body=issue_body,
-                    connection=jira_conn,
-                    project_key=jira_project_key
-                    or effective_jira_settings.jira_project_key
-                    or "",
-                    security_level=jira_security_level,
-                    issue_type=jira_issue_type,
-                )
-        except _ISSUE_CREATE_REFUSALS as exc:
-            raise _map_create_refusal(
-                target,
-                exc,
-                subject=subject,
-                repo=named_repo,
-                repo_setting=repo_setting,
-            ) from exc
-        issue_url = _require_tracker_url(result, label)
+        result, issue_url = await _dispatch_create(issue_body, jira_conn)
     except BaseException as exc:
         if not _create_may_have_filed(exc):
             async with _hold_attachment_scope_locks(*scope_keys):
@@ -14696,7 +15249,7 @@ async def _create_issue_from_text(
 
     # Issue is now known-created; native Jira upload failures never undo or fail the 201.
     file_summaries: list[IssueAttachmentFileSummary] = []
-    if github:
+    if is_markdown:
         file_summaries = [
             IssueAttachmentFileSummary(
                 filename=row["display_name"],
@@ -14783,7 +15336,7 @@ async def _create_issue_from_text(
         linked=len(reserved_rows),
         failed_count=(
             0
-            if github
+            if is_markdown
             else sum(1 for f in file_summaries if f.delivery != "native_and_hosted")
         ),
         files=file_summaries,
@@ -14796,22 +15349,7 @@ async def _create_issue_from_text(
         summary.linked,
         summary.failed_count,
     )
-    if github:
-        return {
-            "url": issue_url,
-            "number": result.get("number", 0),
-            "key": "",
-            "repo": _github_repo_slug(tests_repo_url),
-            "title": title,
-            "attachments": summary.model_dump(mode="json"),
-        }
-    return {
-        "url": issue_url,
-        "key": result.get("key", ""),
-        "jira_project": jira_project_key or effective_jira_settings.jira_project_key,
-        "title": title,
-        "attachments": summary.model_dump(mode="json"),
-    }
+    return _format_created(result, issue_url, summary)
 
 
 def _known_created_bookkeeping_error(
@@ -14848,61 +15386,100 @@ def _attachment_refusal_audit_details(
     return details
 
 
-@app.post(
-    "/results/{job_id}/create-github-issue",
-    status_code=201,
-    operation_id="createGithubIssueEndpoint",
-)
-async def create_github_issue_endpoint(
+async def _create_git_report_issue(
+    tracker: Literal["github", "gitlab"],
     job_id: str,
     body: CreateIssueRequest,
     request: Request,
-    settings: Settings = _SETTINGS_DEP,
-    _: None = Depends(_bind_job_id),
+    settings: Settings,
+    *,
+    authorize: Callable[[], None],
 ) -> dict[str, Any]:
-    """Create a GitHub issue from a failure analysis."""
+    """Shared report issue creation handler for GitHub and GitLab."""
+    label = TRACKER_LABELS[tracker]
     username = auth_principal.get_principal(request).username
     safe_job = job_id if _is_audit_safe_job_id(job_id) else ""
     refusal_msg = (
-        f"User '{username}' was refused a GitHub issue for job {safe_job}"
+        f"User '{username}' was refused a {label} issue for job {safe_job}"
         if safe_job
-        else f"User '{username}' was refused a GitHub issue"
+        else f"User '{username}' was refused a {label} issue"
     )
     try:
-        _require_reviewer(request)
-        _check_allow_list(request)
+        authorize()
         logger.debug(
-            "POST /results/%s/create-github-issue: test_name=%s",
+            "POST /results/%s/create-%s-issue: test_name=%s",
             safe_job or "<invalid>",
+            tracker,
             body.test_name,
         )
-        user_tokens = await storage.get_user_tokens(username)
-        github_token = user_tokens.get("github_token", "") or ""
-        _debug_credential_source("github", bool(github_token))
+        gl_status: (
+            Literal["ok", "missing", "instance_mismatch", "unreadable"] | None
+        ) = None
+        if tracker == "github":
+            user_tokens = await storage.get_user_tokens(username)
+            caller_token = user_tokens.get("github_token", "") or ""
+        else:
+            gl_status, caller_token = await _resolve_user_gitlab_token(
+                username, settings.gitlab_url
+            )
+        _debug_credential_source(tracker, bool(caller_token))
+
+        loaded_result_data: dict[str, Any] = {}
+
+        async def _pre_check() -> None:
+            _, result_data, _ = await _load_effective_failure(
+                job_id, body.test_name, body.child_job_name, body.child_build_number
+            )
+            loaded_result_data.update(result_data)
+
+        def _resolve_repo() -> str:
+            if tracker == "github":
+                return _resolve_github_repo_url(
+                    settings, loaded_result_data, body.github_repo_url
+                )
+            return _resolve_gitlab_repo_url(
+                settings, loaded_result_data, body.gitlab_repo_url
+            )
+
+        title = scrub_issue_text(body.title)
+        issue_body = scrub_issue_text(body.body)
         result = await _create_issue_from_text(
-            "github",
-            body.title,
-            body.body,
+            tracker,
+            title,
+            issue_body,
             username=username,
             settings=settings,
-            github_token=github_token,
-            pre_check=lambda: _load_effective_failure(
-                job_id, body.test_name, body.child_job_name, body.child_build_number
+            github_token=caller_token if tracker == "github" else "",
+            gitlab_token=caller_token if tracker == "gitlab" else "",
+            gitlab_token_status=gl_status,
+            github_repo_url=(
+                body.github_repo_url.strip() if tracker == "github" else ""
             ),
+            gitlab_repo_url=(
+                body.gitlab_repo_url.strip() if tracker == "gitlab" else ""
+            ),
+            repo_resolver=_resolve_repo,
+            pre_check=_pre_check,
             attachments=body.attachments,
             job_id=job_id,
         )
     except HTTPException as exc:
+        is_deployment_denial = isinstance(
+            exc.__cause__,
+            (GitHubDeploymentCredentialRefused, GitLabDeploymentCredentialRefused),
+        )
         ref_details: dict[str, Any] = {
-            "tracker": "github",
+            "tracker": tracker,
             **_attachment_refusal_audit_details(body.attachments),
         }
         upstream_status = _upstream_status(exc)
-        if upstream_status is not None:
+        if upstream_status is not None and not is_deployment_denial:
             ref_details["upstream_status"] = upstream_status
         await _record_refused_attempt(
             action="issue.create",
             request=request,
+            denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             exc=exc,
             message=refusal_msg,
             target_type="job",
@@ -14918,7 +15495,7 @@ async def create_github_issue_endpoint(
             target_type="job",
             target_id=safe_job,
             details={
-                "tracker": "github",
+                "tracker": tracker,
                 **_attachment_refusal_audit_details(body.attachments),
             },
         )
@@ -14926,24 +15503,76 @@ async def create_github_issue_endpoint(
 
     issue_url = result["url"]
     comment_id = await _add_tracker_comment(
-        "GitHub Issue", job_id, body, result, username, tracked_type="github"
+        f"{label} Issue",
+        job_id,
+        body,
+        result,
+        username,
+        tracked_type=tracker,
+        title=title,
     )
 
     await record_audit(
         action="issue.create",
         actor=username,
         message=(
-            f"User '{username}' created GitHub issue {issue_url} for job {safe_job}"
+            f"User '{username}' created {label} issue {issue_url} for job {safe_job}"
             if safe_job
-            else f"User '{username}' created GitHub issue {issue_url}"
+            else f"User '{username}' created {label} issue {issue_url}"
         ),
         target_type="job",
         target_id=safe_job or None,
-        details=_filed_issue_details("github", result, test_name=body.test_name),
+        details=_filed_issue_details(tracker, result, test_name=body.test_name),
         request=request,
     )
 
     return strip_sensitive_from_response({**result, "comment_id": comment_id})
+
+
+@app.post(
+    "/results/{job_id}/create-github-issue",
+    status_code=201,
+    operation_id="createGithubIssueEndpoint",
+)
+async def create_github_issue_endpoint(
+    job_id: str,
+    body: CreateIssueRequest,
+    request: Request,
+    settings: Settings = _SETTINGS_DEP,
+    _: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Create a GitHub issue from a failure analysis."""
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _create_git_report_issue(
+        "github", job_id, body, request, settings, authorize=_authorize
+    )
+
+
+@app.post(
+    "/results/{job_id}/create-gitlab-issue",
+    status_code=201,
+    operation_id="createGitlabIssueEndpoint",
+)
+async def create_gitlab_issue_endpoint(
+    job_id: str,
+    body: CreateIssueRequest,
+    request: Request,
+    settings: Settings = _SETTINGS_DEP,
+    _: None = Depends(_bind_job_id),
+) -> dict[str, Any]:
+    """Create a GitLab issue from a failure analysis."""
+
+    def _authorize() -> None:
+        _require_reviewer(request)
+        _check_allow_list(request)
+
+    return await _create_git_report_issue(
+        "gitlab", job_id, body, request, settings, authorize=_authorize
+    )
 
 
 @app.post(
@@ -14978,10 +15607,12 @@ async def create_jira_bug_endpoint(
         jira_token = user_tokens.get("jira_token", "") or ""
         jira_sa_token = user_tokens.get("jira_sa_token", "") or ""
         _debug_credential_source("jira", bool(jira_token or jira_sa_token))
+        title = scrub_issue_text(body.title)
+        issue_body = scrub_issue_text(body.body)
         result = await _create_issue_from_text(
             "jira",
-            body.title,
-            body.body,
+            title,
+            issue_body,
             username=username,
             settings=settings,
             jira_token=jira_token,
@@ -15035,7 +15666,13 @@ async def create_jira_bug_endpoint(
 
     issue_url = result["url"]
     comment_id = await _add_tracker_comment(
-        "Jira Bug", job_id, body, result, username, tracked_type="jira"
+        "Jira Bug",
+        job_id,
+        body,
+        result,
+        username,
+        tracked_type="jira",
+        title=title,
     )
 
     await record_audit(
@@ -15078,7 +15715,7 @@ def _filed_issue_details(
         "result": "success",
         "url": url,
     }
-    if tracker == "github":
+    if tracker in ("github", "gitlab"):
         filed["number"] = result.get("number", 0)
         filed["repo"] = result.get("repo", "")
     else:
@@ -15135,7 +15772,8 @@ def _refused_issue_details(
         "job_id": body.job_id if _is_audit_safe_job_id(body.job_id) else "",
         "repo": (
             body.repo
-            if tracker == "github" and _REPO_SLUG_RE.fullmatch(body.repo)
+            if (tracker == "github" and _REPO_SLUG_RE.fullmatch(body.repo))
+            or (tracker == "gitlab" and _is_valid_gitlab_repo_slug(body.repo))
             else ""
         ),
         # Not ``jira_project_key``: a detail named ``*_key`` is dropped as
@@ -15152,7 +15790,7 @@ def _refused_issue_details(
 
 async def _chat_issue_tracker_tokens(
     username: str,
-    tracker: Literal["github", "jira"],
+    tracker: Literal["github", "gitlab", "jira"],
     settings: Settings,
 ) -> dict[str, str]:
     """The caller's own tokens, once the shared tracker gate says it can file.
@@ -15164,14 +15802,31 @@ async def _chat_issue_tracker_tokens(
     (``_require_reviewer``/``_check_allow_list``) stays in each handler so it
     runs before anything else there.
 
-    The repo question (``github_repo_available``) is deliberately not asked
-    here: :func:`_chat_issue_github_repo` resolves this request's destination and
-    refuses with a wording that names the run, the allow-list or
-    ``TESTS_REPO_URL``, which a yes/no could not.
+    The repo question (``github_repo_available`` / ``gitlab_repo_available``)
+    is deliberately not asked here: :func:`_chat_issue_git_repo` resolves this
+    request's destination and refuses with a wording that names the run, the
+    allow-list or ``TESTS_REPO_URL``, which a yes/no could not.
     """
-    user_tokens = await storage.get_user_tokens(username)
+    (
+        user_tokens,
+        gitlab_token_url,
+        gl_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
+    gl_status: Literal["ok", "missing", "instance_mismatch", "unreadable"] | None = None
+    if tracker == "gitlab":
+        gl_status, gl_token = _resolve_gitlab_token_binding(
+            user_tokens.get("gitlab_token", ""),
+            gitlab_token_url,
+            settings.gitlab_url,
+            unreadable=gl_unreadable,
+        )
+        user_tokens = {**user_tokens, "gitlab_token": gl_token}
     return await _require_tracker_can_file(
-        tracker, settings, user_tokens, username=username
+        tracker,
+        settings,
+        user_tokens,
+        username=username,
+        gitlab_token_status=gl_status,
     )
 
 
@@ -15181,7 +15836,7 @@ async def _chat_issue_resolved_destination(
     settings: Settings,
     user_tokens: dict[str, str],
 ) -> tuple[dict[str, str], str]:
-    """``(destination the issue would land in, GitHub repo URL)``, resolved now.
+    """``(destination the issue would land in, GitHub/GitLab repo URL)``, resolved now.
 
     Both steps resolve it from the same request and the same settings, so the
     preview states the real destination (an omitted ``repo`` is the run's test
@@ -15194,16 +15849,29 @@ async def _chat_issue_resolved_destination(
     nowhere to file, no Jira project), moved to the proposal so they arrive
     before the user is asked to approve anything.
     """
-    if body.target == "github":
-        repo_url = await _chat_issue_github_repo(request, body)
+    if body.target in ("github", "gitlab"):
+        repo_url = await _chat_issue_git_repo(body.target, request, body, settings)
         # An empty ``repo_url`` stays empty: the create call falls back to
         # ``TESTS_REPO_URL`` itself, which is how a 404 knows that setting is the
         # repository in play and can name it.
-        slug = _github_repo_slug(repo_url or _resolve_github_repo_url(settings))
+        if body.target == "github":
+            slug = _github_repo_slug(repo_url or _resolve_github_repo_url(settings))
+            gitlab_url = ""
+        else:
+            gitlab_url = normalize_gitlab_url(settings.gitlab_url)
+            slug = _gitlab_repo_slug(
+                repo_url or _resolve_gitlab_repo_url(settings, gitlab_url=gitlab_url),
+                gitlab_url,
+            )
         if not slug:
-            raise _tracker_refusal("github", "no_repository")
+            raise _tracker_refusal(body.target, "no_repository")
         return (
-            _issue_destination(target="github", repo=slug, job_id=body.job_id),
+            _issue_destination(
+                target=body.target,
+                repo=slug,
+                job_id=body.job_id,
+                gitlab_url=gitlab_url,
+            ),
             repo_url,
         )
     effective = _build_effective_jira_settings(
@@ -15264,6 +15932,8 @@ async def propose_chat_issue(
         )
         if tracker == "github":
             _require_repo_slug(body.repo)
+        elif tracker == "gitlab":
+            _require_gitlab_repo_slug(body.repo)
         user_tokens = await _chat_issue_tracker_tokens(username, tracker, settings)
         destination, _repo_url = await _chat_issue_resolved_destination(
             request, body, settings, user_tokens
@@ -15297,10 +15967,16 @@ async def propose_chat_issue(
         )
     except HTTPException as exc:
         logger.info("Chat issue draft refused for %s: %s", username, exc.detail)
+        is_deployment_denial = isinstance(
+            exc.__cause__,
+            (GitHubDeploymentCredentialRefused, GitLabDeploymentCredentialRefused),
+        )
         # The tracker and the destination asked for — never the draft text.
         await _record_refused_attempt(
             action="issue.create",
             request=request,
+            denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             message=message,
             target_type="chat",
             exc=exc,
@@ -15350,7 +16026,7 @@ async def create_chat_issue(
     body: ChatIssueRequest,
     settings: Settings = _SETTINGS_DEP,
 ) -> dict[str, Any]:
-    """Open a GitHub issue or Jira ticket from a chat conversation.
+    """Open a GitHub issue, GitLab issue, or Jira ticket from a chat conversation.
 
     The only tracker write reachable from chat, and it needs a ``confirmation_id``
     and ``confirmation_code`` from ``POST /api/chat-issue/propose``: the title,
@@ -15375,7 +16051,7 @@ async def create_chat_issue(
         issue_body = scrub_sensitive_data(body.body)
         # Resolved exactly as the proposal resolved it, so the draft has to name
         # the same destination and the issue is filed where it was approved.
-        destination, github_repo_url = await _chat_issue_resolved_destination(
+        destination, resolved_repo_url = await _chat_issue_resolved_destination(
             request, body, settings, user_tokens
         )
         manifest: list[dict[str, Any]] = []
@@ -15405,13 +16081,18 @@ async def create_chat_issue(
                 username=username,
                 settings=settings,
                 github_token=user_tokens.get("github_token", ""),
+                gitlab_token=user_tokens.get("gitlab_token", ""),
                 jira_token=user_tokens.get("jira_token", ""),
                 jira_email=user_tokens.get("jira_email", ""),
                 jira_sa_token=user_tokens.get("jira_sa_token", ""),
                 jira_project_key=destination.get("jira_project_key", ""),
                 jira_security_level=destination.get("jira_security_level", ""),
                 jira_issue_type=destination.get("jira_issue_type", "Bug"),
-                github_repo_url=github_repo_url,
+                github_repo_url=resolved_repo_url if tracker == "github" else "",
+                gitlab_repo_url=resolved_repo_url if tracker == "gitlab" else "",
+                gitlab_url=(
+                    destination.get("gitlab_url", "") if tracker == "gitlab" else ""
+                ),
                 via="rootcoz chat",
                 subject="issue",
                 attachments=body.attachments,
@@ -15428,15 +16109,25 @@ async def create_chat_issue(
                 _release_issue_draft(body.confirmation_id, draft)
             raise
     except HTTPException as exc:
+        is_deployment_denial = isinstance(
+            exc.__cause__,
+            (
+                GitHubDeploymentCredentialRefused,
+                GitLabDeploymentCredentialRefused,
+                JiraDeploymentCredentialRefused,
+            ),
+        )
         details: dict[str, Any] = _refused_issue_details(body, tracker, "create")
         upstream_status = _upstream_status(exc)
-        if upstream_status is not None:
+        if upstream_status is not None and not is_deployment_denial:
             # The number that tells an outage from a lost token; never the
             # upstream message, which can echo the submitted text.
             details["upstream_status"] = upstream_status
         await _record_refused_attempt(
             action="issue.create",
             request=request,
+            denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             message=message,
             target_type="chat",
             exc=exc,
@@ -15751,17 +16442,51 @@ async def delete_issue_attachment(
     }
 
 
-def _detect_tracker_type(url: str) -> str:
+def _detect_tracker_type(url: str, gitlab_url: str = "") -> str:
     """Detect tracker type from URL string patterns.
 
-    Returns ``'github'``, ``'jira'``, or ``''`` when unrecognized.
+    Returns ``'github'``, ``'gitlab'``, ``'jira'``, or ``''`` when unrecognized.
     String-only — no HTTP requests (SSRF-safe).
     """
-    url_lower = url.lower()
-    if "github.com" in url_lower:
+    trimmed = url.strip()
+    url_lower = trimmed.lower()
+    parsed = _parse_valid_url(trimmed, allowed_schemes=("http", "https"))
+    host_lower = (parsed.hostname or "").lower() if parsed is not None else ""
+    if (
+        host_lower == "github.com"
+        or host_lower.endswith(".github.com")
+        or (parsed is None and "github.com" in url_lower)
+    ):
         return "github"
+    if parsed is not None:
+        path_lower = (parsed.path or "").lower()
+        if "/-/issues/" in path_lower or "/-/work_items/" in path_lower:
+            return "gitlab"
+    elif "/-/issues/" in url_lower or "/-/work_items/" in url_lower:
+        return "gitlab"
+    if gitlab_url:
+        gitlab_candidate = (
+            f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            if parsed is not None
+            else trimmed
+        )
+        try:
+            parse_gitlab_repo_url(gitlab_candidate.split("/-/", 1)[0], gitlab_url)
+            return "gitlab"
+        except ValueError:
+            pass
+    if (
+        host_lower in ("atlassian.net", "atlassian.com")
+        or host_lower.endswith((".atlassian.net", ".atlassian.com"))
+        or "jira" in host_lower
+    ):
+        return "jira"
+    if "gitlab" in host_lower:
+        return "gitlab"
     if "jira" in url_lower or "atlassian" in url_lower:
         return "jira"
+    if "gitlab" in url_lower:
+        return "gitlab"
     return ""
 
 
@@ -15770,6 +16495,7 @@ async def set_tracked_in_endpoint(
     job_id: str,
     body: SetTrackedInRequest,
     request: Request,
+    settings: Settings = _SETTINGS_DEP,
     _: None = Depends(_bind_job_id),
 ) -> dict[str, Any]:
     """Add a tracked-in link for a failure.
@@ -15794,7 +16520,7 @@ async def set_tracked_in_endpoint(
 
         tracked_type = body.type
         if not tracked_type:
-            tracked_type = _detect_tracker_type(body.url)
+            tracked_type = _detect_tracker_type(body.url, settings.gitlab_url)
 
         # The upsert keys on (job, test, scope, url): the same url again updates
         # an existing link, anything else adds one.
@@ -18701,9 +19427,13 @@ async def list_jira_security_levels(
 class ValidateTokenRequest(BaseModel):
     """Request body for validating a tracker token."""
 
-    token_type: Literal["github", "jira"] = Field(description="Token type")
+    token_type: Literal["github", "gitlab", "jira"] = Field(description="Token type")
     token: str = Field(description="Token value to validate")
     email: str = Field(default="", description="Email for Jira Cloud auth")
+    expected_gitlab_url: str | None = Field(
+        default=None,
+        description="Expected GitLab base URL displayed to the caller",
+    )
 
 
 @app.post("/api/validate-token", operation_id="validateToken")
@@ -18711,18 +19441,16 @@ async def validate_token(
     body: ValidateTokenRequest,
     settings: Settings = _SETTINGS_DEP,
 ) -> dict[str, Any]:
-    """Validate a GitHub or Jira token by making a lightweight API call.
+    """Validate a GitHub, GitLab, or Jira token by making a lightweight API call.
 
     GitHub: GET /user (returns authenticated user info)
+    GitLab: GET <gitlab_url>/api/v4/user (returns authenticated user info)
     Jira: GET /rest/api/2/myself (Cloud basic / Server Bearer), or project
     visibility for OAuth 2.0 credential secrets (read:jira-work scope only)
     """
     token = body.token.strip()
     if not token:
-        return {"valid": False, "username": "", "message": "Token is required"}
-
-    def _invalid(msg: str) -> dict[str, Any]:
-        return {"valid": False, "username": "", "message": msg}
+        return invalid_token_result("Token is required")
 
     def _status_message(status_code: int) -> str:
         if status_code in (401, 403):
@@ -18743,16 +19471,34 @@ async def validate_token(
                 try:
                     data = resp.json()
                 except ValueError, json.JSONDecodeError:
-                    return _invalid("Tracker API returned an unexpected response")
+                    return invalid_token_result(
+                        "Tracker API returned an unexpected response"
+                    )
                 return {
                     "valid": True,
                     "username": data.get("login", ""),
                     "message": f"Authenticated as {data.get('login', 'unknown')}",
                 }
         except httpx.HTTPStatusError as exc:
-            return _invalid(_status_message(exc.response.status_code))
+            return invalid_token_result(_status_message(exc.response.status_code))
         except httpx.RequestError:
-            return _invalid("Could not reach GitHub API")
+            return invalid_token_result("Could not reach GitHub API")
+
+    elif body.token_type == "gitlab":
+        if body.expected_gitlab_url is not None:
+            current_gitlab_url = normalize_gitlab_url_or_empty(settings.gitlab_url)
+            if not _expected_gitlab_url_matches_current(
+                body.expected_gitlab_url, current_gitlab_url
+            ):
+                return invalid_token_result(
+                    "The server's GitLab URL changed while this page was open. "
+                    "Refresh the page and retry."
+                )
+        return await probe_gitlab_token(
+            settings.gitlab_url,
+            token,
+            verify_ssl=settings.gitlab_ssl_verify,
+        )
 
     elif body.token_type == "jira":
         # ATOA-prefixed values are OAuth 2.0 credential client secrets —
@@ -18784,15 +19530,15 @@ async def validate_token(
             try:
                 connection = await complete_jira_connection(connection)
             except JiraOAuthMintError as exc:
-                return _invalid(f"Jira connection failed: {exc}")
+                return invalid_token_result(f"Jira connection failed: {exc}")
             if not connection.api_base:
-                return _invalid(jira_api_base_unresolved_message())
+                return invalid_token_result(jira_api_base_unresolved_message())
         elif is_atst_token:
             # No minting — the ATST token is already an access token; only
             # the cloud ID may still need resolving from the site URL.
             connection = await complete_jira_connection(connection)
             if not connection.api_base:
-                return _invalid(jira_api_base_unresolved_message())
+                return invalid_token_result(jira_api_base_unresolved_message())
         elif not connection.api_base:
             # One text per state, whatever shape the submitted token has: this
             # endpoint sees a token, not the deployment, so it cannot know
@@ -18805,7 +19551,7 @@ async def validate_token(
                 bool(email),
                 kind or "none",
             )
-            return _invalid(jira_api_base_unresolved_message())
+            return invalid_token_result(jira_api_base_unresolved_message())
         # OAuth 2.0 credentials carry read:jira-work only — /myself needs
         # read:jira-users and 401s — so SA connections probe project
         # visibility instead of the current-user endpoint. ATST scoped
@@ -18829,10 +19575,14 @@ async def validate_token(
                 try:
                     data = resp.json()
                 except ValueError, json.JSONDecodeError:
-                    return _invalid("Tracker API returned an unexpected response")
+                    return invalid_token_result(
+                        "Tracker API returned an unexpected response"
+                    )
                 if connection.mode == "sa":
                     if not isinstance(data, list):
-                        return _invalid("Tracker API returned an unexpected response")
+                        return invalid_token_result(
+                            "Tracker API returned an unexpected response"
+                        )
                     return {
                         "valid": True,
                         "username": "service account",
@@ -18840,7 +19590,9 @@ async def validate_token(
                     }
                 if connection.mode == "atst":
                     if not isinstance(data, list):
-                        return _invalid("Tracker API returned an unexpected response")
+                        return invalid_token_result(
+                            "Tracker API returned an unexpected response"
+                        )
                     return {
                         "valid": True,
                         "username": "service account",
@@ -18853,9 +19605,9 @@ async def validate_token(
                     "message": f"Authenticated as {display}",
                 }
         except httpx.HTTPStatusError as exc:
-            return _invalid(_status_message(exc.response.status_code))
+            return invalid_token_result(_status_message(exc.response.status_code))
         except httpx.RequestError:
-            return _invalid("Could not reach Jira API")
+            return invalid_token_result("Could not reach Jira API")
 
 
 def _sanitize_sidecar_placeholder(value: str) -> str:
@@ -22147,6 +22899,7 @@ async def delete_filter_preset_endpoint(preset_id: int, request: Request) -> Non
 # so the audit row names the field. The value is never recorded.
 _TRACKER_TOKEN_FIELDS: tuple[str, ...] = (
     "github_token",
+    "gitlab_token",
     "jira_email",
     "jira_token",
     "jira_sa_token",
@@ -22164,16 +22917,18 @@ async def get_user_tokens_endpoint(request: Request) -> JSONResponse:
     if not user:
         return JSONResponse(
             content={
-                "github_token": "",
-                "jira_email": "",
-                "jira_token": "",
-                "jira_sa_token": "",
+                **{field: "" for field in _TRACKER_TOKEN_FIELDS},
+                "gitlab_token_unreadable": False,
             },
             headers={"Cache-Control": "no-store"},
         )
-    tokens = await storage.get_user_tokens(username)
+    (
+        tokens,
+        _,
+        gitlab_token_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
     return JSONResponse(
-        content=tokens,
+        content={**tokens, "gitlab_token_unreadable": gitlab_token_unreadable},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -22184,7 +22939,9 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
 
     Each field is set independently: an omitted field is left unchanged, an
     empty string or ``null`` clears that one field, and a string sets it.
-    Clearing one field never touches the others.
+    Clearing one field never touches the others. An empty ``gitlab_token`` in a
+    multi-field save preserves an unreadable stored token (clear it with a
+    single-field ``{"gitlab_token": ""}`` request).
     """
     username = auth_principal.get_principal(request).username
     message = f"User '{username}' saved tracker tokens"
@@ -22235,6 +22992,19 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
                     ),
                 )
 
+        expected_gitlab_url: str | None = None
+        if "expected_gitlab_url" in body:
+            raw_expected = body["expected_gitlab_url"]
+            if raw_expected is None:
+                expected_gitlab_url = None
+            elif isinstance(raw_expected, str):
+                expected_gitlab_url = raw_expected.strip()
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="expected_gitlab_url must be a string or null",
+                )
+
         if not kwargs:
             return JSONResponse(content={"ok": True, "saved": False})
         action = (
@@ -22248,11 +23018,69 @@ async def save_user_tokens_endpoint(request: Request) -> JSONResponse:
         # value (or clearing one that was never set) must not write a row. Read
         # the stored values first — afterwards every submitted value trivially
         # "matches".
-        stored = await storage.get_user_tokens(username)
-        changed = {
-            field: value for field, value in kwargs.items() if value != stored[field]
-        }
-        await storage.save_user_tokens(username, **kwargs)
+        async with contextlib.AsyncExitStack() as stack:
+            if "gitlab_token" in kwargs:
+                await stack.enter_async_context(
+                    settings_registry.settings_mutation_lock()
+                )
+            (
+                stored,
+                stored_gitlab_token_url,
+                gitlab_token_unreadable,
+            ) = await storage.get_user_tokens_with_gitlab_state(username)
+            changed = {
+                field: value
+                for field, value in kwargs.items()
+                if value != stored[field]
+            }
+            save_kwargs: dict[str, str] = dict(kwargs)
+            if "gitlab_token" in kwargs:
+                submitted_gitlab_token = kwargs["gitlab_token"]
+                if gitlab_token_unreadable and submitted_gitlab_token == "":
+                    if len(kwargs) > 1:
+                        # Multi-field form save (e.g. ProfileForm saving unrelated
+                        # tokens after a key rotation): GET returned "" for the
+                        # unreadable token, so do not silently wipe the ciphertext.
+                        save_kwargs.pop("gitlab_token", None)
+                    else:
+                        # Explicit single-field clear {"gitlab_token": ""} clears it.
+                        changed["gitlab_token"] = ""
+                        save_kwargs["gitlab_token_url"] = ""
+                else:
+                    current_gitlab_url = normalize_gitlab_url_or_empty(
+                        get_settings().gitlab_url
+                    )
+                    is_binding_gitlab_token = submitted_gitlab_token != "" and (
+                        submitted_gitlab_token != stored["gitlab_token"]
+                        or (len(kwargs) == 1 and bool(current_gitlab_url))
+                    )
+                    if (
+                        is_binding_gitlab_token
+                        and expected_gitlab_url is not None
+                        and not _expected_gitlab_url_matches_current(
+                            expected_gitlab_url, current_gitlab_url
+                        )
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "The server's GitLab URL changed while this page was open. "
+                                "Refresh the page before saving your GitLab token."
+                            ),
+                        )
+                    if submitted_gitlab_token == "":
+                        save_kwargs["gitlab_token_url"] = ""
+                    elif submitted_gitlab_token != stored["gitlab_token"]:
+                        save_kwargs["gitlab_token_url"] = current_gitlab_url
+                    elif len(kwargs) == 1 and current_gitlab_url:
+                        save_kwargs["gitlab_token_url"] = current_gitlab_url
+                        if current_gitlab_url != stored_gitlab_token_url:
+                            changed["gitlab_token"] = submitted_gitlab_token
+                    else:
+                        # Multi-field form saves (ProfileForm submits all 5 fields) or
+                        # temporarily unset GITLAB_URL must preserve existing binding.
+                        save_kwargs["gitlab_token_url"] = stored_gitlab_token_url
+            await storage.save_user_tokens(username, **save_kwargs)
     except HTTPException as exc:
         # One row for the attempt, never one per submitted field, and never the
         # value that was rejected.
@@ -26298,6 +27126,27 @@ async def _test_github_connection(token: str) -> dict[str, Any]:
     )
 
 
+async def _test_gitlab_connection(
+    gitlab_url: str, token: str, *, verify_ssl: bool = True
+) -> dict[str, Any]:
+    """Current-user ping against ``<gitlab_url>/api/v4/user`` with *token*.
+
+    Takes the token itself so the admin route can pass the server's own and
+    the user route the caller's saved one — one probe, two callers.
+    """
+    result = await probe_gitlab_token(
+        gitlab_url,
+        token,
+        verify_ssl=verify_ssl,
+        timeout=_INTEGRATION_TEST_TIMEOUT,
+    )
+    if not result["valid"]:
+        return _test_result(False, result["message"])
+    return _test_result(
+        True, "GitLab connection successful", username=result["username"]
+    )
+
+
 async def _test_reportportal_connection(settings: Settings) -> dict[str, Any]:
     """Project-visibility ping against the effective Report Portal settings."""
     token = settings.reportportal_api_token
@@ -26554,10 +27403,45 @@ async def _test_github_settings_connection(settings: Settings) -> dict[str, Any]
     return await _test_github_connection(token)
 
 
+async def _test_gitlab_settings_connection(settings: Settings) -> dict[str, Any]:
+    """Admin entry for GitLab: the server's own configured URL, token, and SSL verify."""
+    if settings.gitlab_token_unreadable:
+        return {
+            "ok": False,
+            "message": (
+                "Server GitLab token could not be read (for example after an "
+                "encryption key rotation). Save a new GitLab token in Server Settings."
+            ),
+            "details": None,
+        }
+    token = settings.gitlab_token.get_secret_value() if settings.gitlab_token else ""
+    if (
+        token.strip()
+        and settings.gitlab_url
+        and not _gitlab_token_matches_instance(
+            settings.gitlab_token_bound_url, settings.gitlab_url
+        )
+    ):
+        message = (
+            "Server GitLab token was configured for a different GitLab URL. "
+            "Save a GitLab token for the current GitLab URL before testing."
+            if settings.gitlab_token_bound_url
+            else (
+                "Server GitLab token is not bound to the current GitLab URL. "
+                "Save a GitLab token for the current GitLab URL before testing."
+            )
+        )
+        return {"ok": False, "message": message}
+    return await _test_gitlab_connection(
+        settings.gitlab_url, token, verify_ssl=settings.gitlab_ssl_verify
+    )
+
+
 _INTEGRATION_TESTERS: dict[str, Callable[[Settings], Awaitable[dict[str, Any]]]] = {
     "jenkins": _test_jenkins_connection,
     "jira": _test_jira_settings_connection,
     "github": _test_github_settings_connection,
+    "gitlab": _test_gitlab_settings_connection,
     "reportportal": _test_reportportal_connection,
     "datadog": _test_datadog_connection,
     "greenwave": _test_greenwave_connection,
@@ -26638,12 +27522,27 @@ async def test_integration_connection(
 #: Integrations a caller may test against their OWN saved credential row.
 #: Restricted on purpose: the other testers probe server-side transports
 #: (Jenkins, Prow, Datadog…) that a user's row says nothing about.
-_USER_TOKEN_TEST_INTEGRATIONS: tuple[str, ...] = ("github", "jira")
+_USER_TOKEN_TEST_INTEGRATIONS: tuple[str, ...] = ("github", "gitlab", "jira")
 
 
 async def _rejected_jira_sa_token() -> dict[str, Any]:
     """A test result for an unrecognized saved service-account token."""
     return _test_result(False, _JIRA_SA_TOKEN_UNRECOGNIZED)
+
+
+async def _rejected_gitlab_instance_mismatch() -> dict[str, Any]:
+    """A test result for a saved GitLab token bound to another instance."""
+    return _test_result(False, GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE)
+
+
+async def _rejected_gitlab_unreadable_token() -> dict[str, Any]:
+    """A test result for a saved GitLab token that cannot be decrypted."""
+    return _test_result(False, GITLAB_TOKEN_UNREADABLE_MESSAGE)
+
+
+async def _gitlab_url_unconfigured() -> dict[str, Any]:
+    """A test result when GITLAB_URL is not configured on the server."""
+    return _test_result(False, "GitLab URL is not configured")
 
 
 async def _no_saved_credential(username: str, kind: str) -> dict[str, Any]:
@@ -26676,7 +27575,11 @@ async def test_user_token_connection(
             status_code=400, detail=f"Unknown integration: {integration}"
         )
     username = auth_principal.get_principal(request).username
-    tokens = await storage.get_user_tokens(username)
+    (
+        tokens,
+        stored_gitlab_url,
+        gl_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
     if key == "github":
         token = (tokens.get("github_token") or "").strip()
         probe = (
@@ -26684,6 +27587,28 @@ async def test_user_token_connection(
             if token
             else _no_saved_credential(username, "GitHub")
         )
+    elif key == "gitlab":
+        settings = get_settings()
+        gl_status, token = _resolve_gitlab_token_binding(
+            tokens.get("gitlab_token", ""),
+            stored_gitlab_url,
+            settings.gitlab_url,
+            unreadable=gl_unreadable,
+        )
+        if gl_status == "unreadable":
+            probe = _rejected_gitlab_unreadable_token()
+        elif gl_status == "missing":
+            probe = _no_saved_credential(username, "GitLab")
+        elif not (settings.gitlab_url or "").strip():
+            probe = _gitlab_url_unconfigured()
+        elif gl_status == "instance_mismatch":
+            probe = _rejected_gitlab_instance_mismatch()
+        else:
+            probe = _test_gitlab_connection(
+                settings.gitlab_url,
+                token,
+                verify_ssl=settings.gitlab_ssl_verify,
+            )
     else:
         jira_token = (tokens.get("jira_token") or "").strip()
         sa_token = (tokens.get("jira_sa_token") or "").strip()
@@ -27212,7 +28137,7 @@ async def reports_issues_created(
     limit: int = Query(default=0, ge=0, le=1000),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    """GitHub/Jira issues created from analysis results.
+    """GitHub/GitLab/Jira issues created from analysis results.
 
     Requires admin or can_view_reports.
     """
@@ -27564,6 +28489,46 @@ def _upstream_status(exc: BaseException) -> int | None:
     return cause.response.status_code
 
 
+def _git_tracker_http_status_refusal(
+    provider: str,
+    status_code: int,
+    *,
+    detail_403: str,
+    detail_404: str,
+    detail_5xx: str,
+    rate_limited: bool = False,
+    detail_4xx: str | None = None,
+    server_error_may_exist: bool = False,
+) -> HTTPException:
+    """Map an upstream HTTP error status from GitHub/GitLab to a client refusal."""
+    if rate_limited or status_code == 429:
+        # A new token cannot fix a spent quota, so never point at the token.
+        return HTTPException(
+            status_code=429,
+            detail=f"{provider} API rate limit reached. Try again later.",
+        )
+    if status_code == 401:
+        return HTTPException(
+            status_code=403,
+            detail=(
+                f"{provider} token is invalid or expired. "
+                "Generate a new token in Profile Settings."
+            ),
+        )
+    if status_code == 403:
+        return HTTPException(status_code=403, detail=detail_403)
+    if status_code == 404:
+        return HTTPException(status_code=403, detail=detail_404)
+    if 400 <= status_code < 500 and detail_4xx is not None:
+        return HTTPException(status_code=400, detail=detail_4xx)
+    if status_code >= 500:
+        err = HTTPException(status_code=502, detail=detail_5xx)
+        if server_error_may_exist:
+            err.issue_may_exist = True
+        return err
+    return HTTPException(status_code=502, detail=f"{provider} API error: {status_code}")
+
+
 def _github_issue_refusal(
     exc: Exception, *, subject: str = "feedback", repo: str = ""
 ) -> HTTPException:
@@ -27597,39 +28562,18 @@ def _github_issue_refusal(
             "GitHub refused the issue creation: %s",
             format_github_response_diagnostic(response),
         )
-        if is_github_rate_limited(response):
-            # A new token cannot fix a spent quota, so never point at the token.
-            return HTTPException(
-                status_code=429,
-                detail="GitHub API rate limit reached. Try again later.",
+        # GitHub answers 404 instead of 403 for a repository the token
+        # cannot see, so this is a credential problem, not an outage. The
+        # feedback form only offers repositories the user's own token
+        # already sees, but a report's issue goes to the deployment's
+        # TESTS_REPO_URL, so a mistyped or deleted repository lands here
+        # too — that one is not the user's token to fix.
+        if subject == "feedback":
+            detail_404 = (
+                f"GitHub token cannot access the {subject} repository. "
+                "Regenerate it in Profile Settings with access to that repository."
             )
-        if response.status_code == 401:
-            return HTTPException(
-                status_code=403,
-                detail="GitHub token is invalid or expired. "
-                "Generate a new token in Profile Settings.",
-            )
-        if response.status_code == 403:
-            # Reaching here means no rate-limit signal, so it is a real scope
-            # failure and the token is the thing to fix.
-            return HTTPException(
-                status_code=403,
-                detail="GitHub token is missing the 'repo' scope. "
-                "Regenerate it in Profile Settings with repo access.",
-            )
-        if response.status_code == 404:
-            # GitHub answers 404 instead of 403 for a repository the token
-            # cannot see, so this is a credential problem, not an outage. The
-            # feedback form only offers repositories the user's own token
-            # already sees, but a report's issue goes to the deployment's
-            # TESTS_REPO_URL, so a mistyped or deleted repository lands here
-            # too — that one is not the user's token to fix.
-            if subject == "feedback":
-                return HTTPException(
-                    status_code=403,
-                    detail=f"GitHub token cannot access the {subject} repository. "
-                    "Regenerate it in Profile Settings with access to that repository.",
-                )
+        else:
             # The repository that actually failed: chat files into a run's repo
             # or one the caller named, and only an unnamed deployment default is
             # TESTS_REPO_URL.
@@ -27638,20 +28582,24 @@ def _github_issue_refusal(
                 if repo
                 else "GitHub cannot see the repository in TESTS_REPO_URL"
             )
-            return HTTPException(
-                status_code=403,
-                detail=f"{unseen}, so your {subject} was not filed. Check that "
+            detail_404 = (
+                f"{unseen}, so your {subject} was not filed. Check that "
                 "the repository exists and that your token can access it in "
-                "Profile Settings.",
+                "Profile Settings."
             )
-        if response.status_code >= 500:
-            return HTTPException(
-                status_code=502,
-                detail=f"GitHub is unavailable right now, so your {subject} was "
-                "not filed. Try again in a few minutes.",
-            )
-        return HTTPException(
-            status_code=502, detail=f"GitHub API error: {response.status_code}"
+        return _git_tracker_http_status_refusal(
+            "GitHub",
+            response.status_code,
+            rate_limited=is_github_rate_limited(response),
+            detail_403=(
+                "GitHub token is missing the 'repo' scope. "
+                "Regenerate it in Profile Settings with repo access."
+            ),
+            detail_404=detail_404,
+            detail_5xx=(
+                f"GitHub is unavailable right now, so your {subject} was "
+                "not filed. Try again in a few minutes."
+            ),
         )
     if isinstance(exc, httpx.TimeoutException):
         # A timeout is not a failed send: GitHub may have filed the issue and
@@ -27683,6 +28631,114 @@ def _github_issue_refusal(
         return _dropped_connection_refusal("GitHub", f"your {subject}")
     logger.exception("Failed to create feedback issue")
     return HTTPException(status_code=500, detail="Failed to create feedback issue")
+
+
+def _gitlab_issue_refusal(
+    exc: Exception, *, subject: str = "bug report", repo: str = ""
+) -> HTTPException:
+    """The refusal a failed GitLab issue creation answers with."""
+    if isinstance(exc, GitLabUnreadableResponseError):
+        logger.warning("GitLab returned an unreadable 2xx create response")
+        err = HTTPException(
+            status_code=502,
+            detail=(
+                "GitLab returned an unreadable response after accepting the "
+                f"request, so your {subject} may already be filed. Check the "
+                "project before retrying — filing it again could create a "
+                "duplicate."
+            ),
+        )
+        err.issue_may_exist = True
+        return err
+    if isinstance(exc, httpx.HTTPStatusError):
+        response = exc.response
+        logger.warning(
+            "GitLab refused the issue creation: HTTP %d",
+            response.status_code,
+        )
+        if 300 <= response.status_code < 400:
+            return HTTPException(
+                status_code=502,
+                detail=(
+                    f"GitLab API returned unexpected redirect "
+                    f"(HTTP {response.status_code}), so your {subject} was not filed — "
+                    "check GitLab URL in Server Settings."
+                ),
+            )
+        unseen = (
+            f"GitLab cannot see the project {repo}"
+            if repo
+            else "GitLab cannot see the target project"
+        )
+        return _git_tracker_http_status_refusal(
+            "GitLab",
+            response.status_code,
+            detail_403=(
+                "GitLab token lacks permission to create issues in this "
+                "project. Update your token in Profile Settings with 'api' scope."
+            ),
+            detail_404=(
+                f"{unseen}, so your {subject} was not filed. Check that the "
+                "project exists and that your token can access it in Profile "
+                "Settings."
+            ),
+            detail_4xx=(
+                f"GitLab rejected the {subject} (HTTP {response.status_code}), "
+                f"so your {subject} was not filed. Check the title, description, "
+                "or project settings and try again."
+            ),
+            detail_5xx=(
+                f"GitLab returned a server error (HTTP {response.status_code}): "
+                f"the request may have been accepted and your {subject} may "
+                "already be filed. Check the project before retrying — filing "
+                "it again could create a duplicate."
+            ),
+            server_error_may_exist=True,
+        )
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        if is_ssl_error(exc):
+            logger.warning(
+                "GitLab SSL verification failed during issue creation: %s",
+                type(exc).__name__,
+            )
+            return HTTPException(
+                status_code=502,
+                detail=(
+                    f"GitLab SSL certificate verification failed, so your {subject} was "
+                    "not filed — check GitLab SSL verify setting in Server Settings."
+                ),
+            )
+        logger.warning(
+            "GitLab API failed the issue creation: %s",
+            type(exc).__name__,
+        )
+        return HTTPException(
+            status_code=502,
+            detail=f"GitLab API unreachable, so your {subject} was not filed.",
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        logger.warning(
+            "GitLab timed out during the issue creation: %s",
+            type(exc).__name__,
+        )
+        return HTTPException(
+            status_code=502,
+            detail=(
+                "GitLab did not answer before the request timed out: the "
+                f"request may have been sent and your {subject} may already "
+                "be filed. Check the project before retrying — filing it "
+                "again could create a duplicate."
+            ),
+        )
+    if isinstance(exc, httpx.RequestError):
+        logger.warning(
+            "GitLab API failed the issue creation: %s",
+            type(exc).__name__,
+        )
+        return _dropped_connection_refusal("GitLab", f"your {subject}")
+    return HTTPException(
+        status_code=502, detail="GitLab API returned unexpected response."
+    )
 
 
 def _jira_bug_refusal(exc: httpx.HTTPStatusError) -> HTTPException:
@@ -27785,16 +28841,25 @@ async def create_feedback(
                 "GitHub", str(result["url"]), exc
             ) from exc
     except HTTPException as exc:
+        is_deployment_denial = isinstance(
+            exc.__cause__, GitHubDeploymentCredentialRefused
+        )
         details: dict[str, Any] = {
             "kind": "github_issue",
             **_attachment_refusal_audit_details(body.attachments),
         }
         upstream_status = _upstream_status(exc)
-        if upstream_status is not None and upstream_status not in (401, 403, 429):
+        if (
+            upstream_status is not None
+            and upstream_status not in (401, 403, 429)
+            and not is_deployment_denial
+        ):
             details["upstream_status"] = upstream_status
         await _record_refused_attempt(
             action="feedback.create",
             request=request,
+            denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             message=message,
             target_type="feedback",
             exc=exc,

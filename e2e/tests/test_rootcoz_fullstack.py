@@ -401,6 +401,23 @@ def test_admin_integration_probes(ctx: E2EContext) -> None:
             assert dd_probe.status_code == 200
             assert dd_probe.json()["ok"] is True, dd_probe.json()
 
+            gl_settings = {
+                "gitlab_url": f"{MOCK_SERVERS}/gitlab",
+                "gitlab_token": ctx.run_id,
+                "gitlab_ssl_verify": True,
+            }
+            ctx.update_settings(client, gl_settings)
+            modified.extend(gl_settings.keys())
+
+            gl_probe = client.post(
+                f"{ctx.base_url}/api/admin/settings/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert gl_probe.status_code == 200
+            gl_body = gl_probe.json()
+            assert gl_body["ok"] is True, gl_body
+            assert gl_body["details"]["username"] == "mock-gitlab-user"
+
             if ctx.github_aliased:
                 gh_settings = {"github_token": ctx.run_id}
                 ctx.update_settings(client, gh_settings)
@@ -419,6 +436,7 @@ def test_admin_integration_probes(ctx: E2EContext) -> None:
             recorded_routes = {r["route"] for r in req_log["requests"]}
             assert "/prow/api/jobs" in recorded_routes, recorded_routes
             assert "/storage/v1/b/{bucket}/o" in recorded_routes, recorded_routes
+            assert "/gitlab/api/v4/user" in recorded_routes, recorded_routes
         finally:
             if modified:
                 ctx.reset_settings(client, modified)
@@ -483,6 +501,8 @@ def test_jira_security_levels_and_releases(ctx: E2EContext) -> None:
 
 def test_jenkins_failed_and_pipeline_child_ingest(ctx: E2EContext) -> None:
     created_jobs: list[str] = []
+    modified: list[str] = []
+    saved_gitlab_token = False
     with httpx.Client(timeout=20.0) as client:
         try:
             sub_failed = client.post(
@@ -516,6 +536,62 @@ def test_jenkins_failed_and_pipeline_child_ingest(ctx: E2EContext) -> None:
             metadata = failed_data.get("metadata") or {}
             assert "e2e" in (metadata.get("labels") or []), metadata
 
+            # Live GitLab issue preview & creation against the mock /gitlab mount
+            gl_settings = {
+                "gitlab_url": f"{MOCK_SERVERS}/gitlab",
+                "gitlab_token": ctx.run_id,
+                "gitlab_ssl_verify": True,
+                "enable_gitlab_issues": True,
+            }
+            ctx.update_settings(client, gl_settings)
+            modified.extend(gl_settings.keys())
+
+            user_gl_token = f"{ctx.run_id}-user"
+            _mock_request(ctx.container, "POST", "/__meta/reset", {"ns": user_gl_token})
+            save_gl = client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={"gitlab_token": user_gl_token},
+            )
+            assert save_gl.status_code == 200, save_gl.text
+            saved_gitlab_token = True
+
+            failed_test = result_obj["failures"][0]["test_name"]
+            repo_url = f"{MOCK_SERVERS}/gitlab/demo-group/demo-repo"
+            prev_gl = client.post(
+                f"{ctx.base_url}/results/{failed_job_id}/preview-gitlab-issue",
+                headers=ctx.admin_headers,
+                json={"test_name": failed_test, "gitlab_repo_url": repo_url},
+            )
+            assert prev_gl.status_code == 200, prev_gl.text
+            prev_body = prev_gl.json()
+            assert prev_body["title"] and prev_body["body"]
+            assert isinstance(prev_body["similar_issues"], list)
+
+            create_gl = client.post(
+                f"{ctx.base_url}/results/{failed_job_id}/create-gitlab-issue",
+                headers=ctx.admin_headers,
+                json={
+                    "test_name": failed_test,
+                    "title": "E2E GitLab failure report",
+                    "body": "Filed against mock GitLab mount.",
+                    "gitlab_repo_url": repo_url,
+                },
+            )
+            assert create_gl.status_code == 201, create_gl.text
+            gl_created = create_gl.json()
+            assert gl_created["number"] >= 2, gl_created
+            assert gl_created["url"].startswith(f"{repo_url}/-/issues/"), gl_created
+            assert gl_created["comment_id"] > 0, gl_created
+
+            req_log = _mock_request(
+                ctx.container, "GET", "/__meta/requests", {"ns": user_gl_token}
+            )
+            recorded_routes = {r["route"] for r in req_log["requests"]}
+            assert (
+                "/gitlab/api/v4/projects/demo-group/demo-repo/issues" in recorded_routes
+            ), recorded_routes
+
             sub_pipe = client.post(
                 f"{ctx.base_url}/submit",
                 headers=ctx.admin_headers,
@@ -540,6 +616,14 @@ def test_jenkins_failed_and_pipeline_child_ingest(ctx: E2EContext) -> None:
             assert child_match[0]["failed_count"] == 2
             assert child_match[0]["passed_count"] == 2
         finally:
+            if saved_gitlab_token:
+                client.put(
+                    f"{ctx.base_url}/api/user/tokens",
+                    headers=ctx.admin_headers,
+                    json={"gitlab_token": ""},
+                )
+            if modified:
+                ctx.reset_settings(client, modified)
             for job_id in created_jobs:
                 client.delete(
                     f"{ctx.base_url}/results/{job_id}",
@@ -765,3 +849,341 @@ def test_alerting_slack_and_smtp_from_rootcoz_container(ctx: E2EContext) -> None
     _mock_request(ctx.container, "POST", "/__meta/reset", {"ns": ctx.run_id})
     cleared = _mock_request(ctx.container, "GET", "/__meta/emails", {"ns": ctx.run_id})
     assert cleared.get("emails", []) == []
+
+
+# ---------------------------------------------------------------------------
+# T5.8 — GitLab token instance binding, TOCTOU guards, URL normalization,
+#         deployment-token refusal, and chat issue PAT scrubbing
+# ---------------------------------------------------------------------------
+
+
+def test_gitlab_end_to_end_flows(ctx: E2EContext) -> None:
+    created_jobs: list[str] = []
+    modified: list[str] = []
+    gitlab_base_url = f"{MOCK_SERVERS}/gitlab"
+    gitlab_other_url = f"{MOCK_SERVERS}/gitlab-other"
+    deploy_gl_token = f"{ctx.run_id}-gl-deploy-t58"
+    user_gl_token = f"{ctx.run_id}-gl-t58"
+
+    def _record_modified(updates: dict[str, Any]) -> None:
+        for key in updates:
+            if key not in modified:
+                modified.append(key)
+
+    with httpx.Client(timeout=20.0) as client:
+        try:
+            # 1. Deployment gitlab_token instance binding
+            _mock_request(
+                ctx.container, "POST", "/__meta/reset", {"ns": deploy_gl_token}
+            )
+            gl_settings: dict[str, Any] = {
+                "gitlab_url": gitlab_base_url,
+                "gitlab_token": deploy_gl_token,
+                "gitlab_ssl_verify": True,
+                "enable_gitlab_issues": True,
+            }
+            ctx.update_settings(client, gl_settings)
+            _record_modified(gl_settings)
+
+            test_ok = client.post(
+                f"{ctx.base_url}/api/admin/settings/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert test_ok.status_code == 200, test_ok.text
+            ok_body = test_ok.json()
+            assert ok_body["ok"] is True, ok_body
+            assert ok_body["details"]["username"] == "mock-gitlab-user", ok_body
+
+            deploy_before = len(
+                _mock_request(
+                    ctx.container, "GET", "/__meta/requests", {"ns": deploy_gl_token}
+                )["requests"]
+            )
+            ctx.update_settings(client, {"gitlab_url": gitlab_other_url})
+            _record_modified({"gitlab_url": gitlab_other_url})
+
+            test_mismatch = client.post(
+                f"{ctx.base_url}/api/admin/settings/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert test_mismatch.status_code == 200, test_mismatch.text
+            assert test_mismatch.json()["ok"] is False, test_mismatch.json()
+            deploy_after = len(
+                _mock_request(
+                    ctx.container, "GET", "/__meta/requests", {"ns": deploy_gl_token}
+                )["requests"]
+            )
+            assert deploy_after == deploy_before
+
+            # Export with secrets while gitlab_url is changed, reset, and re-import:
+            # original gitlab_token_url binding must survive and still refuse with 0 probes.
+            exp_resp = client.get(
+                f"{ctx.base_url}/api/admin/settings/export",
+                headers=ctx.admin_headers,
+                params={"include_sensitive": "true"},
+            )
+            assert exp_resp.status_code == 200, exp_resp.text
+            export_doc = exp_resp.json()
+            assert export_doc.get("metadata") == {
+                "gitlab_token_url": gitlab_base_url
+            }, export_doc
+
+            ctx.reset_settings(client, ["gitlab_token", "gitlab_url"])
+            imp_resp = client.post(
+                f"{ctx.base_url}/api/admin/settings/import",
+                headers=ctx.admin_headers,
+                json=export_doc,
+            )
+            assert imp_resp.status_code == 200, imp_resp.text
+
+            test_imported_mismatch = client.post(
+                f"{ctx.base_url}/api/admin/settings/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert test_imported_mismatch.status_code == 200, (
+                test_imported_mismatch.text
+            )
+            assert test_imported_mismatch.json()["ok"] is False, (
+                test_imported_mismatch.json()
+            )
+            deploy_after_import = len(
+                _mock_request(
+                    ctx.container, "GET", "/__meta/requests", {"ns": deploy_gl_token}
+                )["requests"]
+            )
+            assert deploy_after_import == deploy_before
+
+            ctx.update_settings(client, {"gitlab_url": gitlab_base_url})
+            test_restored = client.post(
+                f"{ctx.base_url}/api/admin/settings/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert test_restored.status_code == 200, test_restored.text
+            assert test_restored.json()["ok"] is True, test_restored.json()
+
+            # 2. Personal GitLab PAT expected_gitlab_url TOCTOU guards & binding
+            _mock_request(ctx.container, "POST", "/__meta/reset", {"ns": user_gl_token})
+            val_mismatch = client.post(
+                f"{ctx.base_url}/api/validate-token",
+                headers=ctx.admin_headers,
+                json={
+                    "token_type": "gitlab",
+                    "token": user_gl_token,
+                    "expected_gitlab_url": "https://other.gitlab.example",
+                },
+            )
+            assert val_mismatch.status_code == 200, val_mismatch.text
+            assert val_mismatch.json()["valid"] is False, val_mismatch.json()
+            assert (
+                _mock_request(
+                    ctx.container, "GET", "/__meta/requests", {"ns": user_gl_token}
+                )["requests"]
+                == []
+            )
+
+            val_match = client.post(
+                f"{ctx.base_url}/api/validate-token",
+                headers=ctx.admin_headers,
+                json={
+                    "token_type": "gitlab",
+                    "token": user_gl_token,
+                    "expected_gitlab_url": gitlab_base_url,
+                },
+            )
+            assert val_match.status_code == 200, val_match.text
+            val_match_body = val_match.json()
+            assert val_match_body["valid"] is True, val_match_body
+            assert val_match_body["username"] == "mock-gitlab-user", val_match_body
+
+            save_mismatch = client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={
+                    "gitlab_token": user_gl_token,
+                    "expected_gitlab_url": "https://other.gitlab.example",
+                },
+            )
+            assert save_mismatch.status_code == 409, save_mismatch.text
+
+            save_ok = client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={
+                    "gitlab_token": user_gl_token,
+                    "expected_gitlab_url": gitlab_base_url,
+                },
+            )
+            assert save_ok.status_code == 200, save_ok.text
+            user_test_ok = client.post(
+                f"{ctx.base_url}/api/user/tokens/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert user_test_ok.status_code == 200, user_test_ok.text
+            assert user_test_ok.json()["ok"] is True, user_test_ok.json()
+
+            save_multi = client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={
+                    "gitlab_token": user_gl_token,
+                    "jira_email": "e2e@example.test",
+                },
+            )
+            assert save_multi.status_code == 200, save_multi.text
+            user_test_multi = client.post(
+                f"{ctx.base_url}/api/user/tokens/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert user_test_multi.status_code == 200, user_test_multi.text
+            assert user_test_multi.json()["ok"] is True, user_test_multi.json()
+
+            user_before = len(
+                _mock_request(
+                    ctx.container, "GET", "/__meta/requests", {"ns": user_gl_token}
+                )["requests"]
+            )
+            ctx.update_settings(client, {"gitlab_url": gitlab_other_url})
+            user_test_mismatch = client.post(
+                f"{ctx.base_url}/api/user/tokens/test/gitlab",
+                headers=ctx.admin_headers,
+            )
+            assert user_test_mismatch.status_code == 200, user_test_mismatch.text
+            assert user_test_mismatch.json()["ok"] is False, user_test_mismatch.json()
+            user_after = len(
+                _mock_request(
+                    ctx.container, "GET", "/__meta/requests", {"ns": user_gl_token}
+                )["requests"]
+            )
+            assert user_after == user_before
+            ctx.update_settings(client, {"gitlab_url": gitlab_base_url})
+
+            # 3. Percent-encoded GitLab repo URL normalization, tracked-in & reports
+            sub_resp = client.post(
+                f"{ctx.base_url}/submit",
+                headers=ctx.admin_headers,
+                json={
+                    "type": "jenkins",
+                    "job_name": "demo-app-e2e-failed",
+                    "build_number": 5,
+                },
+            )
+            assert sub_resp.status_code == 202, sub_resp.text
+            job_id = sub_resp.json()["job_id"]
+            created_jobs.append(job_id)
+
+            job_data = _poll_job_completed(client, ctx, job_id)
+            failed_test = job_data["result"]["failures"][0]["test_name"]
+            encoded_repo_url = f"{gitlab_base_url}/demo-group/demo%2Drepo"
+            canonical_issue_prefix = f"{gitlab_base_url}/demo-group/demo-repo/-/issues/"
+
+            prev_resp = client.post(
+                f"{ctx.base_url}/results/{job_id}/preview-gitlab-issue",
+                headers=ctx.admin_headers,
+                json={"test_name": failed_test, "gitlab_repo_url": encoded_repo_url},
+            )
+            assert prev_resp.status_code == 200, prev_resp.text
+            prev_body = prev_resp.json()
+            assert prev_body["title"] and prev_body["body"], prev_body
+
+            create_resp = client.post(
+                f"{ctx.base_url}/results/{job_id}/create-gitlab-issue",
+                headers=ctx.admin_headers,
+                json={
+                    "test_name": failed_test,
+                    "title": "E2E GitLab normalized repo issue",
+                    "body": "Filed against percent-encoded mock GitLab repo URL.",
+                    "gitlab_repo_url": encoded_repo_url,
+                },
+            )
+            assert create_resp.status_code == 201, create_resp.text
+            created_issue = create_resp.json()
+            assert created_issue["url"].startswith(canonical_issue_prefix), (
+                created_issue
+            )
+
+            report_resp = client.get(
+                f"{ctx.base_url}/api/reports/issues-created",
+                headers=ctx.admin_headers,
+            )
+            assert report_resp.status_code == 200, report_resp.text
+            report_body = report_resp.json()
+            assert report_body["gitlab_total"] >= 1, report_body
+
+            # 4. Deployment-token refusal on issue creation
+            save_deploy = client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={
+                    "gitlab_token": deploy_gl_token,
+                    "expected_gitlab_url": gitlab_base_url,
+                },
+            )
+            assert save_deploy.status_code == 200, save_deploy.text
+
+            refused_resp = client.post(
+                f"{ctx.base_url}/results/{job_id}/create-gitlab-issue",
+                headers=ctx.admin_headers,
+                json={
+                    "test_name": failed_test,
+                    "title": "E2E deployment token refusal",
+                    "body": "Should be refused because caller token matches server token.",
+                    "gitlab_repo_url": encoded_repo_url,
+                },
+            )
+            assert refused_resp.status_code == 400, refused_resp.text
+
+            restore_user = client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={
+                    "gitlab_token": user_gl_token,
+                    "expected_gitlab_url": gitlab_base_url,
+                },
+            )
+            assert restore_user.status_code == 200, restore_user.text
+
+            # 5. GitLab chat issue propose + create with standalone glpat- scrubbing
+            candidate = "glpat-" + "a1b2c3d4e5f6g7h8i9j-"
+            propose_payload = {
+                "target": "gitlab",
+                "job_id": job_id,
+                "repo": "demo-group/demo-repo",
+                "title": "E2E chat GitLab issue",
+                "body": f"Observed value {candidate} in log.",
+            }
+            propose_resp = client.post(
+                f"{ctx.base_url}/api/chat-issue/propose",
+                headers=ctx.admin_headers,
+                json=propose_payload,
+            )
+            assert propose_resp.status_code == 201, propose_resp.text
+            draft = propose_resp.json()
+            assert candidate not in draft["preview"], draft
+            assert "[REDACTED_GITLAB_TOKEN]" in draft["preview"], draft
+
+            create_chat_resp = client.post(
+                f"{ctx.base_url}/api/chat-issue",
+                headers=ctx.admin_headers,
+                json={
+                    **propose_payload,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+            )
+            assert create_chat_resp.status_code == 201, create_chat_resp.text
+            created_chat = create_chat_resp.json()
+            assert created_chat["url"].startswith(canonical_issue_prefix), created_chat
+            assert candidate not in create_chat_resp.text, create_chat_resp.text
+        finally:
+            client.put(
+                f"{ctx.base_url}/api/user/tokens",
+                headers=ctx.admin_headers,
+                json={"gitlab_token": "", "jira_email": ""},
+            )
+            if modified:
+                ctx.reset_settings(client, modified)
+            for jid in created_jobs:
+                client.delete(
+                    f"{ctx.base_url}/results/{jid}",
+                    headers=ctx.admin_headers,
+                )

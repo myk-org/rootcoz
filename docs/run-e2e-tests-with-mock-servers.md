@@ -4,7 +4,7 @@ RootCoz ships a 1-command E2E stack (`e2e/run.sh` + `e2e/docker-compose.yaml`), 
 
 ## What `rootcoz-mock-servers` Provides
 
-One shared container (`rootcoz-mock-servers`) answers for 17 external integration mounts (plus an in-memory SMTP sink on `:1025`) over one shared Docker network (`rootcoz-mock-servers-net`):
+One shared container (`rootcoz-mock-servers`) answers for 18 external integration mounts (plus an in-memory SMTP sink on `:1025`) over one shared Docker network (`rootcoz-mock-servers-net`):
 
 - **Jenkins** (`/jenkins`): passing, failing, console-only, gating, and pipeline + child-job (`demo-app-pipeline` `#7` -> `demo-app-child` `#3`) builds with JUnit XML and derived `testReport.json`
 - **Jira** (`/jira`, plus host-routed `api.atlassian.com` and `auth.atlassian.com`): Basic/PAT, OAuth/ATST token mint, JQL search, issue read/create, attachment uploads, and project security levels
@@ -15,6 +15,7 @@ One shared container (`rootcoz-mock-servers`) answers for 17 external integratio
 - **RS256 OIDC / SSO IdP** (`/oidc`, plain HTTP on `127.0.0.1:18085/oidc`): discovery, RS256 JWKS, PKCE S256 + nonce authorization (`alice`, `bob`, `unverified`), `authorization_code` / `refresh_token` / RFC 8693 `token-exchange`, and logout; `e2e/docker-compose.yaml` includes `sso-loopback-bridge` so both the host browser and RootCoz reach `http://localhost:18085/oidc`
 - **OpenShift OAuth SSO** (bare-origin on `127.0.0.1:18085` and `:9911`): `/.well-known/oauth-authorization-server`, `/oauth/authorize`, `/oauth/token` (with optional PKCE S256), `/apis/user.openshift.io/v1/users/~`, and `/apis/user.openshift.io/v1/identities/{name}`
 - **GitHub REST & OAuth SSO** (host-routed `api.github.com`, opt-in via `--with-github`, plus `/github-oauth`): `/user`, `/user/emails`, search with `X-RateLimit-*` headers, issues, pull request JSON and unified diffs (`Accept: application/vnd.github.v3.diff`), releases (including `myk-org/rootcoz` for offline `/api/releases/latest`), repo contents, and OAuth code exchange
+- **GitLab** (`/gitlab`): PAT-authenticated `/api/v4/user`, project issue listing with `state`/`search` filtering, and issue creation
 - **Offline Git Smart-HTTP** (`/git`): build-time bare repositories (`demo-repo.git` public and `private-demo-repo.git` Basic/Bearer-authenticated) served via `git-http-backend` CGI with `.rootcoz/settings.json`, prompts, and pytest files
 - **Alerting Sinks** (`/slack` + TCP SMTP `:1025`): Slack incoming webhook (`/slack/webhook`, `/slack/webhook/{ns}`) and a pure-Python asyncio SMTP server whose received emails are inspected at `GET /__meta/emails?ns=<ns>`
 - **Sidecar SSE streaming & fault injector** (`/sidecar-fault`): SSE turn event streaming (`GET /sessions/{id}/events` emitting `session`, `turn_start`, `text_delta`, `turn_end`), session `abort`, `models/refresh`, `models/{provider}/status`, `transcripts/recording` toggle/reset, and on-demand fault injection
@@ -69,7 +70,7 @@ Attach any RootCoz Docker Compose stack using the reusable overlay:
 docker compose -f docker-compose.yaml -f e2e/mock-servers/docker-compose.overlay.yaml up -d
 ```
 
-Check status, run static safety checks, or run the full live client verification suite across all 17 mounts (including mTLS, Kerberos SPNEGO, RS256 OIDC, OpenShift/GitHub OAuth, offline Git smart-HTTP, Sidecar SSE, Slack/SMTP alerting, and pipeline child-job):
+Check status, run static safety checks, or run the full live client verification suite across all 18 mounts (including mTLS, Kerberos SPNEGO, RS256 OIDC, OpenShift/GitHub OAuth, offline Git smart-HTTP, Sidecar SSE, Slack/SMTP alerting, and pipeline child-job):
 
 ```bash
 ./e2e/mock-servers/run.sh status

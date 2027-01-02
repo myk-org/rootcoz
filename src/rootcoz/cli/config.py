@@ -50,6 +50,8 @@ class ServerConfig:
     # GitHub
     github_token: str = ""
     github_repo_url: str = ""
+    # GitLab
+    gitlab_repo_url: str = ""
     # Peer analysis
     peers: str = ""  # "provider:model,provider:model" format
     peer_analysis_max_rounds: int = 0  # 0 = not set, use server default
@@ -253,6 +255,8 @@ def _server_config_from_dict(data: dict[str, Any]) -> ServerConfig:
         # GitHub
         github_token=data.get("github_token", ""),
         github_repo_url=_validated_str(data, "github_repo_url"),
+        # GitLab
+        gitlab_repo_url=_validated_str(data, "gitlab_repo_url"),
         # Jenkins job monitoring
         wait_for_completion=data.get("wait_for_completion"),
         poll_interval_minutes=data.get("poll_interval_minutes", 0),

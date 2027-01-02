@@ -1081,7 +1081,7 @@ async def test_preview_endpoints_bind_and_reset_ai_username(
         main, "_load_effective_failure", AsyncMock(return_value=(object(), {}, None))
     )
     monkeypatch.setattr(main, "_build_report_context", lambda **kwargs: ("", ""))
-    monkeypatch.setattr(main, "_resolve_github_repo_url", lambda settings: "")
+    monkeypatch.setattr(main, "_resolve_github_repo_url", lambda *_args, **_kwargs: "")
     monkeypatch.setattr(main, "_jira_issue_creation_enabled", lambda settings: True)
     monkeypatch.setattr(main, "_require_jira_available", lambda *a, **k: None)
     monkeypatch.setattr(main, "_account_has_profile", AsyncMock(return_value=True))

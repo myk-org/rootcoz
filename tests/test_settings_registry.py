@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -23,7 +25,11 @@ from rootcoz.config import (
     clear_db_settings_cache,
     clear_settings_cache,
     get_settings,
+    normalize_feedback_repo_url,
+    normalize_gitlab_url,
+    normalize_gitlab_url_or_empty,
 )
+from rootcoz.prow_validation import normalize_prow_url
 
 
 @pytest.fixture
@@ -163,6 +169,81 @@ def test_dashboard_and_ci_sources_sections_metadata() -> None:
     )
 
 
+def test_git_providers_sections_and_gitlab_settings_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub and GitLab live as sub-tab sections under 'Git providers' (#824)."""
+    from rootcoz.encryption import SENSITIVE_KEYS
+
+    assert "Git providers" in settings_registry.CATEGORY_ORDER
+    assert "GitHub issues" not in settings_registry.CATEGORY_ORDER
+
+    specs = [
+        spec
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Git providers"
+    ]
+    assert [spec.key for spec in specs] == [
+        "enable_github_issues",
+        "github_token",
+        "feedback_repo_url",
+        "enable_gitlab_issues",
+        "gitlab_url",
+        "gitlab_token",
+        "gitlab_ssl_verify",
+    ]
+    assert all(spec.section_collapsible is True for spec in specs)
+
+    by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
+    for section, label, keys in (
+        (
+            "git_github",
+            "GitHub",
+            ("enable_github_issues", "github_token", "feedback_repo_url"),
+        ),
+        (
+            "git_gitlab",
+            "GitLab",
+            ("enable_gitlab_issues", "gitlab_url", "gitlab_token", "gitlab_ssl_verify"),
+        ),
+    ):
+        for key in keys:
+            row = by_key[key]
+            assert row["category"] == "Git providers", key
+            assert row["section"] == section, key
+            assert row["section_label"] == label, key
+            assert row["section_collapsible"] is True, key
+            assert key not in settings_registry.FIELD_TO_SSO_PROVIDER, key
+
+    # Git providers section IDs must never collide with Auth & Security SSO sections.
+    auth_sections = {
+        spec.section
+        for spec in settings_registry.SETTINGS_SPECS
+        if spec.category == "Auth & Security" and spec.section
+    }
+    git_sections = {spec.section for spec in specs if spec.section}
+    assert git_sections.isdisjoint(auth_sections)
+
+    specs_by_key = {spec.key: spec for spec in specs}
+    assert specs_by_key["gitlab_url"].pre_validate_model is True
+    assert specs_by_key["gitlab_url"].defaults_hidden is False
+    assert specs_by_key["gitlab_url"].optional_string_default is True
+    assert specs_by_key["enable_gitlab_issues"].defaults_hidden is True
+    for env_var in ("GITLAB_URL", "GITLAB_TOKEN", "ENABLE_GITLAB_ISSUES"):
+        monkeypatch.delenv(env_var, raising=False)
+    default_payload = settings_registry.get_default_server_settings_payload(
+        Settings(_env_file=None),
+        lambda settings: ("claude", "claude-sonnet"),
+    )
+    assert default_payload["gitlab_url"] == ""
+    assert "gitlab_token" not in default_payload
+    assert "enable_gitlab_issues" not in default_payload
+    assert by_key["gitlab_token"]["sensitive"] is True
+    assert "gitlab_token" in SENSITIVE_KEYS
+    assert by_key["gitlab_ssl_verify"]["type"] == "boolean"
+    assert by_key["gitlab_ssl_verify"]["default"] == "true"
+
+
 def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     by_key = {item["key"]: item for item in settings_registry.get_settings_metadata()}
 
@@ -192,7 +273,8 @@ def test_ui_metadata_fields_emitted_only_where_declared() -> None:
     for category, section, first_key in (
         ("Server", "support_chat", "enable_support_chat"),
         ("Jira", None, "enable_jira"),
-        ("GitHub issues", None, "enable_github_issues"),
+        ("Git providers", "git_github", "enable_github_issues"),
+        ("Git providers", "git_gitlab", "enable_gitlab_issues"),
         ("Results exporters", "datadog", "enable_datadog"),
         ("Results exporters", "greenwave", "enable_greenwave"),
         ("Results exporters", "reportportal", "enable_reportportal"),
@@ -485,6 +567,47 @@ async def test_persist_setting_validates_and_rejects_server_only_and_derived(
     )
     assert persisted.key == "ai_call_timeout"
     assert get_settings().ai_call_timeout == 33
+
+
+@pytest.mark.asyncio
+async def test_persist_gitlab_token_requires_env_gitlab_url_binding(
+    registry_db, monkeypatch
+) -> None:
+    """Persisting env GITLAB_TOKEN fails with 400 unless env GITLAB_URL is also set."""
+    hooks, _ = _recording_hooks()
+    monkeypatch.delenv("GITLAB_URL", raising=False)
+    monkeypatch.setenv(
+        "GITLAB_TOKEN",
+        "$$GLTOKEN_env_persist_check$$",  # pragma: allowlist secret  # gitleaks:allow
+    )
+    clear_settings_cache()
+
+    await settings_registry.update_settings(
+        {"gitlab_url": "https://gitlab-db.example.com"}, "alice", hooks=hooks
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await settings_registry.persist_setting("gitlab_token", "alice", hooks=hooks)
+    assert exc.value.status_code == 400
+    assert "GITLAB_URL" in str(exc.value.detail)
+
+    stored_after_refusal = await storage.get_server_settings()
+    assert "gitlab_token" not in stored_after_refusal
+    assert "gitlab_token_url" not in stored_after_refusal
+
+    # With an env GITLAB_URL pair present, persist succeeds and preserves the env URL binding.
+    monkeypatch.setenv("GITLAB_URL", "https://gitlab-env.example.com")
+    clear_settings_cache()
+    persisted = await settings_registry.persist_setting(
+        "gitlab_token", "alice", hooks=hooks
+    )
+    assert persisted.key == "gitlab_token"
+    stored_after_persist = await storage.get_server_settings()
+    assert "gitlab_token" in stored_after_persist
+    assert (
+        stored_after_persist["gitlab_token_url"]["value"]
+        == "https://gitlab-env.example.com"
+    )
 
 
 @pytest.mark.asyncio
@@ -892,12 +1015,25 @@ def test_admin_settings_multiline_greenwave_waiver_comment_roundtrip(
         clear_settings_cache()
 
 
-def test_setting_spec_rejects_sensitive_and_multiline() -> None:
-    """SettingSpec cannot combine sensitive=True with multiline=True."""
-    with pytest.raises(
-        ValueError, match="cannot set both sensitive=True and multiline=True"
-    ):
-        settings_registry.SettingSpec("test_secret", sensitive=True, multiline=True)
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (
+            {"sensitive": True, "multiline": True},
+            "cannot set both sensitive=True and multiline=True",
+        ),
+        (
+            {"strict_normalizer": normalize_gitlab_url},
+            "with strict_normalizer must set pre_validate_model=True",
+        ),
+    ],
+)
+def test_setting_spec_rejects_invalid_flag_combinations(
+    kwargs: dict[str, object], match: str
+) -> None:
+    """SettingSpec rejects contradictory flag combinations at construction time."""
+    with pytest.raises(ValueError, match=match):
+        settings_registry.SettingSpec("test_spec", **kwargs)
 
 
 @pytest.mark.asyncio
@@ -935,3 +1071,221 @@ async def test_enable_jira_issues_defaults_true_and_respects_false_override(
     overridden = get_settings()
     assert overridden.enable_jira_issues is False
     assert main._jira_issue_creation_enabled(overridden) is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_valid", "secret_marker"),
+    [
+        ("https://gitlab.example.com/", "https://gitlab.example.com", None),
+        (
+            "https://user:glpass@gitlab.example.com/sub/",  # pragma: allowlist secret
+            "https://gitlab.example.com/sub",
+            None,
+        ),
+        ("", "", None),
+        (
+            "ftp://user:glsecret@gitlab.example.com/",  # pragma: allowlist secret
+            None,
+            "glsecret",
+        ),
+        ("https://gitlab.example.com?token=glsecret", None, "glsecret"),
+        ("https://gitlab.example.com#glsecret", None, "glsecret"),
+        ("https://gitlab.example.com/\nglsecret", None, "glsecret"),
+        (12345, None, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_validate_settings_updates_gitlab_url_strict_on_write(
+    registry_db,
+    raw: object,
+    expected_valid: str | None,
+    secret_marker: str | None,
+) -> None:
+    """Admin writes strictly validate gitlab_url without echoing secrets."""
+    hooks, _ = _recording_hooks()
+    updates: dict[str, object] = {"gitlab_url": raw}
+    errs = await settings_registry.validate_settings_updates(updates, hooks=hooks)
+    if expected_valid is not None:
+        assert errs == []
+        assert updates["gitlab_url"] == expected_valid
+    else:
+        assert len(errs) == 1
+        assert "gitlab_url" in errs[0]
+        if secret_marker is not None:
+            assert secret_marker not in errs[0]
+        with pytest.raises(HTTPException) as exc_info:
+            await settings_registry.import_settings(
+                {"version": 1, "settings": {"gitlab_url": raw}},
+                "admin",
+                hooks=hooks,
+            )
+        assert exc_info.value.status_code == 422
+        if secret_marker is not None:
+            assert secret_marker not in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_list_admin_settings_normalizes_gitlab_url_db_and_env_without_secret_leak(
+    registry_db, monkeypatch
+) -> None:
+    """list_admin_settings normalizes gitlab_url DB and env values and omits invalid env values."""
+    hooks, _ = _recording_hooks()
+    monkeypatch.setenv(
+        "GITLAB_URL",
+        "https://gitlab.example.com/?token=secret-env-token#frag",
+    )
+    clear_settings_cache()
+
+    await settings_registry.update_settings(
+        {"gitlab_url": "https://gitlab.db.example.com/"},
+        "admin",
+        hooks=hooks,
+    )
+    items = await settings_registry.list_admin_settings()
+    by_key = {item["key"]: item for item in items}
+    gl = by_key["gitlab_url"]
+    assert gl["source"] == "db"
+    assert gl["value"] == "https://gitlab.db.example.com"
+    assert gl["has_env_var"] is True
+    assert "env_var_value" not in gl
+    assert "secret-env-token" not in json.dumps(items)
+
+    await storage.set_server_settings_batch(
+        {"gitlab_url": "https://gitlab.db.example.com/?token=secret-db-token#frag"},
+        "admin",
+    )
+    corrupted_items = await settings_registry.list_admin_settings()
+    corrupted_gl = next(i for i in corrupted_items if i["key"] == "gitlab_url")
+    assert corrupted_gl["value"] == ""
+    assert corrupted_gl["has_env_var"] is True
+    assert "env_var_value" not in corrupted_gl
+    serialized = json.dumps(corrupted_items)
+    assert "secret-db-token" not in serialized
+    assert "secret-env-token" not in serialized
+
+    monkeypatch.setenv(
+        "GITLAB_URL",
+        "https://user:envpass@gitlab.env.example.com/sub/",  # pragma: allowlist secret
+    )
+    clear_settings_cache()
+    valid_env_items = await settings_registry.list_admin_settings()
+    valid_env_gl = next(i for i in valid_env_items if i["key"] == "gitlab_url")
+    assert valid_env_gl["has_env_var"] is True
+    assert valid_env_gl["env_var_value"] == "https://gitlab.env.example.com/sub"
+    assert "envpass" not in json.dumps(valid_env_items)
+
+
+@pytest.mark.parametrize(
+    (
+        "key",
+        "expected_strict",
+        "expected_override",
+        "raw",
+        "expected_normalized",
+        "invalid_override_raw",
+        "invalid_override_expected",
+    ),
+    [
+        (
+            "prow_url",
+            normalize_prow_url,
+            None,
+            "  https://prow.example.com  ",
+            "https://prow.example.com",
+            None,
+            None,
+        ),
+        (
+            "gitlab_url",
+            normalize_gitlab_url,
+            normalize_gitlab_url_or_empty,
+            "https://gitlab.example.com/sub/",
+            "https://gitlab.example.com/sub",
+            "https://gitlab.example.com/?token=bad",
+            "",
+        ),
+        (
+            "feedback_repo_url",
+            None,
+            normalize_feedback_repo_url,
+            "  https://github.com/acme/feedback  ",
+            "https://github.com/acme/feedback",
+            "   ",
+            "https://github.com/myk-org/rootcoz",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_setting_spec_normalizer_descriptors_and_dispatch(
+    registry_db,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    expected_strict,
+    expected_override,
+    raw: str,
+    expected_normalized: str,
+    invalid_override_raw: str | None,
+    invalid_override_expected: str | None,
+) -> None:
+    """Normalizer-bearing SettingSpecs declare their callables and dispatch via them."""
+    spec = settings_registry.REGISTRY[key]
+    assert spec.strict_normalizer is expected_strict
+    assert spec.override_normalizer is expected_override
+
+    hooks, _ = _recording_hooks()
+    if expected_strict is not None:
+        assert key in settings_registry.PRE_VALIDATE_MODEL_KEYS
+        updates: dict[str, object] = {key: raw}
+        assert (
+            await settings_registry.validate_settings_updates(updates, hooks=hooks)
+            == []
+        )
+        assert updates[key] == expected_normalized
+
+    if expected_override is not None:
+        assert (
+            settings_registry.normalize_setting_override(key, raw)
+            == expected_normalized
+        )
+        if invalid_override_raw is not None:
+            assert (
+                settings_registry.normalize_setting_override(key, invalid_override_raw)
+                == invalid_override_expected
+            )
+
+    strict_calls: list[object] = []
+    override_calls: list[str] = []
+
+    def _spy_strict(value: object) -> str:
+        strict_calls.append(value)
+        return "https://strict-dispatched.example.com"
+
+    def _spy_override(value: str) -> str:
+        override_calls.append(value)
+        return "https://override-dispatched.example.com"
+
+    patch_fields: dict[str, object] = {"override_normalizer": _spy_override}
+    if expected_strict is not None:
+        patch_fields["strict_normalizer"] = _spy_strict
+    patched_registry = {
+        **settings_registry.REGISTRY,
+        key: replace(spec, **patch_fields),
+    }
+    monkeypatch.setattr(settings_registry, "REGISTRY", patched_registry)
+
+    if expected_strict is not None:
+        dispatched_updates: dict[str, object] = {key: raw}
+        assert (
+            await settings_registry.validate_settings_updates(
+                dispatched_updates, hooks=hooks
+            )
+            == []
+        )
+        assert strict_calls == [raw]
+        assert dispatched_updates[key] == "https://strict-dispatched.example.com"
+
+    assert (
+        settings_registry.normalize_setting_override(key, raw)
+        == "https://override-dispatched.example.com"
+    )
+    assert override_calls == [raw]

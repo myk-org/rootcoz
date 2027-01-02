@@ -7,6 +7,7 @@ import {
   widenToSignatureGroups,
   type SelectedGroup,
 } from '../failureUpdates'
+import { detectTrackerType } from '../trackerType'
 import { scopedGroups } from '@/lib/grouping'
 import { reviewKey } from '@/lib/reviewKey'
 import type { AnalysisResult, ChildJobAnalysis, FailureAnalysis } from '@/types'
@@ -265,5 +266,41 @@ describe('trackedInUrlError', () => {
     const err = trackedInUrlError(url)
     if (valid) expect(err).toBeNull()
     else expect(err).toEqual(expect.any(String))
+  })
+})
+
+describe('detectTrackerType', () => {
+  it.each([
+    ['GitHub issue URL', 'https://github.com/org/repo/issues/42', undefined, 'github'],
+    ['GitLab.com issue URL', 'https://gitlab.com/group/project/-/issues/7', undefined, 'gitlab'],
+    ['GitLab.com URL without /-/issues/', 'https://gitlab.com/group/project/issues/7', undefined, 'gitlab'],
+    ['self-hosted GitLab /-/issues/ URL', 'https://git.corp.internal/team/sub/project/-/issues/99', undefined, 'gitlab'],
+    ['uppercase self-hosted GitLab /-/issues/ URL', 'HTTPS://GIT.EXAMPLE.COM/GROUP/PROJ/-/ISSUES/12', undefined, 'gitlab'],
+    ['self-hosted GitLab /-/work_items/ URL without gitlabUrl', 'https://code.example.com/group/proj/-/work_items/42', undefined, 'gitlab'],
+    ['uppercase self-hosted GitLab /-/work_items/ URL', 'HTTPS://CODE.EXAMPLE.COM/GROUP/PROJ/-/WORK_ITEMS/42', undefined, 'gitlab'],
+    ['non-URL string with /-/work_items/', 'code.example.com/group/proj/-/work_items/42', undefined, 'gitlab'],
+    ['URL with /-/work_items/ in query string does not trigger gitlab', 'https://code.example.com/ticket?next=/-/work_items/42', undefined, ''],
+    ['self-hosted GitLab host containing gitlab with jira in path', 'https://gitlab.corp.internal/jira-team/proj', undefined, 'gitlab'],
+    ['self-hosted GitLab URL containing jira in path when gitlabUrl matches', 'https://git.example.com/jira-team/proj', 'https://git.example.com', 'gitlab'],
+    ['self-hosted GitLab URL with subpath and jira in path when gitlabUrl matches', 'https://git.example.com/gitlab/jira-team/proj/-/merge_requests/3', 'https://git.example.com/gitlab', 'gitlab'],
+    ['Jira browse URL when gitlabUrl is configured to another host', 'https://jira.example.com/browse/PROJ-123', 'https://git.example.com', 'jira'],
+    ['Jira browse URL', 'https://jira.example.com/browse/PROJ-123', undefined, 'jira'],
+    ['Atlassian Cloud URL', 'https://org.atlassian.net/browse/PROJ-123', undefined, 'jira'],
+    ['Atlassian Cloud host with gitlab subdomain', 'https://gitlab.atlassian.net/browse/PROJ-1', undefined, 'jira'],
+    ['Atlassian.com host with gitlab subdomain', 'https://gitlab.atlassian.com/browse/PROJ-1', undefined, 'jira'],
+    ['Jira host containing gitlab', 'https://jira-gitlab.example.com/browse/PROJ-1', undefined, 'jira'],
+    ['GitLab host with explicit /-/issues/ path', 'https://gitlab.example.com/group/proj/-/issues/42', undefined, 'gitlab'],
+    ['GitLab host without /-/issues/ path', 'https://gitlab.example.com/group/proj', undefined, 'gitlab'],
+    ['GitLab URL containing github.com in path', 'https://gitlab.example.com/github.com-mirror/proj/-/issues/5', undefined, 'gitlab'],
+    ['Jira URL with /-/issues/ in query string', 'https://jira.example.com/browse/PROJ-123?ref=https://git.corp.internal/org/repo/-/issues/123', 'https://git.corp.internal', 'jira'],
+    ['Jira URL with /-/issues/ in fragment', 'https://jira.example.com/browse/PROJ-123#/-/issues/123', undefined, 'jira'],
+    ['Atlassian Cloud URL with configured gitlabUrl in query string', 'https://org.atlassian.net/browse/PROJ-9?next=https://git.corp.internal/org/repo', 'https://git.corp.internal', 'jira'],
+    ['Atlassian Cloud URL with configured gitlabUrl in fragment', 'https://org.atlassian.net/browse/PROJ-9#https://git.corp.internal/org/repo/-/issues/123', 'https://git.corp.internal', 'jira'],
+    ['self-hosted GitLab URL with query and fragment matching gitlabUrl', 'https://git.example.com/org/proj?tab=issues#top', 'https://git.example.com', 'gitlab'],
+    ['Enterprise GitHub subdomain', 'https://sub.github.com/org/repo/issues/1', undefined, 'github'],
+    ['Non-URL fallback with github.com', 'github.com/org/repo/issues/1', undefined, 'github'],
+    ['unknown tracker URL', 'https://tracker.example.com/tickets/1', undefined, ''],
+  ])('%s -> %j', (_label, url, gitlabUrl, expected) => {
+    expect(detectTrackerType(url, gitlabUrl)).toBe(expected)
   })
 })

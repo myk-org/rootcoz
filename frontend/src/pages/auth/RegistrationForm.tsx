@@ -62,7 +62,8 @@ export function RegistrationForm({
       const je = jiraEmail.trim()
       const jt = jiraToken.trim()
       const jst = jiraSaToken.trim()
-      if (gh || je || jt || jst) await persistTokensToServer(gh, je, jt, jst)
+      // GitLab PAT entry is deferred to Profile Settings where gitlab_url is pinned.
+      if (gh || je || jt || jst) await persistTokensToServer(gh, '', je, jt, jst)
 
       onRegistered(result.api_key, isPending)
     } catch (err) {

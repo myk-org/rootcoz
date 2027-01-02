@@ -14,6 +14,8 @@ import re
 import socket
 from urllib.parse import ParseResult, urlparse, urlunparse
 
+import httpx
+
 # Fallback for values urlparse rejects (e.g. an unmatched "[" in the
 # netloc): the userinfo-shaped prefix before the path is dropped/masked —
 # failing closed beats raising from a settings export (#361 Qodo r2).
@@ -239,7 +241,57 @@ def is_safe_navigation_url(url: str, *, allow_loopback_http: bool = False) -> bo
 
 #: Default port per scheme, so ``https://host`` and ``https://host:443`` are one
 #: origin while ``https://host:444`` is not.
-_DEFAULT_PORTS = {"http": 80, "https": 443}
+DEFAULT_SCHEME_PORTS: dict[str, int] = {"http": 80, "https": 443}
+
+
+def normalize_default_port(scheme: str, port: int | None) -> int | None:
+    """Collapse a scheme's default port to ``None`` so implicit and explicit forms match."""
+    return (
+        None
+        if port is None or DEFAULT_SCHEME_PORTS.get(scheme.lower()) == port
+        else port
+    )
+
+
+_HOST_FORBIDDEN_CHARS = frozenset("/?#@:[]%")
+_ASCII_DNS_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+
+
+def canonicalize_hostname(hostname: str) -> str | None:
+    """Canonicalize *hostname* for origin/instance comparison, or ``None`` if invalid.
+
+    Canonicalizes IPv4/IPv6 literals via ``ipaddress.ip_address(...).compressed``
+    (RFC 5952 IPv6 compression), and canonicalizes DNS hostnames via ``httpx.URL``
+    (lowercase ASCII with IDNA2008 encoding for non-ASCII hosts, preserving
+    trailing-dot semantics and internal ASCII underscores). Fails closed (returns
+    ``None``) on empty values, whitespace/control or authority-delimiter
+    characters, percent-encoded output, empty/overlong/disallowed labels,
+    hostnames over 253 characters (excluding a single trailing dot), or invalid
+    IDNA input.
+    """
+    if not hostname or has_whitespace_or_control(hostname):
+        return None
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        return ip.compressed
+    if any(ch in _HOST_FORBIDDEN_CHARS for ch in hostname):
+        return None
+    try:
+        ascii_host = httpx.URL(f"https://{hostname}").raw_host.decode("ascii")
+    except httpx.InvalidURL, UnicodeError:
+        return None
+    if not ascii_host or "%" in ascii_host:
+        return None
+    trimmed = ascii_host.removesuffix(".")
+    if not trimmed or len(trimmed) > 253:
+        return None
+    labels = trimmed.split(".")
+    if not all(_ASCII_DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    return ascii_host
 
 
 def origin_of(url: str) -> tuple[str, str, int] | None:
@@ -266,9 +318,14 @@ def origin_of(url: str) -> tuple[str, str, int] | None:
     except ValueError:  # Malformed authority, e.g. an unmatched IPv6 bracket.
         return None
     scheme = parsed.scheme.lower()
-    if scheme not in _DEFAULT_PORTS or not parsed.hostname:
+    if scheme not in DEFAULT_SCHEME_PORTS or not parsed.hostname:
         return None
-    return scheme, parsed.hostname, _DEFAULT_PORTS[scheme] if port is None else port
+    normalized = normalize_default_port(scheme, port)
+    return (
+        scheme,
+        parsed.hostname,
+        DEFAULT_SCHEME_PORTS[scheme] if normalized is None else normalized,
+    )
 
 
 def is_same_origin(source: str, base: str) -> bool:
@@ -324,6 +381,33 @@ def strip_url_query(url: str) -> str:
 def strip_url_credentials(url: str) -> str:
     """Remove userinfo, query and fragment — all credential carriers — from a URL."""
     return strip_url_query(strip_url_userinfo(url))
+
+
+def strip_trailing_dot_git(path: str) -> str:
+    """Strip a single trailing ``.git`` suffix (case-insensitively) from *path*."""
+    return path[:-4] if path.lower().endswith(".git") else path
+
+
+#: ``owner/name`` shape of a GitHub repository slug (never a URL). GitHub allows
+#: ``[A-Za-z0-9._-]`` in each half, an owner starts with a letter or digit, and
+#: neither half may be a dot path (``.`` or ``..``, which a checkout would treat
+#: as a directory) nor start with ``-``; an owner is at most 39 characters while
+#: a repository name is at most 100.
+GITHUB_REPO_SLUG_RE = re.compile(
+    # Owner: GitHub caps it at 39 characters, and it starts with a letter or digit.
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,38}/"
+    # Name: at most 100, no leading '-', and not a dot path ('.' / '..'), which a
+    # checkout reads as a directory rather than a repository.
+    r"(?!-)(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
+)
+
+#: ``owner/name`` shape parsed from a GitHub repository URL. Unlike
+#: :data:`GITHUB_REPO_SLUG_RE` (used for chat slug inputs), GitHub permits a
+#: leading ``-`` in repository names, while still forbidding ``.``, ``..``,
+#: invalid characters, overlong names, and a leading ``-`` in the owner.
+GITHUB_REPO_URL_SLUG_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,38}/(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
+)
 
 
 # git:// is a supported clone scheme (RepositoryManager.clone_into

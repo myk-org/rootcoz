@@ -1,17 +1,29 @@
 import { useRef, useState } from 'react'
 import { Loader2, Zap } from 'lucide-react'
 import { api, type TestIntegrationResult } from '@/lib/api'
+import { isSafeHref } from '@/lib/autoLink'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { SectionDivider } from '@/components/shared/SectionDivider'
 import { TestResultBanner } from '@/components/shared/TestResultBanner'
 import { TokenField, type TokenValidationResult } from '@/components/shared/TokenField'
 
-type Tracker = 'github' | 'jira'
+type Tracker = 'github' | 'gitlab' | 'jira'
+
+function buildGitlabTokenUrl(gitlabUrl?: string): string | null {
+  if (!gitlabUrl || !isSafeHref(gitlabUrl)) return null
+  const parsed = new URL(gitlabUrl.trim())
+  parsed.search = ''
+  parsed.hash = ''
+  const base = parsed.toString().replace(/\/+$/, '')
+  return `${base}/-/user_settings/personal_access_tokens`
+}
 
 interface TrackerTokensFieldsProps {
   githubToken: string
   onGithubTokenChange: (v: string) => void
+  gitlabToken?: string
+  onGitlabTokenChange?: (v: string) => void
   jiraEmail: string
   onJiraEmailChange: (v: string) => void
   jiraToken: string
@@ -22,6 +34,7 @@ interface TrackerTokensFieldsProps {
   jiraSaValidation?: TokenValidationResult | null
   /** Token validation results (ProfileForm uses these, RegisterPage passes undefined) */
   githubValidation?: TokenValidationResult | null
+  gitlabValidation?: TokenValidationResult | null
   jiraValidation?: TokenValidationResult | null
   /** ID prefix to avoid duplicate IDs when used on multiple pages */
   idPrefix?: string
@@ -38,11 +51,21 @@ interface TrackerTokensFieldsProps {
    *  that failed — the fields are empty rather than describing what is stored,
    *  so a test would answer for nothing. */
   tokensHydrated?: boolean
+  /** Configured GitLab instance base URL (used to render the "Generate token →" helper link). */
+  gitlabUrl?: string
+  /** True when a stored GitLab token exists on the server but could not be decrypted. */
+  gitlabTokenUnreadable?: boolean
+  /** True while an explicit clear of the unreadable GitLab token is in flight. */
+  clearingUnreadableGitlab?: boolean
+  /** Explicitly clear an unreadable saved GitLab token via a single-field PUT. */
+  onClearUnreadableGitlabToken?: () => void
 }
 
 export function TrackerTokensFields({
   githubToken,
   onGithubTokenChange,
+  gitlabToken,
+  onGitlabTokenChange,
   jiraEmail,
   onJiraEmailChange,
   jiraToken,
@@ -51,14 +74,20 @@ export function TrackerTokensFields({
   onJiraSaTokenChange,
   jiraSaValidation,
   githubValidation,
+  gitlabValidation,
   jiraValidation,
   idPrefix = '',
   newPasswordAutoComplete = false,
   testable = false,
   unsaved = {},
   tokensHydrated = false,
+  gitlabUrl,
+  gitlabTokenUnreadable = false,
+  clearingUnreadableGitlab = false,
+  onClearUnreadableGitlabToken,
 }: TrackerTokensFieldsProps) {
   const [showGithubToken, setShowGithubToken] = useState(false)
+  const [showGitlabToken, setShowGitlabToken] = useState(false)
   const [showJiraToken, setShowJiraToken] = useState(false)
   const [showJiraSaToken, setShowJiraSaToken] = useState(false)
   const [testing, setTesting] = useState<Tracker | null>(null)
@@ -70,6 +99,7 @@ export function TrackerTokensFields({
   const editGeneration = useRef<Partial<Record<Tracker, number>>>({})
 
   const prefix = idPrefix ? `${idPrefix}-` : ''
+  const gitlabTokenUrl = buildGitlabTokenUrl(gitlabUrl)
 
   async function handleTest(tracker: Tracker) {
     if (inFlight.current) return
@@ -168,6 +198,60 @@ export function TrackerTokensFields({
       />
 
       {testControls('github', 'GitHub')}
+
+      {/* GitLab Token field */}
+      {onGitlabTokenChange !== undefined && (
+        <>
+          <TokenField
+            id={`${prefix}gitlab-token`}
+            label="GitLab Token"
+            value={gitlabToken ?? ''}
+            onChange={(v) => { onGitlabTokenChange(v); dropResult('gitlab') }}
+            show={showGitlabToken}
+            onToggleShow={() => setShowGitlabToken(!showGitlabToken)}
+            validation={gitlabValidation}
+            newPasswordAutoComplete={newPasswordAutoComplete}
+            placeholder="glpat-..."
+            helpContent={
+              <>
+                Personal Access Token with{' '}<code className="text-text-secondary">api</code> scope.
+                {gitlabTokenUrl && (
+                  <>
+                    {' '}
+                    <a href={gitlabTokenUrl} target="_blank" rel="noopener noreferrer" className="text-text-link hover:underline">
+                      Generate token →
+                    </a>
+                  </>
+                )}
+              </>
+            }
+          />
+
+          {gitlabTokenUnreadable && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-signal-amber/30 bg-signal-amber/10 px-3 py-2"
+            >
+              <p className="text-xs text-signal-amber">
+                Your saved GitLab token could not be read (for example after an encryption key rotation). Enter a new token and save, or clear the unreadable token.
+              </p>
+              {onClearUnreadableGitlabToken && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={clearingUnreadableGitlab}
+                  onClick={() => { dropResult('gitlab'); onClearUnreadableGitlabToken() }}
+                >
+                  {clearingUnreadableGitlab ? 'Clearing...' : 'Clear unreadable token'}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {testControls('gitlab', 'GitLab')}
+        </>
+      )}
 
       {/* Jira Email field */}
       <TokenField

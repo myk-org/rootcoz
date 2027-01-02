@@ -58,6 +58,7 @@ AUDIT_EXEMPT: dict[tuple[str, str], str] = {
     # refused lookup writes a row, and that is the shared approve-refusal row.
     ("POST", "/api/auth/sso/device/approve/lookup"): "reads a code, stores nothing",
     ("POST", "/results/{job_id}/preview-github-issue"): "read-only preview",
+    ("POST", "/results/{job_id}/preview-gitlab-issue"): "read-only preview",
     ("POST", "/results/{job_id}/preview-jira-bug"): "read-only preview",
     ("POST", "/api/feedback/preview"): "read-only preview",
     ("POST", "/api/jobs/metadata/rules/preview"): "read-only preview",

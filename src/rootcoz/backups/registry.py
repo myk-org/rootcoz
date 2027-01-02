@@ -69,18 +69,6 @@ def backup_destination_settings(
     )
 
 
-def backup_destination_sensitive_settings(
-    destinations: Sequence[type[BackupDestination]] | None = None,
-) -> frozenset[str]:
-    """Return sensitive Settings field names declared by backup destinations."""
-    classes = BACKUP_DESTINATION_CLASSES if destinations is None else destinations
-    return frozenset(
-        field_name
-        for cls in classes
-        for field_name in getattr(cls, "sensitive_settings", ())
-    )
-
-
 def get_destination_class(name: str) -> type[BackupDestination] | None:
     """Look up a destination plugin class by machine name (case-insensitive)."""
     cleaned = (name or "").strip().lower()

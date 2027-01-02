@@ -123,34 +123,39 @@ _SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(Basic\s+)[A-Za-z0-9+/=]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
     # Bearer tokens
     (re.compile(r"(Bearer\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
-    # Authorization header values (generic)
+    # Authorization header values (generic — covers `Authorization: Token <val>`,
+    # `Authorization: ApiKey <val>`, etc., in addition to Bearer/Basic above)
     (
-        re.compile(r"(Authorization[\"']?\s*[:=]\s*[\"']?)\S+", re.IGNORECASE),
+        re.compile(
+            r"(Authorization[\"']?\s*[:=]\s*[\"']?)(?:[A-Za-z][A-Za-z0-9_-]*+[ \t]++)?\S+",
+            re.IGNORECASE,
+        ),
         r"\1[REDACTED]",
     ),
-    # Secret-looking environment variables: `AWS_SECRET_ACCESS_KEY=…`,
-    # `GITHUB_TOKEN=…`, and their quoted JSON/literal-key form
-    # (`"client_secret": "…"`). The keyword is not followed directly by the
-    # separator, so the assignment patterns below miss them, and the optional
-    # quote before the separator is what keeps a quoted key (which the `_` in a
-    # compound name hides from those patterns) redacted. Harmless settings such
-    # as `MAX_TOKENS=2000` keep their value: the keyword must be a whole word at
-    # that point, so the plural `TOKENS` is not a credential name.
+    # Secret-looking environment variables and HTTP headers:
+    # `AWS_SECRET_ACCESS_KEY=…`, `GITHUB_TOKEN=…`, `X-API-Key: …`,
+    # `PRIVATE-TOKEN: …`, `X-GitLab-Token: …`, `api-key=…`, and their quoted
+    # JSON/literal-key form (`"client_secret": "…"`). The keyword is not
+    # followed directly by the separator, so the assignment patterns below miss
+    # them, and the optional quote before the separator is what keeps a quoted
+    # key (which the `_`/`-` in a compound name hides from those patterns)
+    # redacted. `(?<!://)` spares URL userinfo such as `https://x-token-auth:…@`
+    # so the URL userinfo rule redacts the whole userinfo cleanly. Harmless
+    # settings such as `MAX_TOKENS=2000` keep their value: the keyword must be a
+    # whole word at that point, so the plural `TOKENS` is not a credential name.
     #
     # The keyword sits in a lookahead, not in the consumed name: inline, the
-    # name's unbounded `[A-Za-z0-9_]*` prefix and its unbounded `_…` suffix
+    # name's unbounded `[A-Za-z0-9_-]*` prefix and its unbounded `_…` suffix
     # made the two scan the same tail once per keyword occurrence, which is the
     # square of the run length -- `token_token_token…` (no `:`/`=`) burned 25 s
     # on a 50 000-char body, and the scrubber runs synchronously in async issue
     # and feedback handlers (#399). The lookahead stops at the first keyword it
-    # accepts (never scanning the tail), and the name it guards is one run of
-    # word characters, so each run is walked once and a scan stays linear. A
-    # `(?<![A-Za-z0-9_])` anchor replaces `\b` for the same reason as the two URL
-    # patterns below; it is equivalent because `_` is a word character, so both
-    # only match at the start of a word run.
+    # accepts (never scanning the tail), and the name it guards is one possessive
+    # run of identifier/header characters, so each run is walked once and a scan
+    # stays linear.
     (
         re.compile(
-            r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY)(?![A-Za-z0-9]))([A-Za-z0-9_]*[\"']?\s*[:=]\s*[\"']?)"
+            r"(?<![A-Za-z0-9_-])(?<!://)(?=[A-Za-z0-9_-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[-_]?KEY|ACCESS[-_]KEY|PRIVATE[-_]KEY)(?![A-Za-z0-9]))([A-Za-z0-9_-]*+[\"']?\s*[:=]\s*[\"']?)"
             + _ASSIGNMENT_VALUE,
             re.IGNORECASE,
         ),
@@ -183,6 +188,13 @@ _SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"\b(?:ghp_|gho_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]+\b"),
         "[REDACTED_GITHUB_TOKEN]",
+    ),
+    # GitLab personal / project / group access tokens (glpat-)
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_])glpat-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])"
+        ),
+        "[REDACTED_GITLAB_TOKEN]",
     ),
     # Run too long for the bounded userinfo patterns below to inspect: if it
     # holds `@` or `:`, redact it whole (see `_LONG_CREDENTIAL_RUN`). Ahead of
@@ -221,22 +233,83 @@ _SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "[REDACTED_API_KEY]",
     ),
-    # Generic long hex/base64 secrets (40+ chars, likely tokens)
-    (re.compile(r"\b[A-Fa-f0-9]{40,}\b"), "[REDACTED_HEX_TOKEN]"),
 ]
 
+# Generic long hex secrets (40+ chars, likely tokens); applied after
+# `_SENSITIVE_PATTERNS` so credential assignments keep their own labels and
+# issue scrubbing can selectively preserve git SHAs and `sha*:` digests.
+_HEX_TOKEN_RE = re.compile(r"\b[A-Fa-f0-9]{40,}\b")
+_HASH_DIGEST_LENGTHS: dict[str, int] = {
+    "sha1": 40,
+    "sha256": 64,
+    "sha384": 96,
+    "sha512": 128,
+}
+_HASH_DIGEST_PREFIX_RE = re.compile(r"\b(sha(?:1|256|384|512)):[ \t]?$", re.IGNORECASE)
+_GIT_PATH_PREFIX_RE = re.compile(
+    r"(?:/(?:commits?|blob|tree|raw|compare)/|\.\.\.?)$", re.IGNORECASE
+)
+_GIT_SHA_PREFIX_RE = re.compile(
+    r"(?:/(?:commits?|blob|tree|raw|compare)/|\.\.\.?|[?&](?:sha|ref)=|@)$",
+    re.IGNORECASE,
+)
+_GIT_RANGE_SUFFIX_RE = re.compile(r"^\.\.\.?[A-Fa-f0-9]{40}\b")
+_GIT_SHA_KEYWORD_RE = re.compile(
+    r"\b(?:commits?|sha-?1|sha|rev(?:ision)?|merge|revert|cherry-pick|checkout|parent)"
+    r"[\s:=(\[`'\"]{1,3}$",
+    re.IGNORECASE,
+)
 
-def scrub_sensitive_data(text: str) -> str:
+
+def _redact_hex_unless_hash(match: re.Match[str], text: str) -> str:
+    """Redact a long hex match unless it is a contextual git SHA or exact ``sha*:`` digest."""
+    val = match.group(0)
+    start, end = match.start(), match.end()
+    window = text[max(0, start - 64) : start]
+    line_prefix = window[window.rfind("\n") + 1 :]
+
+    digest_match = _HASH_DIGEST_PREFIX_RE.search(line_prefix)
+    if digest_match:
+        expected_len = _HASH_DIGEST_LENGTHS[digest_match.group(1).lower()]
+        return val if len(val) == expected_len else "[REDACTED_HEX_TOKEN]"
+
+    if len(val) == 64 and _GIT_PATH_PREFIX_RE.search(line_prefix):
+        return val
+
+    if len(val) == 40 and (
+        _GIT_SHA_PREFIX_RE.search(line_prefix)
+        or _GIT_SHA_KEYWORD_RE.search(line_prefix)
+        or _GIT_RANGE_SUFFIX_RE.match(text[end : end + 45])
+    ):
+        return val
+
+    return "[REDACTED_HEX_TOKEN]"
+
+
+def scrub_sensitive_data(text: str, *, preserve_hashes: bool = False) -> str:
     """Remove sensitive patterns from text.
 
     Scrubs API tokens/keys, passwords, JWT tokens, Basic/Bearer auth
     headers, and similar credential patterns. Preserves URLs, test
     names, and other non-sensitive content.
+
+    When ``preserve_hashes`` is True, preserves 40-char git SHA-1 hashes,
+    git-path-prefixed 64-char SHA-256 hashes, and ``sha{1,256,384,512}:``
+    digests while still redacting credential assignments and opaque hex tokens.
     """
     result = text
     for pattern, replacement in _SENSITIVE_PATTERNS:
         result = pattern.sub(replacement, result)
-    return result
+    if preserve_hashes:
+        return _HEX_TOKEN_RE.sub(
+            lambda match: _redact_hex_unless_hash(match, result), result
+        )
+    return _HEX_TOKEN_RE.sub("[REDACTED_HEX_TOKEN]", result)
+
+
+def scrub_issue_text(text: str) -> str:
+    """Scrub secrets from issue titles/bodies while preserving git SHAs and digests."""
+    return scrub_sensitive_data(text, preserve_hashes=True)
 
 
 async def format_feedback_with_ai(

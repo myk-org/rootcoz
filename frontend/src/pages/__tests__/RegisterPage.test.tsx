@@ -676,12 +676,13 @@ describe('RegisterPage forms and token persistence', () => {
     })
   })
 
-  it('keeps autocomplete off on the login API key and register tracker-token fields', async () => {
+  it('keeps autocomplete off on the login API key and register tracker-token fields and omits GitLab token', async () => {
     renderRegister()
     expect(await screen.findByLabelText(/api key/i)).toHaveAttribute('autocomplete', 'off')
 
     await openRegisterForm()
     expect(screen.getByLabelText(/github token/i)).toHaveAttribute('autocomplete', 'off')
+    expect(screen.queryByLabelText(/gitlab token/i)).not.toBeInTheDocument()
     expect(screen.getByLabelText(/jira token/i)).toHaveAttribute('autocomplete', 'off')
     expect(screen.getByLabelText(/jira service account token/i)).toHaveAttribute('autocomplete', 'off')
     expect(screen.getByLabelText(/jira email/i)).toHaveAttribute('autocomplete', 'email')
@@ -699,16 +700,19 @@ describe('RegisterPage forms and token persistence', () => {
     expect(apiMock.api.put).not.toHaveBeenCalledWith('/api/user/tokens', expect.anything())
   })
 
-  it('sends the tokens a reviewer did type', async () => {
+  it.each([
+    { label: 'GitHub', input: /github token/i, value: 'typed_gh_token', payload: { github_token: 'typed_gh_token', gitlab_token: '' } },
+    { label: 'Jira', input: /^jira token\b/i, value: 'typed_jira_token', payload: { jira_token: 'typed_jira_token', gitlab_token: '' } },
+    { label: 'Jira SA', input: /jira service account token/i, value: 'ATST_typed', payload: { jira_sa_token: 'ATST_typed', gitlab_token: '' } },
+  ])('sends the $label token a reviewer typed', async ({ input, value, payload }) => {
     renderRegister()
     const username = await openRegisterForm()
     await userEvent.type(username, 'jdoe')
-    const github = screen.getByLabelText(/github token/i)
-    await userEvent.type(github, 'typed_token')
+    await userEvent.type(screen.getByLabelText(input), value)
     await userEvent.click(screen.getByRole('button', { name: /^register$/i }))
 
     await waitFor(() =>
-      expect(apiMock.api.put).toHaveBeenCalledWith('/api/user/tokens', expect.objectContaining({ github_token: 'typed_token' })),
+      expect(apiMock.api.put).toHaveBeenCalledWith('/api/user/tokens', expect.objectContaining(payload)),
     )
   })
 
@@ -719,8 +723,7 @@ describe('RegisterPage forms and token persistence', () => {
 
     // Switch Login -> Register -> type GitHub token -> switch back to Login
     await userEvent.click(screen.getByRole('button', { name: /^register$/i }))
-    const githubInput = await screen.findByLabelText(/github token/i)
-    await userEvent.type(githubInput, 'ghp_preserved')
+    await userEvent.type(await screen.findByLabelText(/github token/i), 'ghp_preserved')
     await userEvent.click(screen.getByRole('button', { name: /^log in$/i }))
 
     expect((await screen.findByLabelText(/api key/i) as HTMLInputElement).value).toBe('my-typed-key')

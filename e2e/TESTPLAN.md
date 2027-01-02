@@ -19,7 +19,7 @@ Command:
 | ID | Check | Command / Script | Pass Criteria |
 |---|---|---|---|
 | **T1.1** | `trust-boundary` | `e2e/mock-servers/checks/trust_boundary.py` | `0` generated TLS files on host under `e2e/mock-servers/tls/`; no `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`/`NODE_EXTRA_CA_CERTS` in invoking shell; inside `rootcoz-mock-servers`, `/run/mock-servers-tls/{key.pem,http.keytab,oidc-signing.pem}` are mode `0600` and absent from `/share/tls/`, and shared client keys (`/share/tls/mtls/client-key.pem`, `/share/tls/krb5/client.keytab`) are mode `0640`; none of the private server files (nor `control.token`) exist under `/etc/rootcoz-mock-servers/` in the running RootCoz container. `./e2e/run.sh check` enforces `--require-live`. |
-| **T1.2** | `vendor-hosts` | `e2e/mock-servers/checks/vendor_hosts.py` | `annotations.yaml` declares exactly `17` mounts and `6` inert alias defaults; no alias default equals a vendor host; zero non-comment wiring lines reference bare `github.com`. |
+| **T1.2** | `vendor-hosts` | `e2e/mock-servers/checks/vendor_hosts.py` | `annotations.yaml` declares exactly `18` mounts and `6` inert alias defaults; no alias default equals a vendor host; zero non-comment wiring lines reference bare `github.com`. |
 | **T1.3** | `alias-off-render` | `e2e/mock-servers/checks/alias_off_render.py` | Rendering `e2e/mock-servers/docker-compose.yaml` with all `MOCK_SERVERS_ALIAS_*` unset produces all `6` inert `mock-servers-off-*` aliases and `0` vendor hosts. |
 | **T1.4** | `no-internal-refs` | `e2e/mock-servers/checks/no_internal_refs.py` | `0` forbidden pattern hits across every file under `e2e/` (including `e2e/TESTPLAN.md`, fixtures, checks, compose, skills, and scripts). |
 
@@ -41,12 +41,12 @@ Command:
 
 | ID | Mode | Exact Commands | Pass Criteria |
 |---|---|---|---|
-| **T3.1** | Default (fail-closed) | `./e2e/run.sh up --detach && ./e2e/run.sh test` | `api.github.com` is **not** aliased to `rootcoz-mock-servers`; Layer 1 skips only `test_github_opt_in_mount` (`16 passed, 1 skipped, 0 failed`) and Layer 2 passes all full-stack tests (`8 passed, 0 failed`, skipping only the GitHub sub-checks). |
-| **T3.2** | Opt-in `--with-github` | `./e2e/run.sh up --detach --with-github && ./e2e/run.sh test` | `api.github.com` resolves to `rootcoz-mock-servers`; Layer 1 passes all `17/17` mounts (`17 passed, 0 skipped, 0 failed`) and Layer 2 passes all full-stack tests including GitHub probe & `/api/releases/latest` (`8 passed, 0 skipped, 0 failed`). |
+| **T3.1** | Default (fail-closed) | `./e2e/run.sh up --detach && ./e2e/run.sh test` | `api.github.com` is **not** aliased to `rootcoz-mock-servers`; Layer 1 skips only `test_github_opt_in_mount` (`17 passed, 1 skipped, 0 failed`) and Layer 2 passes all full-stack tests (`8 passed, 0 failed`, skipping only the GitHub sub-checks). |
+| **T3.2** | Opt-in `--with-github` | `./e2e/run.sh up --detach --with-github && ./e2e/run.sh test` | `api.github.com` resolves to `rootcoz-mock-servers`; Layer 1 passes all `18/18` mounts (`18 passed, 0 skipped, 0 failed`) and Layer 2 passes all full-stack tests including GitHub probe & `/api/releases/latest` (`8 passed, 0 skipped, 0 failed`). |
 
 ---
 
-## T4 — Layer 1: All 17 Mock Mounts & Protocols
+## T4 — Layer 1: All 18 Mock Mounts & Protocols
 
 Command (after `./e2e/run.sh up --detach --with-github`):
 
@@ -55,7 +55,7 @@ Command (after `./e2e/run.sh up --detach --with-github`):
 ./e2e/run.sh test --mock-only   # Layer 1 only
 ```
 
-Runs `e2e/mock-servers/tests/test_clients_live.py` inside an ephemeral container on `rootcoz-mock-servers-net` with `rootcoz-mock-servers-tls` mounted read-only (no `verify=False`). Pass criterion: **17 passed, 0 skipped, 0 failed** (control-plane health/routes/guards + all 17 mounts + concurrent isolation).
+Runs `e2e/mock-servers/tests/test_clients_live.py` inside an ephemeral container on `rootcoz-mock-servers-net` with `rootcoz-mock-servers-tls` mounted read-only (no `verify=False`). Pass criterion: **18 passed, 0 skipped, 0 failed** (control-plane health/routes/guards + all 18 mounts + concurrent isolation).
 
 | ID | Mount | Routing / Listener | Endpoints & Behaviors Asserted |
 |---|---|---|---|
@@ -76,12 +76,13 @@ Runs `e2e/mock-servers/tests/test_clients_live.py` inside an ephemeral container
 | **T4.15** | `openshift` | bare-origin `prefix: ""` (`127.0.0.1:18085`, `:9911`) | `GET /.well-known/oauth-authorization-server` (bare-origin `issuer`), `GET/POST /oauth/authorize` (form action `/oauth/authorize`, optional PKCE S256), `POST /oauth/token` (coexisting with `Host: auth.atlassian.com` token mint), `GET /apis/user.openshift.io/v1/users/~`, `GET /apis/user.openshift.io/v1/identities/{name}`. |
 | **T4.16** | `git` | `path_prefix` `/git` (`:9911`) | Smart-HTTP `git-http-backend`: public `/git/demo-repo.git` containing `.rootcoz/{settings.json,ROOTCOZ_PROMPT.md,ROOTCOZ_HISTORY_PROMPT.md}`, private `/git/private-demo-repo.git` (`401` unauthenticated, `200` with namespace Basic/Bearer token), partial shallow clone `--filter=blob:none --depth 1`. |
 | **T4.17** | `slack` & SMTP | `path_prefix` `/slack` (`:9911`) + TCP `:1025` | `POST /slack/webhook/{ns}` (`200 ok`, empty body `400`, payload recorded, fault `500`); `smtplib.SMTP` on `:1025` → `GET /__meta/emails?ns=<ns>` boundary-matched scoped lookup (prefix-collision isolated); `POST /__meta/reset?ns=<ns>` clears only matching emails; unscoped `GET /__meta/emails` and `POST /__meta/reset` return `400`. |
+| **T4.18** | `gitlab` | `path_prefix` `/gitlab` (`:9911`) | `GET /gitlab/api/v4/user` (`200` synthetic user `mock-gitlab-user`) and `GET`/`POST /gitlab/api/v4/projects/:id/issues` (URL-encoded single-level and nested project paths, seeded + namespace-scoped created issues with monotonically increasing `iid` & `web_url`, `search` and `per_page` filtering, hashed `PRIVATE-TOKEN` recorded in `/__meta/requests`); missing or invalid `PRIVATE-TOKEN` returns `401` `{"message": "401 Unauthorized"}`; injected fault (`gitlab`) returns `500` across all routes and clears back to `200`/`201`. |
 
 ---
 
 ## T5 — Layer 2: Real Full-Stack RootCoz Verification
 
-Automated by `e2e/tests/test_rootcoz_fullstack.py` and executed via `./e2e/run.sh test` (or `./e2e/run.sh test --fullstack-only`) against the live `rootcoz-e2e-<worktree>-<hash>` container booted with `./e2e/run.sh up --detach --with-github`. Connection details are loaded automatically (parsed as data, never `source`d) from `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (never echo `E2E_ADMIN_KEY` or generated user API keys). Pass criterion: **8 passed, 0 skipped, 0 failed**.
+Automated by `e2e/tests/test_rootcoz_fullstack.py` and executed via `./e2e/run.sh test` (or `./e2e/run.sh test --fullstack-only`) against the live `rootcoz-e2e-<worktree>-<hash>` container booted with `./e2e/run.sh up --detach --with-github`. Connection details are loaded automatically (parsed as data, never `source`d) from `${XDG_RUNTIME_DIR:-$HOME/.cache}/rootcoz-e2e/rootcoz-e2e-<worktree>-<hash>.env` (never echo `E2E_ADMIN_KEY` or generated user API keys). Pass criterion: **9 passed, 0 skipped, 0 failed**.
 
 | ID | Area | Action | Pass Criteria |
 |---|---|---|---|
@@ -92,6 +93,7 @@ Automated by `e2e/tests/test_rootcoz_fullstack.py` and executed via `./e2e/run.s
 | **T5.5** | Real RootCoz OpenShift & OIDC SSO flows | Configure `sso_openshift_issuer=http://localhost:18085` + `sso_openshift_api_url=http://localhost:18085` and the dynamically discovered OIDC provider `sso_*_issuer=http://localhost:18085/oidc` (from `GET /api/admin/settings`) via `PUT /api/admin/settings`; walk `GET /api/auth/sso/providers` → `GET /api/auth/sso/{provider}/login` → mock `/authorize?...&user=alice` → callback `303 /login#sso_ticket=...` → `POST /api/auth/sso/ticket` for both `openshift` and the OIDC provider. | Both providers appear in `/api/auth/sso/providers` (`browser_login: true`); both callbacks redirect to `/login#sso_ticket=...`; `POST /api/auth/sso/ticket` returns `200` with the matching `provider` and `suggested_username="alice"`. |
 | **T5.6** | In-container `git clone` | Inside `rootcoz-e2e-<worktree>`, clone `https://rootcoz-mock-servers:9911/git/demo-repo.git` and authenticated `private-demo-repo.git` using container CA trust (`SSL_CERT_FILE`). | Both clones succeed with `.rootcoz/settings.json` present; unauthenticated clone of `private-demo-repo.git` fails with `401`. |
 | **T5.7** | Alerting sinks (Slack + SMTP) | Trigger RootCoz `send_slack_alert()` against `https://rootcoz-mock-servers:9911/slack/webhook/$MOCK_SERVERS_RUN_ID` and send an SMTP alert to `rootcoz-mock-servers:1025`. | Slack payload appears in `GET /__meta/requests?ns=$MOCK_SERVERS_RUN_ID`; email appears in `GET /__meta/emails?ns=$MOCK_SERVERS_RUN_ID` and is removed by `POST /__meta/reset?ns=$MOCK_SERVERS_RUN_ID`. |
+| **T5.8** | GitLab end-to-end flows | Configure `/gitlab` in Server Settings; verify deployment `gitlab_token` instance binding (refuses probe with zero outbound calls after URL-only change) and secret-inclusive settings export/import preservation of that binding; verify personal PAT `expected_gitlab_url` pre-probe and `409` guards, multi-field save preservation, and PAT instance-mismatch refusal; file a GitLab issue with a percent-encoded repo URL (`demo-group/demo%2Drepo`) and check `/api/reports/issues-created`; verify deployment-token refusal on issue creation; propose and file a GitLab chat issue containing a standalone `glpat-` token. | All probes/refusals emit zero mismatched outbound requests in `/__meta/requests`; secret-inclusive export/import preserves the deployment `gitlab_token` binding (mismatched probe still refuses with zero outbound requests until `gitlab_url` is restored); `409` prevents mismatched save; percent-encoded repo normalizes to `demo-group/demo-repo` (`201`, `gitlab_total >= 1`); deployment token is refused (`400`); chat propose+create returns `201` with `[REDACTED_GITLAB_TOKEN]`. |
 
 ---
 

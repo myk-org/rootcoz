@@ -163,6 +163,7 @@ const CALL_TYPE_LABELS: Record<string, string> = {
   peer: 'Peer Debate',
   revision: 'Peer Revision',
   github_preview: 'GitHub Issue',
+  gitlab_preview: 'GitLab Issue',
   jira_preview: 'Jira Bug',
   comment_intent: 'Comment Review',
   feedback: 'Feedback',

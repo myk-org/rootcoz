@@ -11,13 +11,16 @@ import pytest
 
 from rootcoz.url_utils import (
     _parse_valid_url,
+    canonicalize_hostname,
     is_public_ip,
     is_safe_navigation_url,
     mask_stored_url,
     mask_url_value,
+    normalize_default_port,
     sanitize_clone_url,
     sanitize_http_href,
     strip_nonprintable,
+    strip_trailing_dot_git,
     validate_http_url,
     validate_public_https_url,
 )
@@ -410,3 +413,97 @@ class TestValidatePublicHttpsUrl:
         assert "Push endpoint" in message
         assert "s3cr3t" not in message
         assert "127.0.0.1" not in message
+
+
+class TestNormalizeDefaultPort:
+    @pytest.mark.parametrize(
+        ("scheme", "port", "expected"),
+        [
+            ("http", 80, None),
+            ("https", 443, None),
+            ("HTTPS", 443, None),
+            ("https", None, None),
+            ("http", None, None),
+            ("http", 443, 443),
+            ("https", 80, 80),
+            ("git", 443, 443),
+            ("https", 8443, 8443),
+        ],
+    )
+    def test_normalize_default_port(
+        self, scheme: str, port: int | None, expected: int | None
+    ) -> None:
+        assert normalize_default_port(scheme, port) == expected
+
+
+class TestStripTrailingDotGit:
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("team/repo.git", "team/repo"),
+            ("team/repo.GIT", "team/repo"),
+            ("team/repo.Git", "team/repo"),
+            ("team/repo.git.git", "team/repo.git"),
+            ("team/repo", "team/repo"),
+            (".git", ""),
+            ("", ""),
+        ],
+    )
+    def test_strip_trailing_dot_git(self, path: str, expected: str) -> None:
+        assert strip_trailing_dot_git(path) == expected
+
+
+class TestCanonicalizeHostname:
+    @pytest.mark.parametrize(
+        ("hostname", "expected"),
+        [
+            ("GITLAB.EXAMPLE.COM", "gitlab.example.com"),
+            ("straße.example", "xn--strae-oqa.example"),
+            ("STRAßE.EXAMPLE", "xn--strae-oqa.example"),
+            ("xn--strae-oqa.example", "xn--strae-oqa.example"),
+            ("strasse.example", "strasse.example"),
+            ("bücher.example", "xn--bcher-kva.example"),
+            ("BÜCHER.EXAMPLE", "xn--bcher-kva.example"),
+            ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+            ("XN--BCHER-KVA.EXAMPLE", "xn--bcher-kva.example"),
+            ("gitlab.example.com.", "gitlab.example.com."),
+            ("bücher.example.", "xn--bcher-kva.example."),
+            ("gitlab_internal.local", "gitlab_internal.local"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("0:0:0:0:0:0:0:1", "::1"),
+            ("2001:DB8::1", "2001:db8::1"),
+            ("2001:0db8::1", "2001:db8::1"),
+            (
+                f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 61}",
+                f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 61}",
+            ),
+            ("", None),
+            (" ", None),
+            (".", None),
+            ("..", None),
+            ("bad host", None),
+            ("gitlab\x00.example.com", None),
+            ("a..b", None),
+            (".example", None),
+            ("example..", None),
+            ("a" * 64 + ".example", None),
+            (f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}", None),
+            ("host%20name", None),
+            ("host/path", None),
+            ("host?query", None),
+            ("host#frag", None),
+            ("user@host", None),
+            ("host:443", None),
+            ("[::1]", None),
+            ("host\\name", None),
+            ("foo!bar.example", None),
+            ("-bad.example", None),
+            ("bad-.example", None),
+            ("\ud800.example", None),
+            ("💩.example", None),
+            ("host\x80.example", None),
+        ],
+    )
+    def test_canonicalize_hostname(self, hostname: str, expected: str | None) -> None:
+        assert canonicalize_hostname(hostname) == expected

@@ -1,6 +1,7 @@
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import { api, extractApiDetail } from '@/lib/api'
-import { buildRepoOptions, type RepoEntry } from '@/lib/repoOptions'
+import { isSafeHref } from '@/lib/autoLink'
+import { buildRepoOptions, issueUrlMatchesRepoUrl, type RepoEntry } from '@/lib/repoOptions'
 import { createIssueFailureMessage, createOutcomeUnknown } from '@/lib/issueCreateError'
 import { IssueCreateError } from '@/components/shared/IssueCreateError'
 import { useSubmitGuard } from '@/lib/useSubmitGuard'
@@ -44,14 +45,45 @@ import { DefaultAiPicker } from '@/components/shared/DefaultAiPicker'
 import { IssueMatchList } from './IssueMatchList'
 import { useAuth } from '@/lib/auth'
 
-type BugTarget = 'github' | 'jira'
+export type BugTarget = 'github' | 'gitlab' | 'jira'
 type Phase = 'idle' | 'loading-prompt' | 'prompt' | 'loading' | 'preview' | 'creating' | 'success' | 'error'
+
+const TARGET_CONFIG: Record<BugTarget, {
+  previewPath: string
+  createPath: string
+  label: string
+  provider: 'GitHub' | 'GitLab' | 'Jira'
+  attachmentSurface: 'report_github' | 'report_gitlab' | 'report_jira'
+}> = {
+  github: {
+    previewPath: 'preview-github-issue',
+    createPath: 'create-github-issue',
+    label: 'GitHub Issue',
+    provider: 'GitHub',
+    attachmentSurface: 'report_github',
+  },
+  gitlab: {
+    previewPath: 'preview-gitlab-issue',
+    createPath: 'create-gitlab-issue',
+    label: 'GitLab Issue',
+    provider: 'GitLab',
+    attachmentSurface: 'report_gitlab',
+  },
+  jira: {
+    previewPath: 'preview-jira-bug',
+    createPath: 'create-jira-bug',
+    label: 'Jira Ticket',
+    provider: 'Jira',
+    attachmentSurface: 'report_jira',
+  },
+}
 
 type JiraProject = { key: string; name: string }
 type JiraSecurityLevel = { id: string; name: string; description: string }
 
 const EMPTY_PROJECTS: JiraProject[] = []
 const EMPTY_SECURITY_LEVELS: JiraSecurityLevel[] = []
+const DEFAULT_REPO_SENTINEL = '__default__'
 
 
 
@@ -65,6 +97,7 @@ interface BugCreationDialogProps {
   childBuildNumber?: number
   includeLinks?: boolean
   availableRepos?: RepoEntry[]
+  defaultRepoMatched?: boolean
   defaultProjectKey?: string
   capabilities?: Capabilities | null
   /** Called after a bug issue is successfully created (with the issue URL). */
@@ -81,6 +114,7 @@ export function BugCreationDialog({
   childBuildNumber,
   includeLinks = false,
   availableRepos,
+  defaultRepoMatched = true,
   defaultProjectKey,
   capabilities,
   onIssueCreated,
@@ -105,6 +139,7 @@ export function BugCreationDialog({
   const [title, setTitle] = useState('')
   const [body, setBody] = useState('')
   const [similar, setSimilar] = useState<SimilarIssue[]>([])
+  const [duplicatesUnchecked, setDuplicatesUnchecked] = useState(false)
   const [createdUrl, setCreatedUrl] = useState('')
   const [attachments, setAttachments] = useState<File[]>([])
   const [attachmentSummary, setAttachmentSummary] = useState<IssueAttachmentSummary | null>(null)
@@ -119,7 +154,9 @@ export function BugCreationDialog({
   const guardSubmit = useSubmitGuard()
   const repoOptions = useMemo(() => buildRepoOptions(availableRepos), [availableRepos])
   const [selectedRepoKey, setSelectedRepoKey] = useState('')
-  const selectedRepoOption = repoOptions.find((r) => r.value === selectedRepoKey) ?? repoOptions[0]
+  const selectedRepoOption = defaultRepoMatched
+    ? (repoOptions.find((r) => r.value === selectedRepoKey) ?? repoOptions[0])
+    : repoOptions.find((r) => r.value === selectedRepoKey)
   const [jiraProjectKey, setJiraProjectKey] = useState(defaultProjectKey || '')
   const [confirmedProjectKey, setConfirmedProjectKey] = useState(defaultProjectKey || '')
   // Project search results belong to the query they were fetched for.
@@ -138,13 +175,12 @@ export function BugCreationDialog({
   const JIRA_ISSUE_TYPES = ['Bug', 'Task', 'Story', 'Epic', 'Sub-task']
 
 
-  const previewPath = target === 'github' ? 'preview-github-issue' : 'preview-jira-bug'
-  const createPath = target === 'github' ? 'create-github-issue' : 'create-jira-bug'
-  const label = target === 'github' ? 'GitHub Issue' : 'Jira Ticket'
+  const { previewPath, createPath, label, provider, attachmentSurface } = TARGET_CONFIG[target]
+  const isGitTarget = target === 'github' || target === 'gitlab'
   // "Can I file?" is the account's stored state at the moment the dialog opens —
   // the browser holds no tracker token to read.
   const tokenPresence = useUserTokenPresence(open)
-  const hasToken = target === 'github' ? tokenPresence.github : tokenPresence.jira
+  const hasToken = tokenPresence[target]
   const tokenMissing = tokenPresence.loaded && !hasToken
   const capabilityState = useCapabilities(
     open,
@@ -155,7 +191,7 @@ export function BugCreationDialog({
   const pickerProps = attachmentPickerPropsFromCapability(
     capabilityState.capabilities,
     capabilityState.loaded,
-    target === 'github' ? 'report_github' : 'report_jira',
+    attachmentSurface,
   )
   const uncertainAttachmentLock = createMaybeFiled && attachments.length > 0
   const previewAbortRef = useRef<AbortController | null>(null)
@@ -178,9 +214,18 @@ export function BugCreationDialog({
     }
   }, [open, abortPreview, resetAiPair])
 
+  useEffect(() => {
+    if (!open) return
+    return () => {
+      setSelectedRepoKey('')
+      setDuplicatesUnchecked(false)
+    }
+  }, [open, target])
+
   function getTrackerChoices() {
     return {
       ...(target === 'github' && selectedRepoOption ? { github_repo_url: selectedRepoOption.url } : {}),
+      ...(target === 'gitlab' && selectedRepoOption ? { gitlab_repo_url: selectedRepoOption.url } : {}),
       ...(target === 'jira' && jiraProjectKey ? { jira_project_key: jiraProjectKey } : {}),
       ...(target === 'jira' && jiraSecurityLevel ? { jira_security_level: jiraSecurityLevel } : {}),
       ...(target === 'jira' ? { jira_issue_type: jiraIssueType === '__custom__' ? customIssueType : jiraIssueType } : {}),
@@ -245,6 +290,7 @@ export function BugCreationDialog({
     const requestId = previewRequestIdRef.current
     const controller = new AbortController()
     previewAbortRef.current = controller
+    setDuplicatesUnchecked(false)
     setPhase('loading')
     api
       .post<PreviewIssueResponse>(`/results/${jobId}/${previewPath}`, {
@@ -263,6 +309,7 @@ export function BugCreationDialog({
         setTitle(res.title)
         setBody(res.body)
         setSimilar(res.similar_issues ?? [])
+        setDuplicatesUnchecked(false)
         setPhase('preview')
       })
       .catch((err) => {
@@ -306,12 +353,12 @@ export function BugCreationDialog({
         })
         markCreated(res.url, res.attachments ?? null)
       } catch (err) {
+        const outcomeUnknown = createOutcomeUnknown(err)
         // A lost response or an intermediary error is not proof that nothing was
         // filed: the server writes the tracked-in link in the same request. Adopt
         // a link that appeared meanwhile instead of resubmitting into a duplicate.
-        // Without a snapshot we cannot tell a new link from an old one, so the
-        // retry stays available.
-        const filedUrl = linksBefore ? await newTrackerLinkUrl(linksBefore) : null
+        // Never adopt on a definitive refusal (!outcomeUnknown) or without a snapshot.
+        const filedUrl = outcomeUnknown && linksBefore ? await newTrackerLinkUrl(linksBefore) : null
         if (filedUrl) {
           markCreated(filedUrl, null)
           return
@@ -319,7 +366,7 @@ export function BugCreationDialog({
         setCreateError(createIssueFailureMessage(err))
         // What the server said decides: its own "was not filed" refusal is not
         // an unknown outcome, so the dialog must not contradict it.
-        setCreateMaybeFiled(createOutcomeUnknown(err))
+        setCreateMaybeFiled(outcomeUnknown)
         setPhase('preview')
       }
     })
@@ -353,7 +400,11 @@ export function BugCreationDialog({
   /** The link a create added while it was reporting a failure, if there is one. */
   async function newTrackerLinkUrl(before: Set<number>): Promise<string | null> {
     try {
-      return (await failureLinks()).find((link) => !before.has(link.id))?.tracked_in_url ?? null
+      const targetRepoUrl = isGitTarget ? selectedRepoOption?.url : undefined
+      return (await failureLinks()).find((link) =>
+        !before.has(link.id) &&
+        (!targetRepoUrl || issueUrlMatchesRepoUrl(link.tracked_in_url, targetRepoUrl)),
+      )?.tracked_in_url ?? null
     } catch {
       // Cannot tell — the retry stays available rather than claiming success.
       return null
@@ -378,6 +429,7 @@ export function BugCreationDialog({
     setTitle('')
     setBody('')
     setSimilar([])
+    setDuplicatesUnchecked(false)
     setCreatedUrl('')
     setAttachments([])
     setAttachmentSummary(null)
@@ -408,6 +460,37 @@ export function BugCreationDialog({
     handleCancel()
   }
 
+  const selectedRepoValue = selectedRepoOption?.value ?? (defaultRepoMatched ? '' : DEFAULT_REPO_SENTINEL)
+
+  function handleRepoChange(value: string) {
+    if (createMaybeFiled || value === selectedRepoValue) return
+    setSelectedRepoKey(value === DEFAULT_REPO_SENTINEL ? '' : value)
+    if (promptPhase === 'preview') {
+      setSimilar([])
+      setDuplicatesUnchecked(true)
+      setCreateError('')
+    }
+  }
+
+  const repoPicker = isGitTarget && (defaultRepoMatched ? repoOptions.length > 1 : repoOptions.length > 0) ? (
+    <div className="space-y-2">
+      <label htmlFor="bug-repo" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Repository</label>
+      <Select value={selectedRepoValue} onValueChange={handleRepoChange} disabled={createMaybeFiled}>
+        <SelectTrigger id="bug-repo">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {!defaultRepoMatched && (
+            <SelectItem value={DEFAULT_REPO_SENTINEL}>Default (server / job)</SelectItem>
+          )}
+          {repoOptions.map((r) => (
+            <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  ) : null
+
   return (
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent hideCloseButton={isBusy} className="max-w-4xl max-h-[90vh] overflow-y-auto">
@@ -428,6 +511,7 @@ export function BugCreationDialog({
         {promptPhase === 'prompt' && (
           <div className="space-y-4">
             <DefaultAiPicker selection={selection} />
+            {repoPicker}
             <div className="space-y-2">
               <label htmlFor="bug-issue-prompt" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Issue Prompt</label>
               <p className="text-xs text-text-tertiary">Customize the prompt used to generate the issue title and body. Edit or leave as-is, then continue.</p>
@@ -463,21 +547,7 @@ export function BugCreationDialog({
                 {attachments.length > 0 && ' Selected files remain listed below for inspection.'}
               </p>
             )}
-            {target === 'github' && repoOptions.length > 1 && (
-              <div className="space-y-2">
-                <label htmlFor="bug-repo" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Repository</label>
-                <Select value={selectedRepoOption?.value ?? ''} onValueChange={setSelectedRepoKey}>
-                  <SelectTrigger id="bug-repo">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {repoOptions.map((r) => (
-                      <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
+            {repoPicker}
             {target === 'jira' && (
               <div className="space-y-2">
                 <label htmlFor="bug-jira-project" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Jira Project</label>
@@ -611,6 +681,17 @@ export function BugCreationDialog({
                   }))}
                 />              </div>
             )}
+            {isGitTarget && duplicatesUnchecked && (
+              <div
+                data-testid="duplicates-unchecked-notice"
+                className="flex items-start gap-2 rounded-md border border-signal-orange/30 bg-glow-orange p-3 text-xs text-text-secondary"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-signal-orange" />
+                <span>
+                  Similar-issue results are not shown after changing repositories. Cancel and re-run preview if you want a duplicate check before creating.
+                </span>
+              </div>
+            )}
             <div className="space-y-2">
               <label htmlFor="bug-title" className="text-xs font-display uppercase tracking-widest text-text-tertiary">Title</label>
               <Input id="bug-title" value={title} onChange={(e) => setTitle(e.target.value)} />
@@ -653,14 +734,16 @@ export function BugCreationDialog({
               <CheckCircle2 className="h-8 w-8 text-signal-green" />
             </div>
             <p className="text-sm text-text-secondary">{label} created successfully.</p>
-            <a
-              href={createdUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1 text-sm text-text-link hover:underline"
-            >
-              Open {label} <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            {isSafeHref(createdUrl) && (
+              <a
+                href={createdUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 text-sm text-text-link hover:underline"
+              >
+                Open {label} <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
             {attachmentSummary && <IssueAttachmentDeliverySummary summary={attachmentSummary} />}
           </div>
         )}
@@ -676,7 +759,10 @@ export function BugCreationDialog({
         )}
 
         {promptPhase === 'preview' && tokenMissing && (
-          <TokenRequiredBanner provider={target === 'github' ? 'GitHub' : 'Jira'} />
+          <TokenRequiredBanner
+            provider={provider}
+            unreadable={target === 'gitlab' && tokenPresence.gitlabUnreadable}
+          />
         )}
 
         <DialogFooter className="flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">

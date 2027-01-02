@@ -111,10 +111,16 @@ interface TestSetting {
 }
 
 const FIXTURE_CATEGORY_ORDER = [
-  'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
+  'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'Git providers',
   'Results exporters', 'Auth & Security', 'Notifications',
   'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
 ]
+
+// Consolidated Git providers tab: one sub-tab section per provider,
+// matching CI Sources and Results exporters.
+const GIT_PROVIDERS_CATEGORY = 'Git providers'
+const GITHUB_SECTION = { section: 'git_github', section_label: 'GitHub', section_collapsible: true }
+const GITLAB_SECTION = { section: 'git_gitlab', section_label: 'GitLab', section_collapsible: true }
 
 // The consolidated Results exporters tab: one sub-tab section per exporter,
 // shipped alphabetically. The frontend never enumerates them — the server sends
@@ -231,7 +237,11 @@ const baseSettings = (): TestSetting[] => [
   mk('jira_atst_token', 'Jira', '', { sensitive: true }),
   mk('jira_server_url', 'Jira', 'https://jira.example.com'),
   mk('jira_server_ssl_verify', 'Jira', 'true', { type: 'boolean' }),
-  mk('github_token', 'GitHub issues', 'gh_tok', { sensitive: true }),
+  mk('github_token', GIT_PROVIDERS_CATEGORY, 'gh_tok', { sensitive: true, ...GITHUB_SECTION }),
+  mk('gitlab_url', GIT_PROVIDERS_CATEGORY, 'https://gitlab.example.com', GITLAB_SECTION),
+  mk('gitlab_token', GIT_PROVIDERS_CATEGORY, 'gl_tok', { sensitive: true, ...GITLAB_SECTION }),
+  mk('gitlab_ssl_verify', GIT_PROVIDERS_CATEGORY, 'true', { type: 'boolean', ...GITLAB_SECTION }),
+  mk('enable_gitlab_issues', GIT_PROVIDERS_CATEGORY, 'false', { type: 'boolean', ...GITLAB_SECTION }),
   // Results exporters — Datadog first, alphabetically.
   mk('datadog_api_key', EXPORTERS_CATEGORY, '', { sensitive: true, ...DATADOG_SECTION }),
   mk('enable_datadog', EXPORTERS_CATEGORY, 'false', { type: 'boolean', ...DATADOG_SECTION }),
@@ -1098,20 +1108,29 @@ describe('ServerSettingsPage test connection buttons', () => {
     renderPage()
     await waitForRow('public_base_url')
 
-    for (const tab of ['Jira', 'GitHub issues']) {
-      fireEvent.click(screen.getByRole('tab', { name: tab }))
-      const btn = await screen.findByRole('button', { name: `Test connection (${tab})` })
-      expect(btn).toBeInTheDocument()
-      expect(btn).toHaveTextContent('Test connection')
-      // WCAG 2.5.3 Label in Name: accessible name must begin with the visible label verbatim
-      expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
-    }
+    fireEvent.click(screen.getByRole('tab', { name: 'Jira' }))
+    const jiraBtn = await screen.findByRole('button', { name: 'Test connection (Jira)' })
+    expect(jiraBtn).toBeInTheDocument()
+    expect(jiraBtn).toHaveTextContent('Test connection')
+    // WCAG 2.5.3 Label in Name: accessible name must begin with the visible label verbatim
+    expect(jiraBtn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
 
-    // The GitHub button really resolves a GitHub probe when clicked
-    fireEvent.click(screen.getByRole('tab', { name: 'GitHub issues' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Test connection (GitHub issues)' }))
-    await waitFor(() => expect(testIntegration).toHaveBeenCalledWith('github'))
-    expect(await screen.findByRole('status')).toHaveTextContent('Connection successful')
+    // Git providers renders sub-tab sections with section-scoped test buttons
+    fireEvent.click(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY }))
+    await waitForSection('git_github')
+    for (const [integration, secId, label] of [
+      ['github', 'git_github', 'GitHub'],
+      ['gitlab', 'git_gitlab', 'GitLab'],
+    ] as const) {
+      await selectSubtab(secId, label)
+      const btn = screen.getByRole('button', { name: `Test connection (${label})` })
+      expect(btn).toHaveTextContent('Test connection')
+      expect(btn.getAttribute('aria-label')).toMatch(/^Test connection\b/)
+      expect(section(secId)!).toContainElement(btn)
+      fireEvent.click(btn)
+      await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith(integration))
+      expect(await within(section(secId)!).findByRole('status')).toHaveTextContent('Connection successful')
+    }
 
     fireEvent.click(screen.getByRole('tab', { name: 'CI Sources' }))
     await waitForSection('jenkins')
@@ -5041,7 +5060,7 @@ describe('ServerSettingsPage tab taxonomy & backend-driven metadata', () => {
   // Exactly the tabs SETTINGS_CATEGORIES declares, in its order
   // (src/rootcoz/settings_registry.py) — the backend is authoritative, the page mirrors it.
   const SHIPPED_CATEGORIES = [
-    'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'GitHub issues',
+    'Server', 'Dashboard', 'CI Sources', 'Analysis', 'Jira', 'Git providers',
     'Results exporters', 'Auth & Security', 'Notifications',
     'Data & retention', 'Repos & workspace', 'Logging', 'Advanced',
   ]
@@ -6633,9 +6652,9 @@ describe('ServerSettingsPage audit polish & behavioral invariants', () => {
     {
       key: 'enable_github_issues',
       envVar: 'ENABLE_GITHUB_ISSUES',
-      category: 'GitHub issues',
-      section: undefined,
-      subtab: undefined,
+      category: GIT_PROVIDERS_CATEGORY,
+      section: GITHUB_SECTION,
+      subtab: ['git_github', 'GitHub'] as [string, string],
       defaultValue: '',
       initialChecked: true,
       initialLabel: 'Auto',
@@ -6738,4 +6757,238 @@ describe('ServerSettingsPage audit polish & behavioral invariants', () => {
       })
     },
   )
+})
+
+// ---------------------------------------------------------------------------
+// Consolidated Git providers sub-tabs (#824)
+// ---------------------------------------------------------------------------
+
+describe('ServerSettingsPage Git providers sub-tabs (#824)', () => {
+  const withGitHubSso = () => [
+    ...baseSettings(),
+    mk('sso_github_client_id', 'Auth & Security', 'hid', {
+      section: 'github',
+      section_label: 'GitHub',
+      section_collapsible: true,
+    }),
+  ]
+
+  it('renders GitHub and GitLab as bordered sub-tabs (not collapsible cards), switches between them, and tests each provider independently', async () => {
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+
+    const subtabList = screen.getByRole('tablist', { name: `${GIT_PROVIDERS_CATEGORY} sections` })
+    const githubTab = within(subtabList).getByRole('tab', { name: /^GitHub\b/i })
+    const gitlabTab = within(subtabList).getByRole('tab', { name: /^GitLab\b/i })
+    expect(githubTab).toHaveAttribute('data-subtab', 'git_github')
+    expect(gitlabTab).toHaveAttribute('data-subtab', 'git_gitlab')
+    expect(githubTab).toHaveAttribute('aria-selected', 'true')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'false')
+
+    // Sub-tab UI renders active panel directly — no collapsible accordion toggles
+    expect(section('git_github')!.querySelector('[aria-expanded]')).toBeNull()
+    expect(shown('github_token')).toBe(true)
+    expect(shown('gitlab_url')).toBe(false)
+    expect(shown('gitlab_token')).toBe(false)
+    expect(shown('gitlab_ssl_verify')).toBe(false)
+    expect(shown('enable_gitlab_issues')).toBe(false)
+
+    // Test connection on GitHub sub-tab
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (GitHub)' }))
+    await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith('github'))
+    expect(await within(section('git_github')!).findByRole('status')).toHaveTextContent('Connection successful')
+
+    // Switching to GitLab sub-tab reveals all 4 GitLab settings and hides GitHub
+    fireEvent.click(gitlabTab)
+    await waitForSection('git_gitlab')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'true')
+    expect(githubTab).toHaveAttribute('aria-selected', 'false')
+    expect(shown('github_token')).toBe(false)
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('gitlab_token')).toBe(true)
+    expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
+
+    // Test connection on GitLab sub-tab
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection (GitLab)' }))
+    await waitFor(() => expect(testIntegration).toHaveBeenLastCalledWith('gitlab'))
+    expect(await within(section('git_gitlab')!).findByRole('status')).toHaveTextContent('Connection successful')
+  })
+
+  it.each([
+    {
+      label: 'GitHub auto (unset) & GitLab auto with URL',
+      githubEnable: '' as string | null,
+      gitlabUrl: 'https://gitlab.example.com',
+      gitlabEnable: '' as string | null,
+      expectedGithubBadge: 'Enabled',
+      expectedGitlabBadge: 'Enabled',
+    },
+    {
+      label: 'GitHub explicitly enabled & GitLab explicitly enabled with URL',
+      githubEnable: 'true' as string | null,
+      gitlabUrl: 'https://gitlab.example.com',
+      gitlabEnable: 'true' as string | null,
+      expectedGithubBadge: 'Enabled',
+      expectedGitlabBadge: 'Enabled',
+    },
+    {
+      label: 'GitHub disabled & GitLab explicitly enabled without URL (Incomplete)',
+      githubEnable: 'false' as string | null,
+      gitlabUrl: '',
+      gitlabEnable: 'true' as string | null,
+      expectedGithubBadge: 'Off',
+      expectedGitlabBadge: 'Incomplete',
+    },
+    {
+      label: 'GitHub missing enable setting & GitLab unset without URL (Off)',
+      githubEnable: null as string | null,
+      gitlabUrl: '',
+      gitlabEnable: '' as string | null,
+      expectedGithubBadge: null,
+      expectedGitlabBadge: 'Off',
+    },
+    {
+      label: 'GitHub enabled & GitLab explicitly disabled with URL (Off)',
+      githubEnable: 'true' as string | null,
+      gitlabUrl: 'https://gitlab.example.com',
+      gitlabEnable: 'false' as string | null,
+      expectedGithubBadge: 'Enabled',
+      expectedGitlabBadge: 'Off',
+    },
+    {
+      label: 'GitLab missing enable setting (no badge)',
+      githubEnable: 'false' as string | null,
+      gitlabUrl: 'https://gitlab.example.com',
+      gitlabEnable: null as string | null,
+      expectedGithubBadge: 'Off',
+      expectedGitlabBadge: null,
+    },
+  ])(
+    'computes Git providers sub-tab status badges for $label',
+    async ({
+      githubEnable,
+      gitlabUrl,
+      gitlabEnable,
+      expectedGithubBadge,
+      expectedGitlabBadge,
+    }) => {
+      const settings = [
+        mk('github_token', GIT_PROVIDERS_CATEGORY, 'gh_tok', { sensitive: true, ...GITHUB_SECTION }),
+        ...(githubEnable !== null
+          ? [mk('enable_github_issues', GIT_PROVIDERS_CATEGORY, githubEnable, { type: 'boolean', ...GITHUB_SECTION })]
+          : []),
+        mk('gitlab_url', GIT_PROVIDERS_CATEGORY, gitlabUrl, GITLAB_SECTION),
+        ...(gitlabEnable !== null
+          ? [mk('enable_gitlab_issues', GIT_PROVIDERS_CATEGORY, gitlabEnable, { type: 'boolean', ...GITLAB_SECTION })]
+          : []),
+      ]
+      get.mockResolvedValue(settings as never)
+      renderRouted('/admin/settings?tab=Git+providers')
+      await waitForSection('git_github')
+
+      const subtabList = screen.getByRole('tablist', { name: `${GIT_PROVIDERS_CATEGORY} sections` })
+      const githubTab = within(subtabList).getByRole('tab', { name: /^GitHub\b/i })
+      const gitlabTab = within(subtabList).getByRole('tab', { name: /^GitLab\b/i })
+
+      if (expectedGithubBadge) {
+        expect(within(githubTab).getByText(expectedGithubBadge)).toBeInTheDocument()
+      } else {
+        expect(githubTab.textContent?.trim()).toBe('GitHub')
+      }
+
+      if (expectedGitlabBadge) {
+        expect(within(gitlabTab).getByText(expectedGitlabBadge)).toBeInTheDocument()
+      } else {
+        expect(gitlabTab.textContent?.trim()).toBe('GitLab')
+      }
+    },
+  )
+
+  it.each([
+    { label: '?tab=GitHub+issues', entry: '/admin/settings?tab=GitHub+issues', stored: null },
+    { label: 'localStorage=GitHub issues', entry: '/admin/settings', stored: 'GitHub issues' },
+  ])('resolves legacy $label to Git providers with git_github active and allows switching to GitLab', async ({ entry, stored }) => {
+    if (stored) localStorage.setItem('rootcoz_settings_tab', stored)
+    renderRouted(entry)
+    await waitForRow('github_token')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    const subtabList = screen.getByRole('tablist', { name: `${GIT_PROVIDERS_CATEGORY} sections` })
+    const githubTab = within(subtabList).getByRole('tab', { name: /^GitHub\b/i })
+    const gitlabTab = within(subtabList).getByRole('tab', { name: /^GitLab\b/i })
+    expect(githubTab).toHaveAttribute('aria-selected', 'true')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'false')
+    expect(shown('github_token')).toBe(true)
+    expect(shown('gitlab_url')).toBe(false)
+
+    fireEvent.click(gitlabTab)
+    await waitForRow('gitlab_url')
+    expect(gitlabTab).toHaveAttribute('aria-selected', 'true')
+    expect(shown('github_token')).toBe(false)
+  })
+
+  it('?highlight=gitlab_url activates Git providers with git_gitlab active and allows switching sub-tabs during the highlight window', async () => {
+    renderRouted('/admin/settings?highlight=gitlab_url')
+    await waitForRow('gitlab_url')
+
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    const subtabList = screen.getByRole('tablist', { name: `${GIT_PROVIDERS_CATEGORY} sections` })
+    expect(within(subtabList).getByRole('tab', { name: /^GitLab\b/i })).toHaveAttribute('aria-selected', 'true')
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('gitlab_token')).toBe(true)
+    expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
+    expect(shown('github_token')).toBe(false)
+
+    fireEvent.click(within(subtabList).getByRole('tab', { name: /^GitHub\b/i }))
+    await waitForRow('github_token')
+    expect(shown('gitlab_url')).toBe(false)
+  })
+
+  it('surfaces matching settings across both GitHub and GitLab when searching', async () => {
+    renderRouted('/admin/settings?tab=Git+providers')
+    await waitForSection('git_github')
+
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'git' } })
+    await waitFor(() => expect(screen.getByText('Search results')).toBeInTheDocument())
+
+    expect(shown('github_token')).toBe(true)
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('gitlab_token')).toBe(true)
+    expect(shown('gitlab_ssl_verify')).toBe(true)
+    expect(shown('enable_gitlab_issues')).toBe(true)
+  })
+
+  it('does not collide with Auth & Security GitHub SSO (github) for sub-tab selection, legacy redirects, or Test connection', async () => {
+    get.mockResolvedValue(withGitHubSso() as never)
+    renderRouted('/admin/settings?tab=GitHub+issues')
+    await waitForRow('github_token')
+
+    // Legacy ?tab=GitHub+issues selects git_github under Git providers, not SSO github
+    expect(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY })).toHaveAttribute('data-state', 'active')
+    expect(section('git_github')).toBeInTheDocument()
+
+    // Switch Git providers to GitLab, then switch to Auth & Security: General (admin_key) stays active, not GitHub SSO
+    await selectSubtab('git_gitlab', 'GitLab')
+    fireEvent.click(screen.getByRole('tab', { name: 'Auth & Security' }))
+    await waitForRow('admin_key')
+    expect(shown('sso_github_client_id')).toBe(false)
+
+    // Selecting GitHub SSO shows SSO settings with no Test connection button
+    const authSubtabs = screen.getByRole('tablist', { name: 'Auth & Security sections' })
+    fireEvent.click(within(authSubtabs).getByRole('tab', { name: /^GitHub\b/i }))
+    await waitForRow('sso_github_client_id')
+    const githubSsoPanel = document.querySelector('[data-sso-provider="github"]') as HTMLElement
+    expect(githubSsoPanel).toBeInTheDocument()
+    expect(within(githubSsoPanel).queryByRole('button', { name: /Test connection/i })).toBeNull()
+
+    // Switching back to Git providers remembers GitLab independently of Auth & Security -> GitHub SSO
+    fireEvent.click(screen.getByRole('tab', { name: GIT_PROVIDERS_CATEGORY }))
+    await waitForSection('git_gitlab')
+    expect(shown('gitlab_url')).toBe(true)
+    expect(shown('github_token')).toBe(false)
+  })
 })

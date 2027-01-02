@@ -13,6 +13,25 @@ logger = get_child_logger(__name__)
 # enough to keep a multi-KB provider error out of the log line.
 LOG_ERROR_PREVIEW_CHARS = 200
 
+TRACKER_LABELS: dict[str, str] = {
+    "github": "GitHub",
+    "gitlab": "GitLab",
+    "jira": "Jira",
+}
+
+GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE = (
+    "Your saved GitLab token is bound to a different GitLab instance "
+    "(or was saved before GITLAB_URL was configured). Save a new GitLab "
+    "token for this instance in Profile Settings (or clear and save first "
+    "before re-entering it)."
+)
+
+GITLAB_TOKEN_UNREADABLE_MESSAGE = (
+    "Your saved GitLab token could not be read (for example after an "
+    "encryption key rotation). Enter and save a new GitLab token in "
+    "Profile Settings."
+)
+
 
 def make_user_friendly_error(error: str | Exception) -> str:
     """Convert internal errors to user-friendly messages.
@@ -167,10 +186,10 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
     sentence names an auth method or a setting the reader cannot change.
 
     Args:
-        tracker: ``"github"`` or ``"jira"``.
+        tracker: ``"github"``, ``"gitlab"``, or ``"jira"``.
         reason: The reason code from the chat tracker state.
     """
-    kind = "GitHub" if tracker == "github" else "Jira"
+    kind = TRACKER_LABELS.get(tracker, "Jira")
     if reason == "server_unconfigured":
         # Verbatim the sentence #536 requirement 4 mandates: em dash, lowercase
         # "an". Pinned by tests and docs, so it is one string, not a style call.
@@ -185,13 +204,13 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
         )
     if reason == "no_repository":
         return (
-            "Nowhere to file this issue: this chat has no GitHub repository it "
+            f"Nowhere to file this issue: this chat has no {kind} repository it "
             "may use. Name a repository the run may file in, or ask an "
             "administrator to configure a server test repository."
         )
     if reason == "no_run_repository":
         return (
-            "Nowhere to file this issue: this run has no GitHub test repository "
+            f"Nowhere to file this issue: this run has no {kind} test repository "
             "and no additional repo, and an issue from job chat may only go to "
             "them. A token cannot add one."
         )
@@ -202,11 +221,17 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
         )
     if reason == "no_token_no_profile":
         return tracker_credential_message(kind, has_profile=False)
+    if reason == "gitlab_instance_mismatch":
+        return GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE
+    if reason == "gitlab_token_unreadable":
+        return GITLAB_TOKEN_UNREADABLE_MESSAGE
     if reason == "unusable_credential":
         return (
             f"Your saved {kind} credential was rejected. Re-save it in Profile "
             "Settings."
         )
+    if reason == "deployment_credential_refused":
+        return deployment_credential_message(kind)
     # Never silent: an unknown reason still names the actor who can act.
     return (
         f"{kind} filing is unavailable on this server. An administrator has to "
@@ -214,7 +239,7 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
     )
 
 
-def deployment_credential_message() -> str:
+def deployment_credential_message(kind: str = "Jira") -> str:
     """The refusal for a tracker write that presented the server's own token.
 
     Deliberately does not point at Profile Settings: the bootstrap ``admin``
@@ -223,9 +248,9 @@ def deployment_credential_message() -> str:
     A doc and a test quote this one string, so the wording lives here.
     """
     return (
-        "This Jira token is the server's own deployment credential, which can "
+        f"This {kind} token is the server's own deployment credential, which can "
         "only be used for reading. Filing uses your own token — supply a "
-        "personal Jira token and try again."
+        f"personal {kind} token and try again."
     )
 
 

@@ -1175,7 +1175,7 @@ def build_support_custom_tools(
             "name": "test_integration",
             "description": (
                 "Run a read-only connectivity/credential probe for an external "
-                "integration (e.g. jenkins, prow, jira, github, reportportal, datadog, smtp, slack)."
+                "integration (e.g. jenkins, prow, jira, github, gitlab, reportportal, datadog, smtp, slack)."
             ),
             "parameters": {
                 "type": "object",

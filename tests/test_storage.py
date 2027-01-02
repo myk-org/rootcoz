@@ -2665,3 +2665,115 @@ class TestPushSubscriptions:
         await storage.delete_stale_push_subscriptions([ep1, ep2])
         subs = await storage.get_push_subscriptions_for_users(["alice", "bob", "carol"])
         assert [s["username"] for s in subs] == ["carol"]
+
+
+class TestUserTokensGitlabBinding:
+    """Single-query token read and unbound gitlab_token warning in storage."""
+
+    @pytest.mark.asyncio
+    async def test_get_user_tokens_with_gitlab_state_and_unbound_warning(
+        self, setup_test_db: Path, storage_logs: pytest.LogCaptureFixture
+    ) -> None:
+        await storage.create_user("gl-warn-user", role="reviewer", status="active")
+        secret = (
+            "glpat-unbound-secret-xyz"  # pragma: allowlist secret  # gitleaks:allow
+        )
+
+        # Saving non-empty gitlab_token without gitlab_token_url warns without leaking secret.
+        await storage.save_user_tokens(
+            "gl-warn-user",
+            github_token="ghp_test_tok",  # pragma: allowlist secret
+            gitlab_token=secret,
+        )
+        assert any(
+            r.levelno == logging.WARNING
+            and "without gitlab_token_url" in r.getMessage()
+            and secret not in r.getMessage()
+            for r in storage_logs.records
+        )
+
+        tokens, bound_url, unreadable = await storage.get_user_tokens_with_gitlab_state(
+            "gl-warn-user"
+        )
+        assert tokens["github_token"] == "ghp_test_tok"
+        assert tokens["gitlab_token"] == secret
+        assert bound_url == ""
+        assert unreadable is False
+
+        # Saving with a binding URL or clearing emits no warning.
+        storage_logs.clear()
+        await storage.save_user_tokens(
+            "gl-warn-user",
+            gitlab_token=secret,
+            gitlab_token_url="https://gitlab.example.com",
+        )
+        await storage.save_user_tokens("gl-warn-user", gitlab_token="")
+        assert not [
+            r
+            for r in storage_logs.records
+            if "without gitlab_token_url" in r.getMessage()
+        ]
+
+        # Unknown user returns empty tokens, empty URL, and unreadable=False.
+        (
+            missing_tokens,
+            missing_url,
+            missing_unreadable,
+        ) = await storage.get_user_tokens_with_gitlab_state("no-such-user")
+        assert all(v == "" for v in missing_tokens.values())
+        assert missing_url == ""
+        assert missing_unreadable is False
+
+    @pytest.mark.asyncio
+    async def test_unreadable_gitlab_token_enc_never_returns_ciphertext(
+        self, setup_test_db: Path
+    ) -> None:
+        from cryptography.fernet import Fernet
+
+        from rootcoz.encryption import _ENCRYPTED_PREFIX
+
+        username = "gl-unreadable-user"
+        await storage.create_user(username, role="reviewer", status="active")
+        await storage.save_user_tokens(
+            username,
+            github_token="ghp_intact_tok",  # pragma: allowlist secret
+            gitlab_token="glpat-initial",  # pragma: allowlist secret  # gitleaks:allow
+            gitlab_token_url="https://gitlab.example.com",
+        )
+        rotated_secret = (
+            b"glpat-rotated-key-secret"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        other_cipher = (
+            _ENCRYPTED_PREFIX
+            + Fernet(Fernet.generate_key()).encrypt(rotated_secret).decode()
+        )
+        async with storage._connect_db() as db:
+            await db.execute(
+                "UPDATE users SET gitlab_token_enc = ?, gitlab_token_url = ? WHERE username = ?",
+                (other_cipher, "https://gitlab.example.com", username),
+            )
+            await db.commit()
+
+        (
+            tokens,
+            bound_url,
+            unreadable,
+        ) = await storage.get_user_tokens_with_gitlab_state(username)
+        assert tokens["github_token"] == "ghp_intact_tok"
+        assert tokens["gitlab_token"] == ""
+        assert bound_url == "https://gitlab.example.com"
+        assert unreadable is True
+
+        # Other token helpers never leak raw ciphertext either.
+        assert (await storage.get_user_tokens(username))["gitlab_token"] == ""
+        assert await storage.get_user_gitlab_token_state(username) == (
+            "",
+            "https://gitlab.example.com",
+            True,
+        )
+
+        # Missing user returns unreadable=False.
+        _, _, missing_unreadable = await storage.get_user_tokens_with_gitlab_state(
+            "no-such-user"
+        )
+        assert missing_unreadable is False

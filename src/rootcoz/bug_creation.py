@@ -4,8 +4,8 @@ Generates GitHub issue / Jira bug content using AI, searches for
 duplicates, and creates issues via the respective REST APIs.
 """
 
-import re
-from typing import Any
+from typing import Any, Literal, NoReturn
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -16,7 +16,7 @@ from rootcoz.ai_client import (
     make_once_usage_recorder,
 )
 from rootcoz.attribution import AiProvenance, apply_ai_attribution, build_ai_attribution
-from rootcoz.config import Settings
+from rootcoz.config import Settings, get_settings, matches_deployment_secret
 from rootcoz.error_messages import jira_api_base_unresolved_message
 from rootcoz.jira import (
     JiraClient,
@@ -40,12 +40,52 @@ from rootcoz.models import (
     ProductBugReport,
 )
 from rootcoz.url_utils import (
+    GITHUB_REPO_URL_SLUG_RE,
     has_whitespace_or_control,
     mask_stored_url,
+    normalize_default_port,
+    strip_trailing_dot_git,
     strip_url_credentials,
 )
 
 logger = get_child_logger(__name__)
+
+
+class GitHubDeploymentCredentialRefused(ValueError):
+    """A GitHub WRITE presented the deployment's own ``GITHUB_TOKEN``.
+
+    Subclasses ``ValueError`` so refusal mapping answers 400 with ``str(exc)``
+    and ``_create_may_have_filed`` classifies it as provably not filed, while
+    allowing audit handlers to record ``outcome="denied"``.
+    """
+
+
+def require_caller_github_token(github_token: str, *, warn: bool = True) -> None:
+    """Refuse a GitHub write whose token equals the deployment's own GitHub token.
+
+    Resolves :func:`rootcoz.config.get_settings` inside the guard so callers
+    cannot weaken the check by passing a stripped ``Settings`` object. Never
+    echoes the token value.
+
+    Args:
+        github_token: Caller-supplied GitHub token.
+        warn: Emit a warning log when refused. Pass ``False`` from read-only
+            gating paths (such as chat tool listing) to avoid noisy logs.
+
+    Raises:
+        GitHubDeploymentCredentialRefused: When *github_token* matches the
+            configured deployment token.
+    """
+    if matches_deployment_secret(github_token, get_settings().github_token):
+        if warn:
+            logger.warning(
+                "Refusing to create a GitHub issue with the deployment's own GitHub token"
+            )
+        raise GitHubDeploymentCredentialRefused(
+            "Refusing to create a GitHub issue with the deployment's own GitHub token. "
+            "Configure your personal GitHub token in Profile Settings."
+        )
+
 
 # AI attribution footers appended to all generated issues.
 GITHUB_AI_FOOTER = build_ai_attribution(AiProvenance(ai_used=True))
@@ -345,8 +385,9 @@ async def generate_github_issue_content(
     include_links: bool = False,
     job_id: str = "",
     issue_prompt: str = "",
+    provider: Literal["github", "gitlab"] = "github",
 ) -> dict[str, Any]:
-    """Generate GitHub issue title and body from a failure analysis using AI.
+    """Generate GitHub or GitLab issue title and body from a failure analysis using AI.
 
     Falls back to template-based content if AI fails.
 
@@ -361,9 +402,14 @@ async def generate_github_issue_content(
             When False, include plain-text references only.
         job_id: Job identifier for token usage tracking.
         issue_prompt: Additional AI instructions prepended to the prompt.
+        provider: Git tracker provider (``"github"`` or ``"gitlab"``).
 
     Returns dict with "title" and "body" keys.
     """
+    is_gitlab = provider == "gitlab"
+    issue_type = "GitLab" if is_gitlab else "GitHub"
+    call_type = "gitlab_preview" if is_gitlab else "github_preview"
+
     ctx = _build_failure_context(failure)
 
     code_fix_section = ""
@@ -412,7 +458,7 @@ async def generate_github_issue_content(
         )
     else:
         framing = (
-            f"You are generating a GitHub issue for a test failure classified as {classification}. "
+            f"You are generating a {issue_type} issue for a test failure classified as {classification}. "
             "Describe the problem found during testing and what needs to be addressed."
         )
 
@@ -448,15 +494,16 @@ Do not wrap in code blocks or JSON. Just the title on the first line, then the b
         ai_model=ai_model,
         ai_call_timeout=ai_call_timeout,
         job_id=job_id,
-        call_type="github_preview",
+        call_type=call_type,
         footer=GITHUB_AI_FOOTER,
-        issue_type="GitHub",
+        issue_type=issue_type,
     )
     if parsed:
         return parsed
 
     logger.warning(
-        "AI content generation failed for GitHub issue, using fallback template"
+        "AI content generation failed for %s issue, using fallback template",
+        issue_type,
     )
     content = _build_fallback_github_content(
         ctx, jenkins_url, report_url, include_links
@@ -586,36 +633,56 @@ Do not wrap in code blocks or JSON. Just the summary on the first line, then the
 def parse_github_repo_url(repo_url: str) -> tuple[str, str]:
     """Extract owner and repo from a GitHub repository URL.
 
-    Supports https://github.com/owner/repo, https://github.com/owner/repo.git
-    and the ``git://`` clone form ``_validate_repo_url`` also accepts. Embedded
-    URL credentials (userinfo, query string, fragment) are stripped before
-    parsing so every caller agrees on credentialed URLs. The host is matched
-    case-insensitively (``GitHub.com``); the path is not lowercased, since
-    owner and repo names are case-sensitive.
+    Supports https://github.com/owner/repo, https://github.com/owner/repo.git,
+    explicit scheme-default ports (https://github.com:443/owner/repo,
+    http://github.com:80/owner/repo), and the ``git://`` clone form
+    ``_validate_repo_url`` also accepts. Embedded URL credentials (userinfo,
+    query string, fragment) are stripped before parsing so every caller agrees
+    on credentialed URLs. The host is matched case-insensitively
+    (``GitHub.com``); the path is not lowercased, since owner and repo names
+    are case-sensitive.
 
     Returns (owner, repo) tuple.
 
     Raises ValueError if the URL cannot be parsed.
     """
-    cleaned = strip_url_credentials(str(repo_url).strip())
-    match = re.match(
-        r"(?:https?|git)://(?i:github\.com)/([^/?#]+)/([^/?#]+?)(?:\.git)?/?$",
-        cleaned,
-    )
-    if not match:
-        raise ValueError(
-            f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
-        )
-    owner, repo = match.group(1), match.group(2)
+    raw = str(repo_url).strip()
+
+    def _reject() -> NoReturn:
+        raise ValueError(f"Cannot parse GitHub repo URL: {mask_stored_url(raw)}")
+
+    if not raw or has_whitespace_or_control(raw):
+        _reject()
+    cleaned = strip_url_credentials(raw)
+    if has_whitespace_or_control(cleaned):
+        _reject()
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        _reject()
+    scheme = parsed.scheme.lower()
     if (
-        has_whitespace_or_control(owner)
-        or has_whitespace_or_control(repo)
-        or "@" in owner
-        or "@" in repo
+        scheme not in ("http", "https", "git")
+        or (parsed.hostname or "").lower() != "github.com"
+        or parsed.netloc.endswith(":")
+        or normalize_default_port(scheme, port) is not None
     ):
-        raise ValueError(
-            f"Cannot parse GitHub repo URL: {mask_stored_url(str(repo_url).strip())}"
-        )
+        _reject()
+    path = parsed.path.removesuffix("/")
+    if not path.startswith("/"):
+        _reject()
+    segments = path[1:].split("/")
+    if len(segments) != 2:
+        _reject()
+    owner, raw_repo = segments
+    repo = strip_trailing_dot_git(raw_repo)
+    if (
+        not owner
+        or not repo
+        or GITHUB_REPO_URL_SLUG_RE.fullmatch(f"{owner}/{repo}") is None
+    ):
+        _reject()
     return owner, repo
 
 
@@ -719,8 +786,12 @@ async def create_github_issue(
 
     Returns dict with url, number, and title keys.
 
-    Raises httpx.HTTPStatusError on failure.
+    Raises:
+        GitHubDeploymentCredentialRefused: When *github_token* matches the
+            deployment's own ``GITHUB_TOKEN``.
+        httpx.HTTPStatusError: On failure.
     """
+    require_caller_github_token(github_token)
     owner, repo = parse_github_repo_url(repo_url)
 
     body = apply_ai_attribution(body, attribution or AiProvenance(ai_used=False))

@@ -1,6 +1,7 @@
 """Tests for the chat feature."""
 
 import asyncio
+import contextlib
 import logging
 import os
 import time
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, call, patch
 
+import httpx
 import pytest
 from pi_sidecar_client import AIResult
 
@@ -673,40 +675,89 @@ class TestChatTrackerTargets:
             return Settings(_env_file=None, **{**defaults, **overrides})
 
     @pytest.mark.parametrize(
-        ("ov", "tok", "repo_ok", "want", "unavail"),
+        ("ov", "tok", "repo_ok", "gl_repo_ok", "want", "unavail"),
         [
-            ({}, {}, True, (), {}),
-            ({}, _GH, True, ("github",), {}),
-            ({"tests_repo_url": ""}, _GH, True, ("github",), {}),
-            ({"tests_repo_url": ""}, _GH, False, (), {"github": "no_repository"}),
+            ({}, {}, True, True, (), {"gitlab": "server_unconfigured"}),
+            ({}, _GH, True, True, ("github",), {}),
+            ({"tests_repo_url": ""}, _GH, True, True, ("github",), {}),
+            ({"tests_repo_url": ""}, _GH, False, True, (), {"github": "no_repository"}),
             (
                 {"enable_github_issues": False},
                 _GH,
                 True,
+                True,
                 (),
                 {"github": "server_disabled"},
             ),
-            ({}, {"jira_token": "j"}, True, ("jira",), {}),
-            ({}, {"jira_sa_token": "ATOA-u"}, True, ("jira",), {}),
-            ({}, {"jira_sa_token": "old"}, True, (), {"jira": "unusable_credential"}),
+            (
+                {"gitlab_url": "https://gitlab.example.com"},
+                {"gitlab_token": "gl"},
+                True,
+                True,
+                ("gitlab",),
+                {},
+            ),
+            (
+                {
+                    "gitlab_url": "https://gitlab.example.com",
+                    "enable_gitlab_issues": False,
+                },
+                {"gitlab_token": "gl"},
+                True,
+                True,
+                (),
+                {"gitlab": "server_disabled"},
+            ),
+            (
+                {"gitlab_url": "https://gitlab.example.com"},
+                {},
+                True,
+                True,
+                (),
+                {"gitlab": "no_token"},
+            ),
+            (
+                {"gitlab_url": "https://gitlab.example.com"},
+                {},
+                True,
+                False,
+                (),
+                {"gitlab": "no_repository"},
+            ),
+            ({}, {"jira_token": "j"}, True, True, ("jira",), {}),
+            ({}, {"jira_sa_token": "ATOA-u"}, True, True, ("jira",), {}),
+            (
+                {},
+                {"jira_sa_token": "old"},
+                True,
+                True,
+                (),
+                {"jira": "unusable_credential"},
+            ),
             (
                 {"enable_jira_issues": False},
                 {"jira_token": "j"},
+                True,
                 True,
                 (),
                 {"jira": "server_disabled"},
             ),
         ],
     )
-    def test_chat_tracker_state_matrix(self, ov, tok, repo_ok, want, unavail):
+    def test_chat_tracker_state_matrix(
+        self, ov, tok, repo_ok, gl_repo_ok, want, unavail
+    ):
         from rootcoz.main import _chat_tracker_state
 
         targets, unavailable = _chat_tracker_state(
-            self._settings(**ov), tok, github_repo_available=repo_ok
+            self._settings(**ov),
+            tok,
+            github_repo_available=repo_ok,
+            gitlab_repo_available=gl_repo_ok,
         )
         assert targets == want
         assert set(targets).isdisjoint(unavailable)
-        assert set(targets) | set(unavailable) == {"github", "jira"}
+        assert set(targets) | set(unavailable) == {"github", "gitlab", "jira"}
         assert all(unavailable[k] == v for k, v in unavail.items())
         if want == ("jira",):
             names = [t["name"] for t in _chat_tools(tracker_targets=targets)]
@@ -726,6 +777,7 @@ class TestChatTrackerTargets:
                 {"tests_repo_url": ""},
                 self._GH,
                 False,
+                True,
                 False,
                 "no_repository",
                 "ask an administrator",
@@ -737,14 +789,49 @@ class TestChatTrackerTargets:
                 self._GH,
                 False,
                 True,
+                True,
                 "no_run_repository",
                 "run",
+                "TESTS_REPO_URL",
+            ),
+            (
+                "gitlab",
+                {"gitlab_url": ""},
+                {"gitlab_token": "gl"},
+                True,
+                True,
+                False,
+                "server_unconfigured",
+                "Server Settings",
+                "Profile Settings",
+            ),
+            (
+                "gitlab",
+                {"gitlab_url": "https://gitlab.example.com"},
+                {},
+                True,
+                False,
+                False,
+                "no_repository",
+                "GitLab",
+                "Profile Settings",
+            ),
+            (
+                "gitlab",
+                {"gitlab_url": "https://gitlab.example.com"},
+                {},
+                True,
+                False,
+                True,
+                "no_run_repository",
+                "GitLab",
                 "TESTS_REPO_URL",
             ),
             (
                 "jira",
                 self._NO_JIRA,
                 {"jira_token": "pat"},
+                True,
                 True,
                 False,
                 "server_unconfigured",
@@ -756,6 +843,7 @@ class TestChatTrackerTargets:
                 self._NO_JIRA,
                 {"jira_sa_token": "old"},
                 True,
+                True,
                 False,
                 "server_unconfigured",
                 "Server Settings",
@@ -766,18 +854,20 @@ class TestChatTrackerTargets:
                 cloud,
                 {"jira_token": "pat"},
                 True,
+                True,
                 False,
                 "unusable_credential",
                 "",
                 "Server Settings",
             ),
         ]
-        for tracker, ov, tok, repo_ok, job_chat, reason, inc, exc in cases:
+        for tracker, ov, tok, repo_ok, gl_repo_ok, job_chat, reason, inc, exc in cases:
             got, refusal = _chat_tracker_gate(
                 tracker,
                 self._settings(**ov),
                 tok,
                 github_repo_available=repo_ok,
+                gitlab_repo_available=gl_repo_ok,
                 job_chat=job_chat,
             )
             assert got == reason and refusal is not None and refusal.status_code == 400
@@ -793,10 +883,13 @@ class TestChatIssueTools:
             n.startswith("create_") for n in bare
         )
         job_tools = _chat_tools(
-            tracker_targets=("github", "jira"), issue_repos=("org/tests", "org/lib")
+            tracker_targets=("github", "gitlab", "jira"),
+            issue_repos=("org/tests", "org/lib"),
+            gitlab_issue_repos=("team/sub/tests",),
         )
         admin_tools = _admin_tools(
-            tracker_targets=("github", "jira"), conversation="__admin_chat__"
+            tracker_targets=("github", "gitlab", "jira"),
+            conversation="__admin_chat__",
         )
         for tools, in_job in ((job_tools, True), (admin_tools, False)):
             by = {t["name"]: t for t in tools}
@@ -806,11 +899,15 @@ class TestChatIssueTools:
             )
             assert p["http"]["headers"]["Authorization"] == "Bearer tok"
             assert p["parameters"]["required"] == ["target", "title", "body"]
-            assert p["parameters"]["properties"]["target"]["enum"] == ["github", "jira"]
+            assert p["parameters"]["properties"]["target"]["enum"] == [
+                "github",
+                "gitlab",
+                "jira",
+            ]
             tmpl = p["http"]["body_template"]
             assert tmpl["conversation"] == ("j1" if in_job else "__admin_chat__")
             assert (tmpl.get("job_id") == "j1") is in_job
-            for target in ("github", "jira"):
+            for target in ("github", "gitlab", "jira"):
                 tool = by[f"create_{target}_issue"]
                 assert tool["http"]["method"] == "POST"
                 assert tool["http"]["headers"]["Authorization"] == "Bearer tok"
@@ -834,7 +931,7 @@ class TestChatIssueTools:
                     "confirmation_id": "{confirmation_id}",
                     "confirmation_code": "{confirmation_code}",
                 }
-                if target == "github":
+                if target in ("github", "gitlab"):
                     body["repo"] = "{repo}"
                     if in_job:
                         body["job_id"] = "j1"
@@ -845,6 +942,11 @@ class TestChatIssueTools:
                 )
                 if target == "jira":
                     assert "do not choose the Jira project" in tool["description"]
+                elif target == "gitlab" and in_job:
+                    assert (
+                        "team/sub/tests"
+                        in (tool["parameters"]["properties"]["repo"]["description"])
+                    )
 
     async def test_refusal_body_reaches_the_model_unchanged(
         self, test_client, github_issue_config
@@ -887,6 +989,37 @@ class TestChatIssueTools:
                 "Server Settings",
             ),
             ({"jira": "server_unconfigured"}, "Server Settings", ""),
+            (
+                {"gitlab": "server_disabled"},
+                "GitLab: issue creation is disabled on this server",
+                "Profile Settings → add",
+            ),
+            (
+                {"gitlab": "server_unconfigured"},
+                "GitLab: this server has no usable GitLab configuration",
+                "",
+            ),
+            ({"gitlab": "no_token"}, "Profile Settings → add the GitLab token", ""),
+            (
+                {"gitlab": "no_run_repository"},
+                "this run has no GitLab test repository",
+                "TESTS_REPO_URL",
+            ),
+            (
+                {"gitlab": "gitlab_instance_mismatch"},
+                "clear and save first before re-entering it",
+                "re-save the GitLab credential",
+            ),
+            (
+                {"gitlab": "deployment_credential_refused"},
+                "This GitLab token is the server's own deployment credential",
+                "this account has no usable",
+            ),
+            (
+                {"github": "deployment_credential_refused"},
+                "This GitHub token is the server's own deployment credential",
+                "this account has no usable",
+            ),
         ],
     )
     def test_prompt_issue_rules_matrix(self, unavail, inc, exc):
@@ -895,6 +1028,7 @@ class TestChatIssueTools:
         prompt = build_admin_system_prompt(_admin_tools(), tracker_unavailable=unavail)
         rules = prompt.split("## Creating Issues")[1]
         assert inc in rules and (not exc or exc not in rules)
+        assert "create_gitlab_issue" in rules
         if unavail == {"github": "no_token_no_profile"}:
             _, state = _chat_tracker_state(
                 TestChatTrackerTargets._settings(),
@@ -903,6 +1037,20 @@ class TestChatIssueTools:
                 has_profile=False,
             )
             assert state["github"] == "no_token_no_profile"
+
+    def test_job_prompt_lists_allowed_gitlab_issue_repos(self):
+        from rootcoz.engine.chat import build_system_prompt
+
+        prompt = build_system_prompt(
+            job_name="job",
+            build_number=1,
+            job_id="j1",
+            custom_tools=[],
+            gitlab_issue_repos=("team/sub/tests", "team/extra"),
+        )
+        rules = prompt.split("## Creating Issues")[1]
+        assert "team/sub/tests, team/extra" in rules
+        assert "`group/project` or `group/subgroup/project`" in rules
 
     async def test_the_admin_chat_session_prompt_names_the_real_reason(self):
         from rootcoz.engine import chat as chat_mod
@@ -927,6 +1075,7 @@ class TestAskedIssueTracker:
         ("message", "expected"),
         [
             ("can you open a GitHub issue for this failure?", "github"),
+            ("can you open a GitLab issue for this failure?", "gitlab"),
             ("file a jira ticket about this", "jira"),
             ("Could you create an issue in GitHub?", "github"),
             ("submit a bug report as a Jira ticket", "jira"),
@@ -974,6 +1123,16 @@ class TestCredentialBlockedIssueNotice:
                 "Your saved Jira credential was rejected. Re-save it in Profile Settings.",
             ),
             (
+                "gitlab",
+                "gitlab_instance_mismatch",
+                (
+                    "Your saved GitLab token is bound to a different GitLab instance "
+                    "(or was saved before GITLAB_URL was configured). Save a new GitLab "
+                    "token for this instance in Profile Settings (or clear and save first "
+                    "before re-entering it)."
+                ),
+            ),
+            (
                 "jira",
                 "server_unconfigured",
                 (
@@ -1016,8 +1175,13 @@ class TestCredentialBlockedIssueNotice:
             "no_run_repository",
             "some_future_reason",
         )
-        account_reasons = ("no_token", "unusable_credential", "no_token_no_profile")
-        for tracker in ("github", "jira"):
+        account_reasons = (
+            "no_token",
+            "unusable_credential",
+            "no_token_no_profile",
+            "gitlab_instance_mismatch",
+        )
+        for tracker in ("github", "gitlab", "jira"):
             for reason in server_reasons:
                 assert credential_blocked_issue_notice(tracker, reason)
                 sentence = unavailable_sentence(tracker, reason)
@@ -1075,7 +1239,10 @@ class TestServerIssueBlockedNotice:
         from rootcoz.main import _issue_blocked_notice
 
         with (
-            patch("rootcoz.storage.get_user_tokens", AsyncMock(return_value=tok or {})),
+            patch(
+                "rootcoz.storage.get_user_tokens_with_gitlab_state",
+                AsyncMock(return_value=(tok or {}, "", False)),
+            ),
             patch("rootcoz.main._account_has_profile", AsyncMock(return_value=prof)),
         ):
             return await _issue_blocked_notice(
@@ -1179,7 +1346,7 @@ class TestServerIssueBlockedNotice:
         from rootcoz.main import _issue_blocked_notice
 
         with patch(
-            "rootcoz.storage.get_user_tokens",
+            "rootcoz.storage.get_user_tokens_with_gitlab_state",
             AsyncMock(side_effect=RuntimeError("db is gone")),
         ):
             assert (
@@ -1254,7 +1421,8 @@ class TestTheNoticeRendersAboveTheAnswer:
         ):
             monkeypatch.setattr(main, attr, val)
         monkeypatch.setattr(
-            "rootcoz.storage.get_user_tokens", AsyncMock(return_value=tokens)
+            "rootcoz.storage.get_user_tokens_with_gitlab_state",
+            AsyncMock(return_value=(tokens, "", False)),
         )
         req = SimpleNamespace(
             state=principal_state(username="alice", is_admin=admin, role="admin")
@@ -3573,6 +3741,631 @@ class TestChatIssueRepoAllowList:
             )
         assert (default, slugs) == ("", frozenset())
         assert "prow_job_name is required for type=prow" in str(warn.call_args)
+
+
+class TestGitLabChatIssues:
+    """Full GitLab parity on /api/chat-issue/propose and /api/chat-issue."""
+
+    _GITLAB_URL = "https://gitlab.example.com"
+    _RUN_PARAMS: ClassVar[dict[str, Any]] = {
+        "analysis_type": "jenkins",
+        "job_name": "gl-job",
+        "build_number": 7,
+        "tests_repo_url": "https://gitlab.example.com/team/sub/tests",
+        "additional_repos": [
+            {"name": "app", "url": "https://gitlab.example.com/team/app"},
+        ],
+    }
+
+    async def _save_run(self, temp_db_path: Path, job_id: str) -> str:
+        await storage.save_result(
+            job_id,
+            "http://jenkins/job/gl-job/7/",
+            "completed",
+            {
+                "job_name": "gl-job",
+                "build_number": 7,
+                "request_params": self._RUN_PARAMS,
+            },
+        )
+        return job_id
+
+    async def _user(
+        self,
+        username: str,
+        *,
+        role: str = "reviewer",
+        gitlab_token: str = "glpat-caller-123",  # pragma: allowlist secret
+        gitlab_token_url: str = _GITLAB_URL,
+    ) -> dict[str, str]:
+        if role == "admin":
+            _, api_key = await storage.create_admin_user(username)
+        else:
+            _, api_key = await storage.create_user(username, role=role)
+        if gitlab_token:
+            await storage.save_user_tokens(
+                username,
+                gitlab_token=gitlab_token,
+                gitlab_token_url=gitlab_token_url,
+            )
+        return {"Authorization": f"Bearer {api_key}"}
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _gitlab_env(**extra: str):
+        from rootcoz.config import clear_settings_cache
+
+        env = {
+            "ENABLE_GITLAB_ISSUES": "true",
+            "GITLAB_URL": TestGitLabChatIssues._GITLAB_URL,
+            **extra,
+        }
+        with patch.dict(os.environ, env, clear=False):
+            clear_settings_cache()
+            try:
+                yield
+            finally:
+                clear_settings_cache()
+
+    @pytest.mark.parametrize(
+        ("role", "use_job", "repo", "expected_url"),
+        [
+            pytest.param(
+                "reviewer",
+                True,
+                "",
+                "https://gitlab.example.com/team/sub/tests",
+                id="job-chat-default-nested-repo",
+            ),
+            pytest.param(
+                "reviewer",
+                True,
+                "team/app",
+                "https://gitlab.example.com/team/app",
+                id="job-chat-additional-repo",
+            ),
+            pytest.param(
+                "reviewer",
+                True,
+                "Team/Sub/Tests",
+                "https://gitlab.example.com/team/sub/tests",
+                id="job-chat-case-insensitive-canonical-repo",
+            ),
+            pytest.param(
+                "admin",
+                False,
+                "other/nested/project",
+                "https://gitlab.example.com/other/nested/project",
+                id="admin-arbitrary-nested-repo",
+            ),
+        ],
+    )
+    async def test_propose_and_create_gitlab_chat_issue(
+        self,
+        test_client,
+        temp_db_path: Path,
+        role: str,
+        use_job: bool,
+        repo: str,
+        expected_url: str,
+    ):
+        job_id = await self._save_run(temp_db_path, "job-gl-chat") if use_job else ""
+        headers = await self._user(f"gl-filer-{role}-{int(use_job)}", role=role)
+        propose_body: dict[str, Any] = {
+            "target": "gitlab",
+            "title": "GitLab failure",
+            "body": "Details",
+            "repo": repo,
+            "job_id": job_id,
+        }
+        with (
+            self._gitlab_env(
+                TESTS_REPO_URL="https://gitlab.example.com/server/default"
+            ),
+            patch(
+                "rootcoz.main.create_gitlab_issue",
+                new_callable=AsyncMock,
+                return_value={
+                    "url": f"{expected_url}/-/issues/42",
+                    "number": 42,
+                    "title": "GitLab failure",
+                },
+            ) as mock_create,
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=propose_body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            assert draft["target"] == "gitlab"
+            assert "create_gitlab_issue" in draft["preview"]
+            assert self._GITLAB_URL in draft["preview"]
+            assert draft["destination"]["gitlab_url"] == self._GITLAB_URL
+            assert draft["repo"] == expected_url.removeprefix(f"{self._GITLAB_URL}/")
+
+            created = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **propose_body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+
+        assert created.status_code == 201, created.text
+        assert created.json()["number"] == 42
+        assert created.json()["repo"] == draft["repo"]
+        mock_create.assert_awaited_once()
+        assert mock_create.call_args.kwargs["repo_url"] == expected_url
+        assert mock_create.call_args.kwargs["gitlab_url"] == self._GITLAB_URL
+        assert mock_create.call_args.kwargs["gitlab_token"] == "glpat-caller-123"
+
+    @pytest.mark.parametrize(
+        "pat_suffix",
+        [
+            pytest.param("a1b2c3d4e5f6g7h8i9j0", id="classic-glpat"),
+            pytest.param(
+                "a1b2c3d4e5f6g7h8i9j0.01.170abcd12",
+                id="routable-glpat",
+            ),
+        ],
+    )
+    async def test_propose_and_create_gitlab_chat_issue_scrubs_standalone_pat(
+        self, test_client, temp_db_path: Path, pat_suffix: str
+    ):
+        job_id = await self._save_run(temp_db_path, "job-gl-scrub")
+        leaked_pat = "glpat-" + pat_suffix
+        headers = await self._user(f"gl-scrub-{len(leaked_pat)}", role="reviewer")
+        body_with_pat = f"Pipeline failed after using {leaked_pat}. Please investigate."
+        expected_scrubbed = (
+            "Pipeline failed after using [REDACTED_GITLAB_TOKEN]. Please investigate."
+        )
+        propose_body: dict[str, Any] = {
+            "target": "gitlab",
+            "title": "GitLab failure",
+            "body": body_with_pat,
+            "repo": "team/sub/tests",
+            "job_id": job_id,
+        }
+        with (
+            self._gitlab_env(
+                TESTS_REPO_URL="https://gitlab.example.com/server/default"
+            ),
+            patch(
+                "rootcoz.main.create_gitlab_issue",
+                new_callable=AsyncMock,
+                return_value={
+                    "url": "https://gitlab.example.com/team/sub/tests/-/issues/99",
+                    "number": 99,
+                    "title": "GitLab failure",
+                },
+            ) as mock_create,
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=propose_body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            assert leaked_pat not in draft["preview"]
+            assert expected_scrubbed in draft["preview"]
+
+            created = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **propose_body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+
+        assert created.status_code == 201, created.text
+        mock_create.assert_awaited_once()
+        outbound_body = mock_create.call_args.kwargs["body"]
+        assert leaked_pat not in outbound_body
+        assert expected_scrubbed in outbound_body
+
+    @pytest.mark.parametrize(
+        "new_gitlab_url",
+        [
+            pytest.param("https://gitlab-b.example.com:8443/sub", id="different-host"),
+            pytest.param("https://gitlab-a.example.com:9443/sub", id="different-port"),
+            pytest.param(
+                "https://gitlab-a.example.com:8443/other", id="different-base-path"
+            ),
+        ],
+    )
+    async def test_gitlab_url_change_between_propose_and_create_invalidates_draft(
+        self, test_client, new_gitlab_url: str
+    ):
+        initial_url = "https://gitlab-a.example.com:8443/sub"
+        username = f"gl-url-shift-{abs(hash(new_gitlab_url)) % 10000}"
+        headers = await self._user(username, role="admin", gitlab_token_url=initial_url)
+        body = {
+            "target": "gitlab",
+            "title": "GitLab failure",
+            "body": "Details",
+            "repo": "team/tests",
+        }
+        with self._gitlab_env(GITLAB_URL=f"{initial_url}/"):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            assert draft["destination"]["gitlab_url"] == initial_url
+            assert initial_url in draft["preview"]
+
+        # Even if the caller re-binds their token to the new instance, the
+        # draft approved for initial_url must still be rejected as mismatched.
+        await storage.save_user_tokens(
+            username,
+            gitlab_token="glpat-caller-123",  # pragma: allowlist secret
+            gitlab_token_url=new_gitlab_url,
+        )
+        with (
+            self._gitlab_env(GITLAB_URL=new_gitlab_url),
+            patch(
+                "rootcoz.main.create_gitlab_issue", new_callable=AsyncMock
+            ) as mock_create,
+        ):
+            resp = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+
+        assert resp.status_code == 400, resp.text
+        mock_create.assert_not_awaited()
+
+    async def test_gitlab_chat_issue_504_spends_confirmation(self, test_client):
+        headers = await self._user("gl-chat-504", role="admin")
+        body = {
+            "target": "gitlab",
+            "title": "Gateway timeout failure",
+            "body": "Details",
+            "repo": "team/tests",
+        }
+        req = httpx.Request(
+            "POST",
+            f"{self._GITLAB_URL}/api/v4/projects/team%2Ftests/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            504, text="Gateway Timeout", request=req
+        )
+
+        with (
+            self._gitlab_env(),
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+
+            confirm_payload = {
+                **body,
+                "confirmation_id": draft["confirmation_id"],
+                "confirmation_code": draft["confirmation_code"],
+            }
+            first = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+            assert first.status_code == 502, first.text
+            assert "not filed" not in first.json()["detail"]
+
+            # The 504 may have already filed the issue, so the confirmation is spent.
+            fake_client.post.return_value = httpx.Response(
+                201,
+                json={
+                    "iid": 99,
+                    "title": body["title"],
+                    "web_url": f"{self._GITLAB_URL}/team/tests/-/issues/99",
+                },
+                request=req,
+            )
+            retry = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+
+        assert retry.status_code == 400, retry.text
+        assert fake_client.post.await_count == 1
+
+    @pytest.mark.parametrize(
+        "bad_repo",
+        [
+            "https://gitlab.example.com/team/app",
+            "single-segment",
+            "team/../other",
+            "team/./app",
+            "-team/app",
+            "team/-app",
+            "team/app?x=1",
+            "team/app#frag",
+            "team\\app",
+            "team/app with space",
+        ],
+    )
+    async def test_malformed_gitlab_repo_slug_rejected(
+        self, test_client, bad_repo: str
+    ):
+        headers = await self._user("gl-slug-user")
+        with self._gitlab_env():
+            resp = test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    "target": "gitlab",
+                    "title": "t",
+                    "body": "b",
+                    "repo": bad_repo,
+                },
+                headers=headers,
+            )
+        assert resp.status_code == 400, resp.text
+        assert "GitLab project path" in resp.json()["detail"]
+
+    @pytest.mark.parametrize("repo", ["server/default", "Team/Other"])
+    async def test_job_chat_refuses_unapproved_gitlab_repo(
+        self, test_client, temp_db_path: Path, repo: str
+    ):
+        job_id = await self._save_run(temp_db_path, "job-gl-allow")
+        headers = await self._user("gl-allow-user")
+        with self._gitlab_env(
+            TESTS_REPO_URL="https://gitlab.example.com/server/default"
+        ):
+            resp = test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    "target": "gitlab",
+                    "title": "t",
+                    "body": "b",
+                    "repo": repo,
+                    "job_id": job_id,
+                },
+                headers=headers,
+            )
+        assert resp.status_code == 400, resp.text
+        assert "not available to this chat" in resp.json()["detail"]
+
+    async def test_gitlab_deployment_token_refused_and_audited_as_denied(
+        self, test_client
+    ):
+        deploy_tok = "glpat-deploy-secret-999"  # pragma: allowlist secret
+        headers = await self._user(
+            "gl-deploy-admin", role="admin", gitlab_token=deploy_tok
+        )
+        body = {
+            "target": "gitlab",
+            "title": "Sensitive title",
+            "body": "Sensitive body",
+            "repo": "team/tests",
+        }
+        with (
+            self._gitlab_env(
+                GITLAB_TOKEN=deploy_tok,
+                TESTS_REPO_URL="https://gitlab.example.com/team/tests",
+            ),
+            patch("rootcoz.gitlab.httpx.AsyncClient") as async_client,
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            resp = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **body,
+                    "confirmation_id": "nonexistent",
+                    "confirmation_code": "ABCDEF",
+                },
+                headers=headers,
+            )
+        async_client.assert_not_called()
+        for r in (prop, resp):
+            assert r.status_code == 400, r.text
+            assert "deployment" in r.json()["detail"].lower()
+        events = (await storage.list_audit_events(action="issue.create"))["events"]
+        denied_steps = {
+            e["details"].get("step")
+            for e in events
+            if e["outcome"] == "denied"
+            and e["target_type"] == "chat"
+            and e["details"].get("tracker") == "gitlab"
+            and e["details"].get("reason") == "deployment_credential_refused"
+        }
+        assert {"propose", "create"}.issubset(denied_steps)
+
+    @pytest.mark.parametrize(
+        ("role", "allowed_users"),
+        [
+            pytest.param("viewer", "", id="viewer-refused"),
+            pytest.param("reviewer", "someone-else", id="outside-allowed-users"),
+        ],
+    )
+    async def test_gitlab_chat_issue_access_control(
+        self, test_client, role: str, allowed_users: str
+    ):
+        headers = await self._user(f"gl-acl-{role}", role=role)
+        with self._gitlab_env(ALLOWED_USERS=allowed_users):
+            for path in ("/api/chat-issue/propose", "/api/chat-issue"):
+                resp = test_client.post(
+                    path,
+                    json={"target": "gitlab", "title": "t", "body": "b"},
+                    headers=headers,
+                )
+                assert resp.status_code == 403, (path, resp.text)
+
+    @pytest.mark.parametrize(
+        "stored_url",
+        [
+            pytest.param("https://gitlab-a.example.com", id="different-instance"),
+            pytest.param("", id="unbound-legacy-token"),
+        ],
+    )
+    async def test_gitlab_chat_issue_refuses_mismatched_or_unbound_token(
+        self, test_client, stored_url: str
+    ):
+        """Chat tracker gating, propose, and create refuse mismatched/unbound GitLab tokens with zero HTTP calls."""
+        from rootcoz.config import get_settings
+        from rootcoz.main import _chat_tracker_state
+
+        gitlab_b = "https://gitlab-b.example.com"
+        tok = "glpat-chat-bound-123"  # pragma: allowlist secret
+        username = f"gl-chat-bind-{'diff' if stored_url else 'unbound'}"
+        headers = await self._user(
+            username,
+            role="admin",
+            gitlab_token=tok,
+            gitlab_token_url=stored_url,
+        )
+        body = {
+            "target": "gitlab",
+            "title": "Flaky test",
+            "body": "Failure details",
+            "repo": "team/tests",
+        }
+
+        with (
+            self._gitlab_env(
+                GITLAB_URL=gitlab_b,
+                TESTS_REPO_URL=f"{gitlab_b}/team/tests",
+            ),
+            patch("rootcoz.gitlab.httpx.AsyncClient") as async_client,
+        ):
+            targets, unavailable = _chat_tracker_state(
+                get_settings(),
+                await storage.get_user_tokens(username),
+                github_repo_available=False,
+                gitlab_repo_available=True,
+                gitlab_token_url=stored_url,
+            )
+            assert "gitlab" not in targets
+            assert unavailable["gitlab"] == "gitlab_instance_mismatch"
+
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            create = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **body,
+                    "confirmation_id": "nonexistent",
+                    "confirmation_code": "ABCDEF",
+                },
+                headers=headers,
+            )
+            async_client.assert_not_called()
+            assert prop.status_code == 400, prop.text
+            assert "Profile Settings" in prop.json()["detail"]
+            assert create.status_code == 400, create.text
+            assert "Profile Settings" in create.json()["detail"]
+
+            # Re-saving under gitlab_b re-binds the token and unblocks propose + create.
+            resave = test_client.put(
+                "/api/user/tokens",
+                json={"gitlab_token": tok},
+                headers=headers,
+            )
+            assert resave.status_code == 200, resave.text
+            fake_client = AsyncMock()
+            fake_client.__aenter__.return_value = fake_client
+            fake_client.__aexit__.return_value = False
+            fake_client.post.return_value = httpx.Response(
+                201,
+                json={
+                    "web_url": f"{gitlab_b}/team/tests/-/issues/12",
+                    "iid": 12,
+                    "title": body["title"],
+                },
+                request=httpx.Request(
+                    "POST", f"{gitlab_b}/api/v4/projects/team%2Ftests/issues"
+                ),
+            )
+            async_client.return_value = fake_client
+
+            ok_prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert ok_prop.status_code == 201, ok_prop.text
+            draft = ok_prop.json()
+            ok_create = test_client.post(
+                "/api/chat-issue",
+                json={
+                    **body,
+                    "confirmation_id": draft["confirmation_id"],
+                    "confirmation_code": draft["confirmation_code"],
+                },
+                headers=headers,
+            )
+            assert ok_create.status_code == 201, ok_create.text
+            assert ok_create.json()["url"] == f"{gitlab_b}/team/tests/-/issues/12"
+
+    @pytest.mark.parametrize(
+        "raw_body",
+        [
+            pytest.param(b"\xff\xfe", id="invalid-utf8"),
+            pytest.param(b"{malformed-json", id="malformed-json"),
+        ],
+    )
+    async def test_gitlab_chat_issue_unreadable_2xx_returns_502_and_spends_draft(
+        self, test_client, raw_body: bytes
+    ):
+        """Undecodable/malformed 201 reply answers 502 with duplicate warning and keeps draft spent."""
+        headers = await self._user(f"gl-chat-unreadable-{len(raw_body)}", role="admin")
+        body = {
+            "target": "gitlab",
+            "title": "Flaky test",
+            "body": "Failure details",
+            "repo": "team/tests",
+        }
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            201,
+            content=raw_body,
+            request=httpx.Request(
+                "POST",
+                f"{self._GITLAB_URL}/api/v4/projects/team%2Ftests/issues",
+            ),
+        )
+        with (
+            self._gitlab_env(
+                TESTS_REPO_URL=f"{self._GITLAB_URL}/team/tests",
+            ),
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+        ):
+            prop = test_client.post(
+                "/api/chat-issue/propose", json=body, headers=headers
+            )
+            assert prop.status_code == 201, prop.text
+            draft = prop.json()
+            confirm_payload = {
+                **body,
+                "confirmation_id": draft["confirmation_id"],
+                "confirmation_code": draft["confirmation_code"],
+            }
+            resp = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+            assert resp.status_code == 502, resp.text
+            assert "may already be filed" in resp.json()["detail"]
+            assert fake_client.post.await_count == 1
+
+            # Draft stays spent: replaying the same confirmation must fail with 400 and never re-POST.
+            retry = test_client.post(
+                "/api/chat-issue", json=confirm_payload, headers=headers
+            )
+            assert retry.status_code == 400, retry.text
+            assert fake_client.post.await_count == 1
 
 
 class TestChatSessionToolRefreshAndFingerprint:

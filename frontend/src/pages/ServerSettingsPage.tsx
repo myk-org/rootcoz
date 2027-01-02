@@ -116,23 +116,25 @@ function buildBackupSettingsSnapshot(settings: ServerSetting[]): string {
 // Categories with a card-level test-connection endpoint (category -> integration id).
 const TEST_INTEGRATIONS: Record<string, string> = {
   Jira: 'jira',
-  'GitHub issues': 'github',
 }
 
 // Sections with a section-level test-connection endpoint (section id -> integration id).
 const SECTION_TEST_INTEGRATIONS: Record<string, string> = {
   jenkins: 'jenkins',
   prow: 'prow',
+  git_github: 'github',
+  git_gitlab: 'gitlab',
   datadog: 'datadog',
   greenwave: 'greenwave',
   reportportal: 'reportportal',
 }
 
 // Legacy tab names redirected to their unified tab and target section so
-// existing bookmarks and saved localStorage values land on the right place (#749, #769).
+// existing bookmarks and saved localStorage values land on the right place (#749, #769, #824).
 const LEGACY_TAB_ALIASES: Record<string, { tab: string; section: string }> = {
   Jenkins: { tab: 'CI Sources', section: 'jenkins' },
   Prow: { tab: 'CI Sources', section: 'prow' },
+  'GitHub issues': { tab: 'Git providers', section: 'git_github' },
 }
 
 // Jira auth methods (exactly one is selected in Server Settings; none = Jira disabled)
@@ -332,6 +334,24 @@ function computeSubtabBadge(
     return configured
       ? { text: 'Configured', tone: 'green' }
       : { text: 'Default', tone: 'muted' }
+  }
+  if (category === 'Git providers') {
+    if (sub.id === 'git_github') {
+      const enableSetting = sub.allSettings.find((r) => r.key === 'enable_github_issues')
+      if (!enableSetting) return null
+      return isBooleanChecked(enableSetting)
+        ? { text: 'Enabled', tone: 'green' }
+        : { text: 'Off', tone: 'muted' }
+    }
+    if (sub.id === 'git_gitlab') {
+      const enableSetting = sub.allSettings.find((r) => r.key === 'enable_gitlab_issues')
+      if (!enableSetting) return null
+      const gitlabUrlSetting = sub.allSettings.find((r) => r.key === 'gitlab_url')
+      const hasUrl = Boolean(gitlabUrlSetting?.value)
+      if (hasUrl && isBooleanChecked(enableSetting)) return { text: 'Enabled', tone: 'green' }
+      if (enableSetting.value === 'true' && !hasUrl) return { text: 'Incomplete', tone: 'amber' }
+      return { text: 'Off', tone: 'muted' }
+    }
   }
   const enableSetting = sub.allSettings.find(
     (r) =>
@@ -2371,7 +2391,7 @@ export function ServerSettingsPage() {
       if (category === effectiveTab && highlightSubtab && has(highlightSubtab)) {
         return highlightSubtab
       }
-      // Explicit legacy URL aliases (?tab=Prow, ?tab=Jenkins) name their section
+      // Explicit legacy URL aliases (?tab=Prow, ?tab=Jenkins, ?tab=GitHub+issues) name their section
       // outright, so they beat a conflicting ?subtab= and remembered state.
       if (
         category === effectiveTab &&

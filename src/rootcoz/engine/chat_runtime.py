@@ -349,18 +349,58 @@ def _default_chat_tracker_state(
     user_tokens: dict[str, str],
     *,
     github_repo_available: bool,
+    gitlab_repo_available: bool = True,
     has_profile: bool = True,
     job_chat: bool = False,
+    gitlab_token_url: str | None = None,
+    gitlab_token_unreadable: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     return (), {}
+
+
+async def _load_chat_tracker_state(
+    host: ChatRuntimeHost,
+    settings: Settings,
+    username: str,
+    *,
+    github_repo_available: bool,
+    gitlab_repo_available: bool,
+    job_chat: bool = False,
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Load the user's tracker tokens + GitLab instance binding for chat tool gating."""
+    (
+        user_tokens,
+        gitlab_token_url,
+        gitlab_token_unreadable,
+    ) = await storage.get_user_tokens_with_gitlab_state(username)
+    return host.chat_tracker_state(
+        settings,
+        user_tokens,
+        github_repo_available=github_repo_available,
+        gitlab_repo_available=gitlab_repo_available,
+        has_profile=await host.account_has_profile(username),
+        job_chat=job_chat,
+        gitlab_token_url=gitlab_token_url,
+        gitlab_token_unreadable=gitlab_token_unreadable,
+    )
 
 
 def _default_settings_github_repo_available(settings: Settings) -> bool:
     return False
 
 
+def _default_settings_gitlab_repo_available(settings: Settings) -> bool:
+    return False
+
+
 def _default_job_issue_repo_slugs(
     params: dict[str, Any],
+) -> tuple[str, set[str]]:
+    return "", set()
+
+
+def _default_job_gitlab_issue_repo_slugs(
+    params: dict[str, Any], gitlab_url: str
 ) -> tuple[str, set[str]]:
     return "", set()
 
@@ -371,6 +411,7 @@ async def _default_issue_blocked_notice(
     username: str,
     settings: Settings,
     github_repo_available: bool,
+    gitlab_repo_available: bool = True,
     job_chat: bool = False,
 ) -> str:
     return ""
@@ -439,9 +480,15 @@ class ChatRuntimeHost:
     settings_github_repo_available: Callable[[Settings], bool] = (
         _default_settings_github_repo_available
     )
+    settings_gitlab_repo_available: Callable[[Settings], bool] = (
+        _default_settings_gitlab_repo_available
+    )
     job_issue_repo_slugs: Callable[[dict[str, Any]], tuple[Any, AbstractSet[str]]] = (
         _default_job_issue_repo_slugs
     )
+    job_gitlab_issue_repo_slugs: Callable[
+        [dict[str, Any], str], tuple[Any, AbstractSet[str]]
+    ] = _default_job_gitlab_issue_repo_slugs
     issue_blocked_notice: Callable[..., Awaitable[str]] = _default_issue_blocked_notice
     post_server_notice: Callable[..., Awaitable[int]] = _default_post_server_notice
     validate_catalog_selection: Callable[
@@ -618,14 +665,20 @@ class JobChatAdapter(ChatModeAdapter):
         request_params = ((self._stored_result or {}).get("result") or {}).get(
             "request_params", {}
         )
+        settings = runtime.host.get_settings()
         return await runtime.host.issue_blocked_notice(
             message=message,
             username=username,
-            settings=runtime.host.get_settings(),
+            settings=settings,
             # This run's own repos are a destination too, exactly as the
             # background task reads them for the tool list.
             github_repo_available=bool(
                 runtime.host.job_issue_repo_slugs(request_params)[1]
+            ),
+            gitlab_repo_available=bool(
+                runtime.host.job_gitlab_issue_repo_slugs(
+                    request_params, str(getattr(settings, "gitlab_url", "") or "")
+                )[1]
             ),
             job_chat=True,
         )
@@ -689,11 +742,16 @@ class JobChatAdapter(ChatModeAdapter):
         auth_header = await runtime.host.create_ai_auth_header(username)
 
         issue_repos = runtime.host.job_issue_repo_slugs(decrypted_params)[1]
-        tracker_targets, tracker_unavailable = runtime.host.chat_tracker_state(
+        gitlab_issue_repos = runtime.host.job_gitlab_issue_repo_slugs(
+            decrypted_params, str(getattr(settings, "gitlab_url", "") or "")
+        )[1]
+        sorted_gitlab_issue_repos = tuple(sorted(gitlab_issue_repos))
+        tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+            runtime.host,
             settings,
-            await storage.get_user_tokens(username),
+            username,
             github_repo_available=bool(issue_repos),
-            has_profile=await runtime.host.account_has_profile(username),
+            gitlab_repo_available=bool(sorted_gitlab_issue_repos),
             job_chat=True,
         )
         custom_tools: list[dict[str, Any]] = []
@@ -711,6 +769,7 @@ class JobChatAdapter(ChatModeAdapter):
                 jira_connection=jira_connection,
                 tracker_targets=tracker_targets,
                 issue_repos=tuple(sorted(issue_repos)),
+                gitlab_issue_repos=sorted_gitlab_issue_repos,
             )
         else:
             logger.warning(
@@ -729,7 +788,11 @@ class JobChatAdapter(ChatModeAdapter):
             wait_for_index=False,
         )
         custom_tools = session.custom
-        fingerprint = runtime.chat_tool_fingerprint(tracker_targets, custom_tools)
+        fingerprint = runtime.chat_tool_fingerprint(
+            tracker_targets,
+            custom_tools,
+            gitlab_issue_repos=sorted_gitlab_issue_repos,
+        )
         return PreparedTurn(
             custom_tools=custom_tools,
             tool_fingerprint=fingerprint,
@@ -741,6 +804,7 @@ class JobChatAdapter(ChatModeAdapter):
                 "repos_available": repos_available,
                 "ci_build_data_available": ci_build_data_available,
                 "issue_repos": tuple(sorted(issue_repos)),
+                "gitlab_issue_repos": sorted_gitlab_issue_repos,
             },
         )
 
@@ -775,6 +839,7 @@ class JobChatAdapter(ChatModeAdapter):
             ci_build_data_available=prepared.extra["ci_build_data_available"],
             tracker_unavailable=prepared.tracker_unavailable,
             issue_repos=prepared.extra["issue_repos"],
+            gitlab_issue_repos=prepared.extra.get("gitlab_issue_repos", ()),
             # Display only: the stored reply is still the whole text.
             on_delta=on_delta,
             on_warning=on_warning,
@@ -822,6 +887,7 @@ class AdminChatAdapter(ChatModeAdapter):
             username=username,
             settings=settings,
             github_repo_available=runtime.host.settings_github_repo_available(settings),
+            gitlab_repo_available=runtime.host.settings_gitlab_repo_available(settings),
         )
 
     async def prepare_turn(
@@ -851,11 +917,12 @@ class AdminChatAdapter(ChatModeAdapter):
                 refusal_message="Admin access required",
             )
 
-        tracker_targets, tracker_unavailable = runtime.host.chat_tracker_state(
+        tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+            runtime.host,
             settings,
-            await storage.get_user_tokens(username),
+            username,
             github_repo_available=runtime.host.settings_github_repo_available(settings),
-            has_profile=await runtime.host.account_has_profile(username),
+            gitlab_repo_available=runtime.host.settings_gitlab_repo_available(settings),
         )
         custom_tools = chat_engine.build_admin_custom_tools(
             server_url=server_url,
@@ -1654,12 +1721,18 @@ class ChatRuntime:
 
     @staticmethod
     def chat_tool_fingerprint(
-        targets: tuple[str, ...], tools: list[dict[str, Any]]
+        targets: tuple[str, ...],
+        tools: list[dict[str, Any]],
+        *,
+        gitlab_issue_repos: Sequence[str] | AbstractSet[str] = (),
     ) -> tuple[str, ...]:
         """The creation-time tool set a resumed chat session has to match."""
+        parts: list[str] = list(targets)
+        if "gitlab" in targets and gitlab_issue_repos:
+            parts.extend(f"gitlab-repo:{slug}" for slug in sorted(gitlab_issue_repos))
         if any(tool.get("name", "").startswith("graft_") for tool in tools):
-            return (*targets, _GRAPH_TOOL_FINGERPRINT)
-        return targets
+            parts.append(_GRAPH_TOOL_FINGERPRINT)
+        return tuple(parts)
 
     def enable_tools_for_session(
         self, session_id: str | None, targets: tuple[str, ...]
@@ -2461,11 +2534,16 @@ class ChatRuntime:
             if not await self.available_chat_session(job_id, username):
                 custom_tools: list[dict[str, Any]] = []
                 issue_repos = self.host.job_issue_repo_slugs(decrypted_params)[1]
-                tracker_targets, tracker_unavailable = self.host.chat_tracker_state(
+                gitlab_issue_repos = self.host.job_gitlab_issue_repo_slugs(
+                    decrypted_params, str(getattr(settings, "gitlab_url", "") or "")
+                )[1]
+                sorted_gitlab_issue_repos = tuple(sorted(gitlab_issue_repos))
+                tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+                    self.host,
                     settings,
-                    await storage.get_user_tokens(username),
+                    username,
                     github_repo_available=bool(issue_repos),
-                    has_profile=await self.host.account_has_profile(username),
+                    gitlab_repo_available=bool(sorted_gitlab_issue_repos),
                     job_chat=True,
                 )
                 auth_header = await self.host.create_ai_auth_header(
@@ -2486,6 +2564,7 @@ class ChatRuntime:
                         jira_connection=jira_connection,
                         tracker_targets=tracker_targets,
                         issue_repos=tuple(sorted(issue_repos)),
+                        gitlab_issue_repos=sorted_gitlab_issue_repos,
                     )
                 else:
                     logger.warning(
@@ -2519,6 +2598,7 @@ class ChatRuntime:
                         repos_available=repos_available,
                         ci_build_data_available=ci_build_data_available,
                         issue_repos=tuple(sorted(issue_repos)),
+                        gitlab_issue_repos=sorted_gitlab_issue_repos,
                         tracker_unavailable=tracker_unavailable,
                         pinned_credential_source=credential_source,
                         thinking_level=thinking_level,
@@ -2539,7 +2619,9 @@ class ChatRuntime:
                     session_id=session_id,
                     credential_generation=credential_generation,
                     tool_fingerprint=self.chat_tool_fingerprint(
-                        tracker_targets, custom_tools
+                        tracker_targets,
+                        custom_tools,
+                        gitlab_issue_repos=sorted_gitlab_issue_repos,
                     ),
                     thinking_level=applied_thinking,
                     requested_thinking_level=thinking_level,
@@ -2801,13 +2883,16 @@ class ChatRuntime:
             if not await self.available_chat_session(ADMIN_CHAT_JOB_ID, username):
                 custom_tools: list[dict[str, Any]] = []
                 settings = self.host.get_settings()
-                tracker_targets, tracker_unavailable = self.host.chat_tracker_state(
+                tracker_targets, tracker_unavailable = await _load_chat_tracker_state(
+                    self.host,
                     settings,
-                    await storage.get_user_tokens(username),
+                    username,
                     github_repo_available=self.host.settings_github_repo_available(
                         settings
                     ),
-                    has_profile=await self.host.account_has_profile(username),
+                    gitlab_repo_available=self.host.settings_gitlab_repo_available(
+                        settings
+                    ),
                 )
                 try:
                     auth_header = await self.host.create_ai_auth_header(

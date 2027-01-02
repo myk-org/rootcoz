@@ -46,6 +46,7 @@ from rootcoz.config import SQLITE_INT_MAX, get_settings
 from rootcoz.encryption import (
     decrypt_value,
     decrypt_value_or_none,
+    decrypt_value_with_status,
     encrypt_value,
     get_hmac_secret,
     strip_sensitive_from_response,
@@ -2692,7 +2693,8 @@ async def init_db() -> None:
                 api_key_hash TEXT UNIQUE,
                 role TEXT NOT NULL DEFAULT 'reviewer',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                gitlab_token_url TEXT NOT NULL DEFAULT ''
             )
         """)
 
@@ -2713,11 +2715,15 @@ async def init_db() -> None:
         # Migration: add encrypted token columns to users table
         for col in (
             "github_token_enc",
+            "gitlab_token_enc",
             "jira_email_enc",
             "jira_token_enc",
             "jira_sa_token_enc",
         ):
             await _migrate_add_column(db, "users", col, "TEXT NOT NULL DEFAULT ''")
+        await _migrate_add_column(
+            db, "users", "gitlab_token_url", "TEXT NOT NULL DEFAULT ''"
+        )
 
         await _migrate_add_column(
             db, "users", "ai_credentials_enc", "TEXT NOT NULL DEFAULT ''"
@@ -12874,6 +12880,8 @@ async def save_user_tokens(
     username: str,
     *,
     github_token: str | None = None,
+    gitlab_token: str | None = None,
+    gitlab_token_url: str | None = None,
     jira_email: str | None = None,
     jira_token: str | None = None,
     jira_sa_token: str | None = None,
@@ -12881,12 +12889,28 @@ async def save_user_tokens(
     """Save encrypted user tokens. Only updates fields that are explicitly provided (not None).
 
     Pass empty string to clear a field. Omit (None) to leave unchanged.
+    Callers saving a non-empty ``gitlab_token`` should also pass
+    ``gitlab_token_url`` to bind the PAT to its issuing GitLab instance;
+    tokens persisted without a binding URL are rejected until bound to a
+    configured ``GITLAB_URL``.
     """
     updates = []
     params: list[str] = []
     if github_token is not None:
         updates.append("github_token_enc = ?")
         params.append(encrypt_value(github_token))
+    if gitlab_token is not None:
+        bound_url = (gitlab_token_url or "").strip() if gitlab_token else ""
+        if gitlab_token and not bound_url:
+            logger.warning(
+                "Saving non-empty gitlab_token for user '%s' without gitlab_token_url; "
+                "token will be rejected until bound to a GITLAB_URL",
+                username,
+            )
+        updates.append("gitlab_token_enc = ?")
+        params.append(encrypt_value(gitlab_token))
+        updates.append("gitlab_token_url = ?")
+        params.append(bound_url)
     if jira_email is not None:
         updates.append("jira_email_enc = ?")
         params.append(encrypt_value(jira_email))
@@ -12909,31 +12933,66 @@ async def save_user_tokens(
         await db.commit()
 
 
-async def get_user_tokens(username: str) -> dict[str, str]:
-    """Get decrypted user tokens.
+async def get_user_tokens_with_gitlab_state(
+    username: str,
+) -> tuple[dict[str, str], str, bool]:
+    """Get decrypted user tokens, GitLab binding URL, and unreadability flag.
 
-    Returns dict with github_token, jira_email, jira_token, jira_sa_token.
+    Returns ``(tokens_dict, gitlab_token_url, gitlab_token_unreadable)`` in a
+    single query. When ``gitlab_token_enc`` is non-empty but cannot be
+    decrypted (e.g. after an encryption key rotation),
+    ``tokens_dict["gitlab_token"]`` is ``""`` (never raw ciphertext) and
+    ``gitlab_token_unreadable`` is ``True``.
     """
     async with _connect_db() as db:
         cursor = await db.execute(
-            "SELECT github_token_enc, jira_email_enc, jira_token_enc, "
-            "jira_sa_token_enc FROM users WHERE username = ?",
+            "SELECT github_token_enc, gitlab_token_enc, jira_email_enc, "
+            "jira_token_enc, jira_sa_token_enc, gitlab_token_url "
+            "FROM users WHERE username = ?",
             (username,),
         )
         row = await cursor.fetchone()
         if not row:
-            return {
-                "github_token": "",
-                "jira_email": "",
-                "jira_token": "",
-                "jira_sa_token": "",
-            }
-        return {
-            "github_token": decrypt_value(row[0] or ""),
-            "jira_email": decrypt_value(row[1] or ""),
-            "jira_token": decrypt_value(row[2] or ""),
-            "jira_sa_token": decrypt_value(row[3] or ""),
-        }
+            return (
+                {
+                    "github_token": "",
+                    "gitlab_token": "",
+                    "jira_email": "",
+                    "jira_token": "",
+                    "jira_sa_token": "",
+                },
+                "",
+                False,
+            )
+        gitlab_token, gitlab_token_unreadable = decrypt_value_with_status(row[1] or "")
+        return (
+            {
+                "github_token": decrypt_value(row[0] or ""),
+                "gitlab_token": gitlab_token,
+                "jira_email": decrypt_value(row[2] or ""),
+                "jira_token": decrypt_value(row[3] or ""),
+                "jira_sa_token": decrypt_value(row[4] or ""),
+            },
+            (row[5] or "").strip(),
+            gitlab_token_unreadable,
+        )
+
+
+async def get_user_tokens(username: str) -> dict[str, str]:
+    """Get decrypted user tokens.
+
+    Returns dict with github_token, gitlab_token, jira_email, jira_token, jira_sa_token.
+    """
+    tokens, _, _ = await get_user_tokens_with_gitlab_state(username)
+    return tokens
+
+
+async def get_user_gitlab_token_state(username: str) -> tuple[str, str, bool]:
+    """Get decrypted user GitLab token, binding URL, and unreadability flag."""
+    tokens, gitlab_token_url, unreadable = await get_user_tokens_with_gitlab_state(
+        username
+    )
+    return tokens["gitlab_token"], gitlab_token_url, unreadable
 
 
 class UnreadableAiCredentialsError(ValueError):
@@ -16504,6 +16563,7 @@ async def complete_chat_message_if_generation(
 # Single source of truth mapping comment tracker labels to report total keys.
 _ISSUE_TOTAL_KEY: dict[str, str] = {
     "GitHub Issue": "github_total",
+    "GitLab Issue": "gitlab_total",
     "Jira Bug": "jira_total",
 }
 
@@ -16515,7 +16575,7 @@ _ISSUE_LINK_PREFIX_PATTERN = re.compile(
 )
 
 # URL path markers used only to disambiguate same-depth fallback candidates.
-_ISSUE_TRACKER_PATH_MARKERS = ("/issues/", "/browse/")
+_ISSUE_TRACKER_PATH_MARKERS = ("/issues/", "/-/work_items/", "/browse/")
 
 
 def _finish_issue_link(
@@ -16542,9 +16602,9 @@ def _parse_issue_link(comment: str) -> tuple[str, str, str] | None:
     trailing markdown links keeps its URL. A title may contain stray ``]`` and
     balanced bracket groups (e.g. parametrized pytest names). When no balanced
     outer link exists, fallback candidates are compared by bracket depth; a
-    tracker-looking URL (GitHub/GitLab ``/issues/`` or Jira ``/browse/``) wins
-    over a non-tracker URL at the same depth, and the earliest candidate wins
-    when neither looks like a tracker.
+    tracker-looking URL (GitHub/GitLab ``/issues/``, GitLab ``/-/work_items/``,
+    or Jira ``/browse/``) wins over a non-tracker URL at the same depth, and the
+    earliest candidate wins when neither looks like a tracker.
     """
     match = _ISSUE_LINK_PREFIX_PATTERN.search(comment)
     if not match:
@@ -17772,12 +17832,12 @@ async def get_report_issues_created(
     limit: int = 0,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Find GitHub/Jira issues created from comments.
+    """Find GitHub/GitLab/Jira issues created from comments.
 
-    Matches comments containing 'GitHub Issue' or 'Jira Bug' patterns
-    and parses the markdown link for URL and title.
+    Matches comments containing 'GitHub Issue', 'GitLab Issue', or 'Jira Bug'
+    patterns and parses the markdown link for URL and title.
     Only http/https URLs are included (prevents javascript: XSS).
-    Returns separate github_total and jira_total counts.
+    Returns separate github_total, gitlab_total, and jira_total counts.
     """
     effective = _resolve_report_filters(
         filters,
@@ -18243,7 +18303,7 @@ async def reserve_issue_attachments(
         or (job_id and (not _is_job_uuid(job_id) or str(uuid.UUID(job_id)) != job_id))
     ):
         raise ValueError("Attachments require an active account and valid run")
-    if tracker not in {"github", "jira"}:
+    if tracker not in {"github", "gitlab", "jira"}:
         raise ValueError("Invalid attachment tracker")
     submission_id = str(uuid.uuid4())
     rows: list[dict[str, Any]] = [
