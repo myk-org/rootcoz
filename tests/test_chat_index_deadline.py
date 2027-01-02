@@ -352,7 +352,14 @@ def test_an_in_flight_reservation_is_charged_its_estimate(tmp_path, monkeypatch)
     second_tried = threading.Event()
 
     def controlled_build(
-        _workspace, root, name, _repo, reserve, release, _deadline=None
+        _workspace,
+        root,
+        name,
+        _repo,
+        reserve,
+        release,
+        _deadline=None,
+        _budget_lock=None,
     ):
         destination = root / name
         if name == "a":

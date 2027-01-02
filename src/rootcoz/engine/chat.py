@@ -1385,15 +1385,25 @@ def cleanup_chat_repos(job_id: str, username: str = "") -> DeleteResult | _Aband
     return total
 
 
-def _chat_lock_targets(workspace: Path) -> list[Path]:
-    """Job workspace plus nested per-user dirs that may hold workspace locks."""
+def _chat_lock_targets(workspace: Path, *, include_children: bool = True) -> list[Path]:
+    """Job workspace plus nested per-user dirs that may hold workspace locks.
+
+    Hidden directories (such as ``.<user_hash>.rootcoz-graft``, ``.pi``, and
+    ``.staging``) are excluded: graph roots are always guarded by their sibling
+    workspace's lock and must never be locked independently.
+    """
+    resolved_workspace = workspace.resolve()
     targets: list[Path] = []
-    if workspace.exists() and workspace.is_dir():
+    if include_children and workspace.exists() and workspace.is_dir():
         for child in workspace.iterdir():
-            if child.is_dir() and not child.is_symlink():
-                targets.append(child)
-    targets.append(workspace)
-    return list(dict.fromkeys(targets))
+            if (
+                child.is_dir()
+                and not child.is_symlink()
+                and not child.name.startswith(".")
+            ):
+                targets.append(child.resolve())
+    targets.append(resolved_workspace)
+    return sorted(dict.fromkeys(targets), key=str)
 
 
 def cleanup_chat_workspace(
@@ -1418,28 +1428,39 @@ def cleanup_chat_workspace(
             f"Chat cleanup: refusing to delete symlinked workspace {workspace}"
         )
         return DeleteResult(0, 0)
-    targets = _chat_lock_targets(workspace)
-    from rootcoz.engine.graft import reap_graph
+    targets = _chat_lock_targets(workspace, include_children=not username)
+    from rootcoz.engine.graft import graph_lock_seconds, reap_graph
     from rootcoz.engine.graft_http import unregister_workspace
 
-    unregister_workspace(workspace)
-    graph = reap_graph(job_id, workspace)
-    if isinstance(graph, _Abandoned):
+    lock_seconds = graph_lock_seconds()
+    deadline = time.monotonic() + lock_seconds
+    # Bound both session revocation and workspace locks under one shared
+    # deadline so an in-flight builder or slow metrics write on a nested user
+    # dir cannot race workspace removal or wedge the shared cleanup reaper.
+    try:
+        for target in targets:
+            unregister_workspace(target, deadline=deadline)
+        graph = reap_graph(job_id, workspace)
+        if isinstance(graph, _Abandoned):
+            return ABANDON
+        total = graph
+        with ExitStack() as stack:
+            for target in targets:
+                stack.enter_context(workspace_lock(target, deadline=deadline))
+            if workspace.exists():
+                # Resolve symlinks before removing workspace tree — symlinked
+                # artifact dirs live outside the workspace and are not reached by
+                # the tree walk (which unlinks the symlink, not its target).
+                for item in workspace.iterdir():
+                    if item.is_symlink():
+                        total = total.plus(_safe_remove_symlink(item))
+                total = total.plus(delete_tree(workspace))
+    except TimeoutError:
+        logger.warning(
+            f"chat-workspace-lock-timeout job_id={job_id}: workspace lock still held "
+            f"after {lock_seconds}s; leaving the workspace for startup reclaim"
+        )
         return ABANDON
-    total = graph
-    # Hold each workspace lock for the delete so an in-flight builder or
-    # cleanup on a nested user dir cannot race workspace removal.
-    with ExitStack() as stack:
-        for target in sorted(targets, key=lambda p: str(p)):
-            stack.enter_context(workspace_lock(target))
-        if workspace.exists():
-            # Resolve symlinks before removing workspace tree — symlinked
-            # artifact dirs live outside the workspace and are not reached by
-            # the tree walk (which unlinks the symlink, not its target).
-            for item in workspace.iterdir():
-                if item.is_symlink():
-                    total = total.plus(_safe_remove_symlink(item))
-            total = total.plus(delete_tree(workspace))
     logger.info(f"Deleted chat workspace for job {job_id}")
     return total
 

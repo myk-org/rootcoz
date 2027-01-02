@@ -705,26 +705,31 @@ def _flock_until(fd: int, deadline: float | None, *, shared: bool = False) -> No
             time.sleep(min(0.01, remaining))
 
 
-def _reap_workspace_locks(directory: Path) -> None:
-    """Called under the stable exclusive directory gate; never unlink a held inode."""
+def _reap_single_workspace_lock(candidate: Path) -> None:
+    """Unlink one idle lock file under the exclusive directory gate."""
     import fcntl
 
+    try:
+        fd = os.open(candidate, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        _check_lock_file(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        on_disk = candidate.stat(follow_symlinks=False)
+        opened = os.fstat(fd)
+        if (on_disk.st_dev, on_disk.st_ino) == (opened.st_dev, opened.st_ino):
+            candidate.unlink()
+    except OSError:
+        return
+    finally:
+        os.close(fd)
+
+
+def _reap_workspace_locks(directory: Path) -> None:
+    """Called under the stable exclusive directory gate; never unlink a held inode."""
     for candidate in directory.glob("[0-9a-f]" * 64 + ".lock"):
-        try:
-            fd = os.open(candidate, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
-        except OSError:
-            continue
-        try:
-            _check_lock_file(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            on_disk = candidate.stat(follow_symlinks=False)
-            opened = os.fstat(fd)
-            if (on_disk.st_dev, on_disk.st_ino) == (opened.st_dev, opened.st_ino):
-                candidate.unlink()
-        except OSError:
-            continue
-        finally:
-            os.close(fd)
+        _reap_single_workspace_lock(candidate)
 
 
 # Process-local fallback locks for platforms without :mod:`fcntl` (Windows).
@@ -795,7 +800,7 @@ def workspace_lock(workspace: Path, *, deadline: float | None = None) -> Iterato
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
             fcntl.flock(gate.fileno(), fcntl.LOCK_UN)
-            if acquired and deadline is None:
+            if acquired:
                 # ponytail: skip cleanup when the global gate is busy; retry on
                 # the next release rather than delay callers (including queries).
                 try:
@@ -804,7 +809,10 @@ def workspace_lock(workspace: Path, *, deadline: float | None = None) -> Iterato
                     pass
                 else:
                     try:
-                        _reap_workspace_locks(path.parent)
+                        if deadline is None:
+                            _reap_workspace_locks(path.parent)
+                        else:
+                            _reap_single_workspace_lock(path)
                     except OSError:
                         logger.warning("Workspace lock reaping failed", exc_info=True)
                     finally:

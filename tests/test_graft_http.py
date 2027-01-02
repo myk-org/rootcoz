@@ -554,3 +554,55 @@ def test_check_freshness_large_payload_returns_200_compact(
             "status": "ok",
             "result": {"fresh": True, "graph": graph_summary},
         }
+
+
+def test_register_workspace_refuses_deleting_workspace_or_parent(
+    tmp_path: Path,
+) -> None:
+    """In-flight deletion markers on workspace or enclosing job dir block registration (#917)."""
+    from rootcoz.temp_paths import delete_marker
+
+    job_dir = tmp_path / "rootcoz-chat-deleting"
+    ws = job_dir / ("e" * 64)
+    repo = ws / "repo"
+    repo.mkdir(parents=True)
+
+    # Enclosing job dir marked for deletion.
+    parent_marker = delete_marker(job_dir)
+    parent_marker.write_text("deleting")
+    try:
+        assert register_workspace(ws, {"repo": repo}) == []
+        assert not (ws / ".pi").exists()
+    finally:
+        parent_marker.unlink()
+
+    # User workspace itself marked for deletion.
+    ws_marker = delete_marker(ws)
+    ws_marker.write_text("deleting")
+    try:
+        assert register_workspace(ws, {"repo": repo}) == []
+        assert not (ws / ".pi").exists()
+    finally:
+        ws_marker.unlink()
+        unregister_workspace(ws)
+
+
+def test_unregister_workspace_honors_deadline_when_lease_held(
+    tmp_path: Path,
+) -> None:
+    """unregister_workspace raises TimeoutError instead of blocking past deadline (#917)."""
+    import threading
+
+    ws = tmp_path / "busy-lease-ws"
+    ws.mkdir()
+    lease = threading.Lock()
+    lease.acquire()
+    with graft_http._lock:
+        graft_http._leases[ws.resolve()] = lease
+    try:
+        with pytest.raises(TimeoutError):
+            unregister_workspace(ws, deadline=time.monotonic() + 0.05)
+    finally:
+        lease.release()
+        with graft_http._lock:
+            graft_http._leases.pop(ws.resolve(), None)

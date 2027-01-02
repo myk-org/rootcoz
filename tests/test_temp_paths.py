@@ -1246,3 +1246,23 @@ def test_is_private_owned_dir(mode: int, uid: int, euid: int, expected: bool) ->
 )
 def test_is_rename_safe_parent(mode: int, uid: int, euid: int, expected: bool) -> None:
     assert is_rename_safe_parent(_fake_stat(mode, uid), euid) is expected
+
+
+def test_bounded_workspace_lock_reaps_own_lock_file_on_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bounded workspace_lock releases reap their own idle lock file (#917)."""
+    import tempfile
+    import time
+
+    from rootcoz.temp_paths import _workspace_lock_path, workspace_lock
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    ws = tmp_path / "bounded-reap-ws"
+    ws.mkdir()
+    lock_file = _workspace_lock_path(ws)
+
+    with workspace_lock(ws, deadline=time.monotonic() + 5.0):
+        assert lock_file.exists()
+
+    assert not lock_file.exists()
