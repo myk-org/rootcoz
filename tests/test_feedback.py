@@ -1417,6 +1417,7 @@ class TestAiAttributionAndProvenance:
     ) -> None:
         from rootcoz.config import update_db_settings_cache
 
+        caller_token = "test-personal-github-token"
         with _feedback_client(
             temp_db_path,
             github_token=_TEST_GITHUB_TOKEN,
@@ -1428,7 +1429,7 @@ class TestAiAttributionAndProvenance:
                 patch.object(
                     storage,
                     "get_user_tokens",
-                    return_value={"github_token": _TEST_GITHUB_TOKEN},
+                    return_value={"github_token": caller_token},
                 ),
                 patch(
                     "rootcoz.main.create_github_issue",
@@ -1460,7 +1461,7 @@ class TestAiAttributionAndProvenance:
                 patch.object(
                     storage,
                     "get_user_tokens",
-                    return_value={"github_token": _TEST_GITHUB_TOKEN},
+                    return_value={"github_token": caller_token},
                 ),
                 patch(
                     "rootcoz.main.create_github_issue",

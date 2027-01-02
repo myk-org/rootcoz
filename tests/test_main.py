@@ -4761,6 +4761,7 @@ class TestCreateIssueEndpoints:
         """Caller token matching deployment GITLAB_TOKEN is refused (400), makes no HTTP call, never echoes token, and audits."""
         from uuid import uuid4
 
+        from rootcoz.error_messages import deployment_credential_message
         from rootcoz.gitlab import (
             GitLabDeploymentCredentialRefused,
             create_gitlab_issue,
@@ -4801,7 +4802,7 @@ class TestCreateIssueEndpoints:
                     gitlab_url="https://gitlab.example.com",
                     gitlab_token=server_token,
                 )
-            assert str(direct_exc.value)
+            assert str(direct_exc.value) == deployment_credential_message("GitLab")
             assert server_token not in str(direct_exc.value)
 
             response = test_client.post(
@@ -4822,7 +4823,7 @@ class TestCreateIssueEndpoints:
 
         assert response.status_code == 400, response.text
         detail = response.json()["detail"]
-        assert detail
+        assert detail == deployment_credential_message("GitLab")
         assert server_token not in detail
         fake_client.post.assert_not_called()
 
@@ -4832,6 +4833,337 @@ class TestCreateIssueEndpoints:
         assert matching[0]["outcome"] == "denied"
         assert matching[0]["details"].get("tracker") == "gitlab"
         assert matching[0]["details"].get("reason") == "deployment_credential_refused"
+
+    @pytest.mark.asyncio
+    async def test_gitlab_report_preview_and_create_scrub_leaked_pat(self, test_client):
+        """A GitLab PAT in preview or create title/body is redacted from dup search, preview response, outbound issue create, and auto-comment."""
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result(
+                "test_login_success", error_signature="sig-gl-scrub"
+            ),
+        )
+        caller_token = (
+            "$$GLTOKEN_caller_scrub$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        leaked_pat = "glpat-" + "a1b2c3d4e5f6g7h8i9j0"
+        headers = await _tracker_user(
+            "gl-scrub-user",
+            gitlab_token=caller_token,
+            gitlab_token_url="https://gitlab.example.com",
+        )
+
+        captured_get: dict[str, Any] = {}
+        captured_post: dict[str, Any] = {}
+
+        async def _fake_get(
+            url: str, *, params: dict[str, Any], headers: dict[str, str]
+        ):
+            captured_get["url"] = url
+            captured_get["params"] = params
+            captured_get["headers"] = headers
+            return httpx.Response(200, json=[], request=httpx.Request("GET", url))
+
+        async def _fake_post(
+            url: str, *, json: dict[str, Any], headers: dict[str, str]
+        ):
+            captured_post["url"] = url
+            captured_post["json"] = json
+            captured_post["headers"] = headers
+            return httpx.Response(
+                201,
+                json={
+                    "web_url": "https://gitlab.example.com/group/project/-/issues/77",
+                    "iid": 77,
+                    "title": json["title"],
+                },
+                request=httpx.Request("POST", url),
+            )
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.side_effect = _fake_get
+        fake_client.post.side_effect = _fake_post
+
+        with (
+            patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client),
+            patch(
+                "rootcoz.main.generate_github_issue_content",
+                new_callable=AsyncMock,
+                return_value={
+                    "title": f"Auth error with {leaked_pat} in test_login_success",
+                    "body": f"## Failure\nLog contained token {leaked_pat}",
+                },
+            ),
+            _with_gitlab_issue_config(),
+        ):
+            preview_resp = test_client.post(
+                f"/results/{job_id}/preview-gitlab-issue",
+                json={"test_name": "test_login_success"},
+                headers=headers,
+            )
+            create_resp = test_client.post(
+                f"/results/{job_id}/create-gitlab-issue",
+                json={
+                    "test_name": "test_login_success",
+                    "title": f"Submitted title with {leaked_pat}",
+                    "body": f"Submitted body with {leaked_pat}",
+                },
+                headers=headers,
+            )
+
+        assert preview_resp.status_code == 200, preview_resp.text
+        preview_data = preview_resp.json()
+        # (a) Outbound duplicate search query params scrubbed
+        assert "params" in captured_get
+        assert leaked_pat not in str(captured_get["params"])
+        assert "[REDACTED_GITLAB_TOKEN]" in captured_get["params"]["search"]
+        # (b) Preview response title and body scrubbed
+        assert leaked_pat not in preview_data["title"]
+        assert leaked_pat not in preview_data["body"]
+        assert "[REDACTED_GITLAB_TOKEN]" in preview_data["title"]
+        assert "[REDACTED_GITLAB_TOKEN]" in preview_data["body"]
+
+        assert create_resp.status_code == 201, create_resp.text
+        create_data = create_resp.json()
+        # (c) Outbound create_gitlab_issue title and body scrubbed
+        assert "json" in captured_post
+        assert leaked_pat not in captured_post["json"]["title"]
+        assert leaked_pat not in captured_post["json"]["description"]
+        assert "[REDACTED_GITLAB_TOKEN]" in captured_post["json"]["title"]
+        assert "[REDACTED_GITLAB_TOKEN]" in captured_post["json"]["description"]
+        assert leaked_pat not in create_data["title"]
+        assert "[REDACTED_GITLAB_TOKEN]" in create_data["title"]
+
+        # (d) Auto-added job comment scrubbed
+        all_comments = await storage.get_comments_for_job(job_id)
+        tracker_comment = next(
+            c for c in all_comments if c["id"] == create_data["comment_id"]
+        )
+        assert leaked_pat not in tracker_comment["comment"]
+        assert "[REDACTED_GITLAB_TOKEN]" in tracker_comment["comment"]
+
+    @pytest.mark.asyncio
+    async def test_jira_report_preview_and_create_scrub_leaked_token(self, test_client):
+        """A leaked token in Jira preview or create title/body is redacted from dup search, AI filter, preview response, Jira creation, and auto-comment."""
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result(
+                "test_login_success", error_signature="sig-jira-scrub"
+            ),
+        )
+        leaked_pat = "glpat-" + "a1b2c3d4e5f6g7h8i9j0"
+        headers = await _tracker_user("jira-scrub-user", jira_token="user_jira_pat")
+        candidate = {
+            "key": "TEST-1",
+            "title": "Existing auth error",
+            "summary": "Existing auth error",
+            "url": "https://jira.example.com/browse/TEST-1",
+            "status": "Open",
+            "description": "Existing description",
+        }
+
+        with (
+            _enable_feature("jira_enabled"),
+            patch(
+                "rootcoz.main.generate_jira_bug_content",
+                new_callable=AsyncMock,
+                return_value={
+                    "title": f"Auth error with {leaked_pat} in test_login_success",
+                    "body": f"Log contained token {leaked_pat}",
+                },
+            ),
+            patch(
+                "rootcoz.main.search_jira_duplicates",
+                new_callable=AsyncMock,
+                return_value=[candidate],
+            ) as mock_search,
+            patch(
+                "rootcoz.main.filter_matches_with_ai",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_filter,
+            patch(
+                "rootcoz.main.create_jira_bug",
+                new_callable=AsyncMock,
+                return_value={
+                    "key": "TEST-99",
+                    "url": "https://jira.example.com/browse/TEST-99",
+                },
+            ) as mock_create,
+        ):
+            preview_resp = test_client.post(
+                f"/results/{job_id}/preview-jira-bug",
+                json={
+                    "test_name": "test_login_success",
+                    "ai_provider": "claude",
+                    "ai_model": "opus",
+                },
+                headers=headers,
+            )
+            create_resp = test_client.post(
+                f"/results/{job_id}/create-jira-bug",
+                json={
+                    "test_name": "test_login_success",
+                    "title": f"Submitted title with {leaked_pat}",
+                    "body": f"Submitted body with {leaked_pat}",
+                },
+                headers=headers,
+            )
+
+        assert preview_resp.status_code == 200, preview_resp.text
+        preview_data = preview_resp.json()
+        # (a) Duplicate search & AI filter receive scrubbed title/body
+        search_title = mock_search.call_args.kwargs["title"]
+        assert leaked_pat not in search_title
+        assert "[REDACTED_GITLAB_TOKEN]" in search_title
+        assert leaked_pat not in mock_filter.call_args.kwargs["bug_title"]
+        assert leaked_pat not in mock_filter.call_args.kwargs["bug_description"]
+        assert "[REDACTED_GITLAB_TOKEN]" in mock_filter.call_args.kwargs["bug_title"]
+        assert (
+            "[REDACTED_GITLAB_TOKEN]" in mock_filter.call_args.kwargs["bug_description"]
+        )
+        # (b) Preview response title and body scrubbed
+        assert leaked_pat not in preview_data["title"]
+        assert leaked_pat not in preview_data["body"]
+        assert "[REDACTED_GITLAB_TOKEN]" in preview_data["title"]
+        assert "[REDACTED_GITLAB_TOKEN]" in preview_data["body"]
+
+        assert create_resp.status_code == 201, create_resp.text
+        create_data = create_resp.json()
+        # (c) Outbound create_jira_bug title and body scrubbed
+        assert leaked_pat not in mock_create.call_args.kwargs["title"]
+        assert leaked_pat not in mock_create.call_args.kwargs["body"]
+        assert "[REDACTED_GITLAB_TOKEN]" in mock_create.call_args.kwargs["title"]
+        assert "[REDACTED_GITLAB_TOKEN]" in mock_create.call_args.kwargs["body"]
+
+        # (d) Auto-added job comment scrubbed
+        all_comments = await storage.get_comments_for_job(job_id)
+        tracker_comment = next(
+            c for c in all_comments if c["id"] == create_data["comment_id"]
+        )
+        assert leaked_pat not in tracker_comment["comment"]
+        assert "[REDACTED_GITLAB_TOKEN]" in tracker_comment["comment"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tracker", ["github", "gitlab"])
+    async def test_gitlab_deployment_token_blocked_in_chat_gate_and_propose(
+        self, test_client, tracker: str
+    ):
+        """When saved GitHub/GitLab token equals deployment token, chat hides filing and propose refuses 400 without storing a draft."""
+        import rootcoz.main as main_mod
+        from rootcoz.config import get_settings
+        from rootcoz.engine.chat import build_chat_custom_tools
+        from rootcoz.error_messages import (
+            deployment_credential_message,
+            unavailable_sentence,
+        )
+        from rootcoz.main import _chat_tracker_state
+
+        is_github = tracker == "github"
+        label = "GitHub" if is_github else "GitLab"
+        username = f"{tracker}-chat-deploy-early"
+        server_token = (
+            "$$GHTOKEN_deploy_chat$$"  # pragma: allowlist secret  # gitleaks:allow
+            if is_github
+            else "$$GLTOKEN_deploy_chat$$"  # pragma: allowlist secret  # gitleaks:allow
+        )
+        headers = (
+            await _tracker_user(username, github_token=server_token)
+            if is_github
+            else await _tracker_user(
+                username,
+                gitlab_token=server_token,
+                gitlab_token_url="https://gitlab.example.com",
+            )
+        )
+        draft_ids_before = set(main_mod._chat_issue_drafts)
+        client_patch = (
+            "rootcoz.bug_creation.httpx.AsyncClient"
+            if is_github
+            else "rootcoz.gitlab.httpx.AsyncClient"
+        )
+        env_ctx = (
+            _with_github_issue_config(
+                GITHUB_TOKEN=server_token,
+                TESTS_REPO_URL="https://github.com/org/repo",
+            )
+            if is_github
+            else _with_gitlab_issue_config(GITLAB_TOKEN=server_token)
+        )
+
+        with patch(client_patch) as mock_client, env_ctx:
+            # (a) Chat tool advertisement hides tracker issue filing
+            targets, unavailable = _chat_tracker_state(
+                get_settings(),
+                await storage.get_user_tokens(username),
+                github_repo_available=is_github,
+                gitlab_repo_available=not is_github,
+                gitlab_token_url=None if is_github else "https://gitlab.example.com",
+            )
+            assert tracker not in targets
+            assert unavailable[tracker] == "deployment_credential_refused"
+            unavail_msg = unavailable_sentence(tracker, unavailable[tracker])
+            assert unavail_msg == deployment_credential_message(label)
+            assert label in unavail_msg
+            assert "personal" in unavail_msg.lower()
+            assert "deployment credential" in unavail_msg.lower()
+            assert "Server Settings" not in unavail_msg
+            tool_names = [
+                t["name"]
+                for t in build_chat_custom_tools(
+                    server_url="http://localhost:8000",
+                    auth_token="tok",
+                    job_id="j1",
+                    tracker_targets=targets,
+                )
+            ]
+            assert f"create_{tracker}_issue" not in tool_names
+            assert "propose_tracker_issue" not in tool_names
+
+            # (b) POST /api/chat-issue/propose refuses 400, stores no draft, audits denied
+            propose_resp = test_client.post(
+                "/api/chat-issue/propose",
+                json={
+                    "target": tracker,
+                    "title": "Bug",
+                    "body": "Details",
+                    "repo": "org/repo" if is_github else "group/project",
+                },
+                headers=headers,
+            )
+
+        mock_client.assert_not_called()
+        assert propose_resp.status_code == 400, propose_resp.text
+        detail = propose_resp.json()["detail"]
+        assert "personal" in detail.lower()
+        assert "deployment" in detail.lower()
+        if not is_github:
+            assert detail == unavail_msg == deployment_credential_message("GitLab")
+        assert server_token not in detail
+        assert set(main_mod._chat_issue_drafts) == draft_ids_before
+
+        events = (await storage.list_audit_events(action="issue.create"))["events"]
+        matching = [
+            e for e in events if e["actor"] == username and e["target_type"] == "chat"
+        ]
+        assert len(matching) == 1
+        assert matching[0]["outcome"] == "denied"
+        assert matching[0]["details"].get("reason") == "deployment_credential_refused"
+        assert matching[0]["details"].get("tracker") == tracker
+        assert matching[0]["details"].get("step") == "propose"
+        assert server_token not in json.dumps(matching[0])
 
     @pytest.mark.asyncio
     async def test_create_github_issue_refuses_deployment_token_without_http_call(

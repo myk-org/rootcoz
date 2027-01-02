@@ -3873,27 +3873,29 @@ class TestGitLabChatIssues:
             prop = test_client.post(
                 "/api/chat-issue/propose", json=body, headers=headers
             )
-            assert prop.status_code == 201, prop.text
-            draft = prop.json()
             resp = test_client.post(
                 "/api/chat-issue",
                 json={
                     **body,
-                    "confirmation_id": draft["confirmation_id"],
-                    "confirmation_code": draft["confirmation_code"],
+                    "confirmation_id": "nonexistent",
+                    "confirmation_code": "ABCDEF",
                 },
                 headers=headers,
             )
         async_client.assert_not_called()
-        assert resp.status_code == 400, resp.text
-        assert "deployment" in resp.json()["detail"].lower()
+        for r in (prop, resp):
+            assert r.status_code == 400, r.text
+            assert "deployment" in r.json()["detail"].lower()
         events = (await storage.list_audit_events(action="issue.create"))["events"]
-        assert any(
-            e["outcome"] == "denied"
+        denied_steps = {
+            e["details"].get("step")
+            for e in events
+            if e["outcome"] == "denied"
             and e["target_type"] == "chat"
             and e["details"].get("tracker") == "gitlab"
-            for e in events
-        )
+            and e["details"].get("reason") == "deployment_credential_refused"
+        }
+        assert {"propose", "create"}.issubset(denied_steps)
 
     @pytest.mark.parametrize(
         ("role", "allowed_users"),

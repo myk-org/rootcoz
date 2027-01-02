@@ -280,6 +280,7 @@ from rootcoz.gitlab import (
     parse_gitlab_repo_url,
     prepare_gitlab_issue_target,
     probe_gitlab_token,
+    require_caller_gitlab_token,
     search_gitlab_duplicates,
 )
 from rootcoz.health_monitor import run_health_monitor
@@ -12503,6 +12504,9 @@ async def _preview_git_issue(
         finally:
             ai_username.reset(token)
 
+        title = scrub_sensitive_data(content["title"])
+        issue_body = scrub_sensitive_data(content["body"])
+
         _raise_if_disconnected(request)
 
         # Duplicate detection (best-effort: failures must not break preview)
@@ -12538,13 +12542,13 @@ async def _preview_git_issue(
             try:
                 if tracker == "github":
                     similar = await search_github_duplicates(
-                        title=content["title"],
+                        title=title,
                         repo_url=repo_url,
                         github_token=caller_token,
                     )
                 else:
                     similar = await search_gitlab_duplicates(
-                        title=content["title"],
+                        title=title,
                         repo_url=repo_url,
                         gitlab_url=settings.gitlab_url,
                         gitlab_token=caller_token,
@@ -12559,8 +12563,8 @@ async def _preview_git_issue(
                 )
 
         return {
-            "title": content["title"],
-            "body": content["body"],
+            "title": title,
+            "body": issue_body,
             "similar_issues": similar,
         }
 
@@ -12689,6 +12693,9 @@ async def preview_jira_bug(
         finally:
             ai_username.reset(token)
 
+        title = scrub_sensitive_data(content["title"])
+        issue_body = scrub_sensitive_data(content["body"])
+
         _raise_if_disconnected(request)
 
         # Duplicate detection (best-effort: failures must not break preview)
@@ -12704,7 +12711,7 @@ async def preview_jira_bug(
             candidates: list[dict[str, Any]] = []
             try:
                 candidates = await search_jira_duplicates(
-                    title=content["title"],
+                    title=title,
                     settings=effective_jira_settings,
                 )
             except Exception:
@@ -12720,8 +12727,8 @@ async def preview_jira_bug(
                     token = ai_username.set(username)
                     try:
                         matches = await filter_matches_with_ai(
-                            bug_title=content["title"],
-                            bug_description=content["body"],
+                            bug_title=title,
+                            bug_description=issue_body,
                             candidates=candidates,
                             ai_provider=ai_provider,
                             ai_model=ai_model,
@@ -12760,8 +12767,8 @@ async def preview_jira_bug(
                 similar = candidates
 
         return {
-            "title": content["title"],
-            "body": content["body"],
+            "title": title,
+            "body": issue_body,
             "similar_issues": similar,
         }
 
@@ -13182,6 +13189,7 @@ async def _add_tracker_comment(
     username: str,
     *,
     tracked_type: str = "",
+    title: str | None = None,
 ) -> int:
     """Best-effort auto-add a comment linking to the created tracker issue.
 
@@ -13195,6 +13203,7 @@ async def _add_tracker_comment(
         result: The tracker API response (must contain ``url`` and optionally ``key``).
         username: Username from the request cookie.
         tracked_type: Tracker type for failure_history (``"github"``, ``"gitlab"``, or ``"jira"``).
+        title: Optional scrubbed title override for the comment (defaults to ``body.title``).
 
     Returns:
         The comment ID on success, or ``0`` on failure.
@@ -13206,7 +13215,8 @@ async def _add_tracker_comment(
             raise ValueError("Tracker response missing url")
         key = result.get("key", "")
         key_suffix = f" [{key}]" if key else ""
-        comment_text = f"{tracker_label}{key_suffix}: [{body.title}]({issue_url})"
+        comment_title = body.title if title is None else title
+        comment_text = f"{tracker_label}{key_suffix}: [{comment_title}]({issue_url})"
         error_signature, error_signature_v2 = await _get_failure_signatures(
             job_id, body.test_name, body.child_job_name, body.child_build_number
         )
@@ -13591,6 +13601,25 @@ def _chat_tracker_gate(
     return reason, refusal
 
 
+def _check_git_deployment_token(
+    target: Literal["github", "gitlab"], caller_token: str
+) -> tuple[str, HTTPException] | None:
+    """Return a gate refusal tuple if *caller_token* matches the deployment token."""
+    try:
+        if target == "github":
+            require_caller_github_token(caller_token)
+        else:
+            require_caller_gitlab_token(caller_token)
+    except (
+        GitHubDeploymentCredentialRefused,
+        GitLabDeploymentCredentialRefused,
+    ) as exc:
+        err = HTTPException(status_code=400, detail=str(exc))
+        err.__cause__ = exc
+        return "deployment_credential_refused", err
+    return None
+
+
 def _chat_tracker_gate_uncorrected(
     target: Literal["github", "gitlab", "jira"],
     settings: Settings,
@@ -13629,8 +13658,11 @@ def _chat_tracker_gate_uncorrected(
     except HTTPException as exc:
         return "server_disabled", exc
     if target == "github":
-        if not user_tokens.get("github_token"):
+        caller_token = (user_tokens.get("github_token") or "").strip()
+        if not caller_token:
             return "no_token", None
+        if refused := _check_git_deployment_token("github", caller_token):
+            return refused
         if not github_repo_available:
             reason = "no_run_repository" if job_chat else "no_repository"
             return reason, _tracker_refusal("github", reason)
@@ -13657,6 +13689,9 @@ def _chat_tracker_gate_uncorrected(
                 gitlab_token_url, effective_gitlab_url
             ):
                 return _gitlab_instance_mismatch_refusal()
+        caller_token = (user_tokens.get("gitlab_token") or "").strip()
+        if refused := _check_git_deployment_token("gitlab", caller_token):
+            return refused
         if not gitlab_repo_available:
             reason = "no_run_repository" if job_chat else "no_repository"
             return reason, _tracker_refusal("gitlab", reason)
@@ -15399,10 +15434,12 @@ async def _create_git_report_issue(
                 settings, loaded_result_data, body.gitlab_repo_url
             )
 
+        title = scrub_sensitive_data(body.title)
+        issue_body = scrub_sensitive_data(body.body)
         result = await _create_issue_from_text(
             tracker,
-            body.title,
-            body.body,
+            title,
+            issue_body,
             username=username,
             settings=settings,
             github_token=caller_token if tracker == "github" else "",
@@ -15459,7 +15496,13 @@ async def _create_git_report_issue(
 
     issue_url = result["url"]
     comment_id = await _add_tracker_comment(
-        f"{label} Issue", job_id, body, result, username, tracked_type=tracker
+        f"{label} Issue",
+        job_id,
+        body,
+        result,
+        username,
+        tracked_type=tracker,
+        title=title,
     )
 
     await record_audit(
@@ -15557,10 +15600,12 @@ async def create_jira_bug_endpoint(
         jira_token = user_tokens.get("jira_token", "") or ""
         jira_sa_token = user_tokens.get("jira_sa_token", "") or ""
         _debug_credential_source("jira", bool(jira_token or jira_sa_token))
+        title = scrub_sensitive_data(body.title)
+        issue_body = scrub_sensitive_data(body.body)
         result = await _create_issue_from_text(
             "jira",
-            body.title,
-            body.body,
+            title,
+            issue_body,
             username=username,
             settings=settings,
             jira_token=jira_token,
@@ -15614,7 +15659,13 @@ async def create_jira_bug_endpoint(
 
     issue_url = result["url"]
     comment_id = await _add_tracker_comment(
-        "Jira Bug", job_id, body, result, username, tracked_type="jira"
+        "Jira Bug",
+        job_id,
+        body,
+        result,
+        username,
+        tracked_type="jira",
+        title=title,
     )
 
     await record_audit(
@@ -15909,10 +15960,16 @@ async def propose_chat_issue(
         )
     except HTTPException as exc:
         logger.info("Chat issue draft refused for %s: %s", username, exc.detail)
+        is_deployment_denial = isinstance(
+            exc.__cause__,
+            (GitHubDeploymentCredentialRefused, GitLabDeploymentCredentialRefused),
+        )
         # The tracker and the destination asked for — never the draft text.
         await _record_refused_attempt(
             action="issue.create",
             request=request,
+            denied=is_deployment_denial,
+            reason="deployment_credential_refused" if is_deployment_denial else None,
             message=message,
             target_type="chat",
             exc=exc,

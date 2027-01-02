@@ -18,6 +18,7 @@ from rootcoz.config import (
     matches_deployment_secret,
     normalize_gitlab_url,
 )
+from rootcoz.error_messages import deployment_credential_message
 from rootcoz.url_utils import (
     canonicalize_hostname,
     has_whitespace_or_control,
@@ -87,10 +88,7 @@ def require_caller_gitlab_token(gitlab_token: str) -> None:
         logger.warning(
             "Refusing to create a GitLab issue with the deployment's own GitLab token"
         )
-        raise GitLabDeploymentCredentialRefused(
-            "Refusing to create a GitLab issue with the deployment's own GitLab token. "
-            "Configure your personal GitLab token in Profile Settings."
-        )
+        raise GitLabDeploymentCredentialRefused(deployment_credential_message("GitLab"))
 
 
 def _same_gitlab_origin(

@@ -230,6 +230,8 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
             f"Your saved {kind} credential was rejected. Re-save it in Profile "
             "Settings."
         )
+    if reason == "deployment_credential_refused":
+        return deployment_credential_message(kind)
     # Never silent: an unknown reason still names the actor who can act.
     return (
         f"{kind} filing is unavailable on this server. An administrator has to "
@@ -237,7 +239,7 @@ def unavailable_sentence(tracker: str, reason: str) -> str:
     )
 
 
-def deployment_credential_message() -> str:
+def deployment_credential_message(kind: str = "Jira") -> str:
     """The refusal for a tracker write that presented the server's own token.
 
     Deliberately does not point at Profile Settings: the bootstrap ``admin``
@@ -246,9 +248,9 @@ def deployment_credential_message() -> str:
     A doc and a test quote this one string, so the wording lives here.
     """
     return (
-        "This Jira token is the server's own deployment credential, which can "
+        f"This {kind} token is the server's own deployment credential, which can "
         "only be used for reading. Filing uses your own token — supply a "
-        "personal Jira token and try again."
+        f"personal {kind} token and try again."
     )
 
 
