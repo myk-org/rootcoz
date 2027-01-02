@@ -31,6 +31,7 @@ from rootcoz.error_messages import (
     GITLAB_TOKEN_INSTANCE_MISMATCH_MESSAGE,
     GITLAB_TOKEN_UNREADABLE_MESSAGE,
     TRACKER_LABELS,
+    deployment_credential_message,
     tracker_credential_message,
     unavailable_sentence,
 )
@@ -1610,6 +1611,11 @@ _TRACKER_UNAVAILABLE_REASONS = {
         "this account's saved {kind} token could not be read (for example after "
         "an encryption key rotation), so no issue can be filed with it. Tell the "
         "user the fix in these words: " + GITLAB_TOKEN_UNREADABLE_MESSAGE
+    ),
+    "deployment_credential_refused": (
+        "this account's saved {kind} token is the server's own deployment "
+        "credential (read-only), so no issue can be filed with it. Tell the "
+        "user the fix in these words: " + deployment_credential_message("{kind}")
     ),
 }
 

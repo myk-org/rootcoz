@@ -4858,15 +4858,13 @@ class TestCreateIssueEndpoints:
             gitlab_token_url="https://gitlab.example.com",
         )
 
-        captured_get: dict[str, Any] = {}
+        captured_gets: list[dict[str, Any]] = []
         captured_post: dict[str, Any] = {}
 
         async def _fake_get(
             url: str, *, params: dict[str, Any], headers: dict[str, str]
         ):
-            captured_get["url"] = url
-            captured_get["params"] = params
-            captured_get["headers"] = headers
+            captured_gets.append({"url": url, "params": params, "headers": headers})
             return httpx.Response(200, json=[], request=httpx.Request("GET", url))
 
         async def _fake_post(
@@ -4921,9 +4919,12 @@ class TestCreateIssueEndpoints:
         assert preview_resp.status_code == 200, preview_resp.text
         preview_data = preview_resp.json()
         # (a) Outbound duplicate search query params scrubbed
-        assert "params" in captured_get
-        assert leaked_pat not in str(captured_get["params"])
-        assert "[REDACTED_GITLAB_TOKEN]" in captured_get["params"]["search"]
+        assert captured_gets
+        assert leaked_pat not in str(captured_gets)
+        assert any(
+            "REDACTED_GITLAB_TOKEN" in call["params"]["search"]
+            for call in captured_gets
+        )
         # (b) Preview response title and body scrubbed
         assert leaked_pat not in preview_data["title"]
         assert leaked_pat not in preview_data["body"]
@@ -5057,9 +5058,161 @@ class TestCreateIssueEndpoints:
         assert "[REDACTED_GITLAB_TOKEN]" in tracker_comment["comment"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("tracker", ["gitlab", "github", "jira"])
+    async def test_report_preview_and_create_preserve_hashes_and_redact_secrets(
+        self, test_client, tracker: str
+    ):
+        """Git SHAs and sha256 digests survive preview/create across trackers while secrets stay redacted."""
+        from contextlib import ExitStack
+        from uuid import uuid4
+
+        job_id = str(uuid4())
+        await storage.save_result(
+            job_id,
+            "http://jenkins",
+            "completed",
+            _single_failure_result(
+                "test_login_success", error_signature=f"sig-hash-{tracker}"
+            ),
+        )
+        sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"  # pragma: allowlist secret
+        sha256_digest = "sha256:" + "f" * 64
+        gh_link = f"https://github.com/org/repo/blob/{sha1}/src/app.py"
+        gl_link = f"https://gitlab.example.com/group/project/-/commit/{sha1}"
+        leaked_glpat = "glpat-" + "a1b2c3d4e5f6g7h8i9j0"
+        leaked_ghp = (
+            "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # pragma: allowlist secret
+        )
+        leaked_tok_hex = "9" * 40
+        leaked_bearer_hex = "8" * 40
+        leaked_bare_48 = "7" * 48
+
+        raw_title = f"Regression at commit {sha1} with {leaked_glpat}"
+        raw_body = "\n".join(
+            [
+                f"Bare SHA: {sha1}",
+                f"GitHub: {gh_link}",
+                f"GitLab: {gl_link}",
+                f"Image: quay.io/org/img@{sha256_digest}",
+                f"PATs: {leaked_glpat} {leaked_ghp}",
+                f"token={leaked_tok_hex}",
+                f"Authorization: Bearer {leaked_bearer_hex}",
+                f"Opaque: {leaked_bare_48}",
+            ]
+        )
+
+        if tracker == "gitlab":
+            headers = await _tracker_user(
+                "hash-gitlab-user",
+                gitlab_token="$$GLTOKEN_hash_user$$",  # pragma: allowlist secret  # gitleaks:allow
+                gitlab_token_url="https://gitlab.example.com",
+            )
+            preview_path = f"/results/{job_id}/preview-gitlab-issue"
+            create_path = f"/results/{job_id}/create-gitlab-issue"
+            gen_patch = "rootcoz.main.generate_github_issue_content"
+            search_patch = "rootcoz.main.search_gitlab_duplicates"
+            create_patch = "rootcoz.main.create_gitlab_issue"
+            create_ret = {
+                "url": "https://gitlab.example.com/group/project/-/issues/88",
+                "number": 88,
+                "title": "created",
+            }
+            feature_ctx = _with_gitlab_issue_config()
+            extra_preview: dict[str, Any] = {}
+        elif tracker == "github":
+            headers = await _tracker_user(
+                "hash-github-user",
+                github_token="$$GHTOKEN_hash_user$$",  # pragma: allowlist secret  # gitleaks:allow
+            )
+            preview_path = f"/results/{job_id}/preview-github-issue"
+            create_path = f"/results/{job_id}/create-github-issue"
+            gen_patch = "rootcoz.main.generate_github_issue_content"
+            search_patch = "rootcoz.main.search_github_duplicates"
+            create_patch = "rootcoz.main.create_github_issue"
+            create_ret = {
+                "url": "https://github.com/org/repo/issues/88",
+                "number": 88,
+                "title": "created",
+            }
+            feature_ctx = _with_github_issue_config(
+                TESTS_REPO_URL="https://github.com/org/repo"
+            )
+            extra_preview = {}
+        else:
+            headers = await _tracker_user(
+                "hash-jira-user", jira_token="user_jira_hash_pat"
+            )
+            preview_path = f"/results/{job_id}/preview-jira-bug"
+            create_path = f"/results/{job_id}/create-jira-bug"
+            gen_patch = "rootcoz.main.generate_jira_bug_content"
+            search_patch = "rootcoz.main.search_jira_duplicates"
+            create_patch = "rootcoz.main.create_jira_bug"
+            create_ret = {
+                "key": "TEST-88",
+                "url": "https://jira.example.com/browse/TEST-88",
+            }
+            feature_ctx = _enable_feature("jira_enabled")
+            extra_preview = {"ai_provider": "claude", "ai_model": "opus"}
+
+        with ExitStack() as stack:
+            stack.enter_context(feature_ctx)
+            stack.enter_context(
+                patch(
+                    gen_patch,
+                    new_callable=AsyncMock,
+                    return_value={"title": raw_title, "body": raw_body},
+                )
+            )
+            stack.enter_context(
+                patch(search_patch, new_callable=AsyncMock, return_value=[])
+            )
+            mock_create = stack.enter_context(
+                patch(create_patch, new_callable=AsyncMock, return_value=create_ret)
+            )
+            preview_resp = test_client.post(
+                preview_path,
+                json={"test_name": "test_login_success", **extra_preview},
+                headers=headers,
+            )
+            create_resp = test_client.post(
+                create_path,
+                json={
+                    "test_name": "test_login_success",
+                    "title": raw_title,
+                    "body": raw_body,
+                },
+                headers=headers,
+            )
+
+        assert preview_resp.status_code == 200, preview_resp.text
+        assert create_resp.status_code == 201, create_resp.text
+        preview_data = preview_resp.json()
+        created_title = mock_create.call_args.kwargs["title"]
+        created_body = mock_create.call_args.kwargs["body"]
+
+        for title_val, body_val in (
+            (preview_data["title"], preview_data["body"]),
+            (created_title, created_body),
+        ):
+            assert sha1 in title_val
+            assert sha1 in body_val
+            assert gh_link in body_val
+            assert gl_link in body_val
+            assert sha256_digest in body_val
+            for secret in (
+                leaked_glpat,
+                leaked_ghp,
+                leaked_tok_hex,
+                leaked_bearer_hex,
+                leaked_bare_48,
+            ):
+                assert secret not in title_val
+                assert secret not in body_val
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("tracker", ["github", "gitlab"])
     async def test_gitlab_deployment_token_blocked_in_chat_gate_and_propose(
-        self, test_client, tracker: str
+        self, test_client, tracker: str, caplog: pytest.LogCaptureFixture
     ):
         """When saved GitHub/GitLab token equals deployment token, chat hides filing and propose refuses 400 without storing a draft."""
         import rootcoz.main as main_mod
@@ -5104,13 +5257,21 @@ class TestCreateIssueEndpoints:
         )
 
         with patch(client_patch) as mock_client, env_ctx:
-            # (a) Chat tool advertisement hides tracker issue filing
-            targets, unavailable = _chat_tracker_state(
-                get_settings(),
-                await storage.get_user_tokens(username),
-                github_repo_available=is_github,
-                gitlab_repo_available=not is_github,
-                gitlab_token_url=None if is_github else "https://gitlab.example.com",
+            # (a) Chat tool advertisement hides tracker issue filing without
+            # logging a refused-create warning.
+            with caplog.at_level(logging.WARNING):
+                caplog.clear()
+                targets, unavailable = _chat_tracker_state(
+                    get_settings(),
+                    await storage.get_user_tokens(username),
+                    github_repo_available=is_github,
+                    gitlab_repo_available=not is_github,
+                    gitlab_token_url=None
+                    if is_github
+                    else "https://gitlab.example.com",
+                )
+            assert not any(
+                "Refusing to create" in rec.getMessage() for rec in caplog.records
             )
             assert tracker not in targets
             assert unavailable[tracker] == "deployment_credential_refused"
@@ -17303,7 +17464,7 @@ class TestIntegrationConnectionEndpoints:
         )
         fake_client.get.assert_awaited_once_with(
             "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fproj/issues",
-            params={"search": "login failure", "per_page": 5},
+            params={"search": "login", "in": "title", "per_page": 20},
             headers=expected_headers,
         )
         assert results == [
@@ -17314,16 +17475,22 @@ class TestIntegrationConnectionEndpoints:
                 "status": "opened",
             },
             {
-                "number": 2,
-                "title": "Issue 2",
-                "url": "https://gitlab.example.com/group/sub/proj/-/issues/2",
-                "status": "closed",
-            },
-            {
                 "number": 3,
                 "title": "Issue 3",
                 "url": "https://gitlab.example.com/group/sub/proj/-/issues/3",
                 "status": "opened",
+            },
+            {
+                "number": 5,
+                "title": "Issue 5",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/5",
+                "status": "opened",
+            },
+            {
+                "number": 2,
+                "title": "Issue 2",
+                "url": "https://gitlab.example.com/group/sub/proj/-/issues/2",
+                "status": "closed",
             },
             {
                 "number": 4,
@@ -17332,6 +17499,295 @@ class TestIntegrationConnectionEndpoints:
                 "status": "closed",
             },
         ]
+
+    @pytest.mark.asyncio
+    async def test_search_gitlab_duplicates_keywords_fallback_and_ranking(self) -> None:
+        from rootcoz.gitlab import (
+            _extract_gitlab_search_keywords,
+            search_gitlab_duplicates,
+        )
+
+        # Nodeid splitting extracts test_login and prioritizes distinctive identifiers.
+        node_kws = _extract_gitlab_search_keywords("tests/a.py::TestCls::test_login")
+        assert "test_login" in node_kws
+        assert node_kws.index("test_login") < node_kws.index("TestCls")
+
+        req = httpx.Request(
+            "GET",
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/issues",
+        )
+        # (a) Primary 2-keyword search finds match and ranks distinctive hits first.
+        primary_items = [
+            {
+                "iid": 10,
+                "title": "dashboard load slow",
+                "web_url": "https://gitlab.example.com/g/p/-/issues/10",
+                "state": "opened",
+            },
+            {
+                "iid": 11,
+                "title": "test_login fails with TimeoutError",
+                "web_url": "https://gitlab.example.com/g/p/-/issues/11",
+                "state": "opened",
+            },
+            {
+                "iid": 12,
+                "title": "test_login sporadic failure",
+                "web_url": "https://gitlab.example.com/g/p/-/issues/12",
+                "state": "closed",
+            },
+            {
+                "iid": 13,
+                "title": "TimeoutError on startup",
+                "web_url": "https://gitlab.example.com/g/p/-/issues/13",
+                "state": "opened",
+            },
+            {
+                "iid": 14,
+                "title": "Unrelated open issue",
+                "web_url": "https://gitlab.example.com/g/p/-/issues/14",
+                "state": "opened",
+            },
+            {
+                "iid": 15,
+                "title": "Another unrelated issue",
+                "web_url": "https://gitlab.example.com/g/p/-/issues/15",
+                "state": "closed",
+            },
+        ]
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.get.return_value = httpx.Response(
+            200, json=primary_items, request=req
+        )
+
+        title = (
+            "[Product Bug] test_login: TimeoutError while waiting for the "
+            "dashboard to load"
+        )
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            results = await search_gitlab_duplicates(
+                title,
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+            )
+
+        fake_client.get.assert_awaited_once_with(
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/issues",
+            params={"search": "test_login TimeoutError", "in": "title", "per_page": 20},
+            headers={},
+        )
+        assert [r["number"] for r in results] == [11, 12, 13, 10, 14]
+
+        # (b) When 2-keyword search returns empty, fallback single-keyword query fires.
+        fallback_client = AsyncMock()
+        fallback_client.__aenter__.return_value = fallback_client
+        fallback_client.__aexit__.return_value = False
+        fallback_client.get.side_effect = [
+            httpx.Response(200, json=[], request=req),
+            httpx.Response(
+                200,
+                json=[
+                    {
+                        "iid": 21,
+                        "title": "test_login intermittent flake",
+                        "web_url": "https://gitlab.example.com/g/p/-/issues/21",
+                        "state": "opened",
+                    }
+                ],
+                request=req,
+            ),
+        ]
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fallback_client):
+            fb_results = await search_gitlab_duplicates(
+                title,
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+            )
+
+        assert fallback_client.get.await_count == 2
+        assert fallback_client.get.await_args_list[0].kwargs["params"] == {
+            "search": "test_login TimeoutError",
+            "in": "title",
+            "per_page": 20,
+        }
+        assert fallback_client.get.await_args_list[1].kwargs["params"] == {
+            "search": "test_login",
+            "in": "title",
+            "per_page": 20,
+        }
+        assert [r["number"] for r in fb_results] == [21]
+
+        # (c) Stopword-only / short title falls back to clean_title verbatim.
+        stopword_client = AsyncMock()
+        stopword_client.__aenter__.return_value = stopword_client
+        stopword_client.__aexit__.return_value = False
+        stopword_client.get.return_value = httpx.Response(200, json=[], request=req)
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=stopword_client):
+            await search_gitlab_duplicates(
+                "[Product Bug] test error fails",
+                "https://gitlab.example.com/g/p",
+                "https://gitlab.example.com",
+            )
+        stopword_client.get.assert_awaited_once_with(
+            "https://gitlab.example.com/api/v4/projects/g%2Fp/issues",
+            params={
+                "search": "[Product Bug] test error fails",
+                "in": "title",
+                "per_page": 20,
+            },
+            headers={},
+        )
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            pytest.param("/close", r"\/close", id="plain-quick-action"),
+            pytest.param(
+                "Summary\n/assign @user\n   /label ~bug",
+                "Summary\n\\/assign @user\n   \\/label ~bug",
+                id="assign-and-3-space-indented-label",
+            ),
+            pytest.param(
+                "line1\r/close\r\n/reopen",
+                "line1\n\\/close\n\\/reopen",
+                id="cr-and-crlf-normalized-and-escaped",
+            ),
+            pytest.param(
+                "    /close\n\t/assign @bot",
+                "    /close\n\t/assign @bot",
+                id="4-space-and-tab-indented-code-untouched",
+            ),
+            pytest.param(
+                "```sh\n/close\n/label ~x\n```\n/assign @user",
+                "```sh\n/close\n/label ~x\n```\n\\/assign @user",
+                id="backtick-fence-preserves-inside-escapes-outside",
+            ),
+            pytest.param(
+                "~~~\n/close\n~~~\n/reopen",
+                "~~~\n/close\n~~~\n\\/reopen",
+                id="tilde-fence-preserves-inside-escapes-outside",
+            ),
+            pytest.param(
+                "````md\n```\n/close\n```\n````\n/close",
+                "````md\n```\n/close\n```\n````\n\\/close",
+                id="nested-4-backtick-fence",
+            ),
+            pytest.param(
+                "```foo`\n/close",
+                "```foo`\n\\/close",
+                id="backtick-in-info-string-not-a-fence",
+            ),
+            pytest.param(
+                "<!--\n```\n-->\n/close",
+                "<!--\n```\n-->\n\\/close",
+                id="html-comment-hides-fence-marker",
+            ),
+            pytest.param(
+                "<pre>\n```\n</pre>\n/close",
+                "<pre>\n```\n</pre>\n\\/close",
+                id="raw-html-pre-hides-fence-marker",
+            ),
+            pytest.param(
+                "<SCRIPT>\n~~~\n</SCRIPT>\n/close",
+                "<SCRIPT>\n~~~\n</SCRIPT>\n\\/close",
+                id="raw-html-case-insensitive-hides-fence-marker",
+            ),
+            pytest.param(
+                "```\n/close",
+                "```\n\\/close",
+                id="unclosed-fence-still-escapes",
+            ),
+            pytest.param(
+                "```\n<!--\n```\n/close\n-->",
+                "```\n<!--\n```\n\\/close\n-->",
+                id="html-comment-inside-fenced-code-block-is-literal",
+            ),
+            pytest.param(
+                "```\n<pre>\n```\n/close\n</pre>",
+                "```\n<pre>\n```\n\\/close\n</pre>",
+                id="pre-tag-inside-fenced-code-block-is-literal",
+            ),
+            pytest.param(
+                "<!--\n/close",
+                "<!--\n\\/close",
+                id="unclosed-html-comment-fails-closed",
+            ),
+            pytest.param(
+                "<pre>\n/close",
+                "<pre>\n\\/close",
+                id="unclosed-pre-block-fails-closed",
+            ),
+            pytest.param(
+                "<script>\n/close\n/confidential\n</script>",
+                "<script>\n\\/close\n\\/confidential\n</script>",
+                id="quick-actions-inside-script-block-escaped",
+            ),
+            pytest.param(
+                "<pre>\n/close\n</pre>",
+                "<pre>\n\\/close\n</pre>",
+                id="quick-action-inside-pre-block-escaped",
+            ),
+            pytest.param(
+                "<pre>\n```\n</pre >\n/close",
+                "<pre>\n```\n</pre >\n\\/close",
+                id="raw-html-closing-tag-with-whitespace-before-gt",
+            ),
+            pytest.param(
+                "text\n    /close",
+                "text\n    \\/close",
+                id="paragraph-continuation-4-space-escaped",
+            ),
+            pytest.param(
+                "text\n\t/close",
+                "text\n\t\\/close",
+                id="paragraph-continuation-tab-escaped",
+            ),
+            pytest.param(
+                "text\n\n    /close",
+                "text\n\n    /close",
+                id="true-indented-code-block-after-blank-line-untouched",
+            ),
+        ],
+    )
+    def test_escape_gitlab_quick_actions(self, body: str, expected: str) -> None:
+        from rootcoz.gitlab import escape_gitlab_quick_actions
+
+        assert escape_gitlab_quick_actions(body) == expected
+
+    @pytest.mark.asyncio
+    async def test_create_gitlab_issue_escapes_quick_actions_in_payload(self) -> None:
+        from rootcoz.gitlab import create_gitlab_issue
+
+        req = httpx.Request(
+            "POST",
+            "https://gitlab.example.com/api/v4/projects/group%2Fproj/issues",
+        )
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.__aexit__.return_value = False
+        fake_client.post.return_value = httpx.Response(
+            201,
+            json={
+                "iid": 99,
+                "title": "Bug",
+                "web_url": "https://gitlab.example.com/group/proj/-/issues/99",
+            },
+            request=req,
+        )
+        with patch("rootcoz.gitlab.httpx.AsyncClient", return_value=fake_client):
+            await create_gitlab_issue(
+                title="Bug",
+                body="Failure details\n/close\n```\n/keep-in-code\n```",
+                repo_url="https://gitlab.example.com/group/proj",
+                gitlab_url="https://gitlab.example.com",
+                gitlab_token="$$GLTOKEN_qa_escape$$",  # pragma: allowlist secret  # gitleaks:allow
+            )
+
+        sent_desc = fake_client.post.call_args.kwargs["json"]["description"]
+        assert "\n\\/close\n" in sent_desc
+        assert "\n/keep-in-code\n" in sent_desc
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

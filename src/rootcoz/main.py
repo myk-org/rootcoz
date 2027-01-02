@@ -260,6 +260,7 @@ from rootcoz.exporters.reportportal import (
 from rootcoz.feedback import (
     generate_feedback_preview,
     prepare_feedback_issue,
+    scrub_issue_text,
     scrub_sensitive_data,
 )
 from rootcoz.github_issues import (
@@ -12504,8 +12505,8 @@ async def _preview_git_issue(
         finally:
             ai_username.reset(token)
 
-        title = scrub_sensitive_data(content["title"])
-        issue_body = scrub_sensitive_data(content["body"])
+        title = scrub_issue_text(content["title"])
+        issue_body = scrub_issue_text(content["body"])
 
         _raise_if_disconnected(request)
 
@@ -12693,8 +12694,8 @@ async def preview_jira_bug(
         finally:
             ai_username.reset(token)
 
-        title = scrub_sensitive_data(content["title"])
-        issue_body = scrub_sensitive_data(content["body"])
+        title = scrub_issue_text(content["title"])
+        issue_body = scrub_issue_text(content["body"])
 
         _raise_if_disconnected(request)
 
@@ -13604,12 +13605,18 @@ def _chat_tracker_gate(
 def _check_git_deployment_token(
     target: Literal["github", "gitlab"], caller_token: str
 ) -> tuple[str, HTTPException] | None:
-    """Return a gate refusal tuple if *caller_token* matches the deployment token."""
+    """Return a gate refusal tuple if *caller_token* matches the deployment token.
+
+    Passes ``warn=False`` to the write-path guards so ordinary chat
+    tool-listing does not emit a refused-create warning.
+    """
+    guard = (
+        require_caller_github_token
+        if target == "github"
+        else require_caller_gitlab_token
+    )
     try:
-        if target == "github":
-            require_caller_github_token(caller_token)
-        else:
-            require_caller_gitlab_token(caller_token)
+        guard(caller_token, warn=False)
     except (
         GitHubDeploymentCredentialRefused,
         GitLabDeploymentCredentialRefused,
@@ -15434,8 +15441,8 @@ async def _create_git_report_issue(
                 settings, loaded_result_data, body.gitlab_repo_url
             )
 
-        title = scrub_sensitive_data(body.title)
-        issue_body = scrub_sensitive_data(body.body)
+        title = scrub_issue_text(body.title)
+        issue_body = scrub_issue_text(body.body)
         result = await _create_issue_from_text(
             tracker,
             title,
@@ -15600,8 +15607,8 @@ async def create_jira_bug_endpoint(
         jira_token = user_tokens.get("jira_token", "") or ""
         jira_sa_token = user_tokens.get("jira_sa_token", "") or ""
         _debug_credential_source("jira", bool(jira_token or jira_sa_token))
-        title = scrub_sensitive_data(body.title)
-        issue_body = scrub_sensitive_data(body.body)
+        title = scrub_issue_text(body.title)
+        issue_body = scrub_issue_text(body.body)
         result = await _create_issue_from_text(
             "jira",
             title,

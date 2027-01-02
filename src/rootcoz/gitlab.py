@@ -36,6 +36,61 @@ _PERCENT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 _RFC3986_UNRESERVED = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-"
 )
+_LEADING_TAG_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]+\]\s*)+")
+_KEYWORD_SPLIT_RE = re.compile(r"(?:\s+|::)+")
+_KEYWORD_STRIP_CHARS = ":;,()[]{}'\"`"
+_GITLAB_SEARCH_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "when",
+        "while",
+        "into",
+        "after",
+        "before",
+        "during",
+        "over",
+        "under",
+        "above",
+        "below",
+        "fails",
+        "failed",
+        "failing",
+        "failure",
+        "bug",
+        "product",
+        "automation",
+        "infrastructure",
+        "test",
+        "tests",
+        "issue",
+        "error",
+        "waiting",
+        "about",
+        "cannot",
+        "could",
+        "should",
+        "would",
+    }
+)
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_LEADING_SLASH_LINE_RE = re.compile(r"^([ \t]*)/")
+_INDENTED_CODE_LINE_RE = re.compile(r"^(?:[ ]{4}|[ ]{0,3}\t)")
+_HTML_COMMENT_OPEN_RE = re.compile(r"^[ ]{0,3}<!--")
+_HTML_COMMENT_END_RE = re.compile(r"-->")
+_HTML_RAW_BLOCK_OPEN_RE = re.compile(
+    r"^[ ]{0,3}<(pre|script|style|textarea)(?:[\s>]|$)",
+    re.IGNORECASE,
+)
+_HTML_RAW_BLOCK_END_RES: dict[str, re.Pattern[str]] = {
+    tag: re.compile(rf"</{tag}[ \t]*>", re.IGNORECASE)
+    for tag in ("pre", "script", "style", "textarea")
+}
 
 
 def _decode_unreserved_percent(segment: str) -> str:
@@ -73,21 +128,27 @@ def is_ssl_error(exc: BaseException) -> bool:
     return False
 
 
-def require_caller_gitlab_token(gitlab_token: str) -> None:
+def require_caller_gitlab_token(gitlab_token: str, *, warn: bool = True) -> None:
     """Refuse a GitLab write whose token equals the deployment's own GitLab token.
 
     Resolves :func:`rootcoz.config.get_settings` inside the guard so callers
     cannot weaken the check by passing a stripped ``Settings`` object. Never
     echoes the token value.
 
+    Args:
+        gitlab_token: Caller-supplied GitLab token.
+        warn: Emit a warning log when refused. Pass ``False`` from read-only
+            gating paths (such as chat tool listing) to avoid noisy logs.
+
     Raises:
         GitLabDeploymentCredentialRefused: When *gitlab_token* matches the
             configured deployment token.
     """
     if matches_deployment_secret(gitlab_token, get_settings().gitlab_token):
-        logger.warning(
-            "Refusing to create a GitLab issue with the deployment's own GitLab token"
-        )
+        if warn:
+            logger.warning(
+                "Refusing to create a GitLab issue with the deployment's own GitLab token"
+            )
         raise GitLabDeploymentCredentialRefused(deployment_credential_message("GitLab"))
 
 
@@ -254,6 +315,237 @@ def _parse_gitlab_issue_fields(
     return canonical_url, issue_number, issue_title
 
 
+def _gitlab_keyword_tier(token: str) -> int:
+    """Classify a search keyword by distinctiveness (0 = highest, 2 = lowest)."""
+    if "_" in token or "." in token:
+        return 0
+    has_internal_upper = any(ch.islower() for ch in token) and any(
+        ch.isupper() for ch in token[1:]
+    )
+    has_mixed_alnum = any(ch.isdigit() for ch in token) and any(
+        ch.isalpha() for ch in token
+    )
+    if has_internal_upper or has_mixed_alnum:
+        return 1
+    return 2
+
+
+def _extract_gitlab_search_keywords(title: str) -> list[str]:
+    """Extract deduplicated, distinctiveness-ordered keywords from an issue title."""
+    stripped = _LEADING_TAG_PREFIX_RE.sub("", title or "").strip()
+    if not stripped:
+        return []
+
+    seen: set[str] = set()
+    tiers: tuple[list[str], list[str], list[str]] = ([], [], [])
+    for raw_token in _KEYWORD_SPLIT_RE.split(stripped):
+        token = raw_token.strip(_KEYWORD_STRIP_CHARS)
+        lower = token.lower()
+        if len(token) < 3 or lower in _GITLAB_SEARCH_STOPWORDS or lower in seen:
+            continue
+        seen.add(lower)
+        tiers[_gitlab_keyword_tier(token)].append(token)
+    return [*tiers[0], *tiers[1], *tiers[2]]
+
+
+def _rank_gitlab_duplicate_candidates(
+    candidates: list[dict[str, Any]],
+    keywords: list[str],
+    clean_title: str,
+) -> list[dict[str, Any]]:
+    """Rank duplicate candidates by keyword overlap, exact match, and open state."""
+    tier_weights = (40, 25, 10)
+    weighted_keywords = [
+        (kw.lower(), tier_weights[_gitlab_keyword_tier(kw)]) for kw in keywords
+    ]
+    clean_title_lower = clean_title.strip().lower()
+
+    def _score(candidate: dict[str, Any]) -> int:
+        cand_title = str(candidate.get("title", ""))
+        cand_lower = cand_title.lower()
+        score = sum(weight for kw, weight in weighted_keywords if kw in cand_lower)
+        if clean_title_lower and cand_title.strip().lower() == clean_title_lower:
+            score += 100
+        if candidate.get("status") == "opened":
+            score += 1
+        return score
+
+    return sorted(candidates, key=lambda item: -_score(item))[:5]
+
+
+def _escape_leading_slash(line: str) -> str:
+    """Escape a leading ``/`` after optional spaces/tabs so GitLab ignores quick actions."""
+    return _LEADING_SLASH_LINE_RE.sub(r"\1\\/", line)
+
+
+def _closing_fence_info(line: str) -> tuple[str, int] | None:
+    """Return ``(fence_char, length)`` if *line* is a CommonMark §4.5 closing fence."""
+    indent = 0
+    while indent < 3 and indent < len(line) and line[indent] == " ":
+        indent += 1
+    rest = line[indent:]
+    if not rest or rest[0] not in ("`", "~"):
+        return None
+    fence_char = rest[0]
+    count = 0
+    while count < len(rest) and rest[count] == fence_char:
+        count += 1
+    if count >= 3 and rest[count:].strip(" \t") == "":
+        return fence_char, count
+    return None
+
+
+def escape_gitlab_quick_actions(body: str) -> str:
+    """Escape GitLab quick-action lines (``^/``) outside fenced/indented code blocks."""
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    fence_buf: list[str] = []
+    html_end_re: re.Pattern[str] | None = None
+    prev_line_is_paragraph = False
+
+    for line in normalized.split("\n"):
+        if fence_char:
+            fence_buf.append(line)
+            closed = _closing_fence_info(line)
+            if (
+                closed is not None
+                and closed[0] == fence_char
+                and closed[1] >= fence_len
+            ):
+                out.extend(fence_buf)
+                fence_buf.clear()
+                fence_char = ""
+                fence_len = 0
+            continue
+
+        if html_end_re is not None:
+            out.append(_escape_leading_slash(line))
+            if html_end_re.search(line):
+                html_end_re = None
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker, info_str = fence_match.group(1), fence_match.group(2)
+            # CommonMark §4.5: backtick fence info strings cannot contain backticks.
+            if marker[0] == "~" or "`" not in info_str:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_buf = [line]
+                prev_line_is_paragraph = False
+                continue
+
+        if _HTML_COMMENT_OPEN_RE.match(line):
+            prev_line_is_paragraph = False
+            out.append(_escape_leading_slash(line))
+            if not _HTML_COMMENT_END_RE.search(line):
+                html_end_re = _HTML_COMMENT_END_RE
+            continue
+
+        raw_match = _HTML_RAW_BLOCK_OPEN_RE.match(line)
+        if raw_match:
+            prev_line_is_paragraph = False
+            out.append(_escape_leading_slash(line))
+            end_re = _HTML_RAW_BLOCK_END_RES[raw_match.group(1).lower()]
+            if not end_re.search(line):
+                html_end_re = end_re
+            continue
+
+        if line.strip(" \t") == "":
+            out.append(line)
+            prev_line_is_paragraph = False
+            continue
+
+        if _INDENTED_CODE_LINE_RE.match(line):
+            if prev_line_is_paragraph:
+                # CommonMark §4.4: an indented code block cannot interrupt a paragraph.
+                out.append(_escape_leading_slash(line))
+            else:
+                out.append(line)
+            continue
+
+        out.append(_escape_leading_slash(line))
+        prev_line_is_paragraph = True
+
+    if fence_buf:
+        # Fail closed on unclosed fences.
+        out.extend(_escape_leading_slash(buf_line) for buf_line in fence_buf)
+
+    return "\n".join(out)
+
+
+async def _fetch_gitlab_issue_search(
+    client: httpx.AsyncClient,
+    url: str,
+    query: str,
+    headers: dict[str, str],
+    *,
+    base_url: str,
+    project_path: str,
+) -> list[dict[str, Any]] | None:
+    """Run one best-effort GitLab title search query; return ``None`` on error."""
+    try:
+        resp = await client.get(
+            url,
+            params={"search": query, "in": "title", "per_page": 20},
+            headers=headers,
+        )
+    except Exception as exc:  # noqa: BLE001 - best-effort duplicate lookup
+        logger.debug(
+            "GitLab duplicate search failed for %s: %s",
+            project_path,
+            type(exc).__name__,
+        )
+        return None
+
+    if resp.status_code != 200:
+        logger.debug(
+            "GitLab duplicate search returned HTTP %d for %s",
+            resp.status_code,
+            project_path,
+        )
+        return None
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        logger.debug(
+            "GitLab duplicate search returned invalid JSON for %s: %s",
+            project_path,
+            type(exc).__name__,
+        )
+        return None
+
+    if not isinstance(data, list):
+        return None
+
+    results: list[dict[str, Any]] = []
+    for item in data:
+        try:
+            validated_url, iid, item_title = _parse_gitlab_issue_fields(
+                item, base_url=base_url, project_path=project_path
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            logger.debug(
+                "Skipping malformed GitLab duplicate issue entry for %s: %s",
+                project_path,
+                exc,
+            )
+            continue
+        raw_state = item.get("state")
+        results.append(
+            {
+                "number": iid,
+                "title": item_title,
+                "url": validated_url,
+                "status": raw_state if isinstance(raw_state, str) else "",
+            }
+        )
+    return results
+
+
 async def search_gitlab_duplicates(
     title: str,
     repo_url: str,
@@ -287,66 +579,41 @@ async def search_gitlab_duplicates(
             return []
         headers["PRIVATE-TOKEN"] = clean_token
 
+    keywords = _extract_gitlab_search_keywords(clean_title)
+    primary_query = " ".join(keywords[:2]) if keywords else clean_title
     url = _gitlab_project_issues_url(base_url, project_path)
-    try:
-        async with _gitlab_http_client(verify=verify_ssl, timeout=timeout) as client:
-            resp = await client.get(
+
+    async with _gitlab_http_client(verify=verify_ssl, timeout=timeout) as client:
+        primary_results = await _fetch_gitlab_issue_search(
+            client,
+            url,
+            primary_query,
+            headers,
+            base_url=base_url,
+            project_path=project_path,
+        )
+        if primary_results is None:
+            return []
+
+        merged_by_number: dict[int, dict[str, Any]] = {
+            item["number"]: item for item in primary_results
+        }
+        if len(keywords) >= 2 and len(merged_by_number) < 5:
+            fallback_results = await _fetch_gitlab_issue_search(
+                client,
                 url,
-                params={"search": clean_title, "per_page": 5},
-                headers=headers,
+                keywords[0],
+                headers,
+                base_url=base_url,
+                project_path=project_path,
             )
-    except Exception as exc:  # noqa: BLE001 - best-effort duplicate lookup
-        logger.debug(
-            "GitLab duplicate search failed for %s: %s",
-            project_path,
-            type(exc).__name__,
-        )
-        return []
+            if fallback_results:
+                for item in fallback_results:
+                    merged_by_number.setdefault(item["number"], item)
 
-    if resp.status_code != 200:
-        logger.debug(
-            "GitLab duplicate search returned HTTP %d for %s",
-            resp.status_code,
-            project_path,
-        )
-        return []
-
-    try:
-        data = resp.json()
-    except ValueError as exc:
-        logger.debug(
-            "GitLab duplicate search returned invalid JSON for %s: %s",
-            project_path,
-            type(exc).__name__,
-        )
-        return []
-
-    if not isinstance(data, list):
-        return []
-
-    results: list[dict[str, Any]] = []
-    for item in data[:5]:
-        try:
-            validated_url, iid, item_title = _parse_gitlab_issue_fields(
-                item, base_url=base_url, project_path=project_path
-            )
-        except (ValueError, KeyError, TypeError) as exc:
-            logger.debug(
-                "Skipping malformed GitLab duplicate issue entry for %s: %s",
-                project_path,
-                exc,
-            )
-            continue
-        raw_state = item.get("state")
-        results.append(
-            {
-                "number": iid,
-                "title": item_title,
-                "url": validated_url,
-                "status": raw_state if isinstance(raw_state, str) else "",
-            }
-        )
-    return results
+    return _rank_gitlab_duplicate_candidates(
+        list(merged_by_number.values()), keywords, clean_title
+    )
 
 
 def prepare_gitlab_issue_target(
@@ -395,8 +662,9 @@ async def create_gitlab_issue(
     base_url, project_path, clean_token = prepare_gitlab_issue_target(
         repo_url, gitlab_url, gitlab_token
     )
+    safe_body = escape_gitlab_quick_actions(body)
     attributed_body = apply_ai_attribution(
-        body, attribution or AiProvenance(ai_used=False)
+        safe_body, attribution or AiProvenance(ai_used=False)
     )
 
     payload: dict[str, Any] = {"title": title, "description": attributed_body}

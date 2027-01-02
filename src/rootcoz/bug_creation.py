@@ -60,21 +60,27 @@ class GitHubDeploymentCredentialRefused(ValueError):
     """
 
 
-def require_caller_github_token(github_token: str) -> None:
+def require_caller_github_token(github_token: str, *, warn: bool = True) -> None:
     """Refuse a GitHub write whose token equals the deployment's own GitHub token.
 
     Resolves :func:`rootcoz.config.get_settings` inside the guard so callers
     cannot weaken the check by passing a stripped ``Settings`` object. Never
     echoes the token value.
 
+    Args:
+        github_token: Caller-supplied GitHub token.
+        warn: Emit a warning log when refused. Pass ``False`` from read-only
+            gating paths (such as chat tool listing) to avoid noisy logs.
+
     Raises:
         GitHubDeploymentCredentialRefused: When *github_token* matches the
             configured deployment token.
     """
     if matches_deployment_secret(github_token, get_settings().github_token):
-        logger.warning(
-            "Refusing to create a GitHub issue with the deployment's own GitHub token"
-        )
+        if warn:
+            logger.warning(
+                "Refusing to create a GitHub issue with the deployment's own GitHub token"
+            )
         raise GitHubDeploymentCredentialRefused(
             "Refusing to create a GitHub issue with the deployment's own GitHub token. "
             "Configure your personal GitHub token in Profile Settings."

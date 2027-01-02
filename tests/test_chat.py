@@ -1010,6 +1010,16 @@ class TestChatIssueTools:
                 "clear and save first before re-entering it",
                 "re-save the GitLab credential",
             ),
+            (
+                {"gitlab": "deployment_credential_refused"},
+                "This GitLab token is the server's own deployment credential",
+                "this account has no usable",
+            ),
+            (
+                {"github": "deployment_credential_refused"},
+                "This GitHub token is the server's own deployment credential",
+                "this account has no usable",
+            ),
         ],
     )
     def test_prompt_issue_rules_matrix(self, unavail, inc, exc):
