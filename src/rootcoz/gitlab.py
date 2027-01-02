@@ -78,7 +78,12 @@ _GITLAB_SEARCH_STOPWORDS = frozenset(
         "would",
     }
 )
-_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+# Backtick fences only: older GitLab quick-action parsers may not skip `~~~`
+# fences, and CommonMark §4.5 forbids backticks in backtick fence info strings.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,})([^`]*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*$")
+_TILDE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(~{3,})")
+_TILDE_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(~{3,})[ \t]*$")
 _LEADING_SLASH_LINE_RE = re.compile(r"^([ \t]*)/")
 _INDENTED_CODE_LINE_RE = re.compile(r"^(?:[ ]{4}|[ ]{0,3}\t)")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
@@ -379,45 +384,23 @@ def _escape_leading_slash(line: str) -> str:
     return _LEADING_SLASH_LINE_RE.sub(r"\1\\/", line)
 
 
-def _closing_fence_info(line: str) -> tuple[str, int] | None:
-    """Return ``(fence_char, length)`` if *line* is a CommonMark §4.5 closing fence."""
-    indent = 0
-    while indent < 3 and indent < len(line) and line[indent] == " ":
-        indent += 1
-    rest = line[indent:]
-    if not rest or rest[0] not in ("`", "~"):
-        return None
-    fence_char = rest[0]
-    count = 0
-    while count < len(rest) and rest[count] == fence_char:
-        count += 1
-    if count >= 3 and rest[count:].strip(" \t") == "":
-        return fence_char, count
-    return None
-
-
 def escape_gitlab_quick_actions(body: str) -> str:
-    """Escape GitLab quick-action lines (``^/``) outside fenced/indented code blocks."""
+    """Escape GitLab quick-action lines (``^/``) outside backtick-fenced or indented code blocks."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
-    fence_char = ""
     fence_len = 0
     fence_buf: list[str] = []
+    tilde_len = 0
     html_end_re: re.Pattern[str] | None = None
     prev_line_is_paragraph = False
 
     for line in normalized.split("\n"):
-        if fence_char:
+        if fence_len:
             fence_buf.append(line)
-            closed = _closing_fence_info(line)
-            if (
-                closed is not None
-                and closed[0] == fence_char
-                and closed[1] >= fence_len
-            ):
+            close_match = _FENCE_CLOSE_RE.match(line)
+            if close_match and len(close_match.group(1)) >= fence_len:
                 out.extend(fence_buf)
                 fence_buf.clear()
-                fence_char = ""
                 fence_len = 0
             continue
 
@@ -427,16 +410,27 @@ def escape_gitlab_quick_actions(body: str) -> str:
                 html_end_re = None
             continue
 
+        if tilde_len:
+            out.append(_escape_leading_slash(line))
+            tilde_close = _TILDE_FENCE_CLOSE_RE.match(line)
+            if tilde_close and len(tilde_close.group(1)) >= tilde_len:
+                tilde_len = 0
+            prev_line_is_paragraph = False
+            continue
+
         fence_match = _FENCE_OPEN_RE.match(line)
         if fence_match:
-            marker, info_str = fence_match.group(1), fence_match.group(2)
-            # CommonMark §4.5: backtick fence info strings cannot contain backticks.
-            if marker[0] == "~" or "`" not in info_str:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                fence_buf = [line]
-                prev_line_is_paragraph = False
-                continue
+            fence_len = len(fence_match.group(1))
+            fence_buf = [line]
+            prev_line_is_paragraph = False
+            continue
+
+        tilde_open = _TILDE_FENCE_OPEN_RE.match(line)
+        if tilde_open:
+            tilde_len = len(tilde_open.group(1))
+            prev_line_is_paragraph = False
+            out.append(line)
+            continue
 
         if _HTML_COMMENT_OPEN_RE.match(line):
             prev_line_is_paragraph = False

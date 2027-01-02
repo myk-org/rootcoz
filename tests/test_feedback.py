@@ -412,12 +412,20 @@ class TestScrubSensitiveData:
                 id="commit-colon-and-revision-40-hex",
             ),
             pytest.param(
-                f"Backticked `{'0123456789abcdef' * 2}deadbeef`",
-                id="backticked-sha",
+                f"commit `{'0123456789abcdef' * 2}deadbeef`",
+                id="commit-backticked-sha",
             ),
             pytest.param(
-                f"[{'a' * 40}](https://github.com/org/repo/commit/{'a' * 40})",
-                id="markdown-link-label-sha",
+                f"SHA: `{'a' * 40}`",
+                id="sha-colon-backticked-sha",
+            ),
+            pytest.param(
+                f"commit [{'a' * 40}](https://github.com/org/repo/commit/{'a' * 40})",
+                id="commit-markdown-link-sha",
+            ),
+            pytest.param(
+                f"https://github.com/org/repo/commit/{'a' * 40}",
+                id="github-commit-url",
             ),
             pytest.param(
                 f"Range {'a' * 40}..{'b' * 40}",
@@ -600,6 +608,18 @@ class TestScrubSensitiveData:
                 "[REDACTED_HEX_TOKEN]",
                 "a" * 40,
                 id="commit-keyword-across-newline-boundary-redacted",
+            ),
+            pytest.param(
+                f"`{'a' * 40}`",
+                "`[REDACTED_HEX_TOKEN]`",
+                "a" * 40,
+                id="bare-backticked-40-hex-redacted",
+            ),
+            pytest.param(
+                f"[{'a' * 40}](https://example.com)",
+                "[[REDACTED_HEX_TOKEN]](https://example.com)",
+                "a" * 40,
+                id="bare-markdown-link-40-hex-redacted",
             ),
         ],
     )

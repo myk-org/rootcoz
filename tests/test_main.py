@@ -17665,9 +17665,19 @@ class TestIntegrationConnectionEndpoints:
                 id="backtick-fence-preserves-inside-escapes-outside",
             ),
             pytest.param(
-                "~~~\n/close\n~~~\n/reopen",
-                "~~~\n/close\n~~~\n\\/reopen",
-                id="tilde-fence-preserves-inside-escapes-outside",
+                "~~~\n/close\n~~~",
+                "~~~\n\\/close\n~~~",
+                id="tilde-fence-does-not-suppress-escaping",
+            ),
+            pytest.param(
+                "~~~\n/close\n~~~\n```sh\n/close\n```\n/reopen",
+                "~~~\n\\/close\n~~~\n```sh\n/close\n```\n\\/reopen",
+                id="tilde-fence-escaped-while-backtick-fence-preserved",
+            ),
+            pytest.param(
+                "~~~\n```\n~~~\n/close\n/confidential\n```\n",
+                "~~~\n```\n~~~\n\\/close\n\\/confidential\n```\n",
+                id="backtick-fence-inside-tilde-fence-does-not-suppress-escaping",
             ),
             pytest.param(
                 "````md\n```\n/close\n```\n````\n/close",
@@ -17690,8 +17700,8 @@ class TestIntegrationConnectionEndpoints:
                 id="raw-html-pre-hides-fence-marker",
             ),
             pytest.param(
-                "<SCRIPT>\n~~~\n</SCRIPT>\n/close",
-                "<SCRIPT>\n~~~\n</SCRIPT>\n\\/close",
+                "<SCRIPT>\n```\n</SCRIPT>\n/close",
+                "<SCRIPT>\n```\n</SCRIPT>\n\\/close",
                 id="raw-html-case-insensitive-hides-fence-marker",
             ),
             pytest.param(

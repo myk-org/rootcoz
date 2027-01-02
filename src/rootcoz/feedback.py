@@ -280,13 +280,6 @@ def _redact_hex_unless_hash(match: re.Match[str], text: str) -> str:
         _GIT_SHA_PREFIX_RE.search(line_prefix)
         or _GIT_SHA_KEYWORD_RE.search(line_prefix)
         or _GIT_RANGE_SUFFIX_RE.match(text[end : end + 45])
-        or (
-            start > 0
-            and text[start - 1] == "`"
-            and end < len(text)
-            and text[end] == "`"
-        )
-        or (start > 0 and text[start - 1] == "[" and text[end : end + 2] == "](")
     ):
         return val
 
